@@ -461,8 +461,13 @@ Tools that work with the YOURLS API can use `https://<domain>/yourls-api.php`. M
 |---|---|---|
 | `shorturl` | `links:write` | Makes a short link. Parameters: `url`, optional `keyword` and `title`. A `url` without a scheme gets `http://`, as in YOURLS. |
 | `expand` | `links:read` | Returns the destination of a short link. Parameter: `shorturl` (the slug or the full short URL). |
+| `url-stats` | `links:read` or `stats:read` | Returns one link with its clicks. Parameter: `shorturl` (the slug or the full short URL). |
+| `stats` | `links:read` or `stats:read` | Returns the number of links and clicks of the domain. With `limit`, it also returns that many links. Parameters: `filter` (`top`, `bottom`, `last`, `rand`, or `random`; any other value means `top`), `limit` (at most 100), and `start` (the offset). Without `limit`, or with `limit=0`, there is no `links` key, as in YOURLS. |
+| `db-stats` | `links:read` or `stats:read` | Returns the number of links and clicks of the domain. |
 
-Formats: `format=xml` (the default), `format=json`, and `format=simple`.
+Formats: `format=xml` (the default), `format=json`, and `format=simple`. For `url-stats`, `stats`, and `db-stats`, `format=simple` returns `Need either XML or JSON format for stats`, as in YOURLS.
+
+`clicks` of a link is the same number in every action and in the links list of the admin. It counts the link's clicks without bot clicks and its imported clicks. For a link from a YOURLS import, it also counts the clicks that YOURLS counted without a log row. `total_clicks` is the sum for the links that are not deleted. `timestamp` is in UTC.
 
 The token is checked before the action, as in YOURLS. A request without a valid token gets `403`, also when the action is unknown.
 
@@ -473,7 +478,10 @@ Differences from YOURLS:
 - When no `title` is given, the title stays empty. The app does not fetch the destination page.
 - `format=jsonp` is not supported.
 - A `POST` body can have at most 16 KB. A larger body gets `413`.
-- The other actions (`url-stats`, `stats`, `db-stats`) arrive with click reports.
+- `clicks` and `total_clicks` do not count bot clicks. YOURLS counts every request.
+- `limit` of `stats` is at most 100. YOURLS has no top value.
+
+Each `stats` or `db-stats` call reads about two rows for each link of the domain, plus today's clicks. The D1 read limit is 5 million rows each day, for the whole account. At 5,000 links, keep these calls under about 300 each day.
 
 ## Import from YOURLS
 
