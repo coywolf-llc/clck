@@ -127,6 +127,37 @@ describe("Cloudflare management in the admin", () => {
     }
   });
 
+  it("accepts an account token without CF_ACCOUNT_ID when it sees one account", async () => {
+    fakeCloudflare(
+      baseRoutes({
+        "GET /user/tokens/verify": () => ({
+          status: 401,
+          errors: [{ code: 1000, message: "Invalid API Token" }],
+        }),
+        [`GET /accounts/${ACCOUNT}/tokens/verify`]: () => ok({ id: "tok", status: "active" }),
+      }),
+    );
+    const body = (await (await cf("/cloudflare/status")).json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ valid: true, tokenKind: "account", account: { id: ACCOUNT } });
+  });
+
+  it("says when Cloudflare does not accept the token", async () => {
+    fakeCloudflare(
+      baseRoutes({
+        "GET /user/tokens/verify": () => ({
+          status: 401,
+          errors: [{ code: 1000, message: "Invalid API Token" }],
+        }),
+        [`GET /accounts/${ACCOUNT}/tokens/verify`]: () => ({
+          status: 401,
+          errors: [{ code: 1000, message: "Invalid API Token" }],
+        }),
+      }),
+    );
+    const body = (await (await cf("/cloudflare/status")).json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ configured: true, valid: false });
+  });
+
   it("turns changes off when the token can edit Workers scripts", async () => {
     const { calls } = fakeCloudflare(
       baseRoutes({

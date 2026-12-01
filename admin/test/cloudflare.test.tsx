@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ADMIN_TOKEN_PERMISSIONS } from "../../shared/cloudflare";
 import { App } from "../src/app";
+import { formValues } from "../src/screens/Cloudflare";
 import { goTo, ME, mockApi } from "./helpers";
 
 const CONNECTED = { ...ME, cloudflare: { configured: true } };
@@ -210,6 +211,63 @@ describe("Cloudflare screen", () => {
         items: ["always_use_https"],
       }),
     );
+  });
+});
+
+describe("rule form", () => {
+  it("reads a CLCK rule back into the form for editing", () => {
+    const zone = {
+      id: ZONE,
+      name: "example.com",
+      plan: "free",
+      clckHostnames: ["a.example.com", "links.example.com"],
+    };
+    const waf = formValues(
+      {
+        id: "3".repeat(32),
+        description: "CLCK: api",
+        name: "api",
+        expression:
+          '(http.host eq "links.example.com") and starts_with(http.request.uri.path, "/api/") and http.request.method eq "POST"',
+        action: "skip",
+        actionParameters: {},
+        enabled: true,
+        clck: true,
+      },
+      zone,
+    );
+    expect(waf).toMatchObject({
+      name: "api",
+      hostname: "links.example.com",
+      pathPrefix: "/api/",
+      method: "POST",
+      action: "skip",
+    });
+    const cache = formValues(
+      {
+        id: "4".repeat(32),
+        description: "CLCK: c",
+        name: "c",
+        expression: '(http.host eq "a.example.com")',
+        action: "set_cache_settings",
+        actionParameters: { cache: true, edge_ttl: { default: 60 }, browser_ttl: { default: 30 } },
+        enabled: true,
+        clck: true,
+      },
+      zone,
+    );
+    expect(cache).toMatchObject({
+      hostname: "a.example.com",
+      pathPrefix: "",
+      mode: "cache",
+      edgeTtl: "60",
+      browserTtl: "30",
+    });
+    expect(formValues(null, zone)).toMatchObject({
+      hostname: "a.example.com",
+      mode: "bypass",
+      action: "block",
+    });
   });
 });
 

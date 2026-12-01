@@ -78,6 +78,11 @@ interface RuleInfo {
   name: string;
   expression: string;
   action: string;
+  actionParameters?: {
+    cache?: boolean;
+    edge_ttl?: { default?: number };
+    browser_ttl?: { default?: number };
+  } | null;
   enabled: boolean;
   clck: boolean;
 }
@@ -806,6 +811,24 @@ function Rules(props: { zone: CfZone; kind: RuleKind; writable: boolean }) {
   );
 }
 
+/** The form values of a CLCK rule, read back from the expression that CLCK wrote. */
+export function formValues(rule: RuleInfo | null, zone: CfZone): RuleFormValues {
+  const expr = rule?.expression ?? "";
+  const host = /http\.host eq "([^"]+)"/.exec(expr)?.[1];
+  const params = rule?.actionParameters ?? null;
+  return {
+    name: rule?.name ?? "",
+    hostname: host && zone.clckHostnames.includes(host) ? host : (zone.clckHostnames[0] ?? ""),
+    pathPrefix: /starts_with\(http\.request\.uri\.path, "([^"]*)"\)/.exec(expr)?.[1] ?? "",
+    method: /http\.request\.method eq "([A-Z]+)"/.exec(expr)?.[1] ?? "ANY",
+    action:
+      rule && (WAF_ACTIONS as readonly string[]).includes(rule.action) ? rule.action : "block",
+    mode: params && params.cache !== false ? "cache" : "bypass",
+    edgeTtl: String(params?.edge_ttl?.default ?? 7200),
+    browserTtl: String(params?.browser_ttl?.default ?? 3600),
+  };
+}
+
 function RuleForm(props: {
   kind: RuleKind;
   zone: CfZone;
@@ -813,16 +836,7 @@ function RuleForm(props: {
   onCancel: () => void;
   onSaved: (name: string) => Promise<void>;
 }) {
-  const [v, setV] = useState<RuleFormValues>({
-    name: props.rule?.name ?? "",
-    hostname: props.zone.clckHostnames[0] ?? "",
-    pathPrefix: "",
-    method: "ANY",
-    action: "block",
-    mode: "bypass",
-    edgeTtl: "7200",
-    browserTtl: "3600",
-  });
+  const [v, setV] = useState<RuleFormValues>(() => formValues(props.rule, props.zone));
   const [problems, setProblems] = useState<Problem[]>([]);
   const [confirm, setConfirm] = useState(false);
   const set = (key: keyof RuleFormValues) => (e: Event) =>

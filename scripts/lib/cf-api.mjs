@@ -97,16 +97,30 @@ export function createCf(token, { fetch: fetchImpl = globalThis.fetch, timeoutMs
 
 /** Checks a token. User tokens and account tokens have different verify endpoints. */
 export async function verifyToken(cf, accountId) {
-  const tries = [{ kind: "user", path: "/user/tokens/verify" }];
-  if (accountId) tries.push({ kind: "account", path: `/accounts/${accountId}/tokens/verify` });
-  for (const t of tries) {
+  const attempt = async (path) => {
     try {
-      const { result } = await cf.get(t.path);
-      if (result?.status === "active") return { valid: true, kind: t.kind };
+      const { result } = await cf.get(path);
+      return result?.status === "active";
     } catch (error) {
       if (!(error instanceof CfError)) throw error;
       if (error.kind === "timeout" || error.kind === "network") throw error;
+      return false;
     }
+  };
+  if (await attempt("/user/tokens/verify")) return { valid: true, kind: "user" };
+  // An account token needs the account for its verify endpoint. Without one, use the
+  // only account that the token can see.
+  let account = accountId;
+  if (!account) {
+    try {
+      const accounts = await cf.listAll("/accounts", {}, 50, 1);
+      account = accounts.length === 1 ? accounts[0].id : null;
+    } catch (error) {
+      if (!(error instanceof CfError)) throw error;
+    }
+  }
+  if (account && (await attempt(`/accounts/${account}/tokens/verify`))) {
+    return { valid: true, kind: "account" };
   }
   return { valid: false, kind: null };
 }

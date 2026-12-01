@@ -27,23 +27,37 @@ interface VerifyResult {
 
 /**
  * Checks the token. User tokens and account tokens have different verify endpoints, so
- * both are tried. Account tokens (cfat_) need the account ID.
+ * both are tried. The account verify endpoint needs the account ID.
  */
 export async function verifyToken(client: CfClient, accountId: string | null): Promise<TokenInfo> {
-  const tries: { kind: "user" | "account"; path: string }[] = [
-    { kind: "user", path: "/user/tokens/verify" },
-  ];
-  if (accountId) tries.push({ kind: "account", path: `/accounts/${accountId}/tokens/verify` });
   let lastStatus: string | null = null;
-  for (const t of tries) {
+  const attempt = async (path: string): Promise<boolean> => {
     try {
-      const { result } = await client.get<VerifyResult>(t.path);
+      const { result } = await client.get<VerifyResult>(path);
       lastStatus = result?.status ?? null;
-      if (result?.status === "active") return { valid: true, kind: t.kind, status: "active" };
+      return result?.status === "active";
     } catch (error) {
       if (!(error instanceof CfError)) throw error;
       if (error.kind === "timeout" || error.kind === "network") throw error;
+      return false;
     }
+  };
+  if (await attempt("/user/tokens/verify")) {
+    return { valid: true, kind: "user", status: "active" };
+  }
+  // An account token: its verify endpoint needs the account. Without CF_ACCOUNT_ID, use
+  // the only account that the token can see.
+  let account = accountId;
+  if (!account) {
+    try {
+      const accounts = await client.listAll<{ id: string }>("/accounts", {}, 50, 1);
+      account = accounts.length === 1 ? (accounts[0]?.id ?? null) : null;
+    } catch (error) {
+      if (!(error instanceof CfError)) throw error;
+    }
+  }
+  if (account && (await attempt(`/accounts/${account}/tokens/verify`))) {
+    return { valid: true, kind: "account", status: "active" };
   }
   return { valid: false, kind: null, status: lastStatus };
 }
