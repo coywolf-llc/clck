@@ -179,7 +179,7 @@ This is the hot path. Keep it small.
 7. Record the click in `ctx.waitUntil()`. The response must not wait for it.
 
 Click record:
-- `referrer`: the full `Referer` header, as received. `referrer_host`: its host.
+- `referrer`: the `Referer` header, as received, cut to 1,024 characters. `referrer_host`: its host name in lowercase, at most 253 characters. It has no value when the referrer is not a URL or its host is not a host name (for example an IP address).
 - `country`: `request.cf.country`. Do not read the IP address to get it.
 - `device`, `browser`, `os`: parsed from the user agent. Do not store the full user agent.
 - `is_bot`: user-agent bot list (for example the `isbot` package). Bot clicks are stored but not counted by default.
