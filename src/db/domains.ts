@@ -1,4 +1,4 @@
-import { all, first } from "./query";
+import { all, first, stmt } from "./query";
 import type { DomainRow } from "./types";
 
 export function findDomainByHostname(db: D1Database, hostname: string): Promise<DomainRow | null> {
@@ -31,4 +31,36 @@ export async function similarSlugs(
     `${prefix}~`,
   );
   return rows.map((r) => r.slug);
+}
+
+/**
+ * Statements that make `hostname` the primary domain (spec section 10, plan Q6): the
+ * row is made when it does not exist, and any other primary row stops being primary.
+ */
+export function ensurePrimaryStatements(
+  db: D1Database,
+  hostname: string,
+  now: number,
+): D1PreparedStatement[] {
+  return [
+    stmt(db, "UPDATE domains SET is_primary = 0 WHERE is_primary = 1 AND hostname <> ?", hostname),
+    stmt(
+      db,
+      `INSERT INTO domains (hostname, is_primary, created_at) VALUES (?, 1, ?)
+       ON CONFLICT (hostname) DO UPDATE SET is_primary = 1`,
+      hostname,
+      now,
+    ),
+  ];
+}
+
+export async function ensurePrimaryDomain(
+  db: D1Database,
+  hostname: string,
+  now = Date.now(),
+): Promise<void> {
+  if (!hostname) return;
+  const row = await findDomainByHostname(db, hostname);
+  if (row?.is_primary === 1) return;
+  await db.batch(ensurePrimaryStatements(db, hostname, now));
 }

@@ -1,0 +1,116 @@
+import { createChallenge, useChallenge } from "../../auth/challenges";
+import { logEvent } from "../../auth/events";
+import { createSession, endSession, isFresh, readSession } from "../../auth/sessions";
+import {
+  authenticationOptions,
+  credentialIdOf,
+  userHandleOf,
+  verifyAuthentication,
+} from "../../auth/webauthn";
+import { ensurePrimaryDomain, listDomains } from "../../db/domains";
+import { countUserPasskeys, findPasskeyByCredentialId, markPasskeyUsed } from "../../db/passkeys";
+import { first } from "../../db/query";
+import { countUnusedRecoveryCodes } from "../../db/recovery-codes";
+import { findUserById } from "../../db/users";
+import { json, jsonError } from "../../http/errors";
+import { isLocalMode, primaryHostname } from "../../http/host";
+import type { AdminApp } from "./index";
+import { jsonBody, requireSession } from "./index";
+
+/** Passkey sign-in, sign-out, and /me (spec section 10). */
+export function authRoutes(app: AdminApp): void {
+  app.post("/auth/passkey/options", async (c) => {
+    const options = await authenticationOptions(c.env);
+    const challengeId = await createChallenge(c.env.DB, "passkey_auth", {
+      challenge: options.challenge,
+    });
+    return json({ challengeId, options });
+  });
+
+  app.post("/auth/passkey/verify", async (c) => {
+    const body = await jsonBody(c.req.raw);
+    const challenge = await useChallenge(c.env.DB, body.challengeId, "passkey_auth");
+    if (!challenge?.challenge) {
+      return jsonError(400, "challenge_expired", "The sign-in step expired. Try again.");
+    }
+    const credentialId = credentialIdOf(body.response);
+    if (!credentialId) return jsonError(400, "passkey_failed", "The passkey answer is not valid.");
+    const passkey = await findPasskeyByCredentialId(c.env.DB, credentialId);
+    // 404 tells the browser that this passkey is unknown here (Signal API).
+    if (!passkey) {
+      return jsonError(404, "unknown_credential", "This passkey is not known here.");
+    }
+    const user = await findUserById(c.env.DB, passkey.user_id);
+    if (!user) return jsonError(404, "unknown_credential", "This passkey is not known here.");
+    const handle = userHandleOf(body.response);
+    if (handle !== null && handle !== user.webauthn_user_id) {
+      return jsonError(400, "passkey_failed", "The passkey could not be checked. Try again.");
+    }
+    const url = new URL(c.req.url);
+    const counter = await verifyAuthentication(
+      c.env,
+      url,
+      body.response,
+      challenge.challenge,
+      passkey,
+    );
+    const now = Date.now();
+    await markPasskeyUsed(c.env.DB, passkey.id, counter, now);
+    const ua = c.get("ua");
+    await logEvent(c.env.DB, user.id, "sign_in_passkey", ua, now);
+    const { setCookie } = await createSession(c.env, user.id, ua, now);
+    return json({ user: { id: user.id, email: user.email, role: user.role } }, 200, {
+      "Set-Cookie": setCookie,
+    });
+  });
+
+  app.post("/auth/sign-out", async (c) => {
+    const session = await readSession(c.env, c.req.raw);
+    const headers = new Headers({ "Clear-Site-Data": '"cookies"' });
+    if (session) {
+      headers.append("Set-Cookie", await endSession(c.env, session.id_hash));
+      await logEvent(c.env.DB, session.user_id, "sign_out", c.get("ua"));
+    }
+    return new Response(null, { status: 204, headers });
+  });
+
+  app.get("/me", requireSession(), async (c) => {
+    const session = c.get("session");
+    const db = c.env.DB;
+    // Makes the primary domain row again if PRIMARY_DOMAIN changed (plan Q6).
+    await ensurePrimaryDomain(db, primaryHostname(c.env));
+    const [domains, passkeys, recoveryCodes, totp] = await Promise.all([
+      listDomains(db),
+      countUserPasskeys(db, session.user_id),
+      countUnusedRecoveryCodes(db, session.user_id),
+      first<{ confirmed_at: number | null }>(
+        db,
+        "SELECT confirmed_at FROM totp WHERE user_id = ?",
+        session.user_id,
+      ),
+    ]);
+    return json({
+      user: { id: session.user.id, email: session.user.email, role: session.user.role },
+      primaryDomain: primaryHostname(c.env),
+      localMode: isLocalMode(c.env),
+      domains: domains.map((d) => ({
+        id: d.id,
+        hostname: d.hostname,
+        isPrimary: d.is_primary === 1,
+        caseSensitive: d.case_sensitive === 1,
+        rootMode: d.root_mode,
+        rootUrl: d.root_url,
+        rootStatus: d.root_status,
+        notFoundMode: d.not_found_mode,
+        defaultStatus: d.default_status,
+      })),
+      methods: {
+        passkeys,
+        totp: Boolean(totp?.confirmed_at),
+        password: session.user.password_hash !== null,
+        recoveryCodes,
+      },
+      session: { fresh: isFresh(session), createdAt: new Date(session.created_at).toISOString() },
+    });
+  });
+}
