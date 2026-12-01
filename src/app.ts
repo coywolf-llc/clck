@@ -1,12 +1,13 @@
 import { reservedSegment } from "../shared/reserved";
+import { slugProblem } from "../shared/slug";
 import { findDomainByHostname } from "./db/domains";
-import type { DomainRow } from "./db/types";
 import type { AppEnv } from "./env";
 import { jsonError, methodNotAllowed, plainNotFound, redirect } from "./http/errors";
 import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
 import { adminShell } from "./routes/admin-shell";
 import { health } from "./routes/health";
 import { notFound } from "./routes/not-found";
+import { lookupRedirect } from "./routes/redirect";
 import { favicon, robotsTxt } from "./routes/reserved-files";
 import { root } from "./routes/root";
 
@@ -77,6 +78,16 @@ export async function handleRequest(
     return redirect(primaryUrl(env, url), 302);
   }
 
+  // 7. Link redirect: the hot path. One query finds the domain and the link.
+  if (segment !== "" && !reserved) {
+    if (!isRead(method)) {
+      return (await findDomainByHostname(env.DB, hostname))
+        ? methodNotAllowed("GET, HEAD")
+        : plainNotFound();
+    }
+    return linkOrNotFound(info, segment);
+  }
+
   // Everything below needs a known domain.
   const domain = await findDomainByHostname(env.DB, hostname);
   if (!domain) return plainNotFound();
@@ -95,10 +106,9 @@ export async function handleRequest(
   // Reserved files.
   if (reserved === "robots.txt" && rest === "") return robotsTxt();
   if (reserved === "favicon.ico") return favicon();
-  if (reserved) return notFound(env.DB, domain, null);
 
-  // 7. Link redirect.
-  return linkOrNotFound(info, domain, segment);
+  // 8. Else: the not-found behavior of the domain.
+  return notFound(env.DB, domain, null);
 }
 
 async function admin(info: RequestInfo, reserved: string, rest: string): Promise<Response> {
@@ -110,11 +120,16 @@ async function admin(info: RequestInfo, reserved: string, rest: string): Promise
   return adminShell(env, url, request.method);
 }
 
-async function linkOrNotFound(
-  info: RequestInfo,
-  domain: DomainRow,
-  segment: string,
-): Promise<Response> {
-  // 8. Not-found behavior of the domain. The redirect path arrives in Task 6.
-  return notFound(info.env.DB, domain, segment);
+async function linkOrNotFound(info: RequestInfo, segment: string): Promise<Response> {
+  const { env, hostname, url } = info;
+  // A segment that breaks the slug rules is never a link: skip the link lookup.
+  if (slugProblem(segment) !== null) {
+    const domain = await findDomainByHostname(env.DB, hostname);
+    return domain ? notFound(env.DB, domain, null) : plainNotFound();
+  }
+  const found = await lookupRedirect(env.DB, hostname, segment, url.search);
+  if (found.kind === "unknown_host") return plainNotFound();
+  if (found.kind === "link") return found.response;
+  // 8. The not-found behavior of the domain.
+  return notFound(env.DB, found.domain, segment);
 }

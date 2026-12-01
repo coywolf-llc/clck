@@ -71,7 +71,12 @@ export interface LinkView {
 /** `https://<hostname>` for a domain, or the local origin in local mode. */
 export type BaseUrl = string;
 
-export function utmOf(row: LinkRow): Utm {
+export function utmOf(
+  row: Pick<
+    LinkRow,
+    "utm_source" | "utm_medium" | "utm_campaign" | "utm_term" | "utm_content" | "utm_extra"
+  >,
+): Utm {
   let extra: Record<string, string> = {};
   if (row.utm_extra) {
     try {
