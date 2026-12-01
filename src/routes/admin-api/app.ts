@@ -1,4 +1,6 @@
+import { accountRoutes } from "./account";
 import { authRoutes } from "./auth";
+import { passwordRoutes } from "./auth-password";
 import { createAdminApi } from "./index";
 import { setupRoutes } from "./setup";
 
@@ -6,3 +8,5 @@ import { setupRoutes } from "./setup";
 export const adminApi = createAdminApi();
 setupRoutes(adminApi);
 authRoutes(adminApi);
+passwordRoutes(adminApi);
+accountRoutes(adminApi);

@@ -119,6 +119,27 @@ If you used the Deploy button, do these steps first:
 
 The setup page closes after the owner account exists.
 
+## Sign-in methods
+
+Each user signs in at `https://<primary-domain>/login`. There are two methods:
+
+| Method | What you need | Notes |
+|---|---|---|
+| Passkey | A passkey for the primary domain | The main method. A passkey is enough by itself. |
+| Email and password | A password and an authenticator app | After the password, type a code from the authenticator app or a recovery code. |
+
+To set up more methods, go to **Account** in the admin:
+
+- Add more passkeys, for example one on your phone and one on your computer.
+- Set up an authenticator app. Then you can set a password. A password needs at least 12 characters.
+- Make new recovery codes. Each code works one time. New codes replace the old ones.
+
+To add a passkey, set a password, remove a method, or make new recovery codes, you must have signed in in the last 15 minutes.
+
+After 5 wrong passwords or codes, password sign-in is locked for 15 minutes. Passkey sign-in is never locked.
+
+"Trust this browser" skips the code step in that browser for 30 days. You can remove trusted browsers in **Account**.
+
 ## 8. Remove the setup token
 
 ```sh
@@ -258,7 +279,7 @@ These are the Workers Free plan limits that apply to this app:
 | Limit | Free plan | Effect |
 |---|---|---|
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
-| CPU time | 10 ms for each request | Enough for a redirect. |
+| CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. |
 | D1 rows written | 100,000 each day | Each click writes about 3 rows. That is about 30,000 clicks each day. |
 | D1 storage | 5 GB | Raw clicks are kept for 90 days. Daily totals are kept permanently. |
 
