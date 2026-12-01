@@ -31,7 +31,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 ## Install
 
 1. Check the tools:
-   - `node --version` must show 20 or later.
+   - `node --version` must show 22.12 or later.
    - Run `npm install`.
 2. Run `npx wrangler whoami`.
    - If the user is not signed in, run `npx wrangler login`. Tell the user to approve the access in the browser.

@@ -4,9 +4,17 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-15",
 
-  // Admin interface files. The build writes them to ./dist/admin, so they are served from /admin/*.
-  // /admin, /login, /api, /yourls-api.php and /_health are reserved paths. They cannot be slugs.
-  "assets": { "directory": "./dist", "binding": "ASSETS" },
+  // Admin interface files. The build writes them to ./dist/admin.
+  // The Worker runs first for every path except /admin/assets/*, so host checks,
+  // reserved paths, and slugs always go through the Worker. Files in /admin/assets/*
+  // are served without the Worker. The Worker serves /admin/index.html itself.
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "html_handling": "none",
+    "not_found_handling": "none",
+    "run_worker_first": ["/*", "!/admin/assets/*"]
+  },
 
   "d1_databases": [
     {

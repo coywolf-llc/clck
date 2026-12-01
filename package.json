@@ -3,26 +3,69 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=22.12"
+  },
   "scripts": {
-    "dev": "wrangler dev",
-    "build": "vite build --config admin/vite.config.ts",
+    "dev": "wrangler dev --infer-origin-from-routes=false",
+    "build": "vite build --config admin/vite.config.ts && node scripts/check-build.mjs",
+    "types": "wrangler types --strict-vars=false",
+    "typecheck": "wrangler types --strict-vars=false >/dev/null && tsc -p tsconfig.worker.json && tsc -p tsconfig.node.json && tsc -p admin/tsconfig.json",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
-    "deploy": "npm run build && npm run db:migrate:remote && wrangler deploy",
-    "import:yourls": "node scripts/import-yourls.mjs",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "deploy": "node scripts/check-config.mjs && npm run build && npm run db:migrate:remote && wrangler deploy",
+    "import:yourls": "node scripts/import-yourls.mjs"
+  },
+  "dependencies": {
+    "@hono/standard-validator": "^0.4.1",
+    "@simplewebauthn/server": "^14.1.0",
+    "hono": "^4.13.23",
+    "otpauth": "^9.6.0",
+    "valibot": "^1.5.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.9",
+    "@cloudflare/vitest-plugin": "^1.10.2",
+    "@fontsource-variable/inter": "^5.3.0",
+    "@fontsource-variable/space-grotesk": "^5.3.0",
+    "@preact/preset-vite": "^2.10.6",
+    "@testing-library/preact": "^3.2.6",
+    "@types/node": "^26.6.11",
+    "happy-dom": "^21.0.4",
+    "preact": "^11.2.0",
+    "preact-iso": "^2.12.2",
+    "typescript": "^7.0.2",
+    "uqr": "^0.1.3",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.170.0"
   },
   "cloudflare": {
     "bindings": {
-      "SETUP_TOKEN": { "description": "A long random string. You type it one time at /admin/setup to make the owner account." },
-      "SESSION_SECRET": { "description": "A long random string. Make one with: openssl rand -base64 32" },
-      "ENCRYPTION_KEY": { "description": "A long random string. Encrypts authenticator secrets. Keep a copy in a password manager." },
-      "FATHOM_API_TOKEN": { "description": "Optional. Fathom API token with read access, from app.usefathom.com/api." },
-      "SAFE_BROWSING_API_KEY": { "description": "Optional. Google Safe Browsing API key." },
-      "CF_DOMAINS_API_TOKEN": { "description": "Optional. Cloudflare API token that can edit Workers custom domains." },
-      "PRIMARY_DOMAIN": { "description": "The domain for the admin and passkeys. It must use Cloudflare DNS in this account." }
+      "SETUP_TOKEN": {
+        "description": "A long random string. You type it one time at /admin/setup to make the owner account."
+      },
+      "SESSION_SECRET": {
+        "description": "A long random string. Make one with: openssl rand -base64 32"
+      },
+      "ENCRYPTION_KEY": {
+        "description": "A long random string. Encrypts authenticator secrets. Keep a copy in a password manager."
+      },
+      "FATHOM_API_TOKEN": {
+        "description": "Optional. Fathom API token with read access, from app.usefathom.com/api."
+      },
+      "SAFE_BROWSING_API_KEY": {
+        "description": "Optional. Google Safe Browsing API key."
+      },
+      "CF_DOMAINS_API_TOKEN": {
+        "description": "Optional. Cloudflare API token that can edit Workers custom domains."
+      },
+      "PRIMARY_DOMAIN": {
+        "description": "The domain for the admin and passkeys. It must use Cloudflare DNS in this account."
+      }
     }
   }
 }

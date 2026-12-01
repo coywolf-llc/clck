@@ -8,7 +8,7 @@ If you used the Deploy button, go to [After the deploy](#after-the-deploy).
 
 - A Cloudflare account.
 - A domain that uses Cloudflare DNS, in the same account. This is your **primary domain**. You sign in to the admin on this domain.
-- Node.js 20 or later.
+- Node.js 22.12 or later. Node.js 26 is recommended.
 - Git.
 
 The primary domain can be a root domain (`example.com`) or a subdomain (`links.example.com`). The hostname must not have a CNAME record. Delete the record first if one exists.
