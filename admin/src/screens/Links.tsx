@@ -28,6 +28,11 @@ export function Links() {
   const [items, setItems] = useState<LinkItem[]>([]);
   const [next, setNext] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // One counter for the first page and for "Show more links". A response is used only
+  // when no newer request started after it, so a late page of another domain or
+  // another search is never added to the list.
+  const requestId = useRef(0);
   const [failed, setFailed] = useState<string | null>(null);
   const [toDelete, setToDelete] = useState<LinkItem | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -45,28 +50,30 @@ export function Links() {
   };
 
   useEffect(() => {
-    let cancelled = false;
+    // A change of domain or filters makes every request before it stale, also a
+    // "Show more links" request that is still on its way.
+    const id = ++requestId.current;
+    const current = () => requestId.current === id;
+    setNext(null);
+    setLoadingMore(false);
     const timer = setTimeout(
       async () => {
         setLoading(true);
         try {
           const res = await apiFetch<{ links: LinkItem[]; nextCursor: string | null }>(pathFor());
-          if (cancelled) return;
+          if (!current()) return;
           setItems(res.links);
           setNext(res.nextCursor);
           setFailed(null);
         } catch (error) {
-          if (!cancelled) setFailed(errorMessage(error));
+          if (current()) setFailed(errorMessage(error));
         } finally {
-          if (!cancelled) setLoading(false);
+          if (current()) setLoading(false);
         }
       },
       query ? 250 : 0,
     );
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
+    return () => clearTimeout(timer);
   }, [active, query, tag, source]);
 
   // "/" moves focus to the search box.
@@ -82,13 +89,19 @@ export function Links() {
   }, []);
 
   const loadMore = async () => {
-    if (!next) return;
+    if (!next || loadingMore) return;
+    const id = ++requestId.current;
+    const current = () => requestId.current === id;
+    setLoadingMore(true);
     try {
       const res = await apiFetch<{ links: LinkItem[]; nextCursor: string | null }>(pathFor(next));
+      if (!current()) return;
       setItems((list) => [...list, ...res.links]);
       setNext(res.nextCursor);
     } catch (error) {
-      setFailed(errorMessage(error));
+      if (current()) setFailed(errorMessage(error));
+    } finally {
+      if (current()) setLoadingMore(false);
     }
   };
 
@@ -269,8 +282,13 @@ export function Links() {
       ) : null}
 
       {next ? (
-        <button type="button" class="button" onClick={loadMore}>
-          Show more links
+        <button
+          type="button"
+          class="button"
+          onClick={loadMore}
+          aria-disabled={loadingMore ? "true" : undefined}
+        >
+          {loadingMore ? "Loading more links…" : "Show more links"}
         </button>
       ) : null}
 

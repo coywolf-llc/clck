@@ -7,7 +7,7 @@ import {
 } from "../../auth/challenges";
 import { decrypt } from "../../auth/crypto";
 import { logEvent } from "../../auth/events";
-import { isLocked, recordFailure, recordSuccess } from "../../auth/lockout";
+import { NO_USER_ID, recordSuccess, release, reserve } from "../../auth/lockout";
 import { dummyVerify, verifyPassword } from "../../auth/password";
 import { hashRecoveryCode } from "../../auth/recovery-codes";
 import { createSession } from "../../auth/sessions";
@@ -47,23 +47,29 @@ export async function useTotpCode(env: AppEnv, user: UserRow, code: string): Pro
 /**
  * Email and password, then a second factor (spec section 10). An unknown email, an
  * account without a password, a locked account, and a wrong password give the same
- * answer and take about the same time.
+ * answer and take about the same time: each path runs one user read, one attempt
+ * reservation, and one password hash. The audit row is written after the answer.
+ *
+ * An attempt is reserved before the password or the code is checked (see lockout.ts),
+ * so requests in parallel cannot get more than 5 checks.
  */
 export function passwordRoutes(app: AdminApp): void {
   app.post("/auth/password", async (c) => {
     const body = await jsonBody(c.req.raw);
     const password = typeof body.password === "string" ? body.password : "";
     const email = normalizeEmail(body.email);
-    const user = email ? await findUserByEmail(c.env.DB, email) : null;
+    const found = email ? await findUserByEmail(c.env.DB, email) : null;
+    const user = found?.password_hash && password.length > 0 ? found : null;
     const ua = c.get("ua");
 
-    if (!user?.password_hash || isLocked(user) || password.length === 0) {
+    // For no user, this runs the same statement and changes nothing.
+    const reserved = await reserve(c.env.DB, user?.id ?? NO_USER_ID);
+    if (!user?.password_hash || !reserved) {
       await dummyVerify(c.env, password);
       return invalidCredentials();
     }
     if (!(await verifyPassword(c.env, password, user.password_hash))) {
-      await recordFailure(c.env.DB, user.id);
-      await logEvent(c.env.DB, user.id, "sign_in_failed", ua);
+      c.executionCtx.waitUntil(logEvent(c.env.DB, user.id, "sign_in_failed", ua).catch(() => {}));
       return invalidCredentials();
     }
     // A password always needs an authenticator app (spec section 10).
@@ -78,6 +84,9 @@ export function passwordRoutes(app: AdminApp): void {
       });
     }
 
+    // The password was right: give the attempt back. Failed attempts stay counted, so
+    // a correct password does not give more second-factor attempts.
+    await release(c.env.DB, user.id);
     const pendingId = await createChallenge(
       c.env.DB,
       "second_factor",
@@ -99,15 +108,14 @@ export function passwordRoutes(app: AdminApp): void {
     const code = typeof body.code === "string" ? body.code.trim() : "";
     const method = body.method === "recovery" ? "recovery" : "totp";
 
-    if (isLocked(user)) return jsonError(401, "invalid_code", WRONG_CODE);
+    if (!(await reserve(c.env.DB, user.id))) return jsonError(401, "invalid_code", WRONG_CODE);
     const ok =
       code.length > 0 &&
       (method === "recovery"
         ? await useRecoveryCode(c.env.DB, user.id, await hashRecoveryCode(code), Date.now())
         : await useTotpCode(c.env, user, code));
     if (!ok) {
-      await recordFailure(c.env.DB, user.id);
-      await logEvent(c.env.DB, user.id, "sign_in_failed", ua);
+      c.executionCtx.waitUntil(logEvent(c.env.DB, user.id, "sign_in_failed", ua).catch(() => {}));
       return jsonError(401, "invalid_code", WRONG_CODE);
     }
 

@@ -217,4 +217,67 @@ describe("YOURLS-compatible API", () => {
     });
     expect(res.status).toBe(400);
   });
+
+  it("adds http:// to a URL without a scheme, like YOURLS", async () => {
+    const res = await yourls({
+      action: "shorturl",
+      signature: write,
+      url: "example.com/page",
+      keyword: "noscheme",
+      format: "json",
+    });
+    expect(res.status).toBe(200);
+    expect(await jsonOf(res)).toMatchObject({
+      status: "success",
+      url: { keyword: "noscheme", url: "http://example.com/page" },
+    });
+    const bad = await yourls({
+      action: "shorturl",
+      signature: write,
+      url: "javascript:alert(1)",
+      format: "json",
+    });
+    expect(await jsonOf(bad)).toMatchObject({ code: "error:nourl" });
+  });
+
+  it("checks the token before the action", async () => {
+    const none = await yourls({ format: "json" });
+    expect(none.status).toBe(403);
+    expect(await jsonOf(none)).toEqual({ message: "Please log in", errorCode: 403 });
+    const wrong = await yourls({ action: "nope", signature: "clck_wrong", format: "json" });
+    expect(wrong.status).toBe(403);
+    // With a valid token of any scope, an unknown action gets the YOURLS answer.
+    const readOnly = await token(aId, ["links:read"]);
+    const unknown = await yourls({ action: "nope", signature: readOnly, format: "json" });
+    expect(unknown.status).toBe(400);
+  });
+
+  it("refuses a POST body over 16 KB before it reads the parameters", async () => {
+    const body = new URLSearchParams({
+      action: "shorturl",
+      signature: write,
+      url: "https://example.com/big",
+      format: "json",
+      pad: "x".repeat(17 * 1024),
+    }).toString();
+    const post = (init: RequestInit) =>
+      exports.default.fetch(`${A}/yourls-api.php`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        ...init,
+      });
+    const res = await post({ body });
+    expect(res.status).toBe(413);
+    // The same without a Content-Length header (a stream).
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(body));
+        controller.close();
+      },
+    });
+    const streamed = await post({ body: stream, duplex: "half" } as RequestInit);
+    expect(streamed.status).toBe(413);
+    const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM links").first<number>("n");
+    expect(n).toBe(0);
+  });
 });

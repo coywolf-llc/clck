@@ -337,6 +337,28 @@
     overscroll-behavior: contain;
   }
 
+  /* Skip link: hidden until the keyboard focus is on it, then shown at the top. */
+  .skip-link {
+    position: fixed;
+    inset: var(--space-3) auto auto var(--space-3);
+    z-index: 10;
+    padding: var(--space-3) var(--space-4);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    color: var(--accent-strong);
+    border: 1px solid var(--border-strong);
+    font-weight: 600;
+  }
+  .skip-link:not(:focus-visible) {
+    inline-size: 1px;
+    block-size: 1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
   /* Toast */
   .toast {
     position: fixed;

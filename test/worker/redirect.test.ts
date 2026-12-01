@@ -129,6 +129,12 @@ describe("redirect path", () => {
     expect(statements).toHaveLength(1);
     expect(statements[0]).toMatch(/^\s*SELECT/);
   });
+
+  it("drops a visitor's UTM parameter in another case", async () => {
+    await seedLink(domainId, "case", "https://example.com/c", { utm_source: "new" });
+    const res = await get("/case?UTM_SOURCE=evil&x=1");
+    expect(res.headers.get("Location")).toBe("https://example.com/c?x=1&utm_source=new");
+  });
 });
 
 describe("buildDestination", () => {
@@ -152,5 +158,17 @@ describe("buildDestination", () => {
       "",
     );
     expect(out).toBe("https://example.com/a?utm_source=x#top");
+  });
+
+  it("lets the link's UTM values win over names in another case", () => {
+    const utm = { ...noUtm, source: "new", extra: { promo: "a" } };
+    expect(
+      buildDestination(
+        "https://example.com/a?Utm_Source=old&k=1",
+        "pass",
+        utm,
+        "?UTM_SOURCE=evil&PROMO=b&K=2",
+      ),
+    ).toBe("https://example.com/a?k=1&K=2&utm_source=new&promo=a");
   });
 });

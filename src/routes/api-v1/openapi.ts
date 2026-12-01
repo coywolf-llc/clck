@@ -146,7 +146,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         patch: {
           summary: "Change a link",
           description:
-            "Scope: links:write. A destination change is kept in the history. The slug cannot change.",
+            'Scope: links:write. Only the fields in the request change. A destination change is kept in the history. In `utm`, only the fields that you send change: a field set to null or "" is removed, the other fields keep their values, and `extra`, when you send it, replaces all custom parameters. `utm: null` removes all UTM values. The slug and the external key cannot change: a request with `slug` or `external_key` gets 400.',
           parameters: [id],
           requestBody: {
             content: { "application/json": { schema: { $ref: "#/components/schemas/LinkInput" } } },

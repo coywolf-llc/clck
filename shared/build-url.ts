@@ -33,6 +33,7 @@ function rawPairs(search: string): RawPair[] {
  * - With query mode `pass`, adds the incoming query pairs whose names the destination
  *   does not already have.
  * - Adds the link's UTM values. They win over every other pair with the same name.
+ *   These names are compared without case, so `UTM_SOURCE` from a visitor is dropped too.
  * The destination is returned unchanged when nothing is added.
  */
 export function buildDestination(
@@ -46,10 +47,11 @@ export function buildDestination(
   if (add.length === 0 && incoming.length === 0) return destination;
 
   const url = new URL(destination);
-  const utmKeys = new Set(add.map(([k]) => k));
-  const own = rawPairs(url.search).filter((p) => !utmKeys.has(p.key));
+  const utmKeys = new Set(add.map(([k]) => k.toLowerCase()));
+  const isUtm = (p: RawPair) => utmKeys.has(p.key.toLowerCase());
+  const own = rawPairs(url.search).filter((p) => !isUtm(p));
   const ownKeys = new Set(own.map((p) => p.key));
-  const passed = incoming.filter((p) => !utmKeys.has(p.key) && !ownKeys.has(p.key));
+  const passed = incoming.filter((p) => !isUtm(p) && !ownKeys.has(p.key));
   const parts = [
     ...own.map((p) => p.raw),
     ...passed.map((p) => p.raw),

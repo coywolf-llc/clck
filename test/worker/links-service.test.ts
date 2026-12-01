@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { RANDOM_SLUG_ALPHABET } from "../../shared/slug";
 import { findDomainById } from "../../src/db/domains";
+import { updateLink } from "../../src/db/links";
 import type { DomainRow } from "../../src/db/types";
 import {
   changeLink,
@@ -313,5 +314,133 @@ describe("links service", () => {
     expect(
       (await searchLinks(env.DB, a.id, { source: "api" })).links.map((l) => l.link.slug),
     ).toEqual(["t2"]);
+  });
+
+  it("changes only the UTM fields that a patch has", async () => {
+    const { link } = await createLink(
+      env.DB,
+      a,
+      {
+        destination: "https://example.com/u",
+        utm: { source: "news", medium: "email", extra: { promo: "x" } },
+      },
+      admin,
+    );
+    const utm = async (patch: unknown) => {
+      const changed = await changeLink(env.DB, a, link.id, patch, api);
+      return {
+        source: changed.link.utm_source,
+        medium: changed.link.utm_medium,
+        campaign: changed.link.utm_campaign,
+        extra: changed.link.utm_extra,
+      };
+    };
+    expect(await utm({ utm: { campaign: "Spring" } })).toEqual({
+      source: "news",
+      medium: "email",
+      campaign: "spring",
+      extra: '{"promo":"x"}',
+    });
+    // null and "" remove a field. The other fields stay.
+    expect(await utm({ utm: { medium: null, campaign: "" } })).toEqual({
+      source: "news",
+      medium: null,
+      campaign: null,
+      extra: '{"promo":"x"}',
+    });
+    // extra replaces all custom parameters.
+    expect(await utm({ utm: { extra: { ref: "a" } } })).toMatchObject({
+      source: "news",
+      extra: '{"ref":"a"}',
+    });
+    expect(await utm({ utm: { extra: {} } })).toMatchObject({ source: "news", extra: null });
+    // A patch without utm changes no UTM value.
+    expect(await utm({ title: "T" })).toMatchObject({ source: "news" });
+    expect(await utm({ utm: null })).toEqual({
+      source: null,
+      medium: null,
+      campaign: null,
+      extra: null,
+    });
+  });
+
+  it("refuses a patch with slug or external_key", async () => {
+    const { link } = await createLink(env.DB, a, { destination: "https://example.com/" }, admin);
+    await expectError(
+      changeLink(env.DB, a, link.id, { slug: "renamed" }, api),
+      400,
+      "field_not_changeable",
+    );
+    await expectError(
+      changeLink(env.DB, a, link.id, { title: "T", external_key: "k" }, api),
+      400,
+      "field_not_changeable",
+    );
+    const after = await getLink(env.DB, a.id, link.id);
+    expect(after?.link).toMatchObject({ slug: link.slug, title: null, external_key: null });
+  });
+
+  it("writes no history and no tags for a link that was deleted after it was read", async () => {
+    const { link } = await createLink(
+      env.DB,
+      a,
+      { destination: "https://example.com/one", tags: ["x"] },
+      admin,
+    );
+    await removeLink(env.DB, a.id, link.id);
+    // The row as it was read before the delete.
+    const result = await updateLink(
+      env.DB,
+      a.id,
+      link,
+      { destination: "https://example.com/two" },
+      ["y", "z"],
+      null,
+      "api",
+      Date.now(),
+    );
+    expect(result).toBeNull();
+    const history = await env.DB.prepare("SELECT * FROM destination_history WHERE link_id = ?")
+      .bind(link.id)
+      .all();
+    expect(history.results).toHaveLength(0);
+    const tags = await env.DB.prepare("SELECT tag FROM link_tags WHERE link_id = ?")
+      .bind(link.id)
+      .all<{ tag: string }>();
+    expect(tags.results.map((t) => t.tag)).toEqual(["x"]);
+  });
+
+  it("records each old destination one time when two changes run at the same time", async () => {
+    const { link } = await createLink(env.DB, a, { destination: "https://example.com/0" }, admin);
+    await Promise.all([
+      changeLink(env.DB, a, link.id, { destination: "https://example.com/1" }, api),
+      changeLink(env.DB, a, link.id, { destination: "https://example.com/2" }, api),
+    ]);
+    const history = await env.DB.prepare(
+      "SELECT destination FROM destination_history WHERE link_id = ? ORDER BY id",
+    )
+      .bind(link.id)
+      .all<{ destination: string }>();
+    const final = (await getLink(env.DB, a.id, link.id))?.link.destination;
+    const old = history.results.map((h) => h.destination);
+    expect(old).toHaveLength(2);
+    expect(old[0]).toBe("https://example.com/0");
+    expect(new Set([...old, final])).toEqual(
+      new Set(["https://example.com/0", "https://example.com/1", "https://example.com/2"]),
+    );
+  });
+
+  it("makes one link for two requests with the same external key at the same time", async () => {
+    const input = { destination: "https://example.com/r", external_key: "race:1" };
+    const [one, two] = await Promise.all([
+      createLink(env.DB, a, input, api),
+      createLink(env.DB, a, input, api),
+    ]);
+    expect(one.link.id).toBe(two.link.id);
+    expect([one.created, two.created].sort()).toEqual([false, true]);
+    const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE domain_id = ?")
+      .bind(a.id)
+      .first<number>("n");
+    expect(n).toBe(1);
   });
 });

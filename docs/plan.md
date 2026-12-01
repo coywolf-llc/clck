@@ -440,7 +440,7 @@ Effects:
 - Admin API requests that change data must have `Origin: https://<PRIMARY_DOMAIN>` and `Content-Type: application/json`. No state changes on GET.
 - HTML responses from the Worker (admin shell, 404 page) get: a `Content-Security-Policy` with no third-party sources and no inline script, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `frame-ancestors 'none'`, and a `Permissions-Policy` that still allows passkeys.
 - Redirect responses for links get no `Referrer-Policy` header (spec section 8).
-- Passkeys: discoverable credentials, `userVerification: "required"` (Q23), attestation `none`, challenge stored on the server in `auth_challenges` and used one time.
+- Passkeys: discoverable credentials, `userVerification: "required"` (Q23), attestation `none`, challenge stored on the server in `auth_challenges` and used one time. **Changed after review:** the passkey sign-in challenge is signed with the session key and holds its expiry, so the unauthenticated options call writes nothing. A "used" row is written only after a valid passkey, so a challenge still works one time. Setup and adding a passkey keep the stored challenge.
 
 ## 4. Phase 1 tasks
 

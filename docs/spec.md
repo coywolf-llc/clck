@@ -174,7 +174,7 @@ If the click write fails (for example the D1 daily write limit), the redirect st
 - `UNIQUE_VISITORS=off` removes all IP use, also in memory.
 - Keep the full referrer.
 - `sessions` and `auth_events` do not store IP addresses.
-- Login protection does not use IP addresses. Lock an account for 15 minutes after 5 failed password or second-factor attempts. `docs/setup.md` tells the owner to add a Cloudflare rate-limiting rule for `/login` if they want one.
+- Login protection does not use IP addresses. Lock an account for 15 minutes after 5 failed password or second-factor attempts. `docs/setup.md` tells the owner how to add a Cloudflare rate-limiting rule for `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` on the primary domain, if they want one.
 - The YOURLS importer does not read IP columns.
 - Fathom integration only reads reports. It never sends click data to Fathom.
 

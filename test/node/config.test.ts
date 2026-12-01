@@ -1,7 +1,10 @@
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error plain JavaScript module without types
-import { checkConfig } from "../../scripts/check-config.mjs";
+import { checkConfig, configWarnings } from "../../scripts/check-config.mjs";
 // @ts-expect-error plain JavaScript module without types
 import { parseJsonc } from "../../scripts/jsonc.mjs";
 
@@ -52,6 +55,43 @@ describe("check-config", () => {
     bad.d1_databases[0].database_id = "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
     bad.observability.enabled = true;
     expect(checkConfig(bad)).toEqual([expect.stringContaining("observability")]);
+  });
+});
+
+describe("check-config as a script", () => {
+  const script = resolve("scripts/check-config.mjs");
+
+  it("exits with 1 and says why for the placeholder config", () => {
+    const run = spawnSync(process.execPath, [script], { encoding: "utf8" });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("The deploy stopped.");
+    expect(run.stderr).toContain("database_id is still the placeholder");
+    expect(() => execFileSync(process.execPath, [script], { stdio: "pipe" })).toThrow();
+  });
+
+  it("also runs through a symlink in a folder with a space in its name", () => {
+    const dir = mkdtempSync(join(tmpdir(), "clck check "));
+    const link = join(dir, "check config.mjs");
+    symlinkSync(script, link);
+    const run = spawnSync(process.execPath, [link], { encoding: "utf8" });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("database_id");
+  });
+
+  it("warns, and does not stop, for the example PRIMARY_DOMAIN", () => {
+    expect(checkConfig(config)).not.toEqual(expect.arrayContaining([/PRIMARY_DOMAIN/]));
+    expect(configWarnings(config)).toEqual([expect.stringContaining("links.example.com")]);
+    const run = spawnSync(process.execPath, [script], { encoding: "utf8" });
+    expect(run.stderr).toContain("WARNING: vars.PRIMARY_DOMAIN");
+  });
+
+  it("warns when PRIMARY_DOMAIN is not one of the routes", () => {
+    const mine = structuredClone(config);
+    mine.vars.PRIMARY_DOMAIN = "go.example.org";
+    mine.routes = [{ pattern: "other.example.org", custom_domain: true }];
+    expect(configWarnings(mine)).toEqual([expect.stringContaining("routes")]);
+    mine.routes.push({ pattern: "go.example.org", custom_domain: true });
+    expect(configWarnings(mine)).toEqual([]);
   });
 });
 

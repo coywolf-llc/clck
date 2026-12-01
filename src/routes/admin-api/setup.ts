@@ -1,6 +1,6 @@
 import { normalizeEmail } from "../../../shared/email";
 import { challengeData, createChallenge, useChallenge } from "../../auth/challenges";
-import { randomId, timingSafeEqualText } from "../../auth/crypto";
+import { ConfigError, randomId, timingSafeEqualText } from "../../auth/crypto";
 import { generateRecoveryCodes, hashRecoveryCode } from "../../auth/recovery-codes";
 import { createSession } from "../../auth/sessions";
 import { registrationOptions, verifyRegistration } from "../../auth/webauthn";
@@ -23,7 +23,15 @@ async function setupOpen(env: AppEnv): Promise<boolean> {
 
 const CLOSED = () => jsonError(404, "setup_closed", "Not available.");
 
+const SETUP_TOKEN_MIN = 16;
+
+/** Throws ConfigError (500) when SETUP_TOKEN is too short to be safe. */
 async function tokenOk(env: AppEnv, token: unknown): Promise<boolean> {
+  if ((env.SETUP_TOKEN ?? "").length < SETUP_TOKEN_MIN) {
+    throw new ConfigError(
+      `The SETUP_TOKEN secret is too short. Set a token of at least ${SETUP_TOKEN_MIN} characters with: npx wrangler secret put SETUP_TOKEN`,
+    );
+  }
   return (
     typeof token === "string" &&
     token.length > 0 &&

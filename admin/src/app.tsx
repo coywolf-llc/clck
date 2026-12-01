@@ -74,7 +74,7 @@ function Shell() {
   }
   return (
     <AppProvider me={me} reload={reload} toast={toast}>
-      <a class="visually-hidden" href="#page-title">
+      <a class="skip-link" href="#page-title">
         Skip to main content
       </a>
       <div class="app">

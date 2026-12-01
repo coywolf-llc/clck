@@ -63,13 +63,13 @@ export type TokenCheck =
 
 /**
  * Checks a token, in order: it exists (401), it has not expired (401), its domain is the
- * domain of the host (403), it has the scope (403).
+ * domain of the host (403), it has the scope (403). With `scope` null, any scope passes.
  */
 export async function checkToken(
   db: D1Database,
   token: string | null,
   domain: DomainRow,
-  scope: Scope,
+  scope: Scope | null,
   ctx: { waitUntil(promise: Promise<unknown>): void },
   now = Date.now(),
 ): Promise<TokenCheck> {
@@ -95,7 +95,7 @@ export async function checkToken(
       message: "This API token belongs to another domain.",
     };
   }
-  if (!row.scopes.split(" ").includes(scope)) {
+  if (scope !== null && !row.scopes.split(" ").includes(scope)) {
     return {
       ok: false,
       status: 403,

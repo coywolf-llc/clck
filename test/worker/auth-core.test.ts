@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { createChallenge, useChallenge } from "../../src/auth/challenges";
 import { decrypt, encrypt, signValue, verifySignedValue } from "../../src/auth/crypto";
 import { logEvent } from "../../src/auth/events";
-import { isLocked, LOCK_MS, recordFailure, recordSuccess } from "../../src/auth/lockout";
+import { isLocked, LOCK_MS, recordSuccess, release, reserve } from "../../src/auth/lockout";
 import {
   dummyVerify,
   hashPassword,
@@ -176,20 +176,53 @@ describe("challenges", () => {
 describe("lockout", () => {
   beforeEach(resetDb);
 
-  it("locks after the fifth failure, for 15 minutes", async () => {
+  it("locks at the fifth attempt, for 15 minutes", async () => {
     const userId = await seedUser();
     const now = Date.now();
-    for (let i = 0; i < 4; i++) await recordFailure(env.DB, userId, now);
+    for (let i = 0; i < 4; i++) expect(await reserve(env.DB, userId, now)).toBe(true);
     let user = await findUserById(env.DB, userId);
     expect(user && isLocked(user, now)).toBe(false);
-    await recordFailure(env.DB, userId, now);
+    // The fifth attempt is still checked, and it locks the account.
+    expect(await reserve(env.DB, userId, now)).toBe(true);
     user = await findUserById(env.DB, userId);
     expect(user && isLocked(user, now)).toBe(true);
+    expect(await reserve(env.DB, userId, now)).toBe(false);
     expect(user && isLocked(user, now + LOCK_MS + 1)).toBe(false);
     await recordSuccess(env.DB, userId);
     user = await findUserById(env.DB, userId);
     expect(user?.failed_attempts).toBe(0);
     expect(user?.locked_until).toBeNull();
+  });
+
+  it("starts the count again after the lock ends", async () => {
+    const userId = await seedUser();
+    const now = Date.now();
+    for (let i = 0; i < 5; i++) await reserve(env.DB, userId, now);
+    expect(await reserve(env.DB, userId, now + LOCK_MS - 1)).toBe(false);
+    expect(await reserve(env.DB, userId, now + LOCK_MS + 1)).toBe(true);
+    const user = await findUserById(env.DB, userId);
+    expect(user?.failed_attempts).toBe(1);
+    expect(user?.locked_until).toBeNull();
+  });
+
+  it("gives at most 5 attempts to requests in parallel", async () => {
+    const userId = await seedUser();
+    const results = await Promise.all(Array.from({ length: 25 }, () => reserve(env.DB, userId)));
+    expect(results.filter(Boolean)).toHaveLength(5);
+  });
+
+  it("gives an attempt back, also the one that made the lock", async () => {
+    const userId = await seedUser();
+    const now = Date.now();
+    for (let i = 0; i < 5; i++) await reserve(env.DB, userId, now);
+    await release(env.DB, userId);
+    const user = await findUserById(env.DB, userId);
+    expect(user?.failed_attempts).toBe(4);
+    expect(user?.locked_until).toBeNull();
+  });
+
+  it("changes nothing for an unknown user", async () => {
+    expect(await reserve(env.DB, 0)).toBe(false);
   });
 });
 

@@ -137,7 +137,8 @@ const CHANGE_COLUMNS = [
 
 /**
  * Updates a link, its tags (when `tags` is given), and the destination history
- * (when the destination changes), in one batch.
+ * (when the destination changes), in one batch. Every statement checks that the link
+ * is not deleted, so nothing is written for a link that was deleted after it was read.
  */
 export async function updateLink(
   db: D1Database,
@@ -159,7 +160,27 @@ export async function updateLink(
   }
   sets.push("updated_at = ?");
   params.push(now);
-  const statements: D1PreparedStatement[] = [
+  const statements: D1PreparedStatement[] = [];
+  if (changes.destination !== undefined) {
+    // Runs before the UPDATE and records the destination that the row has now, so two
+    // changes at the same time do not both record the same old destination.
+    statements.push(
+      stmt(
+        db,
+        `INSERT INTO destination_history (domain_id, link_id, destination, changed_by, source, changed_at)
+         SELECT domain_id, id, destination, ?, ?, ? FROM links
+         WHERE domain_id = ? AND id = ? AND deleted_at IS NULL AND destination <> ?`,
+        changedBy,
+        source,
+        now,
+        domainId,
+        before.id,
+        changes.destination,
+      ),
+    );
+  }
+  const updateIndex = statements.length;
+  statements.push(
     stmt(
       db,
       `UPDATE links SET ${sets.join(", ")}
@@ -168,40 +189,35 @@ export async function updateLink(
       domainId,
       before.id,
     ),
-  ];
-  if (changes.destination !== undefined && changes.destination !== before.destination) {
+  );
+  if (tags !== undefined) {
     statements.push(
       stmt(
         db,
-        `INSERT INTO destination_history (domain_id, link_id, destination, changed_by, source, changed_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `DELETE FROM link_tags WHERE domain_id = ? AND link_id = ?
+           AND EXISTS (SELECT 1 FROM links WHERE domain_id = ? AND id = ? AND deleted_at IS NULL)`,
         domainId,
         before.id,
-        before.destination,
-        changedBy,
-        source,
-        now,
+        domainId,
+        before.id,
       ),
-    );
-  }
-  if (tags !== undefined) {
-    statements.push(
-      stmt(db, "DELETE FROM link_tags WHERE domain_id = ? AND link_id = ?", domainId, before.id),
     );
     for (const tag of tags) {
       statements.push(
         stmt(
           db,
-          "INSERT INTO link_tags (domain_id, link_id, tag) VALUES (?, ?, ?)",
+          `INSERT INTO link_tags (domain_id, link_id, tag)
+           SELECT domain_id, id, ? FROM links
+           WHERE domain_id = ? AND id = ? AND deleted_at IS NULL`,
+          tag,
           domainId,
           before.id,
-          tag,
         ),
       );
     }
   }
-  const [result] = await db.batch<LinkRow>(statements);
-  return result?.results[0] ?? null;
+  const results = await db.batch<LinkRow>(statements);
+  return results[updateIndex]?.results[0] ?? null;
 }
 
 /** Soft delete. Returns false when there is no such link on the domain. */

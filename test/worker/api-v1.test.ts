@@ -154,4 +154,44 @@ describe("REST API", () => {
     const res = await call(A, "/links", tok, { method: "POST", body: "nope" });
     expect(res.status).toBe(400);
   });
+
+  it("changes only the UTM fields in a PATCH, and refuses slug and external_key", async () => {
+    const tok = await token(aId, ["links:read", "links:write"]);
+    const made = (await (
+      await post(A, tok, {
+        destination: "https://example.com/p",
+        slug: "p1",
+        utm: { source: "news", medium: "email", extra: { promo: "x" } },
+      })
+    ).json()) as { links: { id: number }[] };
+    const id = made.links[0]?.id;
+    const patch = (body: unknown) =>
+      call(A, `/links/${id}`, tok, { method: "PATCH", body: JSON.stringify(body) });
+    const res = await patch({ utm: { campaign: "spring" } });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { link: { utm: unknown } }).link.utm).toEqual({
+      source: "news",
+      medium: "email",
+      campaign: "spring",
+      term: null,
+      content: null,
+      extra: { promo: "x" },
+    });
+    for (const body of [{ slug: "renamed" }, { external_key: "k" }]) {
+      const refused = await patch(body);
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({ error: { code: "field_not_changeable" } });
+    }
+    const after = (await (await call(A, `/links/${id}`, tok)).json()) as {
+      link: { slug: string; external_key: string | null };
+    };
+    expect(after.link).toMatchObject({ slug: "p1", external_key: null });
+  });
+
+  it("says how PATCH changes UTM values in the OpenAPI document", async () => {
+    const doc = (await (await call(A, "/openapi.json", null)).json()) as {
+      paths: Record<string, { patch?: { description: string } }>;
+    };
+    expect(doc.paths["/links/{id}"]?.patch?.description).toMatch(/only the fields that you send/);
+  });
 });

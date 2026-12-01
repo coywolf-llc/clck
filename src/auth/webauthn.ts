@@ -16,8 +16,9 @@ import { fromB64url } from "./crypto";
 
 /**
  * Passkeys (spec section 10). The RP ID is PRIMARY_DOMAIN. Discoverable credentials,
- * user verification required, attestation none. The challenge is made and kept on the
- * server and works one time.
+ * user verification required, attestation none. The challenge is made on the server and
+ * works one time. For registration it is kept in auth_challenges. For sign-in it is in a
+ * signed ID, and the database is written only after a valid passkey (auth/challenges.ts).
  */
 
 /** ES256, Ed25519, RS256. */

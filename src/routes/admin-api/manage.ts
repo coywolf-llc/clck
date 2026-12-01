@@ -21,6 +21,7 @@ import {
   changeLink,
   checkSlug,
   createLink,
+  decodeCursor,
   encodeCursor,
   getLink,
   removeLink,
@@ -284,12 +285,7 @@ export function manageRoutes(app: AdminApp): void {
     if (c.req.query("scope") !== "all") return jsonError(404, "not_found", "Not found.");
     const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50) || 50, 1), 100);
     const cursor = c.req.query("cursor");
-    let before: { createdAt: number; id: number } | undefined;
-    if (cursor) {
-      const m = /^(\d+):(\d+)$/.exec(atob(cursor));
-      if (!m) return jsonError(400, "invalid_cursor", "The cursor is not valid.");
-      before = { createdAt: Number(m[1]), id: Number(m[2]) };
-    }
+    const before = cursor ? decodeCursor(cursor) : undefined;
     const rows = await listAllDomainLinks(c.env.DB, {
       q: c.req.query("q")?.trim() || undefined,
       before,

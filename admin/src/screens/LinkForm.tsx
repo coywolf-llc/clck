@@ -115,19 +115,26 @@ export function LinkForm(props: { id?: number }) {
       return;
     }
     setSlugState({ state: "checking" });
+    // The answer for an older slug must not replace the state of the slug typed now.
+    const check = new AbortController();
     checkTimer.current = setTimeout(async () => {
       try {
         const r = await apiFetch<{ available: boolean; message?: string }>(
           `/domains/${domain.id}/slug-check?slug=${encodeURIComponent(value)}`,
+          { signal: check.signal },
         );
+        if (check.signal.aborted) return;
         setSlugState(
           r.available ? { state: "ok" } : { state: "bad", message: r.message ?? "Not available." },
         );
       } catch {
-        setSlugState({ state: "idle" });
+        if (!check.signal.aborted) setSlugState({ state: "idle" });
       }
     }, 300);
-    return () => clearTimeout(checkTimer.current);
+    return () => {
+      check.abort();
+      clearTimeout(checkTimer.current);
+    };
   }, [slug, slugMode, domain?.id, editing]);
 
   const normalizedUtm = useMemo(() => {

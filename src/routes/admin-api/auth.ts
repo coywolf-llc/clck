@@ -1,4 +1,4 @@
-import { createChallenge, useChallenge } from "../../auth/challenges";
+import { readSignedChallenge, signChallenge, useSignedChallenge } from "../../auth/challenges";
 import { logEvent } from "../../auth/events";
 import { createSession, endSession, isFresh, readSession } from "../../auth/sessions";
 import {
@@ -21,16 +21,15 @@ import { jsonBody, requireSession } from "./index";
 export function authRoutes(app: AdminApp): void {
   app.post("/auth/passkey/options", async (c) => {
     const options = await authenticationOptions(c.env);
-    const challengeId = await createChallenge(c.env.DB, "passkey_auth", {
-      challenge: options.challenge,
-    });
+    // No database write here: this step needs no session (see signChallenge).
+    const challengeId = await signChallenge(c.env, "passkey_auth", options.challenge);
     return json({ challengeId, options });
   });
 
   app.post("/auth/passkey/verify", async (c) => {
     const body = await jsonBody(c.req.raw);
-    const challenge = await useChallenge(c.env.DB, body.challengeId, "passkey_auth");
-    if (!challenge?.challenge) {
+    const challenge = await readSignedChallenge(c.env, body.challengeId, "passkey_auth");
+    if (!challenge) {
       return jsonError(400, "challenge_expired", "The sign-in step expired. Try again.");
     }
     const credentialId = credentialIdOf(body.response);
@@ -55,6 +54,10 @@ export function authRoutes(app: AdminApp): void {
       passkey,
     );
     const now = Date.now();
+    // A challenge works one time. The only write of this step is after a valid passkey.
+    if (!(await useSignedChallenge(c.env.DB, "passkey_auth", challenge, now))) {
+      return jsonError(400, "challenge_expired", "The sign-in step expired. Try again.");
+    }
     await markPasskeyUsed(c.env.DB, passkey.id, counter, now);
     const ua = c.get("ua");
     await logEvent(c.env.DB, user.id, "sign_in_passkey", ua, now);
@@ -66,7 +69,9 @@ export function authRoutes(app: AdminApp): void {
 
   app.post("/auth/sign-out", async (c) => {
     const session = await readSession(c.env, c.req.raw);
-    const headers = new Headers({ "Clear-Site-Data": '"cookies"' });
+    // No Clear-Site-Data: it would also delete the trust cookie and the cookies of
+    // other sites on the same registrable domain.
+    const headers = new Headers();
     if (session) {
       headers.append("Set-Cookie", await endSession(c.env, session.id_hash));
       await logEvent(c.env.DB, session.user_id, "sign_out", c.get("ua"));

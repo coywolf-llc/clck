@@ -61,21 +61,58 @@ function output(format: string, out: Output): Response {
   return new Response(simple ?? "", { status: code, headers });
 }
 
-async function params(request: Request): Promise<URLSearchParams> {
-  const all = new URLSearchParams(new URL(request.url).search);
-  if (request.method === "POST") {
-    const type = (request.headers.get("Content-Type") ?? "").toLowerCase();
-    if (
-      type.startsWith("application/x-www-form-urlencoded") ||
-      type.startsWith("multipart/form-data")
-    ) {
-      try {
-        const form = await request.formData();
-        for (const [k, v] of form) if (typeof v === "string") all.set(k, v);
-      } catch {
-        // an unreadable body has no parameters
-      }
+/** The largest POST body that is read. The parameters of this API are short. */
+const MAX_BODY_BYTES = 16 * 1024;
+
+/** Reads a body of at most MAX_BODY_BYTES. Returns null, and stops reading, when it is larger. */
+async function readSmallBody(body: ReadableStream<Uint8Array>): Promise<Uint8Array | null> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel();
+      return null;
     }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * The parameters of the request, or null when the POST body is too large. This runs
+ * before the token check, so a large body is refused before it is read or parsed.
+ */
+async function params(request: Request): Promise<URLSearchParams | null> {
+  const all = new URLSearchParams(new URL(request.url).search);
+  if (request.method !== "POST" || request.body === null) return all;
+  const length = request.headers.get("Content-Length");
+  if (length !== null && !(Number(length) <= MAX_BODY_BYTES)) return null;
+  const type = request.headers.get("Content-Type") ?? "";
+  const lower = type.toLowerCase();
+  if (
+    !lower.startsWith("application/x-www-form-urlencoded") &&
+    !lower.startsWith("multipart/form-data")
+  ) {
+    return all;
+  }
+  // Content-Length can be missing or wrong: count the bytes too.
+  const bytes = await readSmallBody(request.body);
+  if (bytes === null) return null;
+  try {
+    const form = await new Response(bytes, { headers: { "Content-Type": type } }).formData();
+    for (const [k, v] of form) if (typeof v === "string") all.set(k, v);
+  } catch {
+    // an unreadable body has no parameters
   }
   return all;
 }
@@ -113,7 +150,9 @@ async function shorturl(
   p: URLSearchParams,
   base: string,
 ): Promise<Output> {
-  const url = (p.get("url") ?? "").trim();
+  let url = (p.get("url") ?? "").trim();
+  // Like YOURLS: a URL without a scheme gets http://.
+  if (url !== "" && !/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `http://${url}`;
   const keyword = (p.get("keyword") ?? "").trim();
   const title = (p.get("title") ?? "").trim();
   let destination: string;
@@ -226,6 +265,10 @@ export async function yourlsApi(
   domain: DomainRow,
 ): Promise<Response> {
   const p = await params(request);
+  if (p === null) {
+    const message = "The request body is too large";
+    return output("json", { errorCode: 413, message, simple: message });
+  }
   const format = (p.get("format") ?? "xml").toLowerCase();
   if (format === "jsonp" || p.has("callback") || p.has("jsonp")) {
     return output("json", {
@@ -234,15 +277,15 @@ export async function yourlsApi(
       simple: "JSONP is not supported. Use format=json.",
     });
   }
+  // Like YOURLS: the token is checked before the action.
   const action = ACTIONS[p.get("action") ?? ""];
-  if (!action) return output(format, UNKNOWN_ACTION);
-
   const signature = p.get("signature");
-  const check = await checkToken(env.DB, signature, domain, action.scope, ctx);
+  const check = await checkToken(env.DB, signature, domain, action?.scope ?? null, ctx);
   if (!check.ok) {
     const message = signature ? "Invalid username or password" : "Please log in";
     return output(format, { simple: message, message, errorCode: 403 });
   }
+  if (!action) return output(format, UNKNOWN_ACTION);
   const base = domainBaseUrl(env, new URL(request.url), domain);
   return output(format, await action.run(env, domain, p, base));
 }

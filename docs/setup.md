@@ -69,7 +69,7 @@ npx wrangler secret put ENCRYPTION_KEY
 
 | Secret | Required | Value |
 |---|---|---|
-| `SETUP_TOKEN` | Yes | A long random string. You use it one time to make the owner account. |
+| `SETUP_TOKEN` | Yes | A long random string of at least 16 characters. You use it one time to make the owner account. A shorter token is refused. |
 | `SESSION_SECRET` | Yes | A long random string. It signs sign-in sessions. |
 | `ENCRYPTION_KEY` | Yes | A long random string. It encrypts authenticator secrets and stored tokens. If you lose it, each user must set up their authenticator app again. |
 | `FATHOM_API_TOKEN` | No | A Fathom API token with read access. It enables the Fathom funnel reports. |
@@ -137,9 +137,33 @@ To set up more methods, go to **Account** in the admin:
 
 To add a passkey, set a password, remove a method, or make new recovery codes, you must have signed in in the last 15 minutes.
 
-After 5 wrong passwords or codes, password sign-in is locked for 15 minutes. Passkey sign-in is never locked.
+After 5 wrong passwords or codes, password sign-in is locked for 15 minutes. Passkey sign-in is never locked. The lock does not use IP addresses. To also limit the number of sign-in requests from one address, see [Limit sign-in requests](#limit-sign-in-requests-optional).
 
-"Trust this browser" skips the code step in that browser for 30 days. You can remove trusted browsers in **Account**.
+"Trust this browser" skips the code step in that browser for 30 days. You can remove trusted browsers in **Account**. Sign-out does not remove the trust.
+
+When you set or remove a password, or remove the authenticator app, no browser stays trusted and you are signed out in all other browsers. When you remove a passkey, you are signed out in all other browsers.
+
+## Limit sign-in requests (optional)
+
+The app locks an account after 5 failed attempts. It does not limit requests by IP address, because it never stores IP addresses. Cloudflare can do that before a request reaches the app. One rate-limiting rule covers the sign-in and setup calls. The Free plan allows one rate-limiting rule for each domain.
+
+1. In the Cloudflare dashboard, select the zone of your primary domain.
+2. Go to **Security** > **Security rules** and select **Create rule** > **Rate limiting rules**. In the older dashboard, this is **Security** > **WAF** > **Rate limiting rules**.
+3. Type a name, for example `CLCK sign-in`.
+4. Select **Edit expression** and paste this expression. Replace `links.example.com` with your primary domain:
+
+   ```txt
+   (http.host eq "links.example.com" and http.request.method eq "POST" and (starts_with(http.request.uri.path, "/admin/api/auth/") or starts_with(http.request.uri.path, "/admin/api/setup/")))
+   ```
+
+5. For **With the same characteristics**, keep **IP**.
+6. Set the limit to 20 requests in 1 minute. If your plan offers only a period of 10 seconds, use 10 requests in 10 seconds.
+7. For the action, select **Block**. Select the longest duration that your plan offers.
+8. Select **Deploy**.
+
+If your plan does not offer a field of the expression, remove that part. The two paths are the important part.
+
+The rule matches `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` only. These are the calls that check a passkey, a password, a code, or the setup token. The `/login` page itself only loads the sign-in screen. Cloudflare counts the requests. The app still stores no IP address.
 
 ## 8. Remove the setup token
 
@@ -239,10 +263,12 @@ Tools that work with the YOURLS API can use `https://<domain>/yourls-api.php`. M
 
 | Action | Token scope | Result |
 |---|---|---|
-| `shorturl` | `links:write` | Makes a short link. Parameters: `url`, optional `keyword` and `title`. |
+| `shorturl` | `links:write` | Makes a short link. Parameters: `url`, optional `keyword` and `title`. A `url` without a scheme gets `http://`, as in YOURLS. |
 | `expand` | `links:read` | Returns the destination of a short link. Parameter: `shorturl` (the slug or the full short URL). |
 
 Formats: `format=xml` (the default), `format=json`, and `format=simple`.
+
+The token is checked before the action, as in YOURLS. A request without a valid token gets `403`, also when the action is unknown.
 
 Differences from YOURLS:
 
@@ -250,9 +276,12 @@ Differences from YOURLS:
 - Responses have no `ip` key. The app does not store IP addresses.
 - When no `title` is given, the title stays empty. The app does not fetch the destination page.
 - `format=jsonp` is not supported.
+- A `POST` body can have at most 16 KB. A larger body gets `413`.
 - The other actions (`url-stats`, `stats`, `db-stats`) arrive with click reports.
 
 ## Import from YOURLS
+
+> This section describes Phase 2. The import screen in the admin and the import script (`npm run import:yourls`) arrive in Phase 2. They do not work yet.
 
 For a small database, use **Import** in the admin. Upload a `mysqldump` file.
 
@@ -325,9 +354,9 @@ Do not commit backup files. They contain your link data.
 ## Privacy
 
 - The app never stores or logs IP addresses.
-- Country comes from Cloudflare's request data. The app does not read the IP address to get it.
-- For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt. It does this in memory. It stores the hash only. The salt changes each day and the old salt is deleted. To turn this off, set `vars.UNIQUE_VISITORS` to `off`.
-- The app keeps the full referrer for reports.
+- (Phase 2, with click reports.) Country comes from Cloudflare's request data. The app does not read the IP address to get it.
+- (Phase 2, with click reports.) For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt. It does this in memory. It stores the hash only. The salt changes each day and the old salt is deleted. To turn this off, set `vars.UNIQUE_VISITORS` to `off`.
+- (Phase 2, with click reports.) The app keeps the full referrer for reports.
 - Keep `observability.enabled` set to `false`.
 
 ## Plan limits
@@ -339,8 +368,8 @@ These are the Workers Free plan limits that apply to this app:
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
 | CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. |
 | D1 rows read | 5 million each day | A redirect reads 1 or 2 rows. A search in the admin reads every link of the domain. |
-| D1 rows written | 100,000 each day | Each click writes about 3 rows. That is about 30,000 clicks each day. |
-| D1 storage | 500 MB for one database (5 GB for the account) | Raw clicks are kept for 90 days. Daily totals are kept permanently. |
+| D1 rows written | 100,000 each day | Now: a new or changed link and a sign-in write a few rows. A redirect writes none. From Phase 2 (click recording): each click writes about 3 rows. That is about 30,000 clicks each day. |
+| D1 storage | 500 MB for one database (5 GB for the account) | From Phase 2: raw clicks are kept for 90 days. Daily totals are kept permanently. |
 
 For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/).
 
@@ -352,6 +381,8 @@ For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](ht
 | The domain shows a certificate error | The certificate is not issued yet | Wait 5 minutes. |
 | Passkey sign-in fails | You opened the sign-in page on a different domain | Use `https://<primary-domain>/login`. |
 | The root of a domain redirects to an old URL | The browser keeps 301 redirects in its cache | Change the root redirect to 302. Clear the browser cache. |
-| An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | Rename the slug in the import dry run. |
-| Clicks do not show | The daily D1 write limit was reached | Wait until 00:00 UTC, or use the Workers Paid plan. |
+| (Phase 2) An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | Rename the slug in the import dry run. |
+| (Phase 2) Clicks do not show | The daily D1 write limit was reached | Wait until 00:00 UTC, or use the Workers Paid plan. |
+| The admin shows "The SETUP_TOKEN secret is too short" | `SETUP_TOKEN` has fewer than 16 characters | Set a longer token: `npx wrangler secret put SETUP_TOKEN`. |
+| `npm run deploy` prints a WARNING about `PRIMARY_DOMAIN` | `vars.PRIMARY_DOMAIN` is still `links.example.com`, or it is not in `routes` | Set your own domain in `wrangler.jsonc`, in both places. |
 | `/admin/setup` shows "Not available" | An owner account exists | Sign in at `/login`. |

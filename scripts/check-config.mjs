@@ -1,6 +1,7 @@
 // Runs at the start of `npm run deploy`. Stops with a clear message when
 // wrangler.jsonc still has a placeholder value that would make the deploy fail.
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseJsonc } from "./jsonc.mjs";
 
 export function checkConfig(config) {
@@ -19,8 +20,40 @@ export function checkConfig(config) {
   return problems;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+/** Things that do not stop the deploy, but that the owner should check. */
+export function configWarnings(config) {
+  const warnings = [];
+  const primary = config.vars?.PRIMARY_DOMAIN;
+  const patterns = (config.routes ?? []).map((r) => (typeof r === "string" ? r : r?.pattern));
+  if (!primary || primary === "links.example.com") {
+    warnings.push(
+      "vars.PRIMARY_DOMAIN is still the example value (links.example.com). Set it to your own domain, or the admin and passkeys do not work. See docs/setup.md.",
+    );
+  } else if (!patterns.includes(primary)) {
+    warnings.push(
+      `vars.PRIMARY_DOMAIN (${primary}) is not one of the routes patterns. Add it to routes, or the admin cannot be reached.`,
+    );
+  }
+  return warnings;
+}
+
+/** True when this file is the script that Node.js runs (not an import). */
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    // Real paths, so that spaces, symlinks, and Windows paths compare equal.
+    return (
+      pathToFileURL(realpathSync(process.argv[1])).href ===
+      pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   const config = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+  for (const w of configWarnings(config)) console.warn(`WARNING: ${w}\n`);
   const problems = checkConfig(config);
   if (problems.length > 0) {
     console.error("The deploy stopped. Fix wrangler.jsonc first:\n");

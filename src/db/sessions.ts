@@ -81,6 +81,15 @@ export async function deleteUserSession(
   return r.meta.changes === 1;
 }
 
+/** Deletes every session of the user except one (the current session). */
+export async function deleteOtherSessions(
+  db: D1Database,
+  userId: number,
+  keepIdHash: string,
+): Promise<void> {
+  await run(db, "DELETE FROM sessions WHERE user_id = ? AND id_hash <> ?", userId, keepIdHash);
+}
+
 export async function deleteExpiredSessions(db: D1Database, now: number): Promise<void> {
   await run(db, "DELETE FROM sessions WHERE expires_at <= ?", now);
 }

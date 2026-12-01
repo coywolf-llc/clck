@@ -41,6 +41,21 @@ describe("Domains and API", () => {
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
   });
 
+  it("follows the domain switcher in the sidebar", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /domains/2/tokens": () => ({ body: { tokens: [] } }),
+    });
+    render(<App />);
+    expect(await screen.findByText("Root of the domain (links.example.com/)")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Domain"), { target: { value: "2" } });
+    expect(await screen.findByText("Root of the domain (two.example.net/)")).toBeTruthy();
+    // "All domains" keeps the domain that is shown.
+    fireEvent.change(screen.getByLabelText("Domain"), { target: { value: "all" } });
+    expect(await screen.findByText("Root of the domain (two.example.net/)")).toBeTruthy();
+  });
+
   it("lists the same reserved paths as shared/reserved.ts", async () => {
     mockApi({
       "GET /me": () => ({ body: ME }),

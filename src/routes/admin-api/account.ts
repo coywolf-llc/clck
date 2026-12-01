@@ -16,9 +16,13 @@ import {
 } from "../../db/passkeys";
 import { run } from "../../db/query";
 import { replaceRecoveryCodes } from "../../db/recovery-codes";
-import { deleteUserSession, listUserSessions } from "../../db/sessions";
+import { deleteOtherSessions, deleteUserSession, listUserSessions } from "../../db/sessions";
 import { deleteTotp, findTotp, savePendingTotp, useTotpStep } from "../../db/totp";
-import { deleteTrustedBrowser, listTrustedBrowsers } from "../../db/trusted-browsers";
+import {
+  deleteAllTrustedBrowsers,
+  deleteTrustedBrowser,
+  listTrustedBrowsers,
+} from "../../db/trusted-browsers";
 import { setPasswordHash } from "../../db/users";
 import { json, jsonError } from "../../http/errors";
 import type { AdminApp, AdminEnv } from "./index";
@@ -36,6 +40,18 @@ const requireFresh = createMiddleware<AdminEnv>(async (c, next) => {
   }
   await next();
 });
+
+/**
+ * After a change to a password or an authenticator app: no browser stays trusted, and
+ * every other session ends. The current session stays.
+ */
+async function revokeAfterCredentialChange(
+  db: D1Database,
+  session: { user_id: number; id_hash: string },
+): Promise<void> {
+  await deleteAllTrustedBrowsers(db, session.user_id);
+  await deleteOtherSessions(db, session.user_id, session.id_hash);
+}
 
 const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
 
@@ -139,6 +155,8 @@ export function accountRoutes(app: AdminApp): void {
     if (!(await deletePasskey(c.env.DB, user.id, Number(c.req.param("id"))))) {
       return jsonError(404, "not_found", "There is no such passkey.");
     }
+    // A removed passkey may have made other sessions: end them.
+    await deleteOtherSessions(c.env.DB, user.id, c.get("session").id_hash);
     await logEvent(c.env.DB, user.id, "passkey_removed", c.get("ua"));
     return new Response(null, { status: 204 });
   });
@@ -194,6 +212,7 @@ export function accountRoutes(app: AdminApp): void {
       await setPasswordHash(c.env.DB, user.id, null);
       await logEvent(c.env.DB, user.id, "password_removed", c.get("ua"));
     }
+    await revokeAfterCredentialChange(c.env.DB, c.get("session"));
     await logEvent(c.env.DB, user.id, "totp_removed", c.get("ua"));
     return new Response(null, { status: 204 });
   });
@@ -213,6 +232,7 @@ export function accountRoutes(app: AdminApp): void {
     const problem = passwordProblem(password);
     if (problem) return jsonError(400, "invalid_password", problem);
     await setPasswordHash(c.env.DB, user.id, await hashPassword(c.env, password));
+    await revokeAfterCredentialChange(c.env.DB, c.get("session"));
     await logEvent(c.env.DB, user.id, "password_set", c.get("ua"));
     return json({ ok: true });
   });
@@ -223,6 +243,7 @@ export function accountRoutes(app: AdminApp): void {
       return jsonError(409, "last_method", "Add a passkey before you remove the password.");
     }
     await setPasswordHash(c.env.DB, user.id, null);
+    await revokeAfterCredentialChange(c.env.DB, c.get("session"));
     await logEvent(c.env.DB, user.id, "password_removed", c.get("ua"));
     return new Response(null, { status: 204 });
   });

@@ -256,4 +256,26 @@ describe("admin API", () => {
         .status,
     ).toBe(204);
   });
+
+  it("answers 400 for a bad cursor in the all-domains list", async () => {
+    for (const cursor of ["!!!", "abc", "%00"]) {
+      const res = await api(`/links?scope=all&cursor=${cursor}`, { cookie: owner.cookie });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: "invalid_cursor" } });
+    }
+  });
+
+  it("refuses a link change with slug or external_key", async () => {
+    const made = await api(`/domains/${primaryId}/links`, {
+      body: { destination: "https://example.com/a", slug: "fixed" },
+      cookie: owner.cookie,
+    });
+    const { link } = (await made.json()) as { link: { id: number } };
+    const res = await api(`/domains/${primaryId}/links/${link.id}`, {
+      method: "PATCH",
+      body: { slug: "renamed" },
+      cookie: owner.cookie,
+    });
+    expect(res.status).toBe(400);
+  });
 });

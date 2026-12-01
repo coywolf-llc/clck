@@ -14,7 +14,7 @@ import {
   SLUG_PROBLEM_TEXT,
   slugProblem,
 } from "../../shared/slug";
-import { normalizeUtm, type Utm, UtmError, type UtmInput } from "../../shared/utm";
+import { normalizeUtm, UTM_FIELDS, type Utm, UtmError, type UtmInput } from "../../shared/utm";
 import {
   findLinkByExternalKey,
   findLinkById,
@@ -339,7 +339,27 @@ export async function getLink(
   return { link, tags };
 }
 
-/** Changes a link. A destination change writes one destination_history row. */
+/** The slug and the external key of a link never change. */
+const FIXED_KEYS = ["slug", "external_key"] as const;
+
+/**
+ * The UTM values after a partial change: only the fields in `patch` change. A field set
+ * to null or "" is removed. `extra`, when present, replaces the custom parameters.
+ */
+function mergeUtm(before: Utm, patch: UtmInput | null): Utm {
+  if (patch === null) return parseUtm(null);
+  const merged: UtmInput = { ...before };
+  for (const f of UTM_FIELDS) {
+    if (patch[f] !== undefined) merged[f] = patch[f];
+  }
+  if (patch.extra !== undefined) merged.extra = patch.extra;
+  return parseUtm(merged);
+}
+
+/**
+ * Changes a link. Only the fields in the patch change. A destination change writes one
+ * destination_history row. A patch with `slug` or `external_key` is refused.
+ */
 export async function changeLink(
   db: D1Database,
   domain: DomainRow,
@@ -347,6 +367,16 @@ export async function changeLink(
   rawPatch: unknown,
   actor: Actor,
 ): Promise<{ link: LinkRow; tags: string[] }> {
+  for (const key of FIXED_KEYS) {
+    if (typeof rawPatch === "object" && rawPatch !== null && key in rawPatch) {
+      throw new ServiceError(
+        400,
+        "field_not_changeable",
+        `The ${key} of a link cannot change. Delete the link and make a new one.`,
+        key,
+      );
+    }
+  }
   const patch: LinkPatchInput = parseInput(LinkPatchSchema, rawPatch);
   const before = await findLinkById(db, domain.id, id);
   if (!before) throw new ServiceError(404, "not_found", "There is no such link on this domain.");
@@ -357,7 +387,9 @@ export async function changeLink(
   if (patch.note !== undefined) changes.note = patch.note || null;
   if (patch.status_code !== undefined) changes.status_code = patch.status_code;
   if (patch.query_mode !== undefined) changes.query_mode = patch.query_mode;
-  if (patch.utm !== undefined) Object.assign(changes, utmColumns(parseUtm(patch.utm)));
+  if (patch.utm !== undefined) {
+    Object.assign(changes, utmColumns(mergeUtm(utmOf(before), patch.utm)));
+  }
   const tags = normalizeTags(patch.tags);
 
   const link = await updateLink(
@@ -394,7 +426,8 @@ export function encodeCursor(row: LinkRow): string {
   return btoa(`${row.created_at}:${row.id}`).replace(/=+$/, "");
 }
 
-function decodeCursor(cursor: string): { createdAt: number; id: number } {
+/** The position of a list cursor. Throws ServiceError (400) when the cursor is not valid. */
+export function decodeCursor(cursor: string): { createdAt: number; id: number } {
   let text = "";
   try {
     text = atob(cursor);

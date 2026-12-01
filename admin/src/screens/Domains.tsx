@@ -40,6 +40,10 @@ export function Domains() {
   const [selectedId, setSelectedId] = useState<number | undefined>(
     active === "all" ? primary?.id : active,
   );
+  // The domain switcher in the sidebar also chooses the domain shown here.
+  useEffect(() => {
+    if (active !== "all") setSelectedId(active);
+  }, [active]);
   const selected = me.domains.find((d) => d.id === selectedId) ?? primary;
 
   return (
