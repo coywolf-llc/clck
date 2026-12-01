@@ -1,5 +1,6 @@
 import { reservedSegment } from "../shared/reserved";
 import { slugProblem } from "../shared/slug";
+import { type ClickRecorder, clickRecorder } from "./clicks/record";
 import { findDomainByHostname } from "./db/domains";
 import type { AppEnv } from "./env";
 import { requestDomain } from "./http/context";
@@ -22,6 +23,7 @@ export interface RequestInfo {
   url: URL;
   hostname: string;
   isPrimary: boolean;
+  clicks: ClickRecorder;
 }
 
 /** The first path segment (decoded) and the rest of the path. */
@@ -44,11 +46,13 @@ const isRead = (method: string) => method === "GET" || method === "HEAD";
 /**
  * The request router. Checks run in the order of spec section 5.
  * An unknown host gets 404 on every path except /_health and /admin/assets/*.
+ * `clicks` is the click recorder of this isolate. Tests pass their own.
  */
 export async function handleRequest(
   request: Request,
   env: AppEnv,
   ctx: ExecutionContext,
+  clicks: ClickRecorder = clickRecorder,
 ): Promise<Response> {
   const url = new URL(request.url);
   const method = request.method;
@@ -64,7 +68,7 @@ export async function handleRequest(
 
   const hostname = requestHostname(url);
   const isPrimary = hostname !== "" && hostname === primaryHostname(env);
-  const info: RequestInfo = { request, env, ctx, url, hostname, isPrimary };
+  const info: RequestInfo = { request, env, ctx, url, hostname, isPrimary, clicks };
   const { segment, rest } = splitPath(url.pathname);
   const reserved = segment === "" ? undefined : reservedSegment(segment);
 
@@ -132,7 +136,7 @@ async function admin(info: RequestInfo, reserved: string, rest: string): Promise
 }
 
 async function linkOrNotFound(info: RequestInfo, segment: string): Promise<Response> {
-  const { env, hostname, url } = info;
+  const { request, env, ctx, hostname, url, clicks } = info;
   // A segment that breaks the slug rules is never a link: skip the link lookup.
   if (slugProblem(segment) !== null) {
     const domain = await findDomainByHostname(env.DB, hostname);
@@ -140,7 +144,20 @@ async function linkOrNotFound(info: RequestInfo, segment: string): Promise<Respo
   }
   const found = await lookupRedirect(env.DB, hostname, segment, url.search);
   if (found.kind === "unknown_host") return plainNotFound();
-  if (found.kind === "link") return found.response;
+  if (found.kind === "link") {
+    // Step 7: record the click after the response is made. The response needs only the
+    // lookup query. The click function starts in a later microtask, never throws, and
+    // never logs. HEAD records no click (Q50).
+    if (request.method === "GET") {
+      const target = { domainId: found.domain.id, linkId: found.linkId };
+      ctx.waitUntil(
+        Promise.resolve()
+          .then(() => clicks.record(request, env, target))
+          .catch(() => {}),
+      );
+    }
+    return found.response;
+  }
   // 8. The not-found behavior of the domain.
   return notFound(env.DB, found.domain, segment);
 }

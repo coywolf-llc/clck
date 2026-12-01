@@ -1,13 +1,29 @@
-import { describe, expect, it } from "vitest";
+import { env } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DAY_MS, dayOf } from "../../shared/day";
+import { createSession } from "../../src/auth/sessions";
 import { uaSummary } from "../../src/auth/ua-summary";
 import { isBotClick } from "../../src/clicks/bot";
 import { type ClickRequest, readClickInput, readVisitor } from "../../src/clicks/input";
 import { REFERRER_MAX, readReferrer } from "../../src/clicks/referrer";
 import { parseUserAgent, type UaInfo } from "../../src/clicks/ua";
+import type { AppEnv } from "../../src/env";
+import {
+  CHROME_UA,
+  fixedSource,
+  hex,
+  isolate,
+  openLink,
+  storedClicks,
+  storedSalts,
+  wrapDb,
+  writeUsage,
+} from "./helpers/clicks";
+import { orphanRows, resetDb, seedDomain, seedLink } from "./helpers/db";
 
 /**
- * The click values of Task 2. These run in the Workers runtime, so they also show that
- * `isbot` loads and runs there.
+ * The click values of Task 2, and the click write of Task 3. These run in the Workers
+ * runtime, so they also show that `isbot` loads and runs there.
  */
 
 const CHROME = "Chrome/143.0.0.0";
@@ -548,5 +564,341 @@ describe("click input", () => {
   it("works with a real Request", () => {
     const request = new Request("https://links.example.com/abc", { headers: person });
     expect(readClickInput(request).browser).toBe("Chrome");
+  });
+});
+
+/* Task 3: recording clicks on the redirect path. */
+
+const PRIMARY = "https://links.example.com";
+const TWO = "https://two.example.net";
+const NOW = Date.UTC(2026, 11, 1, 12, 0, 0);
+const D = dayOf(NOW);
+const IP = "203.0.113.7";
+const PERSON = { "User-Agent": CHROME_UA, "CF-Connecting-IP": IP };
+
+/** The hash of Q37, computed here with Web Crypto and nothing from src/. */
+async function expectedHash(salt: Uint8Array<ArrayBuffer>, ip: string, ua: string, linkId: number) {
+  const text = new TextEncoder();
+  const secret = (env as AppEnv).ENCRYPTION_KEY ?? "";
+  const hkdf = await crypto.subtle.importKey("raw", text.encode(secret), "HKDF", false, [
+    "deriveBits",
+  ]);
+  const base = await crypto.subtle.deriveBits(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new Uint8Array(32),
+      info: text.encode("clck:visitor-hash:v1"),
+    },
+    hkdf,
+    256,
+  );
+  const hmacKey = (raw: ArrayBuffer) =>
+    crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const daily = await crypto.subtle.sign("HMAC", await hmacKey(base), salt);
+  const message = text.encode(`${ip}\u0000${ua}\u0000${linkId}`);
+  const mac = await crypto.subtle.sign("HMAC", await hmacKey(daily), message);
+  return hex(new Uint8Array(mac).slice(0, 8));
+}
+
+async function seedUsage(row: {
+  day: number;
+  click_rows?: number;
+  import_rows?: number;
+  cron_rows?: number;
+}): Promise<void> {
+  await env.DB.prepare(
+    "INSERT INTO write_usage (day, click_rows, import_rows, cron_rows) VALUES (?, ?, ?, ?)",
+  )
+    .bind(row.day, row.click_rows ?? 0, row.import_rows ?? 0, row.cron_rows ?? 0)
+    .run();
+}
+
+describe("recording clicks", () => {
+  let primaryId: number;
+  let domainId: number;
+  let linkA: number;
+  let linkB: number;
+
+  beforeEach(async () => {
+    await resetDb();
+    primaryId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    domainId = await seedDomain({ hostname: "two.example.net" });
+    linkA = await seedLink(domainId, "a", "https://example.com/a");
+    linkB = await seedLink(domainId, "b", "https://example.com/b");
+  });
+
+  afterEach(async () => {
+    expect(await orphanRows()).toEqual([]);
+  });
+
+  it("records the values of a click, and no IP address or user agent", async () => {
+    const source = fixedSource({ now: NOW });
+    const recorder = isolate(source);
+    const res = await openLink(`${TWO}/A?x=1`, {
+      headers: { ...PERSON, Referer: "https://News.example/item?q=1" },
+      cf: { country: "DE" },
+      recorder,
+    });
+    expect(res.status).toBe(301);
+    const clicks = await storedClicks();
+    expect(clicks).toHaveLength(1);
+    expect(clicks[0]).toMatchObject({
+      domain_id: domainId,
+      day: D,
+      link_id: linkA,
+      id: source.ids[0],
+      ts: NOW,
+      referrer: "https://News.example/item?q=1",
+      referrer_host: "news.example",
+      country: "DE",
+      device: "desktop",
+      browser: "Chrome",
+      os: "Windows",
+      is_bot: 0,
+    });
+    expect(clicks[0]?.visitor_hash).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it("makes the hash of Q37: HMAC with the daily key, 8 bytes", async () => {
+    const source = fixedSource({ now: NOW, saltByte: 0x5a });
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder: isolate(source) });
+    const [click] = await storedClicks();
+    const salt = new Uint8Array(32).fill(0x5a);
+    expect(click?.visitor_hash).toBe(await expectedHash(salt, IP, CHROME_UA, linkA));
+    expect(await storedSalts()).toEqual([{ day: D, salt: hex(salt) }]);
+  });
+
+  it("uniques: same visitor, link, and day give the same hash; another link or day another", async () => {
+    const source = fixedSource({ now: NOW, saltByte: 0x11 });
+    const recorder = isolate(source);
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder });
+    source.time += 60_000;
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder });
+    source.time += 60_000;
+    await openLink(`${TWO}/b`, { headers: PERSON, recorder });
+    // The next day has a new random salt.
+    source.time = NOW + DAY_MS;
+    source.saltByte = 0x22;
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder });
+
+    const [first, second, other, nextDay] = await storedClicks();
+    expect(first?.visitor_hash).toBeTruthy();
+    expect(second?.visitor_hash).toBe(first?.visitor_hash);
+    expect(other?.link_id).toBe(linkB);
+    expect(other?.visitor_hash).not.toBe(first?.visitor_hash);
+    expect(nextDay?.day).toBe(D + 1);
+    expect(nextDay?.visitor_hash).toBeTruthy();
+    expect(nextDay?.visitor_hash).not.toBe(first?.visitor_hash);
+    // The first click of the new day deleted the older salt.
+    expect(await storedSalts()).toEqual([{ day: D + 1, salt: "22".repeat(32) }]);
+  });
+
+  it("with UNIQUE_VISITORS off, stores no hash and makes no salt", async () => {
+    const recorder = isolate(fixedSource({ now: NOW }));
+    await openLink(`${TWO}/a`, { headers: PERSON, env: { UNIQUE_VISITORS: "off" }, recorder });
+    const clicks = await storedClicks();
+    expect(clicks).toHaveLength(1);
+    expect(clicks[0]?.visitor_hash).toBeNull();
+    expect(await storedSalts()).toEqual([]);
+  });
+
+  it("a bot click has no hash", async () => {
+    const recorder = isolate(fixedSource({ now: NOW }));
+    await openLink(`${TWO}/a`, {
+      headers: { ...PERSON, "User-Agent": "curl/8.7.1" },
+      recorder,
+    });
+    await openLink(`${TWO}/a`, {
+      headers: { ...PERSON, "Sec-Purpose": "prefetch" },
+      recorder,
+    });
+    const clicks = await storedClicks();
+    expect(clicks.map((c) => [c.is_bot, c.visitor_hash])).toEqual([
+      [1, null],
+      [1, null],
+    ]);
+    expect(await storedSalts()).toEqual([]);
+  });
+
+  it("without ENCRYPTION_KEY, stores the click without a hash and makes no salt", async () => {
+    const recorder = isolate(fixedSource({ now: NOW }));
+    await openLink(`${TWO}/a`, { headers: PERSON, env: { ENCRYPTION_KEY: undefined }, recorder });
+    const clicks = await storedClicks();
+    expect(clicks).toHaveLength(1);
+    expect(clicks[0]?.visitor_hash).toBeNull();
+    expect(await storedSalts()).toEqual([]);
+  });
+
+  it("the day border: a late click of an older day cannot change the salt of the newer day", async () => {
+    // Isolate A records a click on day D. Isolate B records a click on day D + 1.
+    const a = isolate(fixedSource({ now: NOW, saltByte: 0x11 }));
+    const b = isolate(fixedSource({ now: NOW + DAY_MS, saltByte: 0x22 }));
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder: a });
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder: b });
+    const saltOfNextDay = [{ day: D + 1, salt: "22".repeat(32) }];
+    expect(await storedSalts()).toEqual(saltOfNextDay);
+
+    // A again, with an empty memory (a new isolate), and its clock still on day D.
+    const lateA = isolate(fixedSource({ now: NOW + 1_000, saltByte: 0x33 }));
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder: lateA });
+    expect(await storedSalts()).toEqual(saltOfNextDay);
+
+    // A next click of D + 1, in another new isolate, gets the same key as B.
+    const c = isolate(fixedSource({ now: NOW + DAY_MS + 5_000, saltByte: 0x44 }));
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder: c });
+    expect(await storedSalts()).toEqual(saltOfNextDay);
+
+    const [onD, late, onNextDay, nextAgain] = await storedClicks();
+    expect(onD?.day).toBe(D);
+    expect(onD?.visitor_hash).toBeTruthy();
+    expect(late?.day).toBe(D);
+    expect(late?.visitor_hash).toBeNull();
+    expect(onNextDay?.day).toBe(D + 1);
+    expect(onNextDay?.visitor_hash).toBeTruthy();
+    expect(nextAgain?.visitor_hash).toBe(onNextDay?.visitor_hash);
+  });
+
+  it("the day border: an isolate that has the newer key gives a late click of an older day no hash", async () => {
+    const source = fixedSource({ now: NOW + DAY_MS, saltByte: 0x22 });
+    const recorder = isolate(source);
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder });
+    // A late request of day D in the same isolate: its salt is gone, so no hash.
+    source.time = NOW + 2_000;
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder });
+    // Back on day D + 1: the key in memory is still used.
+    source.time = NOW + DAY_MS + 3_000;
+    await openLink(`${TWO}/a`, { headers: PERSON, recorder });
+
+    const [late, onNextDay, nextAgain] = await storedClicks();
+    expect(late?.day).toBe(D);
+    expect(late?.visitor_hash).toBeNull();
+    expect(onNextDay?.visitor_hash).toBeTruthy();
+    expect(nextAgain?.visitor_hash).toBe(onNextDay?.visitor_hash);
+    expect(await storedSalts()).toEqual([{ day: D + 1, salt: "22".repeat(32) }]);
+  });
+
+  it("a valid admin session on the primary domain means no click; a forged cookie does not", async () => {
+    await seedLink(primaryId, "p", "https://example.com/p");
+    const user = await env.DB.prepare(
+      "INSERT INTO users (email, webauthn_user_id, role, created_at) VALUES (?, ?, 'owner', ?) RETURNING id",
+    )
+      .bind("owner@example.com", "user-handle-1", Date.now())
+      .first<{ id: number }>();
+    const { setCookie } = await createSession(env as AppEnv, user?.id ?? 0, null);
+    const cookie = setCookie.split(";")[0] as string;
+    const recorder = isolate(fixedSource({ now: Date.now() }));
+
+    const signedIn = await openLink(`${PRIMARY}/p`, {
+      headers: { ...PERSON, Cookie: `theme=dark; ${cookie}` },
+      recorder,
+    });
+    expect(signedIn.status).toBe(301);
+    expect(await storedClicks()).toEqual([]);
+
+    const value = cookie.slice(cookie.indexOf("=") + 1);
+    const forged = [
+      "__Host-clck_session=forged",
+      `__Host-clck_session=${value.slice(0, -2)}xx`,
+      `__Host-clck_session=other.${value.split(".")[1]}`,
+    ];
+    for (const c of forged) {
+      await openLink(`${PRIMARY}/p`, { headers: { ...PERSON, Cookie: c }, recorder });
+    }
+    expect(await storedClicks()).toHaveLength(forged.length);
+  });
+
+  it("record() resolves, and never throws, when D1 fails", async () => {
+    const refuse = () => {
+      throw new Error("D1_ERROR: Exceeded maximum daily row writes: SQLITE_ERROR");
+    };
+    const db = wrapDb(env.DB, { beforeRun: refuse, beforeBatch: refuse });
+    const recorder = isolate(fixedSource({ now: NOW, sample: "always" }));
+    const request = new Request(`${TWO}/a`, {
+      headers: { ...PERSON, Cookie: "__Host-clck_session=forged.value" },
+    });
+    await expect(
+      recorder.record(request, { ...env, DB: db } as AppEnv, { domainId, linkId: linkA }),
+    ).resolves.toBeUndefined();
+    expect(await storedClicks()).toEqual([]);
+  });
+
+  it("HEAD records nothing, and a deleted or unknown slug records nothing", async () => {
+    await seedLink(domainId, "gone", "https://example.com/gone", { deleted_at: Date.now() });
+    const recorder = isolate(fixedSource({ now: NOW, sample: "always" }));
+    const head = await openLink(`${TWO}/a`, { method: "HEAD", headers: PERSON, recorder });
+    expect(head.status).toBe(301);
+    expect((await openLink(`${TWO}/gone`, { headers: PERSON, recorder })).status).toBe(404);
+    expect((await openLink(`${TWO}/never`, { headers: PERSON, recorder })).status).toBe(404);
+    expect(await storedClicks()).toEqual([]);
+    expect(await storedSalts()).toEqual([]);
+    expect(await writeUsage(D)).toBeNull();
+  });
+
+  describe("limits (write budget, Q38)", () => {
+    it("MAX_CLICKS_PER_DAY: at the limit no row is written and clicks_stopped is 1", async () => {
+      await seedUsage({ day: D, click_rows: 3 });
+      const recorder = isolate(fixedSource({ now: NOW, sample: "always" }));
+      for (let i = 0; i < 2; i++) {
+        const res = await openLink(`${TWO}/a`, {
+          headers: PERSON,
+          env: { MAX_CLICKS_PER_DAY: "3" },
+          recorder,
+        });
+        expect(res.status).toBe(301);
+      }
+      expect(await storedClicks()).toEqual([]);
+      // A click that was not written adds nothing to click_rows.
+      expect(await writeUsage(D)).toMatchObject({ click_rows: 3, clicks_stopped: 1 });
+    });
+
+    it("MAX_CLICKS_PER_DAY: under the limit the click is written", async () => {
+      await seedUsage({ day: D, click_rows: 2 });
+      await seedUsage({ day: D - 1, click_rows: 100 });
+      const recorder = isolate(fixedSource({ now: NOW }));
+      await openLink(`${TWO}/a`, { headers: PERSON, env: { MAX_CLICKS_PER_DAY: "3" }, recorder });
+      expect(await storedClicks()).toHaveLength(1);
+      expect(await writeUsage(D)).toMatchObject({ click_rows: 2, clicks_stopped: 0 });
+    });
+
+    it("D1_WRITE_BUDGET: the reserve of 5,000 and the other writers count", async () => {
+      await seedUsage({ day: D, import_rows: 1_000 });
+      const recorder = isolate(fixedSource({ now: NOW, sample: "always" }));
+      const limited = { D1_WRITE_BUDGET: "6000", MAX_CLICKS_PER_DAY: "8000" };
+      await openLink(`${TWO}/a`, { headers: PERSON, env: limited, recorder });
+      expect(await storedClicks()).toEqual([]);
+      expect(await writeUsage(D)).toMatchObject({ click_rows: 0, clicks_stopped: 1 });
+
+      // One row under: the click is written.
+      await env.DB.prepare(
+        "UPDATE write_usage SET import_rows = 600, cron_rows = 399, clicks_stopped = 0 WHERE day = ?",
+      )
+        .bind(D)
+        .run();
+      await openLink(`${TWO}/a`, { headers: PERSON, env: limited, recorder });
+      expect(await storedClicks()).toHaveLength(1);
+    });
+
+    it("0 means no limit", async () => {
+      await seedUsage({ day: D, click_rows: 1e6, import_rows: 1e6, cron_rows: 1e6 });
+      const recorder = isolate(fixedSource({ now: NOW, sample: "always" }));
+      const none = { D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0" };
+      await openLink(`${TWO}/a`, { headers: PERSON, env: none, recorder });
+      expect(await storedClicks()).toHaveLength(1);
+      expect(await writeUsage(D)).toMatchObject({ click_rows: 1e6 + 16, clicks_stopped: 0 });
+    });
+
+    it("exactly every 16th click of the fixed source adds 16 to click_rows", async () => {
+      const source = fixedSource({ now: NOW, sample: "counter" });
+      const recorder = isolate(source);
+      const seen: number[] = [];
+      for (let i = 1; i <= 33; i++) {
+        await openLink(`${TWO}/a`, { headers: PERSON, recorder });
+        seen.push((await writeUsage(D))?.click_rows ?? 0);
+      }
+      expect(source.samples).toBe(33);
+      expect(seen).toEqual(Array.from({ length: 33 }, (_, i) => Math.floor((i + 1) / 16) * 16));
+      expect(await storedClicks()).toHaveLength(33);
+    });
   });
 });

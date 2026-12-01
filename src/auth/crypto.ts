@@ -120,6 +120,14 @@ export function pepperKey(env: AppEnv): Promise<CryptoKey> {
   return derivedKey(env, "ENCRYPTION_KEY", "clck:password-pepper:v1", "HMAC");
 }
 
+/**
+ * HMAC key for the daily key of the uniques hash (src/clicks/visitor-hash.ts). A copy of
+ * the database alone, with the salt of a day, is then not enough to test an address (Q37).
+ */
+export function visitorKey(env: AppEnv): Promise<CryptoKey> {
+  return derivedKey(env, "ENCRYPTION_KEY", "clck:visitor-hash:v1", "HMAC");
+}
+
 function encryptionKey(env: AppEnv): Promise<CryptoKey> {
   return derivedKey(env, "ENCRYPTION_KEY", "clck:aes-gcm:v1", "AES-GCM");
 }

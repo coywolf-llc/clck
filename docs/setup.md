@@ -543,9 +543,10 @@ Do not commit backup files. They contain your link data.
 ## Privacy
 
 - The app never stores or logs IP addresses.
-- (Phase 2, with click reports.) Country comes from Cloudflare's request data. The app does not read the IP address to get it.
-- (Phase 2, with click reports.) For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt. It does this in memory. It stores the hash only. The salt changes each day and the old salt is deleted. To turn this off, set `vars.UNIQUE_VISITORS` to `off`.
-- (Phase 2, with click reports.) The app keeps the full referrer for reports.
+- Country comes from Cloudflare's request data. The app does not read the IP address to get it.
+- For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt, with a key from `ENCRYPTION_KEY`. It does this in memory. It stores only the first 8 bytes of the hash. The salt changes each day and the old salt is deleted. To turn this off, set `vars.UNIQUE_VISITORS` to `off`. Then the app does not read the IP address at all.
+- The app keeps the referrer for reports, up to 1,024 characters.
+- The app does not count your own clicks while you are signed in to the admin. This works on the primary domain only. The sign-in cookie belongs to the primary domain, so the browser does not send it to your other domains. Your clicks on short links of other domains are counted.
 - Keep `observability.enabled` set to `false`.
 
 ## Plan limits
