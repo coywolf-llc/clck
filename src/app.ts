@@ -4,6 +4,7 @@ import { findDomainByHostname } from "./db/domains";
 import type { AppEnv } from "./env";
 import { jsonError, methodNotAllowed, plainNotFound, redirect } from "./http/errors";
 import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
+import { adminApi } from "./routes/admin-api/app";
 import { adminShell } from "./routes/admin-shell";
 import { health } from "./routes/health";
 import { notFound } from "./routes/not-found";
@@ -114,7 +115,7 @@ export async function handleRequest(
 async function admin(info: RequestInfo, reserved: string, rest: string): Promise<Response> {
   const { request, env, url } = info;
   if (reserved === "admin" && (rest === "api" || rest.startsWith("api/"))) {
-    return jsonError(404, "not_found", "Not found.");
+    return adminApi.fetch(request, env, info.ctx);
   }
   if (!isRead(request.method)) return methodNotAllowed("GET, HEAD");
   return adminShell(env, url, request.method);
