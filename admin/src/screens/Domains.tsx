@@ -46,6 +46,13 @@ export function Domains() {
     if (active !== "all") setSelectedId(active);
   }, [active]);
   const selected = me.domains.find((d) => d.id === selectedId) ?? primary;
+  // Members: the number of users with access to each domain, the owner included (Q44).
+  const [members, setMembers] = useState<Map<number, number> | null>(null);
+  useEffect(() => {
+    apiFetch<{ domains: { id: number; members?: number }[] }>("/domains")
+      .then((r) => setMembers(new Map(r.domains.map((d) => [d.id, d.members ?? 0]))))
+      .catch(() => setMembers(new Map()));
+  }, [me.domains]);
 
   return (
     <section class="stack" aria-labelledby="page-title">
@@ -59,6 +66,7 @@ export function Domains() {
                 <th scope="col">Domain</th>
                 <th scope="col">Root goes to</th>
                 <th scope="col">API base URL</th>
+                <th scope="col">Members</th>
                 <th scope="col">Actions</th>
               </tr>
             </thead>
@@ -73,6 +81,7 @@ export function Domains() {
                   <td>
                     <code>{shortBase(me, d.hostname)}/api/v1</code>
                   </td>
+                  <td>{members === null ? "…" : (members.get(d.id) ?? "–")}</td>
                   <td>
                     <button
                       type="button"
@@ -88,6 +97,10 @@ export function Domains() {
             </tbody>
           </table>
         </div>
+        <p class="muted small">
+          Members: the users with a role on the domain, you included. Manage them in{" "}
+          <a href="/admin/users">Users</a>.
+        </p>
       </div>
 
       {isOwner ? (

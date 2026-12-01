@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/pr
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
-import { goTo, ME, mockApi } from "./helpers";
+import { goTo, ME, memberMe, mockApi } from "./helpers";
 
 function routes(me: unknown = ME) {
   return {
@@ -114,7 +114,7 @@ describe("navigation", () => {
     cleanup();
 
     goTo("/admin/domains");
-    mockApi(routes({ ...ME, user: { ...ME.user, role: "editor" } }));
+    mockApi(routes(memberMe({ 1: "editor", 2: "editor" })));
     render(<App />);
     expect(await screen.findByRole("link", { name: "Links" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Domains and API" })).toBeNull();
@@ -134,6 +134,7 @@ describe("navigation", () => {
       "/admin/domains",
       "/admin/links",
       "/admin/domains",
+      "/admin/users",
       "/admin/cloudflare",
       "/admin/account",
     ]);

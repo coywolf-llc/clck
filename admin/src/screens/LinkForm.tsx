@@ -31,7 +31,7 @@ function fieldFor(code: string): string | null {
 
 /** New link and edit (Create.dc.html, Phase 1 parts). */
 export function LinkForm(props: { id?: number }) {
-  const { me, domain, toast } = useApp();
+  const { me, domain, canEditLinks, toast } = useApp();
   const { route } = useLocation();
   const editing = props.id !== undefined;
   const [loaded, setLoaded] = useState(!editing);
@@ -198,6 +198,21 @@ export function LinkForm(props: { id?: number }) {
       <section class="stack" aria-labelledby="page-title">
         <PageHeading title={editing ? "Edit link" : "New link"} />
         <p>Choose a domain in the sidebar first. "All domains" is read only.</p>
+      </section>
+    );
+  }
+
+  if (!canEditLinks) {
+    return (
+      <section class="stack" aria-labelledby="page-title">
+        <PageHeading title={editing ? "Edit link" : "New link"} />
+        <p>
+          Your role on {domain.hostname} is Viewer. You can see its links and reports, but not
+          change them.
+        </p>
+        <a class="button" href="/admin/links">
+          Back to links
+        </a>
       </section>
     );
   }

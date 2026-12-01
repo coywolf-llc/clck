@@ -103,6 +103,7 @@ export function Sidebar() {
         </ul>
         <ul class="nav-list nav-group">
           {isOwner ? <NavLink href="/admin/domains" label="Domains and API" /> : null}
+          {isOwner ? <NavLink href="/admin/users" label="Users" /> : null}
           {isOwner ? <NavLink href="/admin/cloudflare" label="Cloudflare" /> : null}
           <NavLink href="/admin/account" label="Account" />
           <li>

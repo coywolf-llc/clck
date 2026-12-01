@@ -361,6 +361,23 @@
   tbody tr:last-child > * {
     border-block-end: 0;
   }
+  /* Roles of a user or an invite on each domain (Users screen). */
+  .role-list {
+    display: grid;
+    gap: var(--space-1);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  /* The users and invites tables scroll inside .table-wrap at phone width instead of
+     squeezing the email addresses. */
+  .users-table {
+    min-inline-size: 40rem;
+  }
+  /* An email address in a table cell: a very long one may wrap, so nothing is cut off. */
+  .email {
+    overflow-wrap: anywhere;
+  }
   .truncate {
     display: block;
     max-inline-size: 28rem;

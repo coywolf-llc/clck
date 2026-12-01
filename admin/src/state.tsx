@@ -2,6 +2,9 @@ import { type ComponentChildren, createContext } from "preact";
 import { useCallback, useContext, useEffect, useMemo, useState } from "preact/hooks";
 import { apiFetch } from "./api/client";
 
+/** The user's role on one domain (Q44). The owner has every domain. */
+export type DomainRole = "owner" | "editor" | "viewer";
+
 export interface DomainInfo {
   id: number;
   hostname: string;
@@ -12,16 +15,19 @@ export interface DomainInfo {
   rootStatus: 301 | 302;
   notFoundMode: "page" | "redirect_root";
   defaultStatus: 301 | 302 | 307 | 308;
+  /** The user's role on this domain. The server reads it from D1 for each request. */
+  role: DomainRole;
 }
 
 export interface Me {
+  /** `role` is `owner` for the owner. For every other user it is `viewer` and gives nothing. */
   user: { id: number; email: string; role: "owner" | "editor" | "viewer" };
   primaryDomain: string;
   localMode: boolean;
   domains: DomainInfo[];
   methods: { passkeys: number; totp: boolean; password: boolean; recoveryCodes: number };
   session: { fresh: boolean; createdAt: string };
-  /** Whether the optional Cloudflare admin token (CF_API_TOKEN) is set. */
+  /** Whether the optional Cloudflare admin token (CF_API_TOKEN) is set. Owner only. */
   cloudflare?: { configured: boolean };
 }
 
@@ -93,7 +99,8 @@ export function AppProvider(props: {
       active,
       setActive,
       domain,
-      canEditLinks: me.user.role !== "viewer" && domain !== null,
+      // The role on the active domain decides (Q44). The server checks it again.
+      canEditLinks: domain !== null && (domain.role === "owner" || domain.role === "editor"),
       isOwner: me.user.role === "owner",
       toast: props.toast,
     };

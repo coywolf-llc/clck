@@ -6,12 +6,14 @@ import { Sidebar } from "./components/sidebar";
 import { Account } from "./screens/Account";
 import { Cloudflare } from "./screens/Cloudflare";
 import { Domains } from "./screens/Domains";
+import { Invite } from "./screens/Invite";
 import { LinkDetail } from "./screens/LinkDetail";
 import { LinkForm } from "./screens/LinkForm";
 import { Links } from "./screens/Links";
 import { Login } from "./screens/Login";
 import { NotFound } from "./screens/NotFound";
 import { Setup } from "./screens/Setup";
+import { Users } from "./screens/Users";
 import { AppProvider, loadMe, type Me, useApp } from "./state";
 
 export function App() {
@@ -26,6 +28,8 @@ function Routes() {
   const { path } = useLocation();
   if (path === "/login") return <Login />;
   if (path === "/admin/setup") return <Setup />;
+  // No session: the invited person has no account yet.
+  if (path === "/admin/invite") return <Invite />;
   if (path === "/admin" || path.startsWith("/admin/")) return <Shell />;
   return (
     <main class="center-page">
@@ -105,6 +109,12 @@ function Screen() {
     return (
       <OwnerOnly>
         <Domains />
+      </OwnerOnly>
+    );
+  if (path === "/admin/users")
+    return (
+      <OwnerOnly>
+        <Users />
       </OwnerOnly>
     );
   if (path === "/admin/account") return <Account />;

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
 import { customRangeProblem, presetRange } from "../src/components/date-range";
-import { goTo, ME, mockApi } from "./helpers";
+import { goTo, ME, memberMe, mockApi } from "./helpers";
 
 const NOW = Date.parse("2026-12-01T12:00:00Z");
 const TODAY = Math.floor(NOW / 86_400_000);
@@ -301,7 +301,7 @@ describe("link analytics", () => {
   });
 
   it("shows the screen to a viewer, with no edit button", async () => {
-    mockApi(routes({ ...ME, user: { ...ME.user, role: "viewer" } }));
+    mockApi(routes(memberMe({ 1: "viewer" })));
     render(<App />);
     expect(
       await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" }),

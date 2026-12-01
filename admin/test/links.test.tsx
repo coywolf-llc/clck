@@ -4,7 +4,7 @@ import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
 import type { DomainStats, SeriesDay, UsageNotes } from "../src/reports";
 import { jobProblems } from "../src/screens/Links";
-import { goTo, ME, mockApi } from "./helpers";
+import { goTo, ME, memberMe, mockApi } from "./helpers";
 
 const LINK = {
   id: 7,
@@ -207,7 +207,7 @@ describe("links list", () => {
 
   it("shows no notes when the API sends none", async () => {
     mockApi({
-      "GET /me": () => ({ body: { ...ME, user: { ...ME.user, role: "editor" } } }),
+      "GET /me": () => ({ body: memberMe({ 1: "editor", 2: "editor" }) }),
       "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
       "GET /domains/1/stats": () => ({ body: domainStats() }),
     });

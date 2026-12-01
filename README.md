@@ -30,9 +30,10 @@ CLCK is built in phases. Phase 1 of 5 is done, and Phase 2 is in progress:
 - Setup with one command and a Cloudflare API token (`npm run setup`), and `npm run cf` for secrets, variables, versions, rollback, and custom domains.
 - An optional Cloudflare screen in the admin: domain checks, edge security, WAF and cache rules, the sign-in rate limit, cache purge, and the Worker's status.
 - Click recording without IP addresses, and the daily job that rolls up clicks into daily totals.
+- Invites and roles for each domain: the owner invites users by link and gives each a role (viewer or editor) on each domain.
 - Click reports: totals for each domain, all-time clicks and a 14-day sparkline for each link, and link analytics with clicks for each day or hour, the previous period, referrers, countries, devices, browsers, operating systems, the destination history, and CSV export. The REST API has `/links/{id}/stats` and `/stats`, and the YOURLS-compatible API has `url-stats`, `stats`, and `db-stats`.
 
-Not built yet: invites and roles for each domain, YOURLS import, UTM templates and channel links, QR codes, Fathom, Safe Browsing, link rules (expiry, password, preview), and link-in-bio pages. See [docs/spec.md](docs/spec.md#16-phases).
+Not built yet: YOURLS import, UTM templates and channel links, QR codes, Fathom, Safe Browsing, link rules (expiry, password, preview), and link-in-bio pages. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 

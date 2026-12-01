@@ -39,7 +39,7 @@ type Sort = "newest" | "clicks";
  * and a 14-day sparkline.
  */
 export function Links() {
-  const { active, domain, canEditLinks, toast } = useApp();
+  const { me, active, domain, canEditLinks, toast } = useApp();
   const [q, setQ] = useState("");
   const [tag, setTag] = useState("");
   const [source, setSource] = useState("");
@@ -139,7 +139,9 @@ export function Links() {
     }
   };
 
-  const subtitle = all ? "All domains · read only" : (domain?.hostname ?? "");
+  const subtitle = all
+    ? "All domains · read only"
+    : `${domain?.hostname ?? ""}${domain?.role === "viewer" ? " · viewer, read only" : ""}`;
 
   return (
     <section class="stack" aria-labelledby="page-title">
@@ -155,10 +157,14 @@ export function Links() {
         ) : null}
       </div>
 
-      {active === "all" ? (
+      {active === "all" && me.domains.length === 0 ? (
         <p class="note">
-          This view shows links of every domain. It is read only. Choose a domain to change links
-          and to see clicks.
+          You have no domains yet. Ask the owner of this CLCK to give you a role on a domain.
+        </p>
+      ) : active === "all" ? (
+        <p class="note">
+          This view shows links of {me.user.role === "owner" ? "every domain" : "your domains"}. It
+          is read only. Choose a domain to change links and to see clicks.
         </p>
       ) : (
         <Overview domainId={active} />

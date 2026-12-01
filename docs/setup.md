@@ -406,6 +406,25 @@ An invite is a link for one email address:
 - The link has the form `https://<primary-domain>/admin/invite#<token>`. Browsers never send the part after `#` to a server. CLCK stores only a hash of the token, so it cannot show the link again. If you lose the link, make a new invite.
 - The invited person opens the link on the primary domain, adds a passkey, and saves 10 recovery codes. Then they are signed in.
 
+To invite a user:
+
+1. In the admin, go to **Users**. Only the owner sees this item.
+2. In **Invite a user**, type the email address of the person.
+3. For each domain, choose **No access**, **Viewer**, or **Editor**. Choose a role on at least one domain.
+4. Select **Make invite link**.
+5. Select **Copy link**, and send the link to the person yourself. The screen says: "Send this link yourself. CLCK sends no email. It works one time and ends in 7 days." The link shows only this one time.
+
+The person opens the link, selects **Add a passkey and make the account**, and saves the recovery codes. If the link was used, revoked, or is more than 7 days old, the screen says "This invite link does not work".
+
+In **Users**:
+
+- **Open invites** lists the invites that were not used. Select **Revoke** to end a link. The screen asks first.
+- **Change roles** sets the role of a user on each domain. **No access** hides the domain from the user.
+- **Remove user** asks you to type the user's email address.
+- Your own row (the owner) has no role controls and no remove button.
+
+**Domains and API** shows the number of members of each domain, you included.
+
 To make an invite, change roles, or remove a user, you must have signed in in the last 15 minutes. A role change applies to the user's next request. When you remove a user, their sessions end at once, and their passkeys and roles are deleted. Their links stay.
 
 The daily job deletes an invite 30 days after it ended. The audit log keeps a row for each invite and each change, with the email address. It never stores the link.
