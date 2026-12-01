@@ -149,9 +149,8 @@ npx wrangler secret delete SETUP_TOKEN
 ## 9. Test
 
 1. Sign in at `https://<primary-domain>/login`.
-2. Make a link.
+2. In **Links**, select **New link**. Type a destination and select **Create link**.
 3. Open the short link in a private browser window. Make sure that it redirects.
-4. Wait one minute. Make sure that the click shows in the report.
 
 ## 10. Set the root of each domain
 

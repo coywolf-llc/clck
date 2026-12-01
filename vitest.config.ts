@@ -3,8 +3,10 @@ import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import preact from "@preact/preset-vite";
 import { defineConfig } from "vitest/config";
 
-// Test-only secret values. They are not used anywhere else.
+// Test-only values. They are not used anywhere else. PRIMARY_DOMAIN is set here too,
+// so that a local .dev.vars (PRIMARY_DOMAIN=localhost) does not change the tests.
 const testSecrets = {
+  PRIMARY_DOMAIN: "links.example.com",
   SESSION_SECRET: "test-session-secret-0123456789abcdef",
   ENCRYPTION_KEY: "test-encryption-key-0123456789abcdef",
   SETUP_TOKEN: "test-setup-token",

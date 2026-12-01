@@ -85,9 +85,9 @@ describe("encryption", () => {
   });
 
   it("fails with a clear error when the secret is missing", async () => {
-    await expect(encrypt({ ...appEnv, ENCRYPTION_KEY: undefined }, "x", "y")).rejects.toThrow(
-      /ENCRYPTION_KEY/,
-    );
+    await expect(
+      encrypt({ ...appEnv, ENCRYPTION_KEY: undefined } as unknown as AppEnv, "x", "y"),
+    ).rejects.toThrow(/ENCRYPTION_KEY/);
   });
 });
 
