@@ -32,7 +32,7 @@ Then stop. Show me the plan. Do not write application code until I approve it.
 
 - Work on a branch named `phase-1`.
 - Do the tasks in the order of the plan. Make one commit for each task.
-- Write tests with each task, not at the end. Use Vitest with `@cloudflare/vitest-pool-workers` and a local D1 database.
+- Write tests with each task, not at the end. Use Vitest with `@cloudflare/vitest-plugin` and a local D1 database.
 - Run `npm run typecheck` and `npm test` before each commit. Do not commit if either fails.
 - Use `wrangler dev` with the local D1 database for manual checks. Use `localhost` hostnames mapped to test domains for the multi-domain tests.
 - Do not deploy. Do not run `wrangler login`, `wrangler secret`, `wrangler d1 create`, or any command with `--remote`.
