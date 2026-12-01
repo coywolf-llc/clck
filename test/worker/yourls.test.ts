@@ -6,7 +6,7 @@ import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { handleRequest } from "../../src/app";
 import { createApiToken, type Scope } from "../../src/auth/api-tokens";
 import type { AppEnv } from "../../src/env";
-import { resetDb, seedDomain, seedLink } from "./helpers/db";
+import { resetDb, seedDomain, seedLink, setLinkTotals } from "./helpers/db";
 import { addClicks, readMeter, setRollupDay } from "./helpers/reports";
 
 const A = "https://a.example.net";
@@ -319,11 +319,12 @@ describe("YOURLS-compatible stats actions", () => {
       ).bind(at(2, 3), abc),
       env.DB.prepare("UPDATE links SET created_at = ? WHERE id = ?").bind(at(3, 3), def),
       env.DB.prepare("UPDATE links SET created_at = ? WHERE id = ?").bind(at(4, 3), ghi),
-      env.DB.prepare(
-        `INSERT INTO link_totals (domain_id, link_id, clicks, bots, imported, imported_bots)
-         VALUES (?1, ?2, 10, 3, 2, 1), (?1, ?3, 1, 0, 0, 0), (?1, ?4, 100, 0, 0, 0),
-                (?5, ?6, 50, 0, 0, 0)`,
-      ).bind(aId, abc, def, del, bId, other),
+    ]);
+    await env.DB.batch([
+      setLinkTotals(aId, abc, { clicks: 10, bots: 3, imported: 2, imported_bots: 1 }),
+      setLinkTotals(aId, def, { clicks: 1 }),
+      setLinkTotals(aId, del, { clicks: 100 }),
+      setLinkTotals(bId, other, { clicks: 50 }),
     ]);
     await setRollupDay(aId, T - 1);
     await addClicks([

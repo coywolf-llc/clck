@@ -163,7 +163,7 @@ These limits have defaults that fit the Workers Free plan. Change them only when
 | Key | Default | Use |
 |---|---|---|
 | `vars.D1_WRITE_BUDGET` | `90000` | Rows that this install may write to D1 in one UTC day. Clicks, the daily job, and imports stop before it. The D1 limits are for the whole account, so lower this value when other D1 databases in the account write too. `0` means no budget (Workers Paid plan). |
-| `vars.MAX_CLICKS_PER_DAY` | `8000` | Clicks recorded in one UTC day. After it, redirects still work, but clicks are not recorded until 00:00 UTC. `0` means no limit (Workers Paid plan). |
+| `vars.MAX_CLICKS_PER_DAY` | `7500` | Clicks recorded in one UTC day. After it, redirects still work, but clicks are not recorded until 00:00 UTC. `0` means no limit (Workers Paid plan). |
 | `vars.STORAGE_GUARD_MB` | `400` | Database size in MB. Above it, the daily job shows a warning in the admin and deletes the oldest raw clicks that are already in the daily totals, never the last 7 days. If that is not enough, it deletes the oldest breakdown rows (referrer, country, device, browser, OS). Link and domain totals are never deleted. `0` turns it off. The Free plan allows 500 MB. |
 
 Each value is a whole number. Any other value means the default.
@@ -582,16 +582,16 @@ These are the Workers Free plan limits that apply to this app:
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
 | CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself. |
 | D1 queries | 50 for each request or job run | The daily job makes at most 40. |
-| D1 rows read | 5 million each day | A redirect and its click read about 3 rows. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. |
-| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 7 rows for it in the daily totals (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 10 rows. That is why `MAX_CLICKS_PER_DAY` is 8,000. A new or changed link and a sign-in write a few rows. |
-| D1 storage | 500 MB for one database (5 GB for the account) | A raw click uses about 130 bytes, and up to 1.2 KB with a long referrer. At 8,000 clicks each day, 90 days of raw clicks use about 95 MB. Daily totals are kept permanently: 20 to 230 bytes for each click. The storage guard (`STORAGE_GUARD_MB`) acts at 400 MB. |
+| D1 rows read | 5 million each day | A redirect and its click read about 3 rows. A page of the links list with its click numbers reads a few hundred rows, also when it is sorted by clicks. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. |
+| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A new link writes 5 or 6 rows, and 3 more for each tag. A changed link and a sign-in write a few rows. |
+| D1 storage | 500 MB for one database (5 GB for the account) | A raw click uses about 130 bytes, and up to 1.2 KB with a long referrer. At 7,500 clicks each day, 90 days of raw clicks use about 90 MB. Daily totals are kept permanently: 20 to 230 bytes for each click. The storage guard (`STORAGE_GUARD_MB`) acts at 400 MB. |
 
 The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, and imports check it. 5,000 rows of it are kept for the admin and the APIs.
 
 - When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC.
 - The daily job stops where the budget ends and goes on the next day.
 - If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
-- 8,000 clicks each day fit in every case. When most clicks go to a few links, the daily job writes fewer rows, and about 18,000 clicks each day fit. If you raise `MAX_CLICKS_PER_DAY`, check the daily job (see [Troubleshooting](#the-daily-job)). A domain that falls behind more each day needs a lower limit.
+- 7,500 clicks each day fit in every case. When most clicks go to a few links, the daily job writes fewer rows, and about 18,000 clicks each day fit. If you raise `MAX_CLICKS_PER_DAY`, check the daily job (see [Troubleshooting](#the-daily-job)). A domain that falls behind more each day needs a lower limit.
 
 For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/). On the Paid plan, set `D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY` to `0` (no limit) and `STORAGE_GUARD_MB` to `8000`:
 

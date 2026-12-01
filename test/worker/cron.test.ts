@@ -6,12 +6,25 @@ import {
 } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { DAY_MS, dayStart } from "../../shared/day";
-import { ADMIN_RESERVE_ROWS } from "../../src/budget";
+import {
+  ADMIN_RESERVE_ROWS,
+  ROLLUP_ROWS_PER_CLICK,
+  ROLLUP_ROWS_PER_DAY,
+  rollupEstimate,
+} from "../../src/budget";
 import { DOMAIN_TABLES } from "../../src/db/query";
+import { exactRollupRows, rollupStatements } from "../../src/db/stats";
 import type { AppEnv } from "../../src/env";
 import worker from "../../src/index";
 import { blobBytes, hex, writeUsage } from "./helpers/clicks";
-import { orphanRows, resetDb, seedDomain, seedLink } from "./helpers/db";
+import {
+  orphanRows,
+  resetDb,
+  seedDomain,
+  seedLink,
+  setLinkTotals,
+  sortClicksErrors,
+} from "./helpers/db";
 
 /**
  * The daily job (docs/plan-phase-2.md, Task 4). Every run goes through the `scheduled`
@@ -312,10 +325,12 @@ describe("daily job: rollup", () => {
       await rows("SELECT day, clicks, uniques, bots, imported FROM daily_domain_stats"),
     ).toEqual([{ day: y, clicks: 4, uniques: 2, bots: 1, imported: 0 }]);
     expect(
-      await rows("SELECT link_id, clicks, bots, imported FROM link_totals ORDER BY link_id"),
+      await rows(
+        "SELECT link_id, clicks, bots, imported, sort_clicks FROM link_totals ORDER BY link_id",
+      ),
     ).toEqual([
-      { link_id: l1, clicks: 3, bots: 1, imported: 0 },
-      { link_id: l2, clicks: 1, bots: 0, imported: 0 },
+      { link_id: l1, clicks: 3, bots: 1, imported: 0, sort_clicks: 3 },
+      { link_id: l2, clicks: 1, bots: 0, imported: 0, sort_clicks: 1 },
     ]);
 
     // Q70: no raw click of the rolled-up day has a hash. Today's click keeps its hash.
@@ -332,6 +347,7 @@ describe("daily job: rollup", () => {
     expect(status?.last_ok_at).toBe(status?.ended_at);
     expect(status?.ended_at).toBeGreaterThanOrEqual(at(T));
     expect(await orphanRows()).toEqual([]);
+    expect(await sortClicksErrors()).toEqual([]);
   });
 
   it("keeps the 20 referrer hosts with the most clicks and puts the rest in (other)", async () => {
@@ -412,9 +428,7 @@ describe("daily job: rollup", () => {
       env.DB.prepare(
         "INSERT INTO daily_domain_stats (domain_id, day, imported, imported_bots) VALUES (?, ?, 7, 2)",
       ).bind(domainId, y),
-      env.DB.prepare(
-        "INSERT INTO link_totals (domain_id, link_id, imported, imported_bots) VALUES (?, ?, 40, 3)",
-      ).bind(domainId, l1),
+      setLinkTotals(domainId, l1, { imported: 40, imported_bots: 3 }),
     ]);
     await addClicks([{ domainId, linkId: l1, day: y }]);
 
@@ -431,9 +445,15 @@ describe("daily job: rollup", () => {
     expect(await rows("SELECT clicks, imported, imported_bots FROM daily_domain_stats")).toEqual([
       { clicks: 1, imported: 7, imported_bots: 2 },
     ]);
-    expect(await rows("SELECT clicks, imported, imported_bots FROM link_totals")).toEqual([
-      { clicks: 1, imported: 40, imported_bots: 3 },
+    expect(
+      await rows(
+        "SELECT link_id, clicks, imported, imported_bots, sort_clicks FROM link_totals ORDER BY link_id",
+      ),
+    ).toEqual([
+      { link_id: l1, clicks: 1, imported: 40, imported_bots: 3, sort_clicks: 41 },
+      { link_id: l2, clicks: 0, imported: 0, imported_bots: 0, sort_clicks: 0 },
     ]);
+    expect(await sortClicksErrors()).toEqual([]);
   });
 
   it("leaves no totals and no new rollup_day when a batch fails in its last statement", async () => {
@@ -442,11 +462,15 @@ describe("daily job: rollup", () => {
       { domainId, linkId: l1, day: T - 1, isBot: true },
     ]);
     const spy = spyDb({ failLast: (sql) => sql.some((s) => s.includes("INTO daily_link_stats")) });
+    const before = await snapshot();
 
     await runJob(T, {}, spy.db);
 
     const after = await snapshot();
-    expect(after).toEqual({ link: [], dim: [], domain: [], totals: [], rollupDays: [] });
+    expect(after).toEqual({ ...before, link: [], dim: [], domain: [], rollupDays: [] });
+    // The links have their rows from the start, with 0 clicks.
+    expect(after.totals).toHaveLength(2);
+    expect(after.totals.every((t) => (t as { clicks: number }).clicks === 0)).toBe(true);
     // The hash clear was rolled back too.
     const hashes = await rows<{ visitor_hash: unknown }>(
       "SELECT visitor_hash FROM clicks WHERE is_bot = 0",
@@ -462,7 +486,7 @@ describe("daily job: rollup", () => {
   });
 
   it("counts the rows a day really writes when the worst case does not fit", async () => {
-    // 200 clicks on one link with no hash write 10 rows, not 8 * 200 + 3.
+    // 200 clicks on one link with no hash write 11 rows, not 9 * 200 + 3.
     for (let i = 0; i < 4; i++) {
       await addClicks(
         Array.from({ length: 50 }, () => ({ domainId, linkId: l1, day: T - 1, hash: null })),
@@ -482,7 +506,7 @@ describe("daily job: budget and calls", () => {
     const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
     const links: number[] = [];
     for (let i = 0; i < 10; i++) links.push(await seedLink(domainId, `l${i}`, "https://e.org/"));
-    // Each click on another link, with its own values: the worst case of 8 rows a click.
+    // Each click on another link, with its own values: the worst case of 9 rows a click.
     const day = (d: number) =>
       links.map((linkId, i) => ({
         domainId,
@@ -492,8 +516,9 @@ describe("daily job: budget and calls", () => {
         hash: new Uint8Array(8).fill(i + 1),
       }));
     await addClicks([...day(T - 2), ...day(T - 1)]);
-    // One day writes 83 rows. The budget leaves about 100 rows after the reserve.
-    const vars = { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 100) };
+    // One day writes 93 rows, and the job's own rows (status, usage) about 11. The budget
+    // leaves 110 rows after the reserve: room for one day and not for two.
+    const vars = { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 110) };
 
     await runJob(T, vars);
     expect(await setting(domainId, "rollup_day")).toBe(String(T - 2));
@@ -503,12 +528,12 @@ describe("daily job: budget and calls", () => {
     expect(status?.last_ok_at).toBeNull();
     expect(await rawDays(domainId)).toEqual([T - 2, T - 1]);
     const usage = await writeUsage(T);
-    expect(usage?.cron_rows).toBeLessThanOrEqual(100);
+    expect(usage?.cron_rows).toBeLessThanOrEqual(110);
 
     await runJob(T + 1, vars);
     expect(await setting(domainId, "rollup_day")).toBe(String(T - 1));
     expect((await cronStatus())?.steps).toEqual(ALL_OK);
-    expect((await writeUsage(T + 1))?.cron_rows).toBeLessThanOrEqual(100);
+    expect((await writeUsage(T + 1))?.cron_rows).toBeLessThanOrEqual(110);
   });
 
   it("prunes a backlog over several runs when the retention is lowered, and never passes the budget", async () => {
@@ -542,6 +567,37 @@ describe("daily job: budget and calls", () => {
     expect((await rawDays(domainId))[0]).toBe(day - 30);
   });
 
+  it("writes ROLLUP_ROWS_PER_CLICK rows for a click in the worst case, as D1 counts them", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const links: number[] = [];
+    for (let i = 0; i < 10; i++) links.push(await seedLink(domainId, `l${i}`, "https://e.org/"));
+    // The worst case: each click on another link, with its own value in every breakdown.
+    await addClicks(
+      links.map((linkId, i) => ({
+        domainId,
+        linkId,
+        day: T - 1,
+        referrerHost: `r${i}.example`,
+        country: `C${i}`,
+        device: `d${i}`,
+        browser: `b${i}`,
+        os: `o${i}`,
+        hash: new Uint8Array(8).fill(i + 1),
+      })),
+    );
+    const [exact] = await env.DB.batch([exactRollupRows(env.DB, domainId, T - 1)]);
+    const results = await env.DB.batch(rollupStatements(env.DB, domainId, T - 1));
+    const written = results.reduce((n, r) => n + r.meta.rows_written, 0);
+    // 1 link row, 5 breakdown rows, the link_totals row and its index row (Q52), and the
+    // hash clear for each click. Plus the domain row and rollup_day.
+    expect(ROLLUP_ROWS_PER_CLICK).toBe(9);
+    expect(written).toBe(rollupEstimate(10));
+    expect(written).toBe(10 * ROLLUP_ROWS_PER_CLICK + ROLLUP_ROWS_PER_DAY);
+    const count = (exact?.results[0] as { row_count: number } | undefined)?.row_count;
+    expect(count).toBe(written - ROLLUP_ROWS_PER_DAY);
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
   it("rolls up the domain that is the most days behind first", async () => {
     const a = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
     const b = await seedDomain({ hostname: "two.example.com" });
@@ -552,8 +608,8 @@ describe("daily job: budget and calls", () => {
       { domainId: b, linkId: lb, day: T - 3, hash: null },
       { domainId: b, linkId: lb, day: T - 1, hash: null },
     ]);
-    // Room for one domain-day (8 + 3 rows) and not for two.
-    await runJob(T, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 15) });
+    // Room for one domain-day (9 + 3 rows, after the job's own rows) and not for two.
+    await runJob(T, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 18) });
     expect(await setting(a, "rollup_day")).toBeNull();
     expect(await setting(b, "rollup_day")).toBe(String(T - 3));
     expect((await cronStatus())?.lag_days).toBe(1);

@@ -54,13 +54,13 @@ describe("wrangler.jsonc", () => {
     expect(config.vars).toMatchObject({
       RAW_CLICK_RETENTION_DAYS: "90",
       D1_WRITE_BUDGET: "90000",
-      MAX_CLICKS_PER_DAY: "8000",
+      MAX_CLICKS_PER_DAY: "7500",
       STORAGE_GUARD_MB: "400",
     });
     expect(readConfig(config.vars)).toEqual({
       rawClickRetentionDays: 90,
       d1WriteBudget: 90_000,
-      maxClicksPerDay: 8_000,
+      maxClicksPerDay: 7_500,
       storageGuardMb: 400,
       uniqueVisitors: true,
     });
@@ -74,14 +74,14 @@ describe("src/config.ts", () => {
     expect(defaults).toEqual({
       rawClickRetentionDays: 90,
       d1WriteBudget: 90_000,
-      maxClicksPerDay: 8_000,
+      maxClicksPerDay: 7_500,
       storageGuardMb: 400,
       uniqueVisitors: false,
     });
     expect(CONFIG_DEFAULTS).toEqual({
       RAW_CLICK_RETENTION_DAYS: 90,
       D1_WRITE_BUDGET: 90_000,
-      MAX_CLICKS_PER_DAY: 8_000,
+      MAX_CLICKS_PER_DAY: 7_500,
       STORAGE_GUARD_MB: 400,
     });
   });

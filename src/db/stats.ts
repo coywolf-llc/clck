@@ -58,7 +58,8 @@ export const OTHER_HOSTS = "(other)";
  *    and one `(other)` row for the rest (Q69). '' (no referrer) is not a host: it always
  *    keeps its own row.
  * 4. `daily_domain_stats`: the sums over the links. Uniques are the sum of the link uniques.
- * 5. `link_totals`: adds the day to the all-time totals.
+ * 5. `link_totals`: adds the day to the all-time totals and to `sort_clicks`, the column of
+ *    the index for the order "Clicks, all time" (Q52). So this row also writes an index row.
  * 6. Sets `visitor_hash` to NULL on the raw clicks of the day, after the uniques are
  *    counted (Q70).
  * 7. `rollup_day`.
@@ -153,16 +154,22 @@ export function rollupStatements(
     ),
   );
 
+  // Every link has a `link_totals` row (made with the link), so this is an update, and
+  // `sort_clicks` gets the day's clicks too. The insert is for a link without a row: its
+  // `sort_clicks` starts at the YOURLS offset of the link.
   out.push(
     stmt(
       db,
-      `INSERT INTO link_totals (domain_id, link_id, clicks, bots)
-       SELECT ?1, c.link_id, SUM(c.is_bot = 0), SUM(c.is_bot)
+      `INSERT INTO link_totals (domain_id, link_id, clicks, bots, sort_clicks)
+       SELECT ?1, c.link_id, SUM(c.is_bot = 0), SUM(c.is_bot),
+         SUM(c.is_bot = 0) + COALESCE((SELECT l.imported_click_offset FROM links l
+                                       WHERE l.domain_id = ?1 AND l.id = c.link_id), 0)
        FROM clicks c
        WHERE c.domain_id = ?1 AND c.day = ?2 AND ${GUARD}
        GROUP BY c.link_id
        ON CONFLICT (domain_id, link_id) DO UPDATE SET
-         clicks = clicks + excluded.clicks, bots = bots + excluded.bots`,
+         clicks = clicks + excluded.clicks, bots = bots + excluded.bots,
+         sort_clicks = sort_clicks + excluded.clicks`,
       domainId,
       day,
     ),
@@ -236,9 +243,12 @@ export function pendingDays(db: D1Database, today: number, perDomain: number): D
 
 /**
  * The rows that the rollup of one domain-day writes, counted from its raw clicks, without
- * the rows of every day (`ROLLUP_ROWS_PER_DAY`: the domain row and `rollup_day`). The job asks for it only when
- * the worst case (8 rows for each click) does not fit in the budget. Each upsert writes one
- * row, so this is the number that `meta.rows_written` shows.
+ * the rows of every day (`ROLLUP_ROWS_PER_DAY`: the domain row and `rollup_day`). The job
+ * asks for it only when the worst case (`ROLLUP_ROWS_PER_CLICK` rows for each click) does
+ * not fit in the budget. Each upsert writes one row, and the `link_totals` upsert writes one
+ * more for the index on `sort_clicks` (also when the day adds 0 to it), so each link of the
+ * day counts 3: its link row, its `link_totals` row, and the index row. This is the number
+ * that `meta.rows_written` shows.
  */
 export function exactRollupRows(
   db: D1Database,
@@ -253,7 +263,7 @@ export function exactRollupRows(
   return stmt(
     db,
     `SELECT
-       2 * (SELECT COUNT(*) FROM (SELECT 1 FROM clicks c
+       3 * (SELECT COUNT(*) FROM (SELECT 1 FROM clicks c
               WHERE c.domain_id = ?1 AND c.day = ?2 GROUP BY c.link_id))
        + ${dimRows}
        + (SELECT COALESCE(SUM(MIN(h.hosts, ?3) + (h.hosts > ?3) + h.direct), 0) FROM (

@@ -190,6 +190,8 @@ export interface LinkTotalsRow {
   bots: number;
   imported: number;
   imported_bots: number;
+  /** `links.imported_click_offset` + `clicks` + `imported`: the key of the sort by clicks (Q52). */
+  sort_clicks: number;
 }
 
 export interface WriteUsageRow {

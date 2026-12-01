@@ -48,7 +48,7 @@ Do not use KV, Queues, Durable Objects, R2, or external databases. One Worker an
 | `UNIQUE_VISITORS` | `on` or `off` |
 | `RAW_CLICK_RETENTION_DAYS` | Default `90`. A whole number from 2 to 3650. |
 | `D1_WRITE_BUDGET` | Rows that the install may write to D1 in one UTC day. Default `90000`. `0` means no budget. Clicks, the daily job, and imports check it, and 5,000 rows of it are kept for the admin and the APIs. |
-| `MAX_CLICKS_PER_DAY` | Clicks recorded in one UTC day. Default `8000`. `0` means no limit. After the limit, redirects work and clicks are not recorded until 00:00 UTC. |
+| `MAX_CLICKS_PER_DAY` | Clicks recorded in one UTC day. Default `7500`. `0` means no limit. After the limit, redirects work and clicks are not recorded until 00:00 UTC. |
 | `STORAGE_GUARD_MB` | Database size at which the daily job warns and deletes the oldest rolled-up raw clicks, then the oldest breakdown rows. Default `400`. `0` turns it off. |
 | `WORKER_NAME` | The Worker name, default `clck`. Must match `name`. The Cloudflare screen reads the Worker with it. |
 | `CF_ACCOUNT_ID` | The Cloudflare account ID for the Cloudflare screen. `npm run setup` writes it. When empty, the account is the only one that the token can see. |
@@ -127,7 +127,7 @@ No table has a column for an IP address. A test checks this.
 | `daily_link_stats` | `domain_id`, `link_id`, `day`, `clicks`, `uniques`, `bots` (the daily job), `imported`, `imported_bots` (the importer) |
 | `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks`, `imported` |
 | `daily_domain_stats` | `domain_id`, `day`, `clicks`, `uniques`, `bots`, `imported`, `imported_bots` (dashboard totals) |
-| `link_totals` | `domain_id`, `link_id`, `clicks`, `bots`, `imported`, `imported_bots` (all-time totals up to the last rolled-up day) |
+| `link_totals` | `domain_id`, `link_id`, `clicks`, `bots`, `imported`, `imported_bots` (all-time totals up to the last rolled-up day), `sort_clicks` (`links.imported_click_offset` + `clicks` + `imported`, for the sort by clicks). Every link has a row, made with the link. |
 | `write_usage` | `day`, `click_rows`, `import_rows`, `cron_rows`, `clicks_stopped` (rows written on one day, for the write budget) |
 | `salts` | `day`, `salt` (only the current day is kept) |
 | `api_tokens` | `id`, `domain_id`, `name`, `prefix`, `token_hash`, `scopes`, `expires_at`, `last_used_at`, `created_by`, `created_at` |
@@ -141,6 +141,7 @@ Indexes:
 - `links (domain_id, slug)` unique. On a case-insensitive domain, store `slug` in lowercase.
 - `links (domain_id, external_key)` unique where `external_key` is not null.
 - `clicks` is a `WITHOUT ROWID` table with the primary key `(domain_id, day, link_id, id)` and no other index. So a click writes one row, and the clicks of one domain and day are one range.
+- `link_totals (domain_id, sort_clicks DESC, link_id DESC)`, for the links list sorted by "Clicks, all time". A sorted page reads about one page of rows. The daily job writes one more row for each link with clicks on the day.
 - Keep indexes on `clicks` to the minimum. Each index adds a written row for each click.
 
 Foreign keys: `clicks`, `daily_link_stats`, `daily_dim_stats`, `daily_domain_stats`, and `link_totals` have none, so a later rebuild of `links` or `domains` does not have to copy them. The code writes their rows only for a link that it just read. Links are soft-deleted, and a domain with links cannot be removed. A test looks for rows without a link.
@@ -297,7 +298,7 @@ The job runs each day at 06:17 UTC. Run these steps in order. Do heavy work in S
    - Bot clicks are not counted in the breakdowns. A click with no value counts as `''`.
    - For `referrer_host`, a link and day keeps the 20 hosts with the most clicks. The other hosts are one row with the value `(other)`. Clicks with no referrer (`''`) keep their own row.
    - After the uniques are counted, set `visitor_hash` to NULL on the raw clicks of the day, in the same transaction.
-   - Write budget: before each domain-day, estimate its rows: 8 for each raw click, plus 3. When that does not fit in what is left of `D1_WRITE_BUDGET` after the reserve of 5,000 rows, count the rows that the day really writes. When that does not fit either, stop. The rest waits for the next day.
+   - Write budget: before each domain-day, estimate its rows: 9 for each raw click, plus 3. When that does not fit in what is left of `D1_WRITE_BUDGET` after the reserve of 5,000 rows, count the rows that the day really writes. When that does not fit either, stop. The rest waits for the next day.
 4. Delete raw clicks older than `RAW_CLICK_RETENTION_DAYS` (with 90, day `today - 90` stays and day `today - 91` goes). Delete only days up to the domain's `rollup_day`. Take the oldest days first, while they fit in the budget.
 5. Storage guard: when the database is larger than `STORAGE_GUARD_MB`, store `storage_warning` for the admin. Delete the oldest rolled-up day of raw clicks of each domain, never one of the last 7 days. When no raw clicks older than 7 days are left and the size is still above the guard, delete the oldest day of `daily_dim_stats` rows of each domain. Never delete link or domain totals. Stay within the budget.
 6. Housekeeping: delete expired sessions, trusted browsers, and sign-in challenges, and `write_usage` rows older than 35 days.

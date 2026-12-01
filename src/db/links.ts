@@ -56,7 +56,7 @@ export function findLinkByExternalKey(
 }
 
 /**
- * Inserts a link and its tags in one batch (one transaction).
+ * Inserts a link, its `link_totals` row, and its tags in one batch (one transaction).
  * Throws a UNIQUE error when the slug or the external key is taken.
  */
 export async function insertLink(
@@ -101,7 +101,19 @@ export async function insertLink(
       link.slug,
     ),
   );
-  const [result] = await db.batch<LinkRow>([insert, ...tagInserts]);
+  // Every link has a `link_totals` row from the start, so the order "Clicks, all time"
+  // (Q52) can walk its index. A row that is there already belongs to no link that exists
+  // (the link was just made), so it starts again from 0.
+  const totals = stmt(
+    db,
+    `INSERT INTO link_totals (domain_id, link_id, sort_clicks)
+     SELECT domain_id, id, imported_click_offset FROM links WHERE domain_id = ? AND slug = ?
+     ON CONFLICT (domain_id, link_id) DO UPDATE SET clicks = 0, bots = 0, imported = 0,
+       imported_bots = 0, sort_clicks = excluded.sort_clicks`,
+    domainId,
+    link.slug,
+  );
+  const [result] = await db.batch<LinkRow>([insert, totals, ...tagInserts]);
   const row = result?.results[0];
   if (!row) throw new Error("The link was not saved.");
   return row;
@@ -326,19 +338,20 @@ export function listLinks(db: D1Database, domainId: number, f: ListFilter): Prom
 }
 
 /**
- * The all-time clicks of a link for the order "Clicks, all time" (Q52): the YOURLS offset
- * and `link_totals` (live and imported clicks up to the last rollup). Clicks of the days
- * that are not rolled up yet (today) are not in the order.
+ * `link_totals.sort_clicks` is the all-time clicks of a link for the order "Clicks, all
+ * time" (Q52): the YOURLS offset and the live and imported clicks up to the last rollup.
+ * Clicks of the days that are not rolled up yet (today) are not in the order.
  */
-const SORT_CLICKS =
-  "(links.imported_click_offset + COALESCE(t.clicks, 0) + COALESCE(t.imported, 0))";
-
 export type LinkRowWithClicks = LinkRow & { sort_clicks: number };
 
 /**
- * Links of one domain, most all-time clicks first (Q52). It reads every link of the domain
- * with its `link_totals` row (about two rows for each link) and sorts in D1. There is no
- * index on the clicks, so the rollup writes no more rows. Returns `limit + 1` rows.
+ * Links of one domain, most all-time clicks first (Q52, changed by the owner: with an
+ * index). Every link has a `link_totals` row, and the query walks the index
+ * `link_totals_sort (domain_id, sort_clicks DESC, link_id DESC)` from the cursor, so a page
+ * reads about `limit` index rows and `limit` links, not every link of the domain. `CROSS
+ * JOIN` keeps `link_totals` as the outer table, so SQLite never sorts in a temporary B-tree.
+ * Deleted links and the filters are checked on each link that the walk reaches. Returns
+ * `limit + 1` rows.
  */
 export function listLinksByClicks(
   db: D1Database,
@@ -347,19 +360,20 @@ export function listLinksByClicks(
 ): Promise<LinkRowWithClicks[]> {
   const { where, params } = filterWhere(f);
   if (f.afterClicks) {
-    where.push(`(${SORT_CLICKS} < ? OR (${SORT_CLICKS} = ? AND links.id < ?))`);
-    params.push(f.afterClicks.clicks, f.afterClicks.clicks, f.afterClicks.id);
+    // A row value, so the index search starts at the cursor.
+    where.push("(t.sort_clicks, t.link_id) < (?, ?)");
+    params.push(f.afterClicks.clicks, f.afterClicks.id);
   }
   // The filters name the columns of `links` without a table name. `link_totals` has none
   // of these names except `domain_id`, which is always written with its table here.
   return all<LinkRowWithClicks>(
     db,
-    `SELECT links.*, ${SORT_CLICKS} AS sort_clicks
-     FROM links
-     LEFT JOIN link_totals t ON t.domain_id = links.domain_id AND t.link_id = links.id
-     WHERE links.domain_id = ? AND deleted_at IS NULL
+    `SELECT links.*, t.sort_clicks
+     FROM link_totals t
+     CROSS JOIN links ON links.domain_id = t.domain_id AND links.id = t.link_id
+     WHERE t.domain_id = ? AND links.deleted_at IS NULL
      ${where.map((w) => `AND ${w}`).join("\n")}
-     ORDER BY sort_clicks DESC, links.id DESC LIMIT ?`,
+     ORDER BY t.sort_clicks DESC, t.link_id DESC LIMIT ?`,
     domainId,
     ...params,
     f.limit + 1,

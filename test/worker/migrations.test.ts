@@ -1,6 +1,6 @@
 import { applyD1Migrations, env } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { orphanRows, resetDb } from "./helpers/db";
+import { orphanRows, resetDb, sortClicksErrors } from "./helpers/db";
 
 /**
  * Migrations over a database with data. The test drops every table, applies the released
@@ -233,7 +233,7 @@ const SEED: Record<string, Row[]> = {
       note: null,
       source: "admin",
       external_key: null,
-      imported_click_offset: 0,
+      imported_click_offset: 4,
       health_status: null,
       health_checked_at: null,
       created_by: null,
@@ -403,6 +403,23 @@ const SEED: Record<string, Row[]> = {
   write_usage: [{ day: DAY, click_rows: 32, import_rows: 100, cron_rows: 20, clicks_stopped: 1 }],
 };
 
+/**
+ * Rows that a migration adds, by design, to a table that has rows. After that migration,
+ * the check expects the seed rows and these rows, and nothing else.
+ */
+const ADDED: Record<string, Record<string, Row[]>> = {
+  // Every link gets a link_totals row (Q52), deleted links too, with 0 clicks.
+  "0004_link_totals_sort.sql": {
+    link_totals: [
+      { domain_id: 1, link_id: 11, clicks: 0, bots: 0, imported: 0, imported_bots: 0 },
+      { domain_id: 2, link_id: 12, clicks: 0, bots: 0, imported: 0, imported_bots: 0 },
+    ],
+  },
+};
+
+/** The rows that `ADDED` put into each table so far. */
+const added: Record<string, Row[]> = {};
+
 /** Every table and its columns, from the database, oldest table first (parents first). */
 async function schema(): Promise<Map<string, string[]>> {
   const tables = await env.DB.prepare(
@@ -453,10 +470,10 @@ async function seedTable(table: string, rows: Row[]): Promise<void> {
   await env.DB.batch(statements);
 }
 
-/** Checks every seeded table against its seed rows. */
+/** Checks every seeded table against its seed rows and the rows that migrations added. */
 async function expectSeedRows(seeded: string[], after: string): Promise<void> {
   for (const table of seeded) {
-    const rows = SEED[table] ?? [];
+    const rows = [...(SEED[table] ?? []), ...(added[table] ?? [])];
     const columns = Object.keys(rows[0] ?? {});
     expect(await stored(table, columns), `${table} after ${after}`).toEqual(
       rowsAsText(rows, columns),
@@ -533,6 +550,9 @@ describe("migrations over a database with data", () => {
     // Each later migration, one at a time.
     for (const migration of migrations.slice(RELEASED.length)) {
       await applyD1Migrations(env.DB, [migration]);
+      for (const [table, rows] of Object.entries(ADDED[migration.name] ?? {})) {
+        added[table] = [...(added[table] ?? []), ...rows];
+      }
       await expectSeedRows(seeded, migration.name);
       const fk = await env.DB.prepare("PRAGMA foreign_key_check").all();
       expect(fk.results, `foreign_key_check after ${migration.name}`).toEqual([]);
@@ -548,6 +568,22 @@ describe("migrations over a database with data", () => {
     expect([...seeded].sort()).toEqual([...(await schema()).keys()].sort());
     await expectSeedRows(seeded, "every migration");
     expect(await orphanRows()).toEqual([]);
+
+    // 0004: sort_clicks is the YOURLS offset + clicks + imported of every link, and the
+    // order "Clicks, all time" has its index.
+    const sort = await env.DB.prepare(
+      "SELECT domain_id, link_id, sort_clicks FROM link_totals ORDER BY domain_id, link_id",
+    ).all();
+    expect(sort.results).toEqual([
+      { domain_id: 1, link_id: 10, sort_clicks: 12 + 5 + 3 },
+      { domain_id: 1, link_id: 11, sort_clicks: 4 },
+      { domain_id: 2, link_id: 12, sort_clicks: 0 },
+    ]);
+    expect(await sortClicksErrors()).toEqual([]);
+    const index = await env.DB.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'link_totals_sort'",
+    ).first<{ sql: string }>();
+    expect(index?.sql).toMatch(/\(domain_id, sort_clicks DESC, link_id DESC\)/);
   });
 
   it("the orphan check finds rows without a link on their own domain", async () => {

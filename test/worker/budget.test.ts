@@ -3,9 +3,10 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { dayOf, dayStart } from "../../shared/day";
 import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
+import { type ListFilter, listLinksByClicks } from "../../src/db/links";
 import type { AppEnv } from "../../src/env";
 import { resetDb } from "./helpers/db";
-import { readMeter, setRollupDay } from "./helpers/reports";
+import { type ReadMeter, readMeter, setRollupDay } from "./helpers/reports";
 import { api, type Owner, PRIMARY, setupOwner } from "./helpers/request";
 
 /**
@@ -23,18 +24,21 @@ const CLICKS_TODAY = 3_000;
 const T = dayOf(Date.now());
 
 /**
- * The caps for each call. They are the plan's numbers, except the order by clicks: the plan
- * counted two rows read for each link (the link and its `link_totals` row), but D1 also
- * counts each row that goes through the sort (the temporary B-tree). So the order "Clicks,
- * all time" reads three rows for each link of the domain: 15,000 at 5,000 links, plus the
- * numbers of the page.
+ * The caps for each call, from the plan. The order "Clicks, all time" walks the index
+ * `link_totals_sort` (Q52, changed by the owner), so it has the cap of a page of the list:
+ * its own query reads one index row and one link for each link of the page
+ * (`SORT_QUERY`), however many links the domain has. Without the index it read 15,542 rows
+ * at 5,000 links.
  */
 const BUDGET = {
   listPage: 2_500,
-  listByClicks: 16_000,
+  listByClicks: 2_500,
   dashboard: 3_500,
   linkAnalytics30: 2_500,
 };
+
+/** The rows that the sorted query alone may read for a page of 50 (51 rows are read). */
+const SORT_QUERY = 2 * 51 + 10;
 
 let owner: Owner;
 let domainId: number;
@@ -64,8 +68,9 @@ async function seed(): Promise<void> {
   await db.batch([
     db
       .prepare(
-        `INSERT INTO link_totals (domain_id, link_id, clicks, bots)
-         SELECT domain_id, id, (id * 7) % 500, id % 3 FROM links WHERE domain_id = ?1`,
+        `INSERT INTO link_totals (domain_id, link_id, clicks, bots, sort_clicks)
+         SELECT domain_id, id, (id * 7) % 500, id % 3, (id * 7) % 500 FROM links
+         WHERE domain_id = ?1`,
       )
       .bind(domainId),
     db
@@ -115,12 +120,14 @@ async function seed(): Promise<void> {
     .first<number>("link_id")) as number;
 }
 
-async function measure(path: string): Promise<{ rowsRead: number; body: unknown }> {
+async function measure(
+  path: string,
+): Promise<{ rowsRead: number; body: unknown; log: ReadMeter["log"] }> {
   const meter = readMeter();
   const res = await api(path, { cookie: owner.cookie, env: { DB: meter.db } });
   expect(res.status).toBe(200);
   const body = await res.json();
-  return { rowsRead: meter.rowsRead, body };
+  return { rowsRead: meter.rowsRead, body, log: meter.log };
 }
 
 describe("rows read by the reports", () => {
@@ -150,14 +157,57 @@ describe("rows read by the reports", () => {
   });
 
   it("the links list sorted by all-time clicks (Q52)", async () => {
-    const { rowsRead, body } = await measure(`/domains/${domainId}/links?stats=1&sort=clicks`);
+    const sortQuery = (log: ReadMeter["log"]) =>
+      log.filter((l) => l.sql.includes("FROM link_totals t CROSS JOIN links"));
+    const { rowsRead, body, log } = await measure(`/domains/${domainId}/links?stats=1&sort=clicks`);
     const page = body as { links: { id: number }[]; nextCursor: string };
     expect(page.links).toHaveLength(50);
     expect(rowsRead).toBeLessThan(BUDGET.listByClicks);
+    expect(sortQuery(log)).toHaveLength(1);
+    expect(sortQuery(log)[0]?.rowsRead).toBeLessThanOrEqual(SORT_QUERY);
     const next = await measure(
       `/domains/${domainId}/links?stats=1&sort=clicks&cursor=${encodeURIComponent(page.nextCursor)}`,
     );
     expect(next.rowsRead).toBeLessThan(BUDGET.listByClicks);
+    expect(sortQuery(next.log)[0]?.rowsRead).toBeLessThanOrEqual(SORT_QUERY);
+    // The second page goes on after the first, with no link twice.
+    const second = next.body as { links: { id: number }[] };
+    expect(new Set([...page.links, ...second.links].map((l) => l.id)).size).toBe(100);
+  });
+
+  it("the sorted page walks the index, with no temporary B-tree (Q52)", async () => {
+    // The SQL and the values of listLinksByClicks(), without running it.
+    let sql = "";
+    let params: unknown[] = [];
+    const capture = {
+      prepare: (text: string) => ({
+        bind: (...args: unknown[]) => ({
+          all: async () => {
+            sql = text;
+            params = args;
+            return { results: [] };
+          },
+        }),
+      }),
+    } as unknown as D1Database;
+    const plan = async (filter: Partial<ListFilter>) => {
+      await listLinksByClicks(capture, domainId, { limit: 50, ...filter });
+      const rows = await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .bind(...params)
+        .all<{ detail: string }>();
+      return rows.results.map((r) => r.detail);
+    };
+    for (const filter of [{}, { afterClicks: { clicks: 300, id: firstLink + 4000 } }]) {
+      const steps = await plan(filter);
+      expect(steps[0], JSON.stringify(steps)).toMatch(
+        /^SEARCH t USING COVERING INDEX link_totals_sort/,
+      );
+      expect(steps.join("\n")).not.toMatch(/TEMP B-TREE/);
+    }
+    // The cursor is a search in the index, not a filter after a walk from the start.
+    expect((await plan({ afterClicks: { clicks: 300, id: firstLink + 4000 } }))[0]).toMatch(
+      /\(sort_clicks,link_id\)<\(\?,\?\)/,
+    );
   });
 
   it("the dashboard totals, with the usage notes of the owner", async () => {

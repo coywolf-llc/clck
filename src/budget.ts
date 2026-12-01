@@ -28,11 +28,12 @@ export const ADMIN_RESERVE_ROWS = 5_000;
 export const CLICK_USAGE_SAMPLE = 16;
 
 /**
- * The rows that the rollup of one raw click can write, in the worst case: 1 link row,
- * 5 breakdown rows, 1 `link_totals` row (each click on another link), and 1 for the hash
- * clear (Q70).
+ * The rows that the rollup of one raw click can write, in the worst case (each click on
+ * another link, measured on the local D1): 1 link row, 5 breakdown rows, 1 `link_totals`
+ * row and 1 row of its index on `sort_clicks` (Q52, changed by the owner), and 1 for the
+ * hash clear (Q70).
  */
-export const ROLLUP_ROWS_PER_CLICK = 8;
+export const ROLLUP_ROWS_PER_CLICK = 9;
 
 /**
  * The rows of one domain-day that do not depend on the clicks: 1 domain row, and 2 for

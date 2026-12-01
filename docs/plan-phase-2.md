@@ -2,7 +2,7 @@
 
 This file is the output of "Task 1: Plan" in `docs/prompts/build.md`, done for Phase 2. It covers clicks, the daily job, reports, the remaining YOURLS actions, invites and roles, and the YOURLS importer.
 
-Status: approved on 2026-12-01. Every recommendation in section 6 was approved as written, except Q70: the owner chose B (the rollup clears the uniques hash). The plan below already uses B.
+Status: approved on 2026-12-01. Every recommendation in section 6 was approved as written, except Q70: the owner chose B (the rollup clears the uniques hash). The plan below already uses B. After Task 8, the owner changed Q52: the sort by clicks uses an index (migration `0004`). The plan below uses it.
 
 How to read this file:
 
@@ -20,8 +20,9 @@ New files are marked (new). All other files in the list change.
 ```
 migrations/
   0003_clicks_reports.sql         (new) clicks, salts, daily totals, write usage
-  0004_users_invites.sql          (new) user_domains, invites, invite_domains
-  0005_import_runs.sql            (new) import_runs
+  0004_link_totals_sort.sql       (new) link_totals.sort_clicks and its index (Q52, changed by the owner)
+  0005_users_invites.sql          (new) user_domains, invites, invite_domains
+  0006_import_runs.sql            (new) import_runs
 
 shared/
   day.ts                          (new) UTC day numbers, date ranges, `YYYY-MM-DD`
@@ -139,7 +140,7 @@ Rules for the layout (added to the Phase 1 rules):
 
 ## 2. D1 schema for Phase 2
 
-Three new migration files. They only add tables and indexes. No existing table changes, and no table is rebuilt.
+Four new migration files. They add tables, indexes, and one column (`link_totals.sort_clicks`, Q52). No Phase 1 table changes, and no table is rebuilt.
 
 Two `CHECK` lists were checked first:
 
@@ -253,7 +254,33 @@ CREATE TABLE write_usage (
 ) STRICT;
 ```
 
-### `migrations/0004_users_invites.sql`
+### `migrations/0004_link_totals_sort.sql`
+
+Added after Task 8: the owner changed Q52 to an index. `0003` was committed already, so it does not change.
+
+```sql
+-- The all-time clicks of the link without bots: the YOURLS offset
+-- (links.imported_click_offset), plus clicks, plus imported. Every writer of `clicks`,
+-- `imported`, or the offset keeps it equal to that sum.
+ALTER TABLE link_totals ADD COLUMN sort_clicks INTEGER NOT NULL DEFAULT 0;
+
+-- From now on every link has a link_totals row, deleted links too. Before the index, so the
+-- backfill writes no index rows.
+INSERT INTO link_totals (domain_id, link_id, sort_clicks)
+  SELECT l.domain_id, l.id, l.imported_click_offset FROM links l WHERE true
+  ON CONFLICT (domain_id, link_id) DO UPDATE SET
+    sort_clicks = link_totals.clicks + link_totals.imported + excluded.sort_clicks;
+
+CREATE INDEX link_totals_sort ON link_totals (domain_id, sort_clicks DESC, link_id DESC);
+```
+
+Rules from `0004` on:
+
+- Every link has a `link_totals` row. Every path that makes a link writes it in the same batch, with `sort_clicks` = the offset: the links service (admin, REST, YOURLS `shorturl`), and the importer (Task 12 and the CLI of Task 13, for each `created` link).
+- Every writer of `clicks`, `imported`, or `imported_click_offset` keeps `sort_clicks` equal to `imported_click_offset + clicks + imported`, in the same statement or batch: the rollup (adds the day's clicks), and in Task 12 the change of the offset of a `matched` link, `clear` (subtracts `imported`), and `finish` (sets the sum).
+- The backfill writes about 2 rows for each link (the row and its index row): 2,001 rows at 1,000 links, measured.
+
+### `migrations/0005_users_invites.sql`
 
 ```sql
 -- CLCK Phase 2: roles for each domain, and invites.
@@ -298,7 +325,7 @@ CREATE TABLE invite_domains (
 ) STRICT, WITHOUT ROWID;
 ```
 
-### `migrations/0005_import_runs.sql`
+### `migrations/0006_import_runs.sql`
 
 ```sql
 -- CLCK Phase 2: importer runs. An import is for one domain, so the table has domain_id (Q39).
@@ -416,7 +443,7 @@ Cloudflare counts the daily D1 limits for the account, not for one database. At 
 | Var | Default | Use |
 |---|---|---|
 | `D1_WRITE_BUDGET` | `90000` | Rows that this install may write to D1 in one UTC day. 10,000 rows under the Free limit are left for other databases in the account. Lower it when the account has other D1 databases that write. `0` means no budget (Workers Paid plan). |
-| `MAX_CLICKS_PER_DAY` | `8000` | Recorded clicks in one UTC day. `0` means no limit. |
+| `MAX_CLICKS_PER_DAY` | `7500` | Recorded clicks in one UTC day. `0` means no limit. (`8000` before Q52 changed.) |
 
 Rules, all in `src/budget.ts`:
 
@@ -424,8 +451,8 @@ Rules, all in `src/budget.ts`:
 - Reserve for the admin and the APIs: 5,000 rows. Their writes (links, sign-ins, tokens) are small and are not counted. They are never refused by the budget.
 - Clicks stop when `click_rows` reaches `MAX_CLICKS_PER_DAY`, or when the used rows reach the budget minus the reserve. Redirects go on.
 - The daily job checks the budget before each domain-day and before pruning (Task 4). What does not fit waits for the next day.
-- An import may write what is left after the reserve, after the clicks that can still come today (`MAX_CLICKS_PER_DAY - click_rows`), and after the daily job when it has not run today (8 rows for each click of yesterday). The check is in the same batch as the import rows (Task 12).
-- The default click limit comes from the worst case. One click costs 1 row today, up to 7 rows in the rollup of the next day, 1 row when the rollup clears its hash (Q70), and 1 row at pruning. A steady day is `10 × clicks`. `10 × 8,000 = 80,000`, which is under `90,000 - 5,000`. An owner whose clicks go to few links can raise `MAX_CLICKS_PER_DAY`. The daily job then still stops at the budget, and the admin shows the lag.
+- An import may write what is left after the reserve, after the clicks that can still come today (`MAX_CLICKS_PER_DAY - click_rows`), and after the daily job when it has not run today (9 rows for each click of yesterday). The check is in the same batch as the import rows (Task 12).
+- The default click limit comes from the worst case. One click costs 1 row today, up to 8 rows in the rollup of the next day (7 for the totals and 1 for the index of the sort by clicks, Q52), 1 row when the rollup clears its hash (Q70), and 1 row at pruning. A steady day is `11 × clicks`. `11 × 7,500 = 82,500`, which is under `90,000 - 5,000`. With the usage counter (1 row for 16 clicks), it is 82,969. 7,685 clicks is the exact limit, so 7,500 is the largest round number that fits. An owner whose clicks go to few links can raise `MAX_CLICKS_PER_DAY`. The daily job then still stops at the budget, and the admin shows the lag.
 
 ### YOURLS-compatible API (step 5)
 
@@ -441,7 +468,7 @@ Read from the YOURLS 1.9.2 source (`includes/functions-api.php`, `functions.php`
 - `format=simple` returns `Need either XML or JSON format for stats` for all three, as in YOURLS.
 - No response has an `ip` key. `timestamp` is `Y-m-d H:i:s` in UTC.
 - `clicks` is `imported_click_offset` plus the all-time clicks and imported clicks of the link, without bots (Q51). The Phase 1 `shorturl` answer for an existing URL uses the same number.
-- `limit` is at most 100 (Q51). `top` and `bottom` read `link_totals`: about two rows for each link of the domain, not the click history.
+- `limit` is at most 100 (Q51). `top` and `bottom` read `link_totals`: about two rows for each link of the domain, not the click history. They do not use the index of Q52: their number also counts the raw clicks after `rollup_day` (today), which are not in `sort_clicks`, so the order of the index would change their answer.
 
 ### REST API (step 4)
 
@@ -507,7 +534,7 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
 - **Files:** `migrations/0003_clicks_reports.sql`, `shared/domain-tables.ts`, `shared/day.ts`, `src/config.ts`, `src/db/types.ts`, `wrangler.jsonc`, `test/worker/helpers/db.ts`, `test/worker/migrations.test.ts`, `test/worker/schema.test.ts`, `test/node/config.test.ts`.
 - **Does:**
   - Adds the schema of section 2 (file `0003`).
-  - Adds the vars `D1_WRITE_BUDGET` (default `90000`), `MAX_CLICKS_PER_DAY` (default `8000`, both Q38), and `STORAGE_GUARD_MB` (default `400`, Q48) to `wrangler.jsonc`. `src/config.ts` reads them and `RAW_CLICK_RETENTION_DAYS` (a whole number from 2 to 3650, else 90).
+  - Adds the vars `D1_WRITE_BUDGET` (default `90000`), `MAX_CLICKS_PER_DAY` (default `8000`, both Q38; `7500` since Q52 changed), and `STORAGE_GUARD_MB` (default `400`, Q48) to `wrangler.jsonc`. `src/config.ts` reads them and `RAW_CLICK_RETENTION_DAYS` (a whole number from 2 to 3650, else 90).
   - After approval of Q36 to Q39 and Q68: updates spec sections 4 and 6.
 - **Tests:**
   - Migration test: drops every table in the test database, applies `0001` and `0002`, adds rows to every table (domains, users, passkeys, links, `link_tags`, `destination_history`, tokens, settings, sessions, events), applies every later migration, and checks that every row is still there, with the same values, and that `PRAGMA foreign_key_check` returns no row.
@@ -551,7 +578,7 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
   1. Status: write `cron_status` with the start time, so a run that dies is visible.
   2. Salts: delete every salt with `day < today`.
   3. Work list, one `db.batch()` of reads: every domain with its `rollup_day`, the next day that has raw clicks after it (a seek on the primary key), the number of raw clicks of that day, and today's `write_usage` row.
-  4. Rollup: the domain that is the most days behind comes first. For each domain-day, the job first estimates the rows: 8 for each raw click of the day (7 for the totals and 1 for the hash clear), plus 2. If the estimate does not fit in what is left of the budget (after the reserve), the rollup stops for this run and goes on the next day. Up to 5 domain-days go into one `db.batch()` (one transaction), and a run makes at most 30 of these calls. So 150 domain-days fit in one run, and a second pass takes more days of the same domain while calls and budget are left.
+  4. Rollup: the domain that is the most days behind comes first. For each domain-day, the job first estimates the rows: 9 for each raw click of the day (7 for the totals, 1 for the index row of the sort by clicks, Q52, and 1 for the hash clear), plus 3 (the domain row and `rollup_day`, measured). If the estimate does not fit in what is left of the budget (after the reserve), the rollup stops for this run and goes on the next day. Up to 5 domain-days go into one `db.batch()` (one transaction), and a run makes at most 30 of these calls. So 150 domain-days fit in one run, and a second pass takes more days of the same domain while calls and budget are left.
      - The statements of one domain-day: `INSERT … SELECT … GROUP BY` into `daily_link_stats`, five into `daily_dim_stats` (the one for `referrer_host` keeps the 20 hosts with the most clicks for each link and puts the others in `(other)`, Q69), one into `daily_domain_stats`, one that adds the day to `link_totals`, and the new `rollup_day`. They set only `clicks`, `uniques`, and `bots`, never the `imported` columns. After the uniques are counted, the last statement before `rollup_day` sets `visitor_hash` to NULL on the raw clicks of that domain-day (Q70).
      - The guard, in every statement: the day is after `rollup_day`, and the domain has no raw clicks between `rollup_day` and this day. With no `rollup_day` row, the guard reads it as "the day before the earliest raw click of the domain", so the first run starts at the first click. The last statement of the group writes `rollup_day`. All statements are in one transaction: a day is marked as done only together with its totals. A second run of the same day changes nothing.
   5. Prune: raw clicks of days before `today - RAW_CLICK_RETENTION_DAYS`, and only days up to `rollup_day`. The job takes the size of each day from `daily_domain_stats` (clicks plus bots) and adds days, oldest first, only while they fit in what is left of the budget. All deletes of the run are one `db.batch()`.
@@ -585,8 +612,8 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
   - Totals: clicks, uniques (sum of daily uniques, named "estimated"), bots filtered, imported clicks. The daily series has a row for every day of the range, also for days with no clicks. The previous period has the same length.
   - Link list: all-time clicks from `link_totals` and a 14-day series for the links of the page (at most 50 range reads).
   - CSV, in `shared/csv.ts`: values that start with `=`, `+`, `-`, `@`, a tab, or a carriage return get a `'` in front, because a referrer is text from a stranger and a spreadsheet would run it as a formula. Quotes are doubled. Line ends are CRLF. Every CSV of the app uses this one function: the reports, and the dry-run report of the importer in the browser and in the CLI.
-  - Sort "Clicks, all time" (Q52): one query reads every link of the domain with its `link_totals` row and sorts in D1 (a temporary B-tree). That is about two rows read for each link of the domain for each page.
-- **Tests:** Numbers match seeded clicks, on the day border, and before and after a rollup (the same answer both times). A link of domain A gives `404` on domain B. Section 17: a token of another domain gets `403` on the stats routes. A token without `stats:read` gets `403`. A range of more than 366 days gets `400`. CSV: a referrer of `=HYPERLINK(…)` is made safe. Budget tests: on a seeded domain (5,000 links, 3,000 clicks today, 90 days of totals), the sum of `meta.rows_read` stays under a fixed number for each call: link list page 2,500, the link list sorted by clicks 12,000, dashboard 3,500, link analytics 30 days 2,500.
+  - Sort "Clicks, all time" (Q52, changed by the owner after Task 8: with an index). The query walks `link_totals_sort (domain_id, sort_clicks DESC, link_id DESC)` from the cursor (a row value, `(sort_clicks, link_id) < (?, ?)`) and joins each link (`CROSS JOIN`, so `link_totals` stays the outer table). A page reads one index row and one link for each link of the page, however many links the domain has. Deleted links and the filters are checked on each link that the walk reaches. The cursor stays `(clicks, id)`. Built first without the index (a temporary B-tree, about three rows read for each link of the domain).
+- **Tests:** Numbers match seeded clicks, on the day border, and before and after a rollup (the same answer both times). A link of domain A gives `404` on domain B. Section 17: a token of another domain gets `403` on the stats routes. A token without `stats:read` gets `403`. A range of more than 366 days gets `400`. CSV: a referrer of `=HYPERLINK(…)` is made safe. Budget tests: on a seeded domain (5,000 links, 3,000 clicks today, 90 days of totals), the sum of `meta.rows_read` stays under a fixed number for each call: link list page 2,500, the link list sorted by clicks 2,500 (with the index of Q52; it was 16,000 without it), dashboard 3,500, link analytics 30 days 2,500. A test reads `EXPLAIN QUERY PLAN` of the sorted page: a search in `link_totals_sort` and no temporary B-tree.
 - **Docs:** `docs/setup.md` "Connect EmDash": the `stats:read` scope now has routes.
 
 ### Task 6: The remaining YOURLS actions
@@ -615,7 +642,7 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
 
 ### Task 9: Invites and roles on the server
 
-- **Files:** `migrations/0004_users_invites.sql`, `src/auth/invites.ts`, `access.ts`, `events.ts`, `src/db/user-domains.ts`, `invites.ts`, `domains.ts`, `links.ts`, `src/routes/admin-api/index.ts`, `manage.ts`, `auth.ts`, `users.ts`, `auth-invite.ts`, `reports.ts`, `test/worker/invites.test.ts`, `roles.test.ts`, `helpers/db.ts`.
+- **Files:** `migrations/0005_users_invites.sql`, `src/auth/invites.ts`, `access.ts`, `events.ts`, `src/db/user-domains.ts`, `invites.ts`, `domains.ts`, `links.ts`, `src/routes/admin-api/index.ts`, `manage.ts`, `auth.ts`, `users.ts`, `auth-invite.ts`, `reports.ts`, `test/worker/invites.test.ts`, `roles.test.ts`, `helpers/db.ts`.
 - **Does:**
   - Roles (Q44). `users.role = 'owner'` gives everything on every domain. For every other user, the `user_domains` row decides: `editor` or `viewer` on that domain, and no row means no access. `users.role` of such a user is always `viewer`, and it gives nothing. A new domain has no members. There is one owner, and an invite cannot make an owner.
   - The Phase 1 routes check `users.role`: `requireSession("editor")` in `src/routes/admin-api/manage.ts` for link create, change, and delete. Task 9 replaces each of these with `requireDomainRole("editor")`, which reads the `user_domains` row. A route that still has the old check then refuses every user who is not the owner. So a missed route fails closed.
@@ -675,22 +702,22 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
 
 ### Task 12: Import in the admin
 
-- **Files:** `migrations/0005_import_runs.sql`, `src/importers/write.ts`, `src/db/import-runs.ts`, `src/routes/admin-api/import.ts`, `src/links/service.ts`, `src/http/security-headers.ts`, `admin/src/screens/Import.tsx`, `admin/src/import-worker.ts`, `test/worker/import-api.test.ts`, `admin/test/import.test.tsx`, `test/node/db-scope.test.ts`, `scripts/check-build.mjs`.
+- **Files:** `migrations/0006_import_runs.sql`, `src/importers/write.ts`, `src/db/import-runs.ts`, `src/routes/admin-api/import.ts`, `src/links/service.ts`, `src/http/security-headers.ts`, `admin/src/screens/Import.tsx`, `admin/src/import-worker.ts`, `test/worker/import-api.test.ts`, `admin/test/import.test.tsx`, `test/node/db-scope.test.ts`, `scripts/check-build.mjs`.
 - **Does:**
   - The browser reads and parses the dump (Q42), in a module Web Worker from the same origin (`new Worker(new URL("./import-worker.ts", import.meta.url), { type: "module" })`), so the tab stays usable with a 48 MB dump. The file never goes to the server. So the IP columns do not leave the owner's computer, and the Cloudflare Worker does no parsing with its 10 ms of CPU.
   - CSP: the Phase 1 admin CSP has `default-src 'self'` and `script-src 'self'` and no `worker-src`. A worker file from the same origin is allowed by that already. Task 12 adds `worker-src 'self'` so the rule is written down, and never `blob:`. `scripts/check-build.mjs` fails when the build has a worker that is made from a `blob:` URL.
   - Screen, as in `Import.dc.html`: choose the file and the domain, the settings (table prefix as found, `YOURLS_URL_CONVERT`, PHP time zone, MySQL time zone), the dry-run report with the time samples and a choice for each group (reserved or invalid slugs: "Skip" or "Rename with a `-1` suffix"; case collisions: must be solved; slugs that exist with another destination: always kept, never replaced), "Download dry-run report (CSV)", and then the import with progress. Nothing is written before the owner selects **Import**.
-  - Links: the browser sends batches. The Worker checks each link with `shared/link-rules.ts` and the database rules of the links service, and writes with `INSERT … ON CONFLICT (domain_id, slug) DO NOTHING`. The answer has, for each link, its ID and one of `created`, `matched` (the link exists, has the source `yourls-import`, and has the same destination), or `kept` (the slug exists as another link). For a `matched` link, only `imported_click_offset` is set to the new value. No other column of an existing link changes.
+  - Links: the browser sends batches. The Worker checks each link with `shared/link-rules.ts` and the database rules of the links service, and writes with `INSERT … ON CONFLICT (domain_id, slug) DO NOTHING`. The answer has, for each link, its ID and one of `created`, `matched` (the link exists, has the source `yourls-import`, and has the same destination), or `kept` (the slug exists as another link). For a `matched` link, only `imported_click_offset` is set to the new value. No other column of an existing link changes. The same batch writes the `link_totals` row of each `created` link (`sort_clicks` = the offset), and for a `matched` link changes `sort_clicks` by the change of the offset (Q52).
   - Totals are written only for links with `created` or `matched`. The browser sends them by link ID. The statement joins `links` and takes a row only when the link is on this domain and has the source `yourls-import`. So a CLCK link that has the same slug as a YOURLS keyword never gets the clicks of that keyword.
   - Totals go into the `imported` columns with `ON CONFLICT … DO UPDATE SET imported = excluded.imported, imported_bots = excluded.imported_bots`. The importer writes only these columns, never `clicks`, `uniques`, or `bots`. Each statement gets the rows as one JSON parameter (`json_each`), so one call writes many rows with one statement.
-  - One import for each domain. The domain's `import_fingerprint` names the import whose numbers are in the `imported` columns. A run with the same fingerprint goes on where it stopped. A run with another fingerprint (a newer dump, or a changed time zone) must first run `clear`: the owner types the domain name, and the Worker sets `imported` and `imported_bots` to 0 on the three daily tables and on `link_totals`, in steps by link ID, inside the write budget. Without this step, days that the new run does not have would keep old numbers.
-  - `finish` computes the derived numbers again from `daily_link_stats`, in steps by link ID: `INSERT INTO link_totals … SELECT … SUM(imported), SUM(imported_bots) … GROUP BY link_id ON CONFLICT DO UPDATE SET imported = excluded.imported, …`, and the same for `daily_domain_stats` by day. These statements set the values. They do not add to them, so a batch that runs two times gives the same numbers, and the order of the batches does not matter.
+  - One import for each domain. The domain's `import_fingerprint` names the import whose numbers are in the `imported` columns. A run with the same fingerprint goes on where it stopped. A run with another fingerprint (a newer dump, or a changed time zone) must first run `clear`: the owner types the domain name, and the Worker sets `imported` and `imported_bots` to 0 on the three daily tables and on `link_totals` (and subtracts the old `imported` from `sort_clicks`, Q52), in steps by link ID, inside the write budget. Without this step, days that the new run does not have would keep old numbers.
+  - `finish` computes the derived numbers again from `daily_link_stats`, in steps by link ID: `INSERT INTO link_totals … SELECT … SUM(imported), SUM(imported_bots) … GROUP BY link_id ON CONFLICT DO UPDATE SET imported = excluded.imported, …`, and the same for `daily_domain_stats` by day. The `link_totals` statement must also set `sort_clicks = links.imported_click_offset + clicks + imported` (Q52), in the same statement. These statements set the values. They do not add to them, so a batch that runs two times gives the same numbers, and the order of the batches does not matter.
   - The counters of the run (`links_done`, `totals_done`, `rows_written`) and `write_usage.import_rows` change in the same `db.batch()` as the rows of the step.
-  - Budget: the rows that an import may write today are computed in SQL, in the same batch as the rows: `D1_WRITE_BUDGET` minus the reserve of 5,000, minus the rows used today, minus the clicks that can still come today (`MAX_CLICKS_PER_DAY - click_rows`), and minus 8 rows for each click of yesterday when the daily job has not run today. The run can have a lower number of its own (Q64). When a batch does not fit, nothing of it is written, and the Worker answers `429` with the time of the next 00:00 UTC. The screen says: "Today's limit is reached. Come back tomorrow and select Resume."
+  - Budget: the rows that an import may write today are computed in SQL, in the same batch as the rows: `D1_WRITE_BUDGET` minus the reserve of 5,000, minus the rows used today, minus the clicks that can still come today (`MAX_CLICKS_PER_DAY - click_rows`), and minus 9 rows for each click of yesterday when the daily job has not run today. The run can have a lower number of its own (Q64). When a batch does not fit, nothing of it is written, and the Worker answers `429` with the time of the next 00:00 UTC. The screen says: "Today's limit is reached. Come back tomorrow and select Resume."
   - Resume: the owner chooses the same file again. The browser computes the fingerprint, reads the counters of the run, parses the file again, and goes on after the last finished batch.
   - Reserved YOURLS keywords (Q54): the run stores `yourls_next_id` and `yourls_convert` for the domain. The links service then refuses a new slug that YOURLS could have given out before (its number is below `next_id`) and that is not a link.
   - Audit events: `import_started`, `import_cleared`, and `import_finished`, with the domain name as `target`.
-- **Tests:** Import a fixture, then import it again: the same rows, no duplicates. A batch that is sent two times changes no number. An existing slug with another destination is not changed, and gets no totals, also when the client sends totals for its ID. A reserved slug is refused, in any case (section 17). Import with one time zone, then with another: the second run is refused until `clear`, and after `clear` and the second run the sums of `daily_link_stats.imported`, `link_totals.imported`, and `daily_domain_stats.imported` are equal to each other and to the log rows of the fixture. A day with live clicks and imported clicks keeps both after a rollup and after a second import. A batch for domain A cannot write to domain B. A viewer and an editor get `403`. The budget: with clicks and a daily job still to come, the allowed rows are lower by the right numbers; a batch that does not fit writes nothing and gets `429`; it goes on when the day changes. No request body of the screen has an IP value from the fixture. The dry run sends no write request. The table of `link-rules.test.ts` gives the same result through the import route. Every import statement filters by `domain_id` (the scope test now reads `shared/importers/sql.ts`). The admin CSP test expects `worker-src 'self'`.
+- **Tests:** Import a fixture, then import it again: the same rows, no duplicates. A batch that is sent two times changes no number. An existing slug with another destination is not changed, and gets no totals, also when the client sends totals for its ID. A reserved slug is refused, in any case (section 17). Import with one time zone, then with another: the second run is refused until `clear`, and after `clear` and the second run the sums of `daily_link_stats.imported`, `link_totals.imported`, and `daily_domain_stats.imported` are equal to each other and to the log rows of the fixture. A day with live clicks and imported clicks keeps both after a rollup and after a second import. A batch for domain A cannot write to domain B. A viewer and an editor get `403`. The budget: with clicks and a daily job still to come, the allowed rows are lower by the right numbers; a batch that does not fit writes nothing and gets `429`; it goes on when the day changes. No request body of the screen has an IP value from the fixture. The dry run sends no write request. The table of `link-rules.test.ts` gives the same result through the import route. Every import statement filters by `domain_id` (the scope test now reads `shared/importers/sql.ts`). After an import, a `clear`, and a `finish`, every link has a `link_totals` row with `sort_clicks` = offset + `clicks` + `imported` (the helper `sortClicksErrors()` returns no line, Q52). The admin CSP test expects `worker-src 'self'`.
 - **Docs:** `docs/setup.md` "Import from YOURLS": the admin steps, the two time zones, and how to find the MySQL time zone. Remove the Phase 2 note.
 
 ### Task 13: Import on the command line
@@ -732,7 +759,7 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
 - **Does:**
   - Manual check in `wrangler dev` with two domains (`localhost` and `two.localhost`): clicks, the cron (`curl "http://localhost:8787/__scheduled?cron=17+6+*+*+*"`), reports, CSV, each YOURLS action, an invite from start to end, and an import of a fixture in the admin and with `--local`.
   - Keyboard-only pass, contrast check (4.5:1), and phone-width check of every new screen and of the sidebar.
-  - Reads `npm run deploy` step by step for an install that has Phase 1 in production: the three migrations apply before the deploy, and the new vars have defaults.
+  - Reads `npm run deploy` step by step for an install that has Phase 1 in production: the four migrations apply before the deploy, and the new vars have defaults.
   - `AGENTS.md`: the changes that the answers to Q38, Q40, Q47, and Q69 approve (the write budget rule, and the referrer rule).
   - Writes the Phase 2 report: what was built, what was not, test results, and the open questions for Phase 3.
 - **Docs:** All three, so that they match the built app. `README.md`: the "Built" and "Not built yet" lists, and the sentence about the click-write limit (see "Docs and config that do not match").
@@ -741,7 +768,7 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
 
 | Test in spec section 17 | Phase 2 | Task |
 |---|---|---|
-| No migration makes a column with `ip` in its name | The Phase 1 test reads the three new migrations | 1, 9, 12 |
+| No migration makes a column with `ip` in its name | The Phase 1 test reads the four new migrations | 1, 9, 12, and the change of Q52 |
 | A click record has no IP value in any column | New | 3. The importer has the same check in 11 and 12. |
 | Reserved paths are refused as slugs, in any case | Adds the importers | 11 (core), 12 (admin), 13 (CLI) |
 | A token for one domain gets `403` on another domain | Adds the stats routes and the three YOURLS actions | 5, 6 |
@@ -796,10 +823,10 @@ Raw clicks at 90 days of retention:
 | Clicks each day (with bots) | Plan layout | Spec layout | Limit |
 |---|---|---|---|
 | 3,000 | 36 MB | 52 MB | 500 MB |
-| 8,000 | 95 MB | 139 MB | 500 MB |
+| 7,500 | 89 MB | 130 MB | 500 MB |
 | 30,000 | 356 MB | 521 MB (too large) | 500 MB |
 
-So `RAW_CLICK_RETENTION_DAYS=90` fits at the default click limit of 8,000 (Q38), with room for the daily totals. It does not fit for the spec layout at the old number of 30,000 clicks each day. Long referrers change the numbers: with 1,024-character referrers on every click, a row is about 1.2 KB, and 8,000 clicks each day pass 500 MB in 52 days. The storage guard (Q48) is for that case.
+So `RAW_CLICK_RETENTION_DAYS=90` fits at the default click limit of 7,500 (Q38, Q52), with room for the daily totals. It does not fit for the spec layout at the old number of 30,000 clicks each day. Long referrers change the numbers: with 1,024-character referrers on every click, a row is about 1.2 KB, and 7,500 clicks each day pass 500 MB in 55 days. The storage guard (Q48) is for that case.
 
 **Size of the daily totals.** The same 100,000 clicks, rolled up: 4,369 link-day rows (19 bytes each) and 58,297 dimension rows (33 bytes each). That is 0.63 rollup rows and 20 bytes for each click, kept permanently. These clicks are on few links (23 clicks for each link and day). When every click is on a different link, one click makes 7 rollup rows (about 230 bytes). At 3,000 clicks each day, the daily totals grow by 22 MB each year in the first case and by 250 MB in the second (Q59).
 
@@ -818,29 +845,35 @@ So `RAW_CLICK_RETENTION_DAYS=90` fits at the default click limit of 8,000 (Q38),
 | `INSERT OR IGNORE` of a salt that exists | 0 | 1 |
 | `COUNT(*)` of 1,003 rows by a primary-key range | 0 | 1,004 |
 | `CREATE TABLE` | 2 | 1 |
+| Rollup of 200 clicks, each on another link with its own values (the worst case), with the index of Q52 | 1,803: 9 for each click, plus 3 | — |
+| The `link_totals` upsert of that rollup: an insert or an update, with the index of Q52 | 2 for each link, also when the day adds 0 to `sort_clicks` | — |
+| A new link through the links service, with the `link_totals` row of Q52 | 5 (6 with an external key), plus 3 for each tag | — |
+| Migration `0004` at 1,000 links: the backfill, then the index | 1,000, then 1,001 | 1,000, then 2,005 |
+
+The rows of Q52 were measured after Task 8, in the tests of `test/worker/cron.test.ts` and in a test that was not kept.
 
 The database size in `meta.size_after` went down after the deletes (241,664 to 188,416 bytes).
 
-**Write budget for one day.** The Free plan allows 100,000 rows written each day for the whole account. The plan uses 90,000 (`D1_WRITE_BUDGET`) and keeps 5,000 of them for the admin and the APIs, so 85,000 are for clicks and the daily job. For each click in a steady state: 1 (insert) + 0.06 (usage counter) + 1 (the rollup clears the hash, Q70) + 1 (pruning, 90 days later) + r (rollup). r is 0.63 for the sample above and 7 when every click is on a different link (1 link row, 5 dimension rows, 1 `link_totals` row).
+**Write budget for one day.** The Free plan allows 100,000 rows written each day for the whole account. The plan uses 90,000 (`D1_WRITE_BUDGET`) and keeps 5,000 of them for the admin and the APIs, so 85,000 are for clicks and the daily job. For each click in a steady state: 1 (insert) + 0.06 (usage counter) + 1 (the rollup clears the hash, Q70) + 1 (pruning, 90 days later) + r (rollup). r is about 0.71 for the sample above (0.63 for the link and dimension rows, and 2 `link_totals` rows for each link-day: the row and the row of its index, Q52) and 8 when every click is on a different link (1 link row, 5 dimension rows, 1 `link_totals` row, and 1 row of its index).
 
 | Other writes each day | Rows |
 |---|---|
 | Salt (insert and delete) | 2 |
 | Daily job: `rollup_day`, domain totals, usage, cleanup | about 20 for each domain |
 | A sign-in (session, event, challenge) | about 5 |
-| A new link (row and 2 index rows, plus tags) | 3 to 8 |
+| A new link (row, 2 or 3 index rows, the `link_totals` row and its index row of Q52, and 3 for each tag) | 5 or 6, plus 3 for each tag (measured) |
 | Reserve in the budget for these and for the admin | 5,000 |
 
 | Rollup rows for each click (r) | Clicks each day that fit in 85,000 rows: plan layout | Spec layout plus an index on the day |
 |---|---|---|
-| 0.63 (sample) | 23,000 | 14,900 |
+| 0.71 (sample, with Q52) | 22,500 | 14,600 |
 | 1.5 | 18,600 | 13,000 |
 | 3 | 14,000 | 10,500 |
-| 7 (worst case) | 8,400 | 7,000 |
+| 8 (worst case, with Q52) | 7,600 | 6,400 |
 
-The spec layout needs a second index, because its one index `(domain_id, link_id, ts)` cannot find the clicks of one day. Without it, each rollup statement would read every raw click: 720,000 rows at 8,000 clicks each day, for each of 8 statements. That is more than the 5 million rows read of one day.
+The spec layout needs a second index, because its one index `(domain_id, link_id, ts)` cannot find the clicks of one day. Without it, each rollup statement would read every raw click: 675,000 rows at 7,500 clicks each day, for each of 8 statements. That is more than the 5 million rows read of one day.
 
-So the Free plan supports 8,000 recorded clicks each day in every case, and about 18,000 when most clicks go to a small number of links. The default `MAX_CLICKS_PER_DAY` is the safe number. A day in the worst case is 8,000 clicks, 56,000 rollup rows and 8,000 cleared hashes for the day before, and 8,000 pruned rows: 80,000 rows, under 85,000. A missed job, a lower retention, and the storage guard add work, so the daily job checks the budget before each part (Task 4). The Free plan also allows only 100,000 Worker requests each day.
+So the Free plan supports 7,500 recorded clicks each day in every case (8,000 before the index of Q52), and about 18,000 when most clicks go to a small number of links. The default `MAX_CLICKS_PER_DAY` is the safe number. A day in the worst case is 7,500 clicks, 60,000 rollup rows (8 for each click) and 7,500 cleared hashes for the day before, and 7,500 pruned rows: 82,500 rows, under 85,000. A missed job, a lower retention, and the storage guard add work, so the daily job checks the budget before each part (Task 4). The Free plan also allows only 100,000 Worker requests each day.
 
 **Rows read for one day** (Free plan: 5 million). A realistic personal install: 2 domains, 5,000 links, 3,000 clicks each day.
 
@@ -855,7 +888,7 @@ So the Free plan supports 8,000 recorded clicks each day in every case, and abou
 | 20 calls of YOURLS `db-stats` or `stats` (about 2 rows for each link, plus today's clicks) | 260,000 |
 | **Total** | **about 750,000** |
 
-What can use up the limit: more than 300 `stats` or `db-stats` calls each day at 5,000 links, more than 800 searches each day, a list sorted by clicks loaded more than 400 times each day at 5,000 links, or a reload of the dashboard page every few seconds at 8,000 clicks each day (each reload reads today's clicks). See R14. The read limit is also for the whole account, and at the limit redirects fail (R10).
+What can use up the limit: more than 300 `stats` or `db-stats` calls each day at 5,000 links, more than 800 searches each day, or a reload of the dashboard page every few seconds at 7,500 clicks each day (each reload reads today's clicks). The list sorted by clicks is no longer on this list: with the index of Q52, a sorted page reads 644 rows at 5,000 links (15,542 without it). See R14. The read limit is also for the whole account, and at the limit redirects fail (R10).
 
 **CPU.** Node.js 26.13 on this computer, for each call: `isbot` pattern 0.9 µs, device, browser, and OS 0.2 µs, SHA-256 8.5 µs, HMAC-SHA-256 9.5 µs, referrer URL 0.1 µs. A click needs less than 0.05 ms here. Cloudflare's servers are slower, so plan with 0.5 ms. The limit is 10 ms.
 
@@ -882,17 +915,17 @@ What can use up the limit: more than 300 `stats` or `db-stats` calls each day at
 | YOURLS time | `includes/Config/Init.php` runs `date_default_timezone_set('UTC')` ("Enforce UTC timezone. Date/time can be adjusted with a plugin."). The line is the same in 1.7.9, 1.8.2, 1.9.2, 1.10.0, and 1.10.2. 1.7.2 has it in `includes/load-yourls.php`. `yourls_log_redirect()` and the link insert write `date('Y-m-d H:i:s')`. | YOURLS source on GitHub |
 | Drop and rename with foreign keys | In `sqlite3` 3.54 with `PRAGMA defer_foreign_keys = ON`: after `DROP TABLE` of a parent and a rename of its copy, the rows of an `ON DELETE CASCADE` child are gone, and `COMMIT` fails with `FOREIGN KEY constraint failed` when a child with no action has rows. | Local test |
 | Phase 1 code | `json()` and `jsonError()` in `src/http/errors.ts` set `Cache-Control: no-store`. `requireSession(role)` in `src/routes/admin-api/index.ts` compares `users.role`. `manage.ts` uses `requireSession("editor")` for link create, change, and delete. `ADMIN_CSP` in `src/http/security-headers.ts` has `default-src 'self'` and `script-src 'self'`, and no `worker-src`. `checkDestination()` is in `src/links/service.ts`. | The files |
-| Sort by all-time clicks | `EXPLAIN QUERY PLAN` for `… FROM link_totals WHERE domain_id = ? ORDER BY clicks + imported DESC LIMIT 50`: a search on the primary key and `USE TEMP B-TREE FOR ORDER BY`. | Local `sqlite3` |
+| Sort by all-time clicks | Without an index, `EXPLAIN QUERY PLAN` for `… FROM link_totals WHERE domain_id = ? ORDER BY clicks + imported DESC LIMIT 50`: a search on the primary key and `USE TEMP B-TREE FOR ORDER BY`. With the index of Q52, the sorted page: `SEARCH t USING COVERING INDEX link_totals_sort (domain_id=?)`, then `SEARCH links USING INTEGER PRIMARY KEY (rowid=?)`, and no temporary B-tree. With the cursor, the index search is `(domain_id=? AND (sort_clicks,link_id)<(?,?))`. The same with and without `ANALYZE`, and with the tag filter. | Local `sqlite3`, and the local D1 in `test/worker/budget.test.ts` |
 
 ### Risks
 
 | # | Risk | Plan |
 |---|---|---|
 | R10 | The daily D1 limits are for the account, and at a limit no query runs. After 100,000 written rows, or 5 million read rows, the redirect lookup fails until 00:00 UTC. Other D1 databases in the same account use the same limits. `README.md` says today that redirects continue to work at the click-write limit. That is wrong. | Q38: one write budget for every large writer, 10,000 rows under the limit, and a click limit from the worst case. Remove the README sentence. `docs/setup.md` says that the limit is shared by the account. This was read in the docs. It was not tested on an account. |
-| R11 | The rollup can write up to 7 rows for one click. A missed job, a lower retention, or the storage guard add more rows on one day. | The click limit of 8,000 is the worst case of a steady day (80,000 rows, with the hash clear of Q70). The daily job estimates each part, checks the budget first, and goes on the next day. It never prunes a day that is not rolled up. The admin shows the lag. |
+| R11 | The rollup can write up to 8 rows for one click (7 for the totals and 1 for the index of Q52), and 1 for the hash clear. A missed job, a lower retention, or the storage guard add more rows on one day. | The click limit of 7,500 is the worst case of a steady day (82,500 rows, with the hash clear of Q70 and the index of Q52). The daily job estimates each part, checks the budget first, and goes on the next day. It never prunes a day that is not rolled up. The admin shows the lag. |
 | R12 | The daily totals are kept permanently and grow without a limit (20 to 230 bytes for each click). | Q59. The storage guard warns at 400 MB. |
 | R13 | The budget, the click limit, and the storage guard use numbers of the Free plan. On the Paid plan they are too low. An account with other D1 databases needs a lower budget. | All three are vars. `docs/setup.md` gives the values for the Paid plan (`0`, `0`, and `8000` for the guard) and says when to lower `D1_WRITE_BUDGET`. |
-| R14 | Reads have no budget in the app. YOURLS `stats` and `db-stats`, the sort by clicks, and a search each read about one or two rows for each link. A client that calls `stats` every minute at 5,000 links uses the read limit of one day, and then redirects fail (R10). | Documented in `docs/setup.md`. `limit` is at most 100. The admin keeps a report in memory for 60 seconds. If it becomes a problem, keep the domain totals in one row, or add a read counter like `write_usage`. |
+| R14 | Reads have no budget in the app. YOURLS `stats` and `db-stats`, the sort by clicks, and a search each read about one or two rows for each link. A client that calls `stats` every minute at 5,000 links uses the read limit of one day, and then redirects fail (R10). | **Changed by the owner: index** (Q52) for the sort by clicks. Measured at 5,000 links: a sorted page reads 644 rows (645 for page 2), of which the sort query reads 102 (103). Without the index it read 15,542. The budget test caps it at 2,500, as a page of the list. The rest: documented in `docs/setup.md`. `limit` is at most 100. The admin keeps a report in memory for 60 seconds. If it becomes a problem, keep the domain totals in one row, or add a read counter like `write_usage`. |
 | R15 | The uniques hash can be tested against an IP address by a person who has the salt of that day, the key from `ENCRYPTION_KEY`, and the exact user agent. The salt is in the database on its day, and D1 Time Travel can bring back a deleted salt for 7 days (30 on the Paid plan). Until its day is rolled up, the hash is in the raw click. | Q37: the hash needs `ENCRYPTION_KEY`, which is not in the database, and only 8 bytes are stored. Q70 (B): the rollup clears the hash. |
 | R16 | The own-click filter works only on the primary domain. | Q60. Documented in the admin and in `docs/setup.md`. |
 | R17 | An attacker can send requests until the click limit is reached. Then real clicks of that day are not recorded. Redirects still work. | By design: lost counts are better than lost redirects. `docs/setup.md` points to a Cloudflare rate-limiting rule for the short-link paths. |
@@ -913,8 +946,8 @@ What can use up the limit: more than 300 `stats` or `db-stats` calls each day at
 
 | Where | Problem | Fix |
 |---|---|---|
-| `docs/setup.md` "Plan limits" | "Each click writes about 3 rows. That is about 30,000 clicks each day." With the plan layout a click writes 1 row at once, 1 when the rollup clears its hash, 1 at pruning, and 0.6 to 7 in the rollup. The safe number is 8,000. | Task 4 |
-| `docs/setup.md` "Plan limits" | "Raw clicks are kept for 90 days." True at 8,000 clicks each day. Not true for the spec layout at 30,000. | Task 4, with the table of this section |
+| `docs/setup.md` "Plan limits" | "Each click writes about 3 rows. That is about 30,000 clicks each day." With the plan layout a click writes 1 row at once, 1 when the rollup clears its hash, 1 at pruning, and 0.7 to 8 in the rollup (with the index of Q52). The safe number is 7,500 (8,000 before Q52 changed). | Task 4, and the change of Q52 |
+| `docs/setup.md` "Plan limits" | "Raw clicks are kept for 90 days." True at 7,500 clicks each day. Not true for the spec layout at 30,000. | Task 4, with the table of this section |
 | `README.md` | "Redirects continue to work when the click-write limit is reached." Wrong: at the D1 limit no query runs (R10). | Task 14: "The app stops recording clicks before the limit, so redirects go on. The limit is shared by every D1 database in the account." |
 | `docs/setup.md` "Import from YOURLS" | A note says the section describes Phase 2. No `mysqldump` command. The example has `--timezone America/Chicago`: YOURLS writes its times in UTC, so one source timezone is the wrong model (Q67). The flags `--domain` and `--convert` are missing. | Tasks 12 and 13 |
 | `docs/setup.md` "Privacy", "Troubleshooting" | Lines marked "(Phase 2 …)". | Tasks 3, 4, 12 |
@@ -966,7 +999,7 @@ What can use up the limit: more than 300 `stats` or `db-stats` calls each day at
 |---|---|---|---|---|
 | Q36 | **Layout of `clicks`.** The spec has a rowid table and one index `(domain_id, link_id, ts)`. That index cannot find the clicks of one day, which the rollup and the pruning need. A second index makes 3 written rows for each click. | A. `WITHOUT ROWID` with the primary key `(domain_id, day, link_id, id)` and no other index. 1 written row for each click. Adds the column `day`. `id` is a random number. B. The spec layout plus an index on `(domain_id, ts)`. 3 written rows. C. The spec layout as written. The rollup then reads every raw click each day and does not fit the read limit. | A. Then change the index list in spec section 6. | Task 1 |
 | Q37 | **The uniques hash.** (1) A 64-character hash is 30% of the row. (2) A copy of the database (a backup, or Time Travel) has the salt, so the hash can be tested against an IP address. (3) The spec says SHA-256 of the salt and the values. | (1) A. Store the first 8 bytes. B. Store all 32 bytes. (2) C. Also use a key made from `ENCRYPTION_KEY`, as the passwords do, so the database alone is not enough. D. The salt only, as the spec says. (3) E. HMAC-SHA-256 with the daily key over IP, `0x00`, user agent, `0x00`, link ID. F. SHA-256 of the key joined to the values. | A, C, and E. HMAC is the standard way to hash with a key. Then change the `visitor_hash` text in spec section 8. | Task 3 |
-| Q38 | **A write budget.** The D1 limits are for the account, and at a limit no query runs, so redirects fail (R10). The spec has no limit in the app. | A. Two new vars. `D1_WRITE_BUDGET` (default `90000`): the rows that this install writes in one day. Clicks, the daily job, and imports check it, and 5,000 rows of it are kept for the admin and the APIs. `MAX_CLICKS_PER_DAY` (default `8000`): the worst case that fits (10 rows for each click, with the hash clear of Q70). After a limit, redirects work and clicks are not recorded until 00:00 UTC. The daily job and an import go on the next day. The admin shows a note. Needs the table `write_usage`. B. A click limit only, and no shared budget. C. No limit, as the spec says. Then a busy day stops every redirect. | A. Lower `D1_WRITE_BUDGET` when the account has other D1 databases. Then add the vars to spec section 4, and a rule to `AGENTS.md`. | Task 1 |
+| Q38 | **A write budget.** The D1 limits are for the account, and at a limit no query runs, so redirects fail (R10). The spec has no limit in the app. | A. Two new vars. `D1_WRITE_BUDGET` (default `90000`): the rows that this install writes in one day. Clicks, the daily job, and imports check it, and 5,000 rows of it are kept for the admin and the APIs. `MAX_CLICKS_PER_DAY` (default `8000`, `7500` since Q52 changed): the worst case that fits (10 rows for each click with the hash clear of Q70, 11 with the index of Q52). After a limit, redirects work and clicks are not recorded until 00:00 UTC. The daily job and an import go on the next day. The admin shows a note. Needs the table `write_usage`. B. A click limit only, and no shared budget. C. No limit, as the spec says. Then a busy day stops every redirect. | A. Lower `D1_WRITE_BUDGET` when the account has other D1 databases. Then add the vars to spec section 4, and a rule to `AGENTS.md`. | Task 1 |
 | Q39 | **Tables and columns that the spec does not have.** `daily_domain_stats` (dashboard totals with 30 rows read), `link_totals` (all-time clicks of a link with 1 row read), `write_usage` (Q38), `clicks.day` (Q36), `imported` and `imported_bots` on the daily tables (Q40), `import_runs.domain_id`, `source`, `fingerprint`, `settings`, and its counters, `invites` and `invite_domains` (Q45), `user_domains.created_at`, and the `settings` keys `rollup_day`, `import_fingerprint`, `cron_status`, and `storage_warning`. | Approve, or remove some. Without `daily_domain_stats` and `link_totals`, the dashboard, the links list, and the YOURLS `stats` action read the whole history of a domain. | Approve all. Then update the table in spec section 6. | Task 1 |
 | Q40 | **Imported click logs.** The spec says the log becomes rows in `clicks` with `source = import`. The next daily job deletes raw clicks older than 90 days, and it would delete them before they are rolled up. Raw rows also cost the most writes. | A. Import the log as daily totals only (`imported` columns), for referrer host and country, the two breakdowns that YOURLS shows. Device, browser, and OS on request. No raw rows, no `clicks.source` column. The full referrer of an imported click is then not kept, only its host. B. The same with all five breakdowns always. C. Raw rows as the spec says, plus totals for the old days. | A. Then change the `yourls_log` line in spec section 15 and the `clicks` row in section 6. `AGENTS.md` says "Do not remove or change referrer data", so an approval also adds this exception to that rule. | Task 11 |
 | Q41 | **How the CLI writes to D1.** With A, the CLI writes link rows with SQL and does not go through the Worker. The checks are the same code (`shared/link-rules.ts`) and the statements are the same (`shared/importers/sql.ts`), and tests compare both ways. But it is a second way to write links. | A. The D1 `query` API with the setup token from the shell. No stored token and no new public endpoint. The same rule as `npm run cf`. B. Through the Worker with an API token and a new scope `import:write`. One way to write, but a stored token that can write many rows, and a public endpoint for it. C. A SQL file for `wrangler d1 execute --remote --file`. | A. Say so if SQL from the command line is not acceptable for link rows. Then the plan uses B, with a token that ends after 7 days. | Task 13 |
@@ -980,7 +1013,7 @@ What can use up the limit: more than 300 `stats` or `db-stats` calls each day at
 | Q49 | **Default retention.** | A. Keep `90`. It fits at the default click limit. B. `30`. | A | No |
 | Q50 | **`HEAD` requests, prefetch, and no user agent.** | (1) A. `HEAD` records no click. B. It records one. (2) C. A request with a prefetch header is stored as a bot click. D. It is a normal click. (3) E. A request with no user agent is a bot click (as `isbot` users often do). F. It is a normal click. | A, C, and E | No |
 | Q51 | **YOURLS numbers.** (1) YOURLS counts every hit. CLCK does not count bots by default. (2) YOURLS has no top value for `limit`. | (1) A. `clicks` and `total_clicks` are without bots, like the admin. B. With bots, like YOURLS. (2) C. `limit` at most 100. D. No top value. | A and C. `docs/setup.md` lists both as differences. | No |
-| Q52 | **Sort by clicks.** The mockup sorts by "Clicks, 30 days". That needs an index on the day for every link-day row. | A. "Newest" and "Clicks, all time". `link_totals` has no index on the clicks, so each sorted page reads about two rows for each link of the domain and sorts them in D1 (10,000 rows read at 5,000 links). A budget test covers it. B. The same with an index on `link_totals (domain_id, clicks)`: a page reads 50 rows, but the rollup writes up to 2 more rows for each link with clicks each day. C. The 30-day sort with its index. D. No sort by clicks. | A. Reads are cheaper than writes here. | No |
+| Q52 | **Sort by clicks.** The mockup sorts by "Clicks, 30 days". That needs an index on the day for every link-day row. | A. "Newest" and "Clicks, all time". `link_totals` has no index on the clicks, so each sorted page reads about two rows for each link of the domain and sorts them in D1 (10,000 rows read at 5,000 links). A budget test covers it. B. The same with an index on `link_totals (domain_id, clicks)`: a page reads 50 rows, but the rollup writes up to 2 more rows for each link with clicks each day. C. The 30-day sort with its index. D. No sort by clicks. | A. Reads are cheaper than writes here. **Changed by the owner: index** (after Task 8). Built as B, with `link_totals.sort_clicks` (offset + `clicks` + `imported`) and the index `(domain_id, sort_clicks DESC, link_id DESC)` in `0004`. Every link has a `link_totals` row. Measured on the local D1 at 5,000 links: a sorted page reads 644 rows (page 2: 645), of which the sort query reads 102 (103). With A it read 15,542 (D1 also counts the rows of the temporary B-tree). The rollup writes 1 more row for each link with clicks on the day (the index row; B said up to 2), so a click costs up to 9 rollup rows and 11 in all, and the default `MAX_CLICKS_PER_DAY` goes from 8,000 to 7,500. A new link writes 2 more rows (5 in all, 6 with an external key). | No |
 | Q53 | **Link analytics extras.** | (1) "24 h" with hours: A. Yes, from raw clicks. B. No. (2) Destination history: C. Show the list. D. Also "Restore" for editors. E. Not in Phase 2. | A and C | No |
 | Q54 | **YOURLS sequential keywords** ("Reserve all sequential keywords already used"). A keyword that YOURLS gave out and that was deleted there must not point to a new place. | A. Store `next_id` and the character set for the domain. The links service refuses a slug whose YOURLS number is below `next_id` and that is not a link. No rows. B. Make a deleted link row for each such keyword (3 written rows each). | A | No |
 | Q55 | **Import choices.** | Reserved or invalid slugs: A. "Skip" (default) or "Rename with a `-1` suffix". Destinations that are not `http` or `https`: B. Always skipped and listed. C. A setting to allow them. Slugs that exist with another destination: D. Keep the CLCK link, list the difference. | A, B, D | No |
@@ -998,12 +1031,12 @@ What can use up the limit: more than 300 `stats` or `db-stats` calls each day at
 | Q67 | **Time zones of a YOURLS import.** YOURLS sets PHP to UTC and writes its times as text. `click_time` (DATETIME) is then UTC. `timestamp` (TIMESTAMP) was read by MySQL in its own session zone, so a normal dump has it off by the MySQL offset. The spec and the mockup have one "source timezone" for both. | A. Two settings: PHP time zone (default `UTC`) and MySQL time zone (no default; the owner reads it with `SELECT @@global.time_zone, @@system_time_zone;`). The dry run shows sample rows with the value in the dump, the value as read, and UTC, and counts links that are newer than their first click. B. One source timezone for both columns, as the spec says. For a normal YOURLS install this moves every click by the offset. C. Read every time as UTC. Link dates are then off by the MySQL offset on a server that is not on UTC. | A. Then change "source timezone" in spec section 15. | Task 11 |
 | Q68 | **Foreign keys on the large tables.** In SQLite, a rebuild of `links` (for a changed `CHECK` list) fails at `COMMIT` when a child table has rows and a foreign key with no action, and it deletes the rows of a child with `ON DELETE CASCADE`. So every child must be emptied and filled again in the same migration. | A. `clicks`, the three daily tables, and `link_totals` have no foreign keys. The code writes rows only for a link that it just read, links are never hard-deleted, and a test looks for rows without a link. B. Foreign keys with no action on all five. A later rebuild of `links` or `domains` must then write every click row two times, which does not fit the Free plan. | A | Task 1 |
 | Q69 | **Referrer hosts for each link and day.** The sender chooses the host, and the rows are permanent (R26). | A. Keep the 20 hosts with the most clicks for each link and day. The rest is one row `(other)`. The raw clicks keep every host for 90 days. B. Another number, for example 10 or 50. C. No limit. | A. `LinkDetail.dc.html` shows 5 hosts. `AGENTS.md` says "Do not remove or change referrer data", so an approval also adds this exception to that rule. | Task 4 |
-| Q70 | **How long the uniques hash is kept.** It is needed only until the day is rolled up, but it stays in the raw click for 90 days. A person with the database, `ENCRYPTION_KEY`, the salt of that day, and the exact user agent can test an address against it. The salt can come back through Time Travel for 7 days (30 on the Paid plan). | A. Keep it, and say so in `docs/setup.md`. Time Travel brings back the hashes together with the salt, so clearing them does not stop that way. After the Time Travel period, the salt is gone and the hashes cannot be tested. B. The rollup sets `visitor_hash` to NULL. That is 1 more written row for each click that is not a bot click: 10 rows for a click in the worst case, so the default `MAX_CLICKS_PER_DAY` goes from 9,000 to 8,000. It helps against one case: a copy of the database from a later day, together with a salt that was saved on the day itself. | **Decided: B** (owner, 2026-12-01). The planner had recommended A. | Task 4 |
+| Q70 | **How long the uniques hash is kept.** It is needed only until the day is rolled up, but it stays in the raw click for 90 days. A person with the database, `ENCRYPTION_KEY`, the salt of that day, and the exact user agent can test an address against it. The salt can come back through Time Travel for 7 days (30 on the Paid plan). | A. Keep it, and say so in `docs/setup.md`. Time Travel brings back the hashes together with the salt, so clearing them does not stop that way. After the Time Travel period, the salt is gone and the hashes cannot be tested. B. The rollup sets `visitor_hash` to NULL. That is 1 more written row for each click that is not a bot click: 10 rows for a click in the worst case, so the default `MAX_CLICKS_PER_DAY` goes from 9,000 to 8,000 (7,500 after Q52 changed). It helps against one case: a copy of the database from a later day, together with a salt that was saved on the day itself. | **Decided: B** (owner, 2026-12-01). The planner had recommended A. | Task 4 |
 
 ### Not verified
 
 - R10 was read in the Cloudflare docs. It was not tested on an account. The plan runs no remote command.
-- That production D1 counts rows written and rows read as the local D1 does. The numbers in "Measurements" are local. The docs say an index adds a written row, which the local numbers confirm for inserts. Locally, a delete counted one row also with an index.
+- That production D1 counts rows written and rows read as the local D1 does. The numbers in "Measurements" are local. The docs say an index adds a written row, which the local numbers confirm for inserts and for the `link_totals` update of Q52 (2 rows, also when `sort_clicks` does not change). Locally, a delete counted one row also with an index.
 - That `meta.size_after` goes down after deletes in production, as it did locally. The storage guard depends on it. If it does not, the guard uses the row counts of `daily_domain_stats` times 133 bytes.
 - CPU time of a click, of the rollup, and of an import batch on Cloudflare's servers. Only local numbers exist.
 - `isbot` 5.2.5 was not installed. Its pattern was read from the package and timed in Node.js. That it bundles and runs in the Workers runtime is expected (plain JavaScript, no dependencies), and Task 2 checks it.
@@ -1013,7 +1046,7 @@ What can use up the limit: more than 300 `stats` or `db-stats` calls each day at
 - The exact defaults of `mysqldump` options other than `--tz-utc`. The page was read in part. The importer does not depend on them: it reads the `SET TIME_ZONE` line and both insert forms.
 - That the migration test can drop and make the tables again in the test database of `@cloudflare/vitest-plugin` 1.10.2. If not, the test uses a second D1 binding in `vitest.config.ts`.
 - That `wrangler dev --test-scheduled` works together with `--infer-origin-from-routes=false`. The installed Wrangler 4.170.0 has the flag and the `/__scheduled` path. It was not run.
-- That the three new migrations apply to an install that has Phase 1 in production. They only add tables, so no problem is expected. Nothing was deployed.
+- That the four new migrations apply to an install that has Phase 1 in production. They add tables, indexes, and one column with a default, and `0004` gives every link a `link_totals` row (about 2 rows written for each link), so no problem is expected. Nothing was deployed.
 - The `Sec-CH-UA-*` headers and the prefetch headers that current browsers send to a short link. Task 2 reads the current browser docs.
 - Passkey creation on the accept screen in Safari. Phase 1 has the same open point (R6).
 - The drop-and-rename result of "Rebuild notes" is from SQLite 3.54, not from D1. A later rebuild needs its own test.

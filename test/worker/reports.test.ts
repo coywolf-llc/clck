@@ -6,7 +6,14 @@ import { createApiToken, type Scope } from "../../src/auth/api-tokens";
 import { createSession } from "../../src/auth/sessions";
 import { runDailyJob } from "../../src/cron/index";
 import type { AppEnv } from "../../src/env";
-import { orphanRows, resetDb, seedDomain, seedLink } from "./helpers/db";
+import {
+  orphanRows,
+  resetDb,
+  seedDomain,
+  seedLink,
+  setLinkTotals,
+  sortClicksErrors,
+} from "./helpers/db";
 import { addClicks, hashOf, setRollupDay } from "./helpers/reports";
 import { api, type Owner, PRIMARY, setupOwner } from "./helpers/request";
 
@@ -261,10 +268,7 @@ describe("reports", () => {
         `INSERT INTO daily_domain_stats (domain_id, day, imported, imported_bots)
          VALUES (?1, ?2, 7, 2), (?1, ?3, 5, 0)`,
       ).bind(primaryId, T - 10, T - 2),
-      env.DB.prepare(
-        `INSERT INTO link_totals (domain_id, link_id, imported, imported_bots)
-         VALUES (?1, ?2, 12, 2)`,
-      ).bind(primaryId, yourls),
+      setLinkTotals(primaryId, yourls, { imported: 12, imported_bots: 2 }),
     ]);
 
     const tok = await token(primaryId, ["stats:read"]);
@@ -320,6 +324,8 @@ describe("reports", () => {
     }
     expect(after).toEqual(before);
     expect(await orphanRows()).toEqual([]);
+    // The rollup added the days to sort_clicks, on top of the YOURLS offset and the imports.
+    expect(await sortClicksErrors()).toEqual([]);
   });
 
   it("reads the raw clicks of every day after rollup_day, also when the job is behind", async () => {
@@ -337,10 +343,7 @@ describe("reports", () => {
       env.DB.prepare(
         "INSERT INTO daily_domain_stats (domain_id, day, clicks, uniques) VALUES (?, ?, 1, 1)",
       ).bind(primaryId, T - 5),
-      env.DB.prepare("INSERT INTO link_totals (domain_id, link_id, clicks) VALUES (?, ?, 1)").bind(
-        primaryId,
-        a1,
-      ),
+      setLinkTotals(primaryId, a1, { clicks: 1 }),
     ]);
     await setRollupDay(primaryId, T - 5);
     const link = await get(`/domains/${primaryId}/links/${a1}/stats?from=${d(T - 6)}&to=${d(T)}`);
@@ -521,7 +524,7 @@ describe("reports", () => {
   it("gives the usage notes to the owner only, with known fields only", async () => {
     await env.DB.batch([
       env.DB.prepare(
-        "INSERT INTO write_usage (day, click_rows, clicks_stopped) VALUES (?, 8000, 1)",
+        "INSERT INTO write_usage (day, click_rows, clicks_stopped) VALUES (?, 7500, 1)",
       ).bind(T),
       env.DB.prepare(
         "INSERT INTO settings (domain_id, key, value) VALUES (0, 'cron_status', ?), (0, 'storage_warning', ?)",
@@ -568,9 +571,8 @@ describe("reports", () => {
   it("adds all-time clicks and 14 days to the links list, and sorts by all-time clicks (Q52)", async () => {
     await env.DB.prepare("UPDATE links SET imported_click_offset = 3 WHERE id = ?").bind(a2).run();
     await env.DB.batch([
-      env.DB.prepare(
-        "INSERT INTO link_totals (domain_id, link_id, clicks, bots, imported) VALUES (?, ?, 10, 4, 2), (?, ?, 1, 0, 0)",
-      ).bind(primaryId, a1, primaryId, a2),
+      setLinkTotals(primaryId, a1, { clicks: 10, bots: 4, imported: 2 }),
+      setLinkTotals(primaryId, a2, { clicks: 1 }),
       env.DB.prepare(
         "INSERT INTO daily_link_stats (domain_id, link_id, day, clicks, bots, imported) VALUES (?1, ?2, ?3, 6, 4, 2), (?1, ?2, ?4, 4, 0, 0)",
       ).bind(primaryId, a1, T - 13, T - 14),
@@ -607,12 +609,13 @@ describe("reports", () => {
       .bind(primaryId, Date.now(), Date.now())
       .run();
     await env.DB.prepare(
-      `INSERT INTO link_totals (domain_id, link_id, clicks)
-       SELECT domain_id, id, CAST(substr(slug, 2) AS INTEGER) FROM links
-       WHERE domain_id = ? AND slug LIKE 'n%'`,
+      `INSERT INTO link_totals (domain_id, link_id, clicks, sort_clicks)
+       SELECT domain_id, id, CAST(substr(slug, 2) AS INTEGER), CAST(substr(slug, 2) AS INTEGER)
+       FROM links WHERE domain_id = ? AND slug LIKE 'n%'`,
     )
       .bind(primaryId)
       .run();
+    expect(await sortClicksErrors()).toEqual([]);
     const seen: Row[] = [];
     let cursor: string | null = null;
     do {

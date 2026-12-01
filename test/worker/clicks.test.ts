@@ -864,7 +864,7 @@ describe("recording clicks", () => {
     it("D1_WRITE_BUDGET: the reserve of 5,000 and the other writers count", async () => {
       await seedUsage({ day: D, import_rows: 1_000 });
       const recorder = isolate(fixedSource({ now: NOW, sample: "always" }));
-      const limited = { D1_WRITE_BUDGET: "6000", MAX_CLICKS_PER_DAY: "8000" };
+      const limited = { D1_WRITE_BUDGET: "6000", MAX_CLICKS_PER_DAY: "7500" };
       await openLink(`${TWO}/a`, { headers: PERSON, env: limited, recorder });
       expect(await storedClicks()).toEqual([]);
       expect(await writeUsage(D)).toMatchObject({ click_rows: 0, clicks_stopped: 1 });

@@ -10,7 +10,7 @@ import type { Job, StepCode } from "./job";
  * - The work list has, for each domain, up to `DAYS_PER_BATCH` days that have raw clicks
  *   and are not rolled up, oldest first. So the domain that is the most days behind comes
  *   first. Today is never rolled up.
- * - Before each domain-day, the job estimates its rows: 8 for each raw click, plus 3
+ * - Before each domain-day, the job estimates its rows: 9 for each raw click, plus 3
  *   (src/budget.ts). When that does not fit in what is left of the budget, it counts the
  *   rows that the day really writes (one read). When that does not fit either, the rollup
  *   stops (`budget`) and goes on the next day.
