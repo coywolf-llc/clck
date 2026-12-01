@@ -7,6 +7,7 @@ import { createSession } from "../../src/auth/sessions";
 import type { AppEnv } from "../../src/env";
 import { resetDb } from "./helpers/db";
 import {
+  addPasskey,
   api,
   cookiesFrom,
   type Owner,
@@ -107,6 +108,17 @@ describe("lockout with requests in parallel", () => {
       expect(res.status).toBe(200);
     }
     expect(await count("SELECT failed_attempts AS n FROM users")).toBe(0);
+  });
+
+  it("does not count a correct password of an account without an authenticator app", async () => {
+    // That state should not exist: a password is set only after the app is confirmed.
+    await env.DB.prepare("DELETE FROM totp").run();
+    for (let i = 0; i < 8; i++) {
+      const res = await api("/auth/password", { body: { email: EMAIL, password: PASSWORD } });
+      expect(res.status).toBe(401);
+    }
+    expect(await count("SELECT failed_attempts AS n FROM users")).toBe(0);
+    expect(await count("SELECT COUNT(*) AS n FROM users WHERE locked_until IS NOT NULL")).toBe(0);
   });
 
   it("does not give more second-factor attempts for a correct password", async () => {
@@ -321,7 +333,9 @@ describe("credential changes end trust and other sessions", () => {
   });
 
   it("ends other sessions, and keeps trust, when a passkey is removed", async () => {
-    const id = await env.DB.prepare("SELECT id FROM passkeys").first<number>("id");
+    // A user always keeps one passkey, so a second one is added first.
+    await addPasskey(owner.cookie);
+    const id = await env.DB.prepare("SELECT id FROM passkeys ORDER BY id").first<number>("id");
     const res = await api(`/account/passkeys/${id}`, { method: "DELETE", cookie: owner.cookie });
     expect(res.status).toBe(204);
     expect((await api("/me", { cookie: other })).status).toBe(401);

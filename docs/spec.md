@@ -138,7 +138,7 @@ Root (`/`) follows `root_mode`:
 - `not_found`: the not-found behavior. This is the default.
 
 Not found:
-- `page`: a `404` page. It shows up to 5 slugs on this domain that are similar to the requested slug.
+- `page`: a `404` page. It shows up to 5 slugs on this domain that are similar to the requested slug. A slug is similar when it has the same first 3 characters and is at most 2 edits (Levenshtein distance, compared in lowercase) from the requested slug. The best match comes first. The page reads at most 50 slugs with that prefix to compare. A shared prefix alone is not a match, so the page cannot be used to list slugs.
 - `redirect_root`: `302` to the root.
 
 ## 8. Redirect path
@@ -181,11 +181,12 @@ If the click write fails (for example the D1 daily write limit), the redirect st
 ## 10. Authentication
 
 - First run: if no user exists and `SETUP_TOKEN` is set, `/admin/setup` asks for the token, an email address, and a passkey. It also makes the `domains` row for `PRIMARY_DOMAIN`. Then it shows 10 recovery codes. After that, `/admin/setup` returns "Not available". Other domains are added by hostname in the admin.
-- Sign-in (`/login`) has two methods:
+- Sign-in (`/login`) has three methods:
   - Passkey. This is the main method (conditional UI with `autocomplete="username webauthn"`). A passkey is enough by itself.
   - Email and password, then a second factor. The second factor is a TOTP code or a recovery code. A user can only set a password after TOTP is set up.
+  - Email and a recovery code. This is account recovery for a user who lost every passkey. It needs no password. Each code works one time. It uses the same lock as password sign-in, and it never sets "Trust this browser". After it, the admin asks the user to add a new passkey.
 - Hash passwords with PBKDF2-SHA256 in Web Crypto at 100,000 iterations, the most that Workers allow. The input is an HMAC of the password with a key derived from `ENCRYPTION_KEY`, so a copy of the database alone is not enough to test passwords. Store the algorithm and parameters with the hash. Minimum length: 12 characters.
-- Users can add more passkeys, set up TOTP, set or remove a password, and make new recovery codes.
+- Users can add more passkeys, set up TOTP, set or remove a password, and make new recovery codes. A user always keeps at least one passkey.
 - The owner invites users by link. The invite link expires after 7 days. Invited users add a passkey. (Phase 2.)
 - Passkeys use discoverable credentials and `userVerification: "required"`.
 - Adding or removing a passkey, setting a password, removing TOTP, and making new recovery codes need a session that is less than 15 minutes old.

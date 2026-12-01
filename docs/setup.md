@@ -122,22 +122,23 @@ The setup page closes after the owner account exists.
 
 ## Sign-in methods
 
-Each user signs in at `https://<primary-domain>/login`. There are two methods:
+Each user signs in at `https://<primary-domain>/login`. There are three methods:
 
 | Method | What you need | Notes |
 |---|---|---|
 | Passkey | A passkey for the primary domain | The main method. A passkey is enough by itself. |
 | Email and password | A password and an authenticator app | After the password, type a code from the authenticator app or a recovery code. |
+| Email and a recovery code | One unused recovery code | For when you lost your passkey. Select **Lost your passkey? Use a recovery code**. Each code works one time. Then add a new passkey in **Account**. |
 
 To set up more methods, go to **Account** in the admin:
 
-- Add more passkeys, for example one on your phone and one on your computer.
+- Add more passkeys, for example one on your phone and one on your computer. You always keep at least one passkey. To remove your last passkey, add another passkey first.
 - Set up an authenticator app. Then you can set a password. A password needs at least 12 characters.
 - Make new recovery codes. Each code works one time. New codes replace the old ones.
 
 To add a passkey, set a password, remove a method, or make new recovery codes, you must have signed in in the last 15 minutes.
 
-After 5 wrong passwords or codes, password sign-in is locked for 15 minutes. Passkey sign-in is never locked. The lock does not use IP addresses. To also limit the number of sign-in requests from one address, see [Limit sign-in requests](#limit-sign-in-requests-optional).
+After 5 wrong passwords or codes, password sign-in and recovery-code sign-in are locked for 15 minutes. Passkey sign-in is never locked. The lock does not use IP addresses. To also limit the number of sign-in requests from one address, see [Limit sign-in requests](#limit-sign-in-requests-optional).
 
 "Trust this browser" skips the code step in that browser for 30 days. You can remove trusted browsers in **Account**. Sign-out does not remove the trust.
 
@@ -163,7 +164,7 @@ The app locks an account after 5 failed attempts. It does not limit requests by 
 
 If your plan does not offer a field of the expression, remove that part. The two paths are the important part.
 
-The rule matches `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` only. These are the calls that check a passkey, a password, a code, or the setup token. The `/login` page itself only loads the sign-in screen. Cloudflare counts the requests. The app still stores no IP address.
+The rule matches `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` only. These are the calls that check a passkey, a password, a code, a recovery code, or the setup token. The `/login` page itself only loads the sign-in screen. Cloudflare counts the requests. The app still stores no IP address.
 
 ## 8. Remove the setup token
 

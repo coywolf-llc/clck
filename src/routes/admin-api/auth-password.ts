@@ -73,7 +73,11 @@ export function passwordRoutes(app: AdminApp): void {
       return invalidCredentials();
     }
     // A password always needs an authenticator app (spec section 10).
-    if (!(await hasTotp(c.env, user.id))) return invalidCredentials();
+    // That state should not exist. It must not use up attempts, so give this one back.
+    if (!(await hasTotp(c.env, user.id))) {
+      await release(c.env.DB, user.id);
+      return invalidCredentials();
+    }
 
     if (await isTrustedBrowser(c.env, c.req.raw, user.id)) {
       await recordSuccess(c.env.DB, user.id);

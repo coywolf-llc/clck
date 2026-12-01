@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { Secret, TOTP } from "otpauth";
 import { beforeEach, describe, expect, it } from "vitest";
 import { resetDb } from "./helpers/db";
-import { api, cookiesFrom, type Owner, setupOwner } from "./helpers/request";
+import { addPasskey, api, cookiesFrom, type Owner, setupOwner } from "./helpers/request";
 
 const PASSWORD = "a long enough password";
 
@@ -190,13 +190,45 @@ describe("account", () => {
     owner = await setupOwner();
   });
 
-  it("does not remove the last way to sign in", async () => {
+  async function passkeyIds(): Promise<number[]> {
     const list = (await (await api("/account/passkeys", { cookie: owner.cookie })).json()) as {
       passkeys: { id: number }[];
     };
-    const id = list.passkeys[0]?.id;
+    return list.passkeys.map((p) => p.id);
+  }
+
+  it("does not remove the last passkey", async () => {
+    const [id] = await passkeyIds();
     const res = await api(`/account/passkeys/${id}`, { method: "DELETE", cookie: owner.cookie });
     expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: {
+        code: "last_passkey",
+        message: "This is your last passkey. Add another passkey first.",
+      },
+    });
+  });
+
+  it("does not remove the last passkey when a password and an authenticator app exist", async () => {
+    await withTotpAndPassword(owner);
+    const [id] = await passkeyIds();
+    const res = await api(`/account/passkeys/${id}`, { method: "DELETE", cookie: owner.cookie });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: { code: "last_passkey" } });
+    expect(await passkeyIds()).toEqual([id]);
+  });
+
+  it("removes a passkey while another one stays, and then keeps the last one", async () => {
+    await addPasskey(owner.cookie);
+    const [first, second] = await passkeyIds();
+    const ok = await api(`/account/passkeys/${first}`, { method: "DELETE", cookie: owner.cookie });
+    expect(ok.status).toBe(204);
+    const last = await api(`/account/passkeys/${second}`, {
+      method: "DELETE",
+      cookie: owner.cookie,
+    });
+    expect(last.status).toBe(409);
+    expect(await passkeyIds()).toEqual([second]);
   });
 
   it("needs a recent sign-in for sensitive changes", async () => {

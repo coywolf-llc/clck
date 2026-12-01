@@ -75,6 +75,24 @@ export async function setupOwner(email = "owner@example.com"): Promise<Owner> {
   };
 }
 
+/** Adds one more passkey to the signed-in user and returns its authenticator. */
+export async function addPasskey(cookie: string, name = "Second key"): Promise<SoftAuthenticator> {
+  const authenticator = await SoftAuthenticator.create();
+  const start = await api("/account/passkeys/options", { body: {}, cookie });
+  if (start.status !== 200) throw new Error(`passkeys/options: ${start.status}`);
+  const { challengeId, options } = (await start.json()) as {
+    challengeId: string;
+    options: Parameters<SoftAuthenticator["register"]>[0];
+  };
+  const response = await authenticator.register(options, PRIMARY);
+  const done = await api("/account/passkeys/verify", {
+    body: { challengeId, response, name },
+    cookie,
+  });
+  if (done.status !== 201) throw new Error(`passkeys/verify: ${done.status} ${await done.text()}`);
+  return authenticator;
+}
+
 /** Signs in with a passkey and returns the session cookie. */
 export async function passkeySignIn(authenticator: SoftAuthenticator): Promise<Response> {
   const start = await api("/auth/passkey/options", { body: {} });

@@ -38,7 +38,7 @@ type Confirm = { title: string; label: string; body: string; run: () => Promise<
 /** Sign-in methods and sessions of the signed-in user. */
 export function Account() {
   const { me, refresh, toast } = useApp();
-  const { route } = useLocation();
+  const { query, route } = useLocation();
   const [passkeys, setPasskeys] = useState<Passkey[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [trusted, setTrusted] = useState<Trusted[]>([]);
@@ -108,6 +108,15 @@ export function Account() {
     <section class="stack" aria-labelledby="page-title">
       <PageHeading title="Account" />
       <p class="muted">{me.user.email}</p>
+      {query.recovered === "1" ? (
+        <div class="note warn" role="status">
+          <p>
+            You signed in with a recovery code. Add a new passkey now. You have{" "}
+            {me.methods.recoveryCodes} unused recovery{" "}
+            {me.methods.recoveryCodes === 1 ? "code" : "codes"} left.
+          </p>
+        </div>
+      ) : null}
       {reauth ? (
         <div class="note warn stack-sm" role="alert">
           <p>For your security, sign in again to make this change.</p>
@@ -127,7 +136,8 @@ export function Account() {
       <div class="card stack">
         <h2>Passkeys</h2>
         <p class="muted small">
-          A passkey is enough to sign in by itself. Add one on each device you use.
+          A passkey is enough to sign in by itself. Add one on each device you use. You always keep
+          at least one passkey.
         </p>
         <ul class="stack-sm" aria-label="Your passkeys">
           {passkeys.map((p) => (
@@ -409,8 +419,9 @@ export function Account() {
       <div class="card stack">
         <h2>Recovery codes</h2>
         <p class="muted">
-          {me.methods.recoveryCodes} unused codes. A recovery code can take the place of the
-          authenticator code, one time.
+          {me.methods.recoveryCodes} unused codes. If you lose your passkey, sign in with your email
+          and a recovery code. A recovery code can also take the place of the authenticator code.
+          Each code works one time.
         </p>
         {codes ? <RecoveryCodesView codes={codes} host={me.primaryDomain} /> : null}
         <div>

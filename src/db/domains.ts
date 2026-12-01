@@ -13,11 +13,16 @@ export function listDomains(db: D1Database): Promise<DomainRow[]> {
   return all<DomainRow>(db, "SELECT * FROM domains ORDER BY is_primary DESC, hostname");
 }
 
-/** Up to 5 slugs on the domain that start with `prefix` (for the 404 page). */
-export async function similarSlugs(
+/**
+ * Up to `limit` slugs on the domain that start with `prefix`. These are the candidates
+ * for the 404 page, which shows only the near matches. Never show this list as it is:
+ * it would let anyone list slugs by prefix.
+ */
+export async function slugsWithPrefix(
   db: D1Database,
   domainId: number,
   prefix: string,
+  limit: number,
 ): Promise<string[]> {
   // Slugs are ASCII letters, digits, "-", "_", and ".". "~" sorts after all of them,
   // so this is a range read on the (domain_id, slug) index.
@@ -25,10 +30,11 @@ export async function similarSlugs(
     db,
     `SELECT slug FROM links
      WHERE domain_id = ? AND slug >= ? AND slug < ? AND deleted_at IS NULL
-     ORDER BY slug LIMIT 5`,
+     ORDER BY slug LIMIT ?`,
     domainId,
     prefix,
     `${prefix}~`,
+    limit,
   );
   return rows.map((r) => r.slug);
 }

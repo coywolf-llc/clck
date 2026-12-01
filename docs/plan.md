@@ -372,11 +372,12 @@ All paths start with `/admin/api`. Responses are JSON. Errors use `{ "error": { 
 | POST | `/auth/passkey/verify` | Verify. Make a session. `404` when the credential is unknown. |
 | POST | `/auth/password` | Email and password. Starts the second-factor step. |
 | POST | `/auth/second-factor` | TOTP code or recovery code, and "trust this browser". Make a session. |
+| POST | `/auth/recovery` | **Added after review:** email and a recovery code, without a password. Same lock and same generic `401` as `/auth/password`. Make a session. No trust cookie. |
 | POST | `/auth/sign-out` | Delete the session. Clear the cookie. |
 | GET | `/me` | User, role, domains, which sign-in methods are set up |
 | GET | `/account/passkeys` | List passkeys |
 | POST | `/account/passkeys/options`, `/account/passkeys/verify` | Add a passkey |
-| PATCH, DELETE | `/account/passkeys/:id` | Rename or delete. The last passkey cannot be deleted unless a password and TOTP exist. |
+| PATCH, DELETE | `/account/passkeys/:id` | Rename or delete. The last passkey cannot be deleted unless a password and TOTP exist. **Changed after review:** the last passkey can never be deleted (`409 last_passkey`), also when a password and TOTP exist. |
 | POST | `/account/totp/start`, `/account/totp/confirm` | Set up an authenticator app |
 | DELETE | `/account/totp` | Remove it (also removes the password) |
 | PUT, DELETE | `/account/password` | Set or remove. Set works only after TOTP is confirmed. |
@@ -552,8 +553,8 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
 ### Task 9: TOTP, password, second factor, account
 
 - **Files:** `src/auth/totp.ts`, `src/routes/admin-api/auth.ts` (password and second factor), `src/routes/admin-api/account.ts`, `src/db/totp.ts`, tests.
-- **Does:** Authenticator app setup with a confirm step. Password set and remove (only after TOTP is confirmed). Sign-in with email and password, then a TOTP code or a recovery code. "Trust this browser" (Q12). More passkeys, rename, delete. New recovery codes. Session list and sign-out of other sessions.
-- **Tests:** A password cannot be set before TOTP is confirmed. Password sign-in without a second factor makes no session. A TOTP code works one time in its window. A recovery code works as the second factor, one time. Wrong codes count for the lock. An unknown email and a wrong password give the same answer. The last sign-in method cannot be removed.
+- **Does:** Authenticator app setup with a confirm step. Password set and remove (only after TOTP is confirmed). Sign-in with email and password, then a TOTP code or a recovery code. "Trust this browser" (Q12). More passkeys, rename, delete. **Changed after review:** a user always keeps at least one passkey, and a recovery code also signs in with the email address alone (`/auth/recovery`), so a user who lost every passkey can get back in. New recovery codes. Session list and sign-out of other sessions.
+- **Tests:** A password cannot be set before TOTP is confirmed. Password sign-in without a second factor makes no session. A TOTP code works one time in its window. A recovery code works as the second factor, one time. Wrong codes count for the lock. An unknown email and a wrong password give the same answer. The last passkey cannot be removed (changed after review).
 - **Docs:** `docs/setup.md`: a short "Sign-in methods" section. "Plan limits": a line about password sign-in and CPU time (Q1).
 
 ### Task 10: API tokens and REST API
@@ -785,7 +786,7 @@ Notes for later phases, found while reading:
 | Q18 | **Reserved paths in another case.** `/Admin` is reserved as a slug. The spec does not say what a request for `/Admin` returns. | A. `302` to the lowercase path. B. Not-found behavior. | A | No |
 | Q19 | **Defaults for a new domain.** The spec gives no default for `case_sensitive` and `default_status`. | Slugs: A. Not case-sensitive (fewer look-alike links). B. Case-sensitive (first option in the mockup). Status: C. 301 (first in the mockup, same as YOURLS, and safe for counting because of the 90-second cache header). D. 302. Also: may `case_sensitive` change when the domain has links? | A and C. Allow the change of `case_sensitive` only while the domain has no links. | No |
 | Q20 | **Root mode `bio` in Phase 1.** Link-in-bio pages are Phase 4. | A. Not offered in the admin until Phase 4. The server treats `bio` as not found. B. Offered, with an empty page. | A | No |
-| Q21 | **"Similar slugs" on the 404 page.** The spec does not define "similar". The list also shows real slugs to anyone who tries a wrong one. | A. Up to 5 slugs that start with the first 3 characters of the request, by an index range read. B. No list for requests shorter than 3 characters. C. A setting to turn the list off (a third `not_found_mode`). | A and B now. Consider C if any links are private. | No |
+| Q21 | **"Similar slugs" on the 404 page.** The spec does not define "similar". The list also shows real slugs to anyone who tries a wrong one. | A. Up to 5 slugs that start with the first 3 characters of the request, by an index range read. B. No list for requests shorter than 3 characters. C. A setting to turn the list off (a third `not_found_mode`). | A and B now. Consider C if any links are private. **Changed after review:** A let anyone list slugs by prefix. The page now reads up to 50 slugs with the same first 3 characters and shows only those at most 2 edits (Levenshtein, in lowercase) from the request, best match first, at most 5. | No |
 | Q22 | **`AGENTS.md`.** Its reserved-path list does not have `/robots.txt` and `/favicon.ico`. `AGENTS.md` holds rules, so the build should not change it without approval. | A. Add the two paths in Task 4. B. You change it. | A | No |
 | Q23 | **User verification for passkeys.** The spec does not say. A passkey is enough by itself. | A. `required`. A security key without a PIN is refused. B. `preferred`. | A | No |
 | Q24 | **Token format.** The mockup shows `sk_shrt_…`. | A. `clck_` plus 40 random characters. The first 10 characters are stored as the prefix. B. `sk_shrt_`. | A | No |

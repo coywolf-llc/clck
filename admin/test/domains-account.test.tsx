@@ -174,6 +174,22 @@ describe("Account", () => {
     expect(input.getAttribute("autocomplete")).toBe("new-password");
   });
 
+  it("shows the recovery note only after a sign-in with a recovery code", async () => {
+    mockApi(routes(ME));
+    render(<App />);
+    await screen.findByRole("button", { name: "Rename MacBook" });
+    expect(screen.queryByText(/You signed in with a recovery code/)).toBeNull();
+    cleanup();
+
+    goTo("/admin/account?recovered=1");
+    mockApi(routes({ ...ME, methods: { ...ME.methods, recoveryCodes: 1 } }));
+    render(<App />);
+    const note = await screen.findByText(/You signed in with a recovery code/);
+    expect(note.textContent).toBe(
+      "You signed in with a recovery code. Add a new passkey now. You have 1 unused recovery code left.",
+    );
+  });
+
   it("asks to sign in again when the session is too old", async () => {
     mockApi({
       ...routes(ME),

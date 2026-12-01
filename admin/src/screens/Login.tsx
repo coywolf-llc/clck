@@ -29,7 +29,7 @@ function isAbort(error: unknown): boolean {
 export function Login() {
   const { query, route } = useLocation();
   const next = safeNext(query.next);
-  const [step, setStep] = useState<"start" | "code">("start");
+  const [step, setStep] = useState<"start" | "code" | "recovery">("start");
   const [pendingId, setPendingId] = useState("");
   const [method, setMethod] = useState<"totp" | "recovery">("totp");
   const [problems, setProblems] = useState<Problem[]>([]);
@@ -197,6 +197,38 @@ export function Login() {
     }
   };
 
+  /** Account recovery: an email address and a recovery code, without a password. */
+  const submitRecovery = async (e: Event) => {
+    e.preventDefault();
+    const data = new FormData(e.currentTarget as HTMLFormElement);
+    const email = String(data.get("email") ?? "").trim();
+    const code = String(data.get("code") ?? "").trim();
+    const errors: Record<string, string> = {};
+    if (!email) errors["recovery-email"] = "Type your email address.";
+    if (!code) errors["recovery-code"] = "Type a recovery code.";
+    setFieldErrors(errors);
+    if (Object.keys(errors).length > 0) {
+      setProblems(Object.entries(errors).map(([field, message]) => ({ field, message })));
+      return;
+    }
+    setBusy(true);
+    setProblems([]);
+    try {
+      await apiFetch("/auth/recovery", { body: { email, code } });
+      route("/admin/account?recovered=1");
+    } catch (error) {
+      showError(error, "recovery-code");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const goToStep = (to: "start" | "recovery") => {
+    setStep(to);
+    setFieldErrors({});
+    setProblems([]);
+  };
+
   return (
     <div class="center-page">
       <Brand />
@@ -248,6 +280,56 @@ export function Login() {
             <p class="muted small">
               Password sign-in always asks for a second factor. Accounts are invite-only.
             </p>
+            <div>
+              <button type="button" class="link-button" onClick={() => goToStep("recovery")}>
+                Lost your passkey? Use a recovery code
+              </button>
+            </div>
+          </>
+        ) : step === "recovery" ? (
+          <>
+            <PageHeading title="Sign in with a recovery code" />
+            <ErrorSummary problems={problems} />
+            <p class="muted">
+              Type your email address and one of the recovery codes that you saved. Each code works
+              one time. Then add a new passkey.
+            </p>
+            <form key="recovery-step" class="stack" onSubmit={submitRecovery} noValidate>
+              <Field id="recovery-email" label="Email" error={fieldErrors["recovery-email"]}>
+                {(aria) => (
+                  <input
+                    {...aria}
+                    {...codeInputProps}
+                    enterkeyhint="next"
+                    class="input"
+                    name="email"
+                    type="email"
+                    autocomplete="username"
+                  />
+                )}
+              </Field>
+              <Field id="recovery-code" label="Recovery code" error={fieldErrors["recovery-code"]}>
+                {(aria) => (
+                  <input
+                    {...aria}
+                    {...codeInputProps}
+                    class="input"
+                    name="code"
+                    type="text"
+                    autocomplete="off"
+                  />
+                )}
+              </Field>
+              <button type="submit" class="button primary" disabled={busy}>
+                Sign in
+              </button>
+            </form>
+            <div>
+              <button type="button" class="link-button" onClick={() => goToStep("start")}>
+                Back to sign-in
+              </button>
+            </div>
+            <p class="muted small">After 5 failed attempts, sign-in is locked for 15 minutes.</p>
           </>
         ) : (
           <>

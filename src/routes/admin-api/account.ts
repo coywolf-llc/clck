@@ -142,14 +142,13 @@ export function accountRoutes(app: AdminApp): void {
 
   app.delete("/account/passkeys/:id", requireFresh, async (c) => {
     const { user } = c.get("session");
-    const count = await countUserPasskeys(c.env.DB, user.id);
-    const hasPasswordAndTotp =
-      user.password_hash !== null && Boolean((await findTotp(c.env.DB, user.id))?.confirmed_at);
-    if (count <= 1 && !hasPasswordAndTotp) {
+    // A user always keeps at least one passkey (spec section 10). Password sign-in can
+    // be locked by anyone who knows the email address, so it cannot be the only method.
+    if ((await countUserPasskeys(c.env.DB, user.id)) <= 1) {
       return jsonError(
         409,
-        "last_method",
-        "This is your last way to sign in. Add another passkey, or set up a password with an authenticator app, first.",
+        "last_passkey",
+        "This is your last passkey. Add another passkey first.",
       );
     }
     if (!(await deletePasskey(c.env.DB, user.id, Number(c.req.param("id"))))) {

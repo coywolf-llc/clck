@@ -5,6 +5,7 @@ import { isReservedSlug, RESERVED_SEGMENTS } from "../../shared/reserved";
 import { handleRequest } from "../../src/app";
 import type { AppEnv } from "../../src/env";
 import { adminOrigin, isLocalMode, primaryUrl } from "../../src/http/host";
+import { editDistance, nearSlugs } from "../../src/routes/not-found";
 import { resetDb, seedDomain, seedLink } from "./helpers/db";
 
 const PRIMARY = "https://links.example.com";
@@ -104,28 +105,70 @@ describe("routing", () => {
   });
 
   describe("not found", () => {
-    it("shows a 404 page with similar slugs on the same domain", async () => {
-      const domainId = (await env.DB.prepare(
-        "SELECT id FROM domains WHERE hostname = 'two.example.net'",
-      ).first<number>("id")) as number;
-      const primaryId = (await env.DB.prepare(
-        "SELECT id FROM domains WHERE hostname = 'links.example.com'",
-      ).first<number>("id")) as number;
-      await seedLink(domainId, "launch-2026", "https://example.com/a");
-      await seedLink(domainId, "launch-notes", "https://example.com/b");
-      await seedLink(domainId, "lau-deleted", "https://example.com/c", { deleted_at: 1 });
-      await seedLink(primaryId, "launch-other", "https://example.com/d");
-      const res = await get(`${OTHER}/lau`);
+    async function domainIds(): Promise<{ domainId: number; primaryId: number }> {
+      const id = (hostname: string) =>
+        env.DB.prepare("SELECT id FROM domains WHERE hostname = ?")
+          .bind(hostname)
+          .first<number>("id") as Promise<number>;
+      return { domainId: await id("two.example.net"), primaryId: await id("links.example.com") };
+    }
+
+    it("suggests the slug that a typo is near, on the same domain only", async () => {
+      const { domainId, primaryId } = await domainIds();
+      await seedLink(domainId, "launch", "https://example.com/a");
+      await seedLink(domainId, "launch-2026", "https://example.com/b");
+      await seedLink(domainId, "launhc", "https://example.com/c", { deleted_at: 1 });
+      await seedLink(primaryId, "launcx", "https://example.com/d");
+      const res = await get(`${OTHER}/laucnh`);
       expect(res.status).toBe(404);
       const html = await res.text();
-      expect(html).toContain("/launch-2026");
-      expect(html).toContain("/launch-notes");
-      expect(html).not.toContain("lau-deleted");
-      expect(html).not.toContain("launch-other");
+      expect(html).toContain("Similar links");
+      expect(html).toContain('<a href="/launch">/launch</a>');
+      expect(html).not.toContain("launch-2026");
+      expect(html).not.toContain("launhc");
+      expect(html).not.toContain("launcx");
       expect(res.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
     });
 
+    it("does not list slugs that only share a prefix", async () => {
+      const { domainId } = await domainIds();
+      await seedLink(domainId, "launch-2026", "https://example.com/a");
+      await seedLink(domainId, "launch-notes", "https://example.com/b");
+      for (const path of ["/lau", "/launch", "/launch-", "/launch-zzzz"]) {
+        const html = await (await get(`${OTHER}${path}`)).text();
+        expect(html).not.toContain("Similar links");
+        expect(html).not.toContain("launch-2026");
+        expect(html).not.toContain("launch-notes");
+      }
+    });
+
+    it("lists a slug for a 3-character request only when it is near", async () => {
+      const { domainId } = await domainIds();
+      await seedLink(domainId, "laud", "https://example.com/a");
+      await seedLink(domainId, "launch", "https://example.com/b");
+      const html = await (await get(`${OTHER}/lau`)).text();
+      expect(html).toContain('<a href="/laud">/laud</a>');
+      expect(html).not.toContain("launch");
+    });
+
+    it("shows at most 5 near slugs, best match first, compared in lowercase", () => {
+      const candidates = ["launchab", "launcha", "launch", "LAUNCHB", "launchcd", "launchef"];
+      expect(nearSlugs("Launch", candidates)).toEqual([
+        "launch",
+        "LAUNCHB",
+        "launcha",
+        "launchab",
+        "launchcd",
+      ]);
+      expect(nearSlugs("launch", ["launch-2026", "lau"])).toEqual([]);
+      expect(editDistance("laucnh", "launch", 2)).toBe(2);
+      expect(editDistance("kitten", "sitting", 2)).toBe(3);
+      expect(editDistance("abc", "abc", 2)).toBe(0);
+    });
+
     it("shows no list for a request shorter than 3 characters", async () => {
+      const { domainId } = await domainIds();
+      await seedLink(domainId, "lab", "https://example.com/a");
       const res = await get(`${OTHER}/la`);
       expect(await res.text()).not.toContain("Similar links");
     });
