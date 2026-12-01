@@ -8,8 +8,9 @@ import { isLocalMode } from "./host";
  */
 export const requestDomain = new WeakMap<Request, DomainRow>();
 
-/** `https://<hostname>` of a domain. In local mode, the request's own origin. */
-export function domainBaseUrl(env: AppEnv, url: URL, domain: DomainRow): string {
-  if (isLocalMode(env) && url.hostname.toLowerCase() === domain.hostname) return url.origin;
+/** `https://<hostname>` of a domain. In local mode, the request's protocol and port. */
+export function domainBaseUrl(env: AppEnv, url: URL, domain: Pick<DomainRow, "hostname">): string {
+  if (isLocalMode(env))
+    return `${url.protocol}//${domain.hostname}${url.port ? `:${url.port}` : ""}`;
   return `https://${domain.hostname}`;
 }

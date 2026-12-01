@@ -316,3 +316,38 @@ export async function utmValues(
   );
   return rows.map((r) => r.v);
 }
+
+export type LinkWithHost = LinkRow & { hostname: string };
+
+/** The read-only "All domains" list: links of every domain, newest first. */
+export function listAllDomainLinks(
+  db: D1Database,
+  f: {
+    q?: string | undefined;
+    before?: { createdAt: number; id: number } | undefined;
+    limit: number;
+  },
+): Promise<LinkWithHost[]> {
+  const where: string[] = [];
+  const params: Param[] = [];
+  if (f.q) {
+    const p = likePattern(f.q);
+    where.push(
+      "(l.slug LIKE ? ESCAPE '\\' OR l.destination LIKE ? ESCAPE '\\' OR l.title LIKE ? ESCAPE '\\')",
+    );
+    params.push(p, p, p);
+  }
+  if (f.before) {
+    where.push("(l.created_at < ? OR (l.created_at = ? AND l.id < ?))");
+    params.push(f.before.createdAt, f.before.createdAt, f.before.id);
+  }
+  params.push(f.limit + 1);
+  return all<LinkWithHost>(
+    db,
+    `SELECT l.*, d.hostname FROM links l JOIN domains d ON d.id = l.domain_id
+     WHERE l.deleted_at IS NULL
+     ${where.map((w) => `AND ${w}`).join("\n")}
+     ORDER BY l.created_at DESC, l.id DESC LIMIT ?`,
+    ...params,
+  );
+}

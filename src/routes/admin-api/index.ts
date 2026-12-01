@@ -3,7 +3,7 @@ import { createMiddleware } from "hono/factory";
 import { ConfigError } from "../../auth/crypto";
 import { readSession, type SessionWithUser } from "../../auth/sessions";
 import { uaSummary } from "../../auth/ua-summary";
-import type { Role } from "../../db/types";
+import type { DomainRow, Role } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { jsonError } from "../../http/errors";
 import { checkOrigin } from "../../http/origin";
@@ -12,6 +12,8 @@ import { ServiceError } from "../../links/service";
 export type AdminVars = {
   session: SessionWithUser;
   ua: string | null;
+  /** Set by the routes under /domains/:domainId. */
+  domain: DomainRow;
 };
 
 export type AdminEnv = { Bindings: AppEnv; Variables: AdminVars };

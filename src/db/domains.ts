@@ -64,3 +64,69 @@ export async function ensurePrimaryDomain(
   if (row?.is_primary === 1) return;
   await db.batch(ensurePrimaryStatements(db, hostname, now));
 }
+
+export async function insertDomain(
+  db: D1Database,
+  hostname: string,
+  now = Date.now(),
+): Promise<DomainRow> {
+  const row = await first<DomainRow>(
+    db,
+    "INSERT INTO domains (hostname, is_primary, created_at) VALUES (?, 0, ?) RETURNING *",
+    hostname,
+    now,
+  );
+  if (!row) throw new Error("The domain was not saved.");
+  return row;
+}
+
+export interface DomainSettings {
+  case_sensitive?: 0 | 1;
+  root_mode?: DomainRow["root_mode"];
+  root_url?: string | null;
+  root_status?: 301 | 302;
+  not_found_mode?: DomainRow["not_found_mode"];
+  default_status?: DomainRow["default_status"];
+}
+
+const SETTING_COLUMNS = [
+  "case_sensitive",
+  "root_mode",
+  "root_url",
+  "root_status",
+  "not_found_mode",
+  "default_status",
+] as const;
+
+export async function updateDomain(
+  db: D1Database,
+  id: number,
+  settings: DomainSettings,
+): Promise<DomainRow | null> {
+  const sets: string[] = [];
+  const params: (string | number | null)[] = [];
+  for (const col of SETTING_COLUMNS) {
+    if (settings[col] !== undefined) {
+      sets.push(`${col} = ?`);
+      params.push(settings[col] ?? null);
+    }
+  }
+  if (sets.length === 0) return findDomainById(db, id);
+  return first<DomainRow>(
+    db,
+    `UPDATE domains SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
+    ...params,
+    id,
+  );
+}
+
+/** True when the domain has links, deleted or not. */
+export async function domainHasLinks(db: D1Database, domainId: number): Promise<boolean> {
+  return (
+    (await first<{ one: number }>(
+      db,
+      "SELECT 1 AS one FROM links WHERE domain_id = ? LIMIT 1",
+      domainId,
+    )) !== null
+  );
+}
