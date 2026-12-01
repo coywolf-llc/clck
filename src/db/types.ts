@@ -1,3 +1,5 @@
+import type { Device } from "../../shared/user-agent";
+
 /** Row types for the D1 tables (migrations/). */
 
 export type RootMode = "redirect" | "bio" | "not_found";
@@ -121,8 +123,8 @@ export interface ApiTokenRow {
 
 /* Row types for the Phase 2 click and report tables (migrations/0003_clicks_reports.sql). */
 
-/** The device of a click. The column has no CHECK list. The code checks the value. */
-export type Device = "desktop" | "mobile" | "tablet";
+/** The device of a click (shared/user-agent.ts). */
+export type { Device };
 
 /** A breakdown in daily_dim_stats. The column has no CHECK list. The code checks the value. */
 export type StatsDim = "referrer_host" | "country" | "device" | "browser" | "os";

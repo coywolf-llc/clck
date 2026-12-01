@@ -1,3 +1,4 @@
+import { OTHER_HOSTS, TOP_REFERRER_HOSTS } from "../../shared/referrer";
 import { stmt } from "./query";
 import type { StatsDim } from "./types";
 
@@ -39,11 +40,8 @@ const PLAIN_DIMS: readonly Exclude<StatsDim, "referrer_host">[] = [
   "os",
 ];
 
-/** Referrer hosts kept for each link and day. The rest is one `(other)` row (Q69). */
-export const TOP_REFERRER_HOSTS = 20;
-
-/** The value of the row that holds the referrer hosts after the top 20 (Q69). */
-export const OTHER_HOSTS = "(other)";
+/** The Q69 numbers are in shared/referrer.ts, so the importers use the same ones. */
+export { OTHER_HOSTS, TOP_REFERRER_HOSTS };
 
 /**
  * The statements that roll up one domain-day, in order (docs/plan-phase-2.md, Task 4).

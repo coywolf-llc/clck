@@ -1,5 +1,4 @@
-import { isbot } from "isbot";
-import { UA_MAX } from "./ua";
+import { isBotUserAgent } from "./ua";
 
 /** Reads one request header. `Headers` fits this type. */
 export interface HeaderReader {
@@ -15,10 +14,7 @@ export interface HeaderReader {
  * Bot clicks are stored, and reports leave them out by default.
  */
 export function isBotClick(userAgent: string | null, headers: HeaderReader): boolean {
-  const ua = (userAgent ?? "").slice(0, UA_MAX);
-  if (!ua.trim()) return true;
-  if (isPrefetch(headers)) return true;
-  return isbot(ua);
+  return isPrefetch(headers) || isBotUserAgent(userAgent);
 }
 
 function isPrefetch(headers: HeaderReader): boolean {

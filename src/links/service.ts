@@ -1,5 +1,10 @@
 import * as v from "valibot";
 import {
+  checkDestination as checkDestinationRule,
+  checkUtm,
+  LinkRuleError,
+} from "../../shared/link-rules";
+import {
   firstIssue,
   type LinkCreateInput,
   LinkCreateSchema,
@@ -14,7 +19,7 @@ import {
   SLUG_PROBLEM_TEXT,
   slugProblem,
 } from "../../shared/slug";
-import { normalizeUtm, UTM_FIELDS, type Utm, UtmError, type UtmInput } from "../../shared/utm";
+import { UTM_FIELDS, type Utm, type UtmInput } from "../../shared/utm";
 import {
   findLinkByExternalKey,
   findLinkById,
@@ -115,36 +120,21 @@ export function toView(row: LinkRow, tags: string[], baseUrl: BaseUrl): LinkView
   };
 }
 
-/** Throws ServiceError unless the destination is an absolute http or https URL. */
+/** A rule error of shared/link-rules.ts as a 400 answer. */
+function ruleError(e: unknown): unknown {
+  return e instanceof LinkRuleError ? new ServiceError(400, e.code, e.message, e.field) : e;
+}
+
+/**
+ * Throws ServiceError unless the destination is an absolute http or https URL. The rule is
+ * in shared/link-rules.ts, so the importers check a destination the same way.
+ */
 export function checkDestination(destination: string): string {
-  let url: URL;
   try {
-    url = new URL(destination);
-  } catch {
-    throw new ServiceError(
-      400,
-      "invalid_destination",
-      "The destination is not a valid URL.",
-      "destination",
-    );
+    return checkDestinationRule(destination);
+  } catch (e) {
+    throw ruleError(e);
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new ServiceError(
-      400,
-      "invalid_destination",
-      "The destination must start with http:// or https://.",
-      "destination",
-    );
-  }
-  if (!url.hostname) {
-    throw new ServiceError(
-      400,
-      "invalid_destination",
-      "The destination has no host.",
-      "destination",
-    );
-  }
-  return url.href;
 }
 
 function normalizeTags(tags: string[] | undefined): string[] | undefined {
@@ -179,10 +169,9 @@ function utmColumns(utm: Utm) {
 
 function parseUtm(input: UtmInput | null | undefined): Utm {
   try {
-    return normalizeUtm(input);
+    return checkUtm(input);
   } catch (e) {
-    if (e instanceof UtmError) throw new ServiceError(400, "invalid_utm", e.message, e.field);
-    throw e;
+    throw ruleError(e);
   }
 }
 

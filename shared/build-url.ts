@@ -1,4 +1,4 @@
-import { type Utm, utmParams } from "./utm";
+import { type Utm, utmParams } from "./utm.ts";
 
 export type QueryMode = "pass" | "drop";
 

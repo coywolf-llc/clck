@@ -1,4 +1,4 @@
-import { isReservedSlug } from "./reserved";
+import { isReservedSlug } from "./reserved.ts";
 
 /** Slug rules (spec section 6). */
 export const SLUG_MAX_LENGTH = 100;
