@@ -136,3 +136,23 @@ export async function domainHasLinks(db: D1Database, domainId: number): Promise<
     )) !== null
   );
 }
+
+/**
+ * Deletes a domain that has no links (deleted links count too): its API tokens, its
+ * settings, and the domain row. Returns false when the domain has links.
+ */
+export async function deleteDomainWithoutLinks(db: D1Database, domainId: number): Promise<boolean> {
+  if (await domainHasLinks(db, domainId)) return false;
+  await db.batch([
+    stmt(db, "DELETE FROM api_tokens WHERE domain_id = ?", domainId),
+    stmt(db, "DELETE FROM settings WHERE domain_id = ?", domainId),
+    stmt(
+      db,
+      `DELETE FROM domains WHERE id = ? AND is_primary = 0
+       AND NOT EXISTS (SELECT 1 FROM links WHERE domain_id = ?)`,
+      domainId,
+      domainId,
+    ),
+  ]);
+  return (await findDomainById(db, domainId)) === null;
+}

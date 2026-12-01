@@ -9,7 +9,11 @@ export interface Secrets {
   ENCRYPTION_KEY?: string;
   FATHOM_API_TOKEN?: string;
   SAFE_BROWSING_API_KEY?: string;
-  CF_DOMAINS_API_TOKEN?: string;
+  /**
+   * Optional. The admin token for Cloudflare management (zone settings, rules, purge, and
+   * read-only Worker status). It must not have Workers Scripts: Edit. See shared/cloudflare.ts.
+   */
+  CF_API_TOKEN?: string;
 }
 
 export type AppEnv = Cloudflare.Env & Secrets;

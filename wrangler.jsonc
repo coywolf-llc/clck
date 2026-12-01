@@ -31,10 +31,16 @@
   // Keep false. Request logs can contain IP addresses.
   "observability": { "enabled": false },
 
+  // Plain-text settings. Change them here, or with `npm run cf -- vars set <NAME> <VALUE>`,
+  // then deploy. A deploy writes these values, so this file is the source of truth.
   "vars": {
     "PRIMARY_DOMAIN": "links.example.com",
     "UNIQUE_VISITORS": "on",
-    "RAW_CLICK_RETENTION_DAYS": "90"
+    "RAW_CLICK_RETENTION_DAYS": "90",
+    // The Worker name and account for the optional Cloudflare screen in the admin.
+    // WORKER_NAME must match "name" above. `npm run setup` sets CF_ACCOUNT_ID.
+    "WORKER_NAME": "clck",
+    "CF_ACCOUNT_ID": ""
   },
 
   // One entry for each domain. The first one is the primary domain.

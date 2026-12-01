@@ -116,6 +116,8 @@ export function authRoutes(app: AdminApp): void {
         recoveryCodes,
       },
       session: { fresh: isFresh(session), createdAt: new Date(session.created_at).toISOString() },
+      // Only whether the optional admin token is set. Never the token.
+      cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) },
     });
   });
 }

@@ -27,9 +27,15 @@ describe("wrangler.jsonc", () => {
 
   it("has no secret values", () => {
     const vars = Object.keys(config.vars ?? {});
-    expect(vars.sort()).toEqual(["PRIMARY_DOMAIN", "RAW_CLICK_RETENTION_DAYS", "UNIQUE_VISITORS"]);
+    expect(vars.sort()).toEqual([
+      "CF_ACCOUNT_ID",
+      "PRIMARY_DOMAIN",
+      "RAW_CLICK_RETENTION_DAYS",
+      "UNIQUE_VISITORS",
+      "WORKER_NAME",
+    ]);
     const text = readFileSync("wrangler.jsonc", "utf8");
-    for (const name of ["SETUP_TOKEN", "SESSION_SECRET", "ENCRYPTION_KEY"]) {
+    for (const name of ["SETUP_TOKEN", "SESSION_SECRET", "ENCRYPTION_KEY", "CF_API_TOKEN"]) {
       expect(text).not.toContain(name);
     }
   });

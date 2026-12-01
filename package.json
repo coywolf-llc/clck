@@ -60,8 +60,8 @@
       "SAFE_BROWSING_API_KEY": {
         "description": "Optional. Google Safe Browsing API key."
       },
-      "CF_DOMAINS_API_TOKEN": {
-        "description": "Optional. Cloudflare API token that can edit Workers custom domains."
+      "CF_API_TOKEN": {
+        "description": "Optional. A Cloudflare admin token for the Cloudflare screen. Zone permissions and Workers Scripts Read only, never Workers Scripts Edit. See docs/setup.md."
       },
       "PRIMARY_DOMAIN": {
         "description": "The domain for the admin and passkeys. It must use Cloudflare DNS in this account."

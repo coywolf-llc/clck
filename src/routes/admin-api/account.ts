@@ -1,10 +1,9 @@
-import { createMiddleware } from "hono/factory";
 import { createChallenge, useChallenge } from "../../auth/challenges";
 import { decrypt, encrypt } from "../../auth/crypto";
 import { logEvent } from "../../auth/events";
 import { hashPassword, passwordProblem } from "../../auth/password";
 import { generateRecoveryCodes, hashRecoveryCode } from "../../auth/recovery-codes";
-import { clearCookieHeader, isFresh, SESSION_COOKIE } from "../../auth/sessions";
+import { clearCookieHeader, SESSION_COOKIE } from "../../auth/sessions";
 import { checkTotp, newTotpSecret, totpUri } from "../../auth/totp";
 import { registrationOptions, verifyRegistration } from "../../auth/webauthn";
 import {
@@ -25,21 +24,9 @@ import {
 } from "../../db/trusted-browsers";
 import { setPasswordHash } from "../../db/users";
 import { json, jsonError } from "../../http/errors";
-import type { AdminApp, AdminEnv } from "./index";
-import { jsonBody, requireSession } from "./index";
+import type { AdminApp } from "./index";
+import { jsonBody, requireFresh, requireSession } from "./index";
 import { passkeyName } from "./passkey-name";
-
-/** Account changes need a session younger than 15 minutes (plan Q28). */
-const requireFresh = createMiddleware<AdminEnv>(async (c, next) => {
-  if (!isFresh(c.get("session"))) {
-    return jsonError(
-      403,
-      "reauth_required",
-      "For your security, sign in again to make this change.",
-    );
-  }
-  await next();
-});
 
 /**
  * After a change to a password or an authenticator app: no browser stays trusted, and

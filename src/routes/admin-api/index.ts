@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { ConfigError } from "../../auth/crypto";
-import { readSession, type SessionWithUser } from "../../auth/sessions";
+import { isFresh, readSession, type SessionWithUser } from "../../auth/sessions";
 import { uaSummary } from "../../auth/ua-summary";
 import type { DomainRow, Role } from "../../db/types";
 import type { AppEnv } from "../../env";
@@ -59,6 +59,21 @@ export function requireSession(role: Role = "viewer") {
     await next();
   });
 }
+
+/**
+ * Sensitive changes need a session younger than 15 minutes (plan Q28): account changes,
+ * Cloudflare changes, and domain removal. Use it after requireSession().
+ */
+export const requireFresh = createMiddleware<AdminEnv>(async (c, next) => {
+  if (!isFresh(c.get("session"))) {
+    return jsonError(
+      403,
+      "reauth_required",
+      "For your security, sign in again to make this change.",
+    );
+  }
+  await next();
+});
 
 /** Reads a JSON body. Throws a ServiceError (400) when it is not a JSON object. */
 export async function jsonBody(request: Request): Promise<Record<string, unknown>> {

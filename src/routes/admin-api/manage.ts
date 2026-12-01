@@ -1,9 +1,11 @@
 import { createMiddleware } from "hono/factory";
 import { UTM_FIELDS, type UtmField } from "../../../shared/utm";
 import { createApiToken, parseScopes } from "../../auth/api-tokens";
+import { logEvent } from "../../auth/events";
 import { deleteApiToken, listApiTokens } from "../../db/api-tokens";
 import {
   type DomainSettings,
+  deleteDomainWithoutLinks,
   domainHasLinks,
   findDomainByHostname,
   findDomainById,
@@ -16,7 +18,7 @@ import type { DomainRow } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
-import { isLocalMode } from "../../http/host";
+import { isLocalMode, primaryHostname } from "../../http/host";
 import {
   changeLink,
   checkSlug,
@@ -30,7 +32,7 @@ import {
   toView,
 } from "../../links/service";
 import type { AdminApp, AdminEnv } from "./index";
-import { jsonBody, requireSession } from "./index";
+import { jsonBody, requireFresh, requireSession } from "./index";
 
 /** Loads the domain of `:domainId` into the context. */
 const withDomain = createMiddleware<AdminEnv>(async (c, next) => {
@@ -210,6 +212,36 @@ export function manageRoutes(app: AdminApp): void {
     }
     const updated = await updateDomain(c.env.DB, domain.id, settings);
     return json({ domain: domainView(updated ?? domain) });
+  });
+
+  // Removes a domain from CLCK (the D1 row, its API tokens, and its settings). Only a
+  // domain without links, and never the primary domain. The owner types the hostname.
+  // This does not detach the Workers custom domain: `npm run cf -- domains remove` does.
+  app.delete("/domains/:domainId", requireSession("owner"), requireFresh, async (c) => {
+    const domain = c.get("domain");
+    const body = await jsonBody(c.req.raw);
+    if (domain.is_primary === 1 || domain.hostname === primaryHostname(c.env)) {
+      return jsonError(409, "primary_domain", "The primary domain cannot be removed.");
+    }
+    if ((typeof body.confirm === "string" ? body.confirm.trim() : "") !== domain.hostname) {
+      return jsonError(400, "confirm_mismatch", `To confirm, type ${domain.hostname} exactly.`);
+    }
+    if (!(await deleteDomainWithoutLinks(c.env.DB, domain.id))) {
+      return jsonError(
+        409,
+        "has_links",
+        "This domain has links, also deleted ones, so it cannot be removed.",
+      );
+    }
+    await logEvent(
+      c.env.DB,
+      c.get("session").user_id,
+      "domain_removed",
+      c.get("ua"),
+      Date.now(),
+      domain.hostname,
+    );
+    return new Response(null, { status: 204 });
   });
 
   // Links of one domain
