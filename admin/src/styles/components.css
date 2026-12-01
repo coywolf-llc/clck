@@ -215,6 +215,51 @@
     background: var(--ok-soft);
     color: var(--ok);
   }
+  .note.danger {
+    background: var(--danger-soft);
+    color: var(--danger);
+    border: 2px solid var(--danger);
+  }
+
+  /* Step lists (domain checks) */
+  .steps {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding: 0;
+    list-style: none;
+  }
+  .steps > li {
+    display: flex;
+    gap: var(--space-2);
+    align-items: flex-start;
+  }
+  .step-mark {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 1.5rem;
+    block-size: 1.5rem;
+    border-radius: 999px;
+    background: var(--surface-sunk);
+    color: var(--text-nav);
+    font-size: var(--step--1);
+    font-weight: 600;
+  }
+  .step-mark.ok {
+    background: var(--ok);
+    color: var(--surface);
+  }
+  .step-mark.bad {
+    background: var(--danger);
+    color: var(--surface);
+  }
+  .command {
+    font-family: var(--font-mono);
+    font-size: var(--step--1);
+    overflow-wrap: anywhere;
+  }
   .status-ok {
     color: var(--ok);
     font-weight: 600;

@@ -21,6 +21,8 @@ export interface Me {
   domains: DomainInfo[];
   methods: { passkeys: number; totp: boolean; password: boolean; recoveryCodes: number };
   session: { fresh: boolean; createdAt: string };
+  /** Whether the optional Cloudflare admin token (CF_API_TOKEN) is set. */
+  cloudflare?: { configured: boolean };
 }
 
 /** The active domain: a domain ID, or "all" for the read-only "All domains" view. */

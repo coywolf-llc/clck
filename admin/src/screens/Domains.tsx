@@ -2,11 +2,12 @@ import { useEffect, useState } from "preact/hooks";
 import { RESERVED_PATHS } from "../../../shared/reserved";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { CopyButton } from "../components/copy";
-import { ConfirmDialog } from "../components/dialog";
+import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
 import { shortBase } from "../links";
 import { type DomainInfo, useApp } from "../state";
+import { type CfZone, Command, type DomainCheckResult, DomainChecks } from "./Cloudflare";
 
 interface Token {
   id: number;
@@ -89,7 +90,13 @@ export function Domains() {
         </div>
       </div>
 
-      {isOwner ? <AddDomain onAdded={async () => refresh()} /> : null}
+      {isOwner ? (
+        me.cloudflare?.configured ? (
+          <AddCustomDomain onAdded={async () => refresh()} />
+        ) : (
+          <AddDomain onAdded={async () => refresh()} />
+        )
+      ) : null}
       {selected ? (
         <DomainSettings
           key={selected.id}
@@ -102,6 +109,16 @@ export function Domains() {
         />
       ) : null}
       {selected && isOwner ? <Tokens key={`t${selected.id}`} domain={selected} /> : null}
+      {selected && isOwner && !selected.isPrimary ? (
+        <RemoveDomain
+          key={`r${selected.id}`}
+          domain={selected}
+          onRemoved={async () => {
+            await refresh();
+            toast(`Removed ${selected.hostname}.`);
+          }}
+        />
+      ) : null}
     </section>
   );
 }
@@ -130,9 +147,13 @@ function AddDomain(props: { onAdded: () => Promise<void> }) {
     <form class="card stack" onSubmit={submit} noValidate aria-labelledby="add-domain-title">
       <h2 id="add-domain-title">Add a domain</h2>
       <p class="muted">
-        The domain must use Cloudflare DNS in the same account as CLCK. Also add it to{" "}
-        <code>routes</code> in <code>wrangler.jsonc</code> and deploy. If you do not, the domain
-        does not reach the app.
+        The domain must use Cloudflare DNS in the same account as CLCK. First attach it to the
+        Worker on your computer with <code>npm run cf -- domains add &lt;domain&gt;</code>, or add
+        it to <code>routes</code> in <code>wrangler.jsonc</code> and deploy. Then add it here.
+      </p>
+      <p class="hint">
+        To check domains from here, connect Cloudflare in <a href="/admin/cloudflare">Cloudflare</a>
+        .
       </p>
       <Field
         id="new-hostname"
@@ -567,6 +588,249 @@ function Tokens(props: { domain: DomainInfo }) {
       >
         <p>Tools that use this token stop working on {d.hostname}.</p>
       </ConfirmDialog>
+    </div>
+  );
+}
+
+/** "Add a custom domain" with the Cloudflare admin token (Domains.dc.html). */
+function AddCustomDomain(props: { onAdded: () => Promise<void> }) {
+  const { toast } = useApp();
+  const [zones, setZones] = useState<CfZone[] | null>(null);
+  const [zoneName, setZoneName] = useState("");
+  const [sub, setSub] = useState("");
+  const [result, setResult] = useState<DomainCheckResult | null>(null);
+  const [problems, setProblems] = useState<Problem[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    apiFetch<{ zones: CfZone[] }>("/cloudflare/zones")
+      .then((r) => setZones(r.zones))
+      .catch((err) => setProblems([{ field: null, message: errorMessage(err) }]));
+  }, []);
+
+  const hostname = zoneName
+    ? sub.trim()
+      ? `${sub.trim().toLowerCase()}.${zoneName}`
+      : zoneName
+    : "";
+
+  const check = async (e: Event) => {
+    e.preventDefault();
+    setProblems([]);
+    setResult(null);
+    if (!zoneName) {
+      setProblems([
+        { field: "cf-zone-pick", message: "Select a domain from your Cloudflare account." },
+      ]);
+      return;
+    }
+    if (
+      sub.trim() &&
+      !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i.test(sub.trim())
+    ) {
+      setProblems([
+        { field: "cf-sub", message: "A subdomain has letters, digits, hyphens, and dots only." },
+      ]);
+      return;
+    }
+    setBusy(true);
+    try {
+      setResult(
+        await apiFetch<DomainCheckResult>(
+          `/cloudflare/domains/check?hostname=${encodeURIComponent(hostname)}`,
+        ),
+      );
+    } catch (err) {
+      setProblems([{ field: null, message: errorMessage(err) }]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const add = async () => {
+    if (!result) return;
+    setProblems([]);
+    try {
+      const res = await apiFetch<{ domain: DomainInfo }>("/domains", {
+        body: { hostname: result.hostname },
+      });
+      setResult(null);
+      setSub("");
+      await props.onAdded();
+      toast(`Added ${res.domain.hostname}.`);
+    } catch (err) {
+      setProblems([{ field: null, message: errorMessage(err) }]);
+    }
+  };
+
+  const subError = problems.find((p) => p.field === "cf-sub")?.message;
+  const zoneError = problems.find((p) => p.field === "cf-zone-pick")?.message;
+  return (
+    <div class="card stack">
+      <h2 id="add-custom-title">Add a custom domain</h2>
+      <p class="muted">
+        The domain must use Cloudflare DNS in the same account as CLCK. No DNS records to add.
+      </p>
+      <ErrorSummary problems={problems} />
+      <form class="stack" onSubmit={check} noValidate aria-labelledby="add-custom-title">
+        <div class="field">
+          <label for="cf-zone-pick">Domain</label>
+          <div id="cf-zone-pick-hint" class="hint">
+            The list comes from your Cloudflare account.
+          </div>
+          <select
+            id="cf-zone-pick"
+            class="select"
+            aria-describedby={
+              zoneError ? "cf-zone-pick-hint cf-zone-pick-error" : "cf-zone-pick-hint"
+            }
+            aria-invalid={zoneError ? "true" : "false"}
+            value={zoneName}
+            onChange={(e) => {
+              setZoneName((e.currentTarget as HTMLSelectElement).value);
+              setResult(null);
+            }}
+          >
+            <option value="">Select a domain from your Cloudflare account</option>
+            {(zones ?? []).map((z) => (
+              <option key={z.id} value={z.name}>
+                {z.name}
+              </option>
+            ))}
+          </select>
+          {zoneError ? (
+            <p id="cf-zone-pick-error" class="error-text">
+              <span class="visually-hidden">Error: </span>
+              {zoneError}
+            </p>
+          ) : null}
+        </div>
+        <Field
+          id="cf-sub"
+          label="Subdomain (optional)"
+          hint={
+            zoneName
+              ? `For example: go, for go.${zoneName}. Leave it empty for ${zoneName}.`
+              : "For example: go"
+          }
+          error={subError}
+        >
+          {(aria) => (
+            <input
+              {...aria}
+              {...codeInputProps}
+              class="input"
+              type="text"
+              autocomplete="off"
+              value={sub}
+              onInput={(e) => {
+                setSub((e.currentTarget as HTMLInputElement).value);
+                setResult(null);
+              }}
+            />
+          )}
+        </Field>
+        <div>
+          <button type="submit" class="button" disabled={busy}>
+            {busy ? "Checking…" : "Check domain"}
+          </button>
+        </div>
+      </form>
+      {result ? (
+        <div class="stack" role="status">
+          <h3>{result.hostname}</h3>
+          <DomainChecks result={result} />
+          {result.inClck ? (
+            <p class="note ok">This domain is already in CLCK.</p>
+          ) : (
+            <div class="stack-sm">
+              <p class="hint">
+                Adding the domain makes its settings and API in CLCK. Visitors reach it after it is
+                attached.
+              </p>
+              <div>
+                <button type="button" class="button primary" onClick={add}>
+                  Add domain
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Removes a domain from CLCK: only without links, and after the hostname is typed. */
+function RemoveDomain(props: { domain: DomainInfo; onRemoved: () => Promise<void> }) {
+  const { me } = useApp();
+  const d = props.domain;
+  const [open, setOpen] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [check, setCheck] = useState<DomainCheckResult | null>(null);
+  const remove = async (typed: string) => {
+    setOpen(false);
+    setProblem(null);
+    try {
+      await apiFetch(`/domains/${d.id}`, { method: "DELETE", body: { confirm: typed } });
+      await props.onRemoved();
+    } catch (err) {
+      setProblem(errorMessage(err));
+    }
+  };
+  return (
+    <div class="card stack">
+      <h2>Remove {d.hostname}</h2>
+      <p class="muted">
+        You can remove a domain that never had links. This deletes its settings and API tokens in
+        CLCK. To detach it from the Worker, run on your computer:
+      </p>
+      <Command text={`npm run cf -- domains remove ${d.hostname}`} />
+      {problem ? (
+        <p class="error-text" role="alert">
+          {problem}
+        </p>
+      ) : null}
+      <div class="cluster">
+        {me.cloudflare?.configured ? (
+          <button
+            type="button"
+            class="button"
+            onClick={async () => {
+              setProblem(null);
+              try {
+                setCheck(
+                  await apiFetch<DomainCheckResult>(
+                    `/cloudflare/domains/check?hostname=${encodeURIComponent(d.hostname)}`,
+                  ),
+                );
+              } catch (err) {
+                setProblem(errorMessage(err));
+              }
+            }}
+          >
+            Check on Cloudflare
+          </button>
+        ) : null}
+        <button type="button" class="button danger" onClick={() => setOpen(true)}>
+          Remove domain<span class="visually-hidden"> {d.hostname}</span>
+        </button>
+      </div>
+      {check ? (
+        <div role="status">
+          <DomainChecks result={check} />
+        </div>
+      ) : null}
+      <TypedConfirmDialog
+        open={open}
+        title={`Remove ${d.hostname} from CLCK?`}
+        expected={d.hostname}
+        confirmLabel="Remove domain"
+        onConfirm={(typed) => void remove(typed)}
+        onClose={() => setOpen(false)}
+      >
+        <p>Its settings and API tokens are deleted. This cannot be undone.</p>
+      </TypedConfirmDialog>
     </div>
   );
 }
