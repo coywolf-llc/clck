@@ -1,4 +1,4 @@
-/** OpenAPI 3.1 description of the Phase 1 REST API (spec section 11). */
+/** OpenAPI 3.1 description of the REST API (spec section 11). */
 export function openApiDocument(baseUrl: string): Record<string, unknown> {
   const utm = {
     type: "object",
@@ -76,6 +76,116 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
     },
   };
   const id = { name: "id", in: "path", required: true, schema: { type: "integer" } };
+  const count = { type: "integer", minimum: 0 };
+  const totals = {
+    type: "object",
+    properties: {
+      clicks: {
+        ...count,
+        description: "Clicks without bot clicks. With bots=1, the bot clicks are included.",
+      },
+      estimated_uniques: {
+        ...count,
+        description:
+          "The sum of the unique visitors of each link and day. A visitor on two links or two days counts more than once.",
+      },
+      bots: { ...count, description: "Bot clicks." },
+      imported: {
+        ...count,
+        description:
+          "Clicks from an import (YOURLS). With bots=1, imported bot clicks are included.",
+      },
+      imported_bots: { ...count, description: "Imported bot clicks." },
+    },
+  };
+  const day = {
+    allOf: [{ $ref: "#/components/schemas/Totals" }],
+    type: "object",
+    properties: { date: { type: "string", format: "date" } },
+  };
+  const series = {
+    type: "array",
+    description: "One item for each day of the range, also for days with no clicks.",
+    items: day,
+  };
+  const breakdown = {
+    type: "array",
+    description: "Most clicks first. Bot clicks are never counted here.",
+    items: {
+      type: "object",
+      properties: {
+        value: {
+          type: "string",
+          description:
+            "An empty string when the click had no value (for example no referrer). For referrer hosts, (other) holds the hosts after the 20 with the most clicks of each day.",
+        },
+        clicks: count,
+        imported: count,
+      },
+    },
+  };
+  const report = {
+    type: "object",
+    properties: {
+      from: { type: "string", format: "date" },
+      to: { type: "string", format: "date" },
+      days: { type: "integer" },
+      bots_included: { type: "boolean" },
+      totals: { $ref: "#/components/schemas/Totals" },
+      series,
+      previous: {
+        type: "object",
+        description: "The period of the same length before the range.",
+        properties: {
+          from: { type: "string", format: "date" },
+          to: { type: "string", format: "date" },
+          days: { type: "integer" },
+          totals: { $ref: "#/components/schemas/Totals" },
+          series,
+        },
+      },
+    },
+  };
+  const linkReport = {
+    allOf: [{ $ref: "#/components/schemas/Report" }],
+    type: "object",
+    properties: {
+      link_id: { type: "integer" },
+      breakdowns: {
+        type: "object",
+        properties: {
+          referrer_host: breakdown,
+          country: breakdown,
+          device: breakdown,
+          browser: breakdown,
+          os: breakdown,
+        },
+      },
+    },
+  };
+  const rangeParams = [
+    {
+      name: "from",
+      in: "query",
+      schema: { type: "string", format: "date" },
+      description: "First day, YYYY-MM-DD (UTC). Default: 29 days before to.",
+    },
+    {
+      name: "to",
+      in: "query",
+      schema: { type: "string", format: "date" },
+      description:
+        "Last day, YYYY-MM-DD (UTC), included. Default: today. A range has at most 366 days.",
+    },
+    {
+      name: "bots",
+      in: "query",
+      schema: { enum: ["0", "1"] },
+      description: "1 adds bot clicks to clicks and imported.",
+    },
+  ];
+  const statsNote =
+    "Scope: stats:read. Days are UTC days. Totals of past days update each day at 06:17 UTC, when the daily job rolls them up. The numbers of a day are the same before and after that.";
   return {
     openapi: "3.1.0",
     info: {
@@ -86,7 +196,14 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
     servers: [{ url: `${baseUrl}/api/v1` }],
     components: {
       securitySchemes: { bearer: { type: "http", scheme: "bearer" } },
-      schemas: { Link: link, LinkInput: linkInput, Error: error },
+      schemas: {
+        Link: link,
+        LinkInput: linkInput,
+        Error: error,
+        Totals: totals,
+        Report: report,
+        LinkReport: linkReport,
+      },
     },
     security: [{ bearer: [] }],
     paths: {
@@ -164,6 +281,39 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
           responses: {
             "204": { description: "Deleted" },
             "404": { description: "Not found" },
+            ...errors,
+          },
+        },
+      },
+      "/links/{id}/stats": {
+        get: {
+          summary: "Clicks of one link: totals, daily series, previous period, breakdowns",
+          description: statsNote,
+          parameters: [id, ...rangeParams],
+          responses: {
+            "200": {
+              description: "The report",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/LinkReport" } },
+              },
+            },
+            "404": { description: "Not found" },
+            ...errors,
+          },
+        },
+      },
+      "/stats": {
+        get: {
+          summary: "Clicks of the domain: totals, daily series, previous period",
+          description: statsNote,
+          parameters: rangeParams,
+          responses: {
+            "200": {
+              description: "The report",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/Report" } },
+              },
+            },
             ...errors,
           },
         },

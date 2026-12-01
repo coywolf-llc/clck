@@ -15,8 +15,9 @@ import {
 } from "../../links/service";
 import { errorResponse, jsonBody } from "../admin-api/index";
 import { openApiDocument } from "./openapi";
+import { statsRoutes } from "./stats";
 
-type ApiEnv = { Bindings: AppEnv; Variables: { domain: DomainRow; token: ApiTokenRow } };
+export type ApiEnv = { Bindings: AppEnv; Variables: { domain: DomainRow; token: ApiTokenRow } };
 
 /** Needs a token of this domain with this scope (spec section 11). */
 const requireScope = (scope: Scope) =>
@@ -106,6 +107,8 @@ export function createApiV1(): Hono<ApiEnv> {
     await removeLink(c.env.DB, c.get("domain").id, linkId(c.req.param("id")));
     return new Response(null, { status: 204 });
   });
+
+  statsRoutes(app, requireScope, linkId);
 
   app.onError((err) => errorResponse(err));
   app.notFound(() => jsonError(404, "not_found", "Not found."));

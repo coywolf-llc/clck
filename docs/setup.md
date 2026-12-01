@@ -446,6 +446,13 @@ Each domain has its own API at `https://<domain>/api/v1`. A token works on one d
 5. Paste the token.
 6. Add the domain as an allowed network host for the plugin.
 
+The `stats:read` scope lets the plugin read click numbers:
+
+- `GET /api/v1/links/{id}/stats`: totals, a daily series, the previous period, and breakdowns by referrer host, country, device, browser, and OS for one link.
+- `GET /api/v1/stats`: totals, a daily series, and the previous period for the domain.
+
+Both take `from` and `to` (`YYYY-MM-DD`). Days are UTC days. A range has at most 366 days. The default is the last 30 days. `bots=1` adds bot clicks. Totals of past days update each day at 06:17 UTC. `GET /api/v1/openapi.json` describes every field.
+
 ## Use the YOURLS-compatible API
 
 Tools that work with the YOURLS API can use `https://<domain>/yourls-api.php`. Make an API token for the domain in **Domains and API**. Send it as the `signature` parameter.

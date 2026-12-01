@@ -5,6 +5,7 @@ import { recoveryRoutes } from "./auth-recovery";
 import { cloudflareRoutes } from "./cloudflare";
 import { createAdminApi } from "./index";
 import { manageRoutes } from "./manage";
+import { reportRoutes } from "./reports";
 import { setupRoutes } from "./setup";
 
 /** The admin API with all of its routes. */
@@ -15,4 +16,7 @@ passwordRoutes(adminApi);
 recoveryRoutes(adminApi);
 accountRoutes(adminApi);
 manageRoutes(adminApi);
+// After manageRoutes(): its middleware checks the session and the domain of every
+// /domains/:domainId route, the report routes too.
+reportRoutes(adminApi);
 cloudflareRoutes(adminApi);

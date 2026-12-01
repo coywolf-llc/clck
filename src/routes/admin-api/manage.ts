@@ -1,4 +1,4 @@
-import { createMiddleware } from "hono/factory";
+import { dayOf } from "../../../shared/day";
 import { UTM_FIELDS, type UtmField } from "../../../shared/utm";
 import { createApiToken, parseScopes } from "../../auth/api-tokens";
 import { logEvent } from "../../auth/events";
@@ -8,7 +8,6 @@ import {
   deleteDomainWithoutLinks,
   domainHasLinks,
   findDomainByHostname,
-  findDomainById,
   insertDomain,
   listDomains,
   updateDomain,
@@ -26,22 +25,19 @@ import {
   decodeCursor,
   encodeCursor,
   getLink,
+  LINK_SORTS,
+  type LinkSort,
   removeLink,
   ServiceError,
   searchLinks,
   toView,
 } from "../../links/service";
-import type { AdminApp, AdminEnv } from "./index";
-import { jsonBody, requireFresh, requireSession } from "./index";
+import { listStatsPart, runParts } from "../../reports/service";
+import type { AdminApp } from "./index";
+import { jsonBody, requireDomainAccess, requireFresh, requireSession } from "./index";
 
-/** Loads the domain of `:domainId` into the context. */
-const withDomain = createMiddleware<AdminEnv>(async (c, next) => {
-  const id = Number(c.req.param("domainId"));
-  const domain = Number.isSafeInteger(id) ? await findDomainById(c.env.DB, id) : null;
-  if (!domain) return jsonError(404, "not_found", "There is no such domain.");
-  c.set("domain", domain);
-  await next();
-});
+/** The largest page of the links list with `stats=1`: one range read for each link. */
+const LIST_STATS_MAX = 50;
 
 export function domainView(d: DomainRow) {
   return {
@@ -174,8 +170,8 @@ export function manageRoutes(app: AdminApp): void {
   app.use("/domains", requireSession());
   app.use("/domains/*", requireSession());
   app.use("/links", requireSession());
-  app.use("/domains/:domainId/*", withDomain);
-  app.use("/domains/:domainId", withDomain);
+  app.use("/domains/:domainId/*", requireDomainAccess);
+  app.use("/domains/:domainId", requireDomainAccess);
 
   const base = (c: { env: AppEnv; req: { url: string } }, d: Pick<DomainRow, "hostname">) =>
     domainBaseUrl(c.env, new URL(c.req.url), d);
@@ -244,10 +240,16 @@ export function manageRoutes(app: AdminApp): void {
     return new Response(null, { status: 204 });
   });
 
-  // Links of one domain
+  // Links of one domain. `sort=clicks` orders by all-time clicks (Q52). `stats=1` adds the
+  // all-time clicks and the clicks of the last 14 days of each link (at most 50 links).
   app.get("/domains/:domainId/links", async (c) => {
     const domain = c.get("domain");
     const q = c.req.query();
+    const sort = q.sort === undefined || q.sort === "" ? "newest" : q.sort;
+    if (!(LINK_SORTS as readonly string[]).includes(sort)) {
+      return jsonError(400, "invalid_sort", "The order is newest or clicks.");
+    }
+    const withStats = q.stats === "1";
     const page = await searchLinks(c.env.DB, domain.id, {
       q: q.q,
       tag: q.tag,
@@ -255,11 +257,24 @@ export function manageRoutes(app: AdminApp): void {
       campaign: q.campaign,
       cursor: q.cursor,
       limit: q.limit ? Number(q.limit) : undefined,
+      sort: sort as LinkSort,
+      maxLimit: withStats ? LIST_STATS_MAX : undefined,
     });
     const b = base(c, domain);
+    const links = page.links.map((l) => toView(l.link, l.tags, b));
+    if (!withStats) return json({ links, nextCursor: page.nextCursor });
+    const [stats] = await runParts(c.env.DB, [
+      listStatsPart(
+        c.env.DB,
+        domain.id,
+        links.map((l) => l.id),
+        dayOf(Date.now()),
+      ),
+    ] as const);
     return json({
-      links: page.links.map((l) => toView(l.link, l.tags, b)),
+      links: links.map((l) => ({ ...l, stats: stats.links.get(l.id) ?? null })),
       nextCursor: page.nextCursor,
+      statsRange: { from: stats.from, to: stats.to },
     });
   });
 

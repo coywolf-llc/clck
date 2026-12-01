@@ -3,6 +3,7 @@ import { createMiddleware } from "hono/factory";
 import { ConfigError } from "../../auth/crypto";
 import { isFresh, readSession, type SessionWithUser } from "../../auth/sessions";
 import { uaSummary } from "../../auth/ua-summary";
+import { findDomainById } from "../../db/domains";
 import type { DomainRow, Role } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { jsonError } from "../../http/errors";
@@ -59,6 +60,25 @@ export function requireSession(role: Role = "viewer") {
     await next();
   });
 }
+
+/** True when the user of the session is the owner of the install. */
+export function isOwner(session: SessionWithUser): boolean {
+  return session.user.role === "owner";
+}
+
+/**
+ * Middleware for every route under `/domains/:domainId`: loads the domain into the context,
+ * or answers 404. Use it after requireSession(). This is the one place where the access to
+ * a domain is checked. Phase 1 lets every signed-in user read every domain. Task 9 of
+ * Phase 2 adds the membership check here (no membership gives the same 404).
+ */
+export const requireDomainAccess = createMiddleware<AdminEnv>(async (c, next) => {
+  const id = Number(c.req.param("domainId"));
+  const domain = Number.isSafeInteger(id) ? await findDomainById(c.env.DB, id) : null;
+  if (!domain) return jsonError(404, "not_found", "There is no such domain.");
+  c.set("domain", domain);
+  await next();
+});
 
 /**
  * Sensitive changes need a session younger than 15 minutes (plan Q28): account changes,

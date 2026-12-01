@@ -1,0 +1,520 @@
+import { stmt } from "./query";
+
+/*
+ * The read statements of the reports (src/reports/service.ts, docs/plan-phase-2.md,
+ * Task 5). They only read.
+ *
+ * Where a number comes from:
+ * - Live clicks of a day up to the domain's `rollup_day` come from the daily tables. Live
+ *   clicks of a later day (today, and yesterday before the daily job) come from the raw
+ *   clicks. So a number is the same before and after the rollup of its day. A domain with
+ *   no `rollup_day` reads it as -1: every day comes from the raw clicks.
+ * - Imported clicks are only in the `imported` columns of the daily tables, for any day.
+ *   The raw clicks never have them.
+ * - The `rollup_day` is read inside each statement, and the statements of one report run
+ *   in one `db.batch()` (one transaction), so a rollup cannot land between two of them.
+ *
+ * The primary key of `clicks` is (domain_id, day, link_id, id). A statement that reads the
+ * raw clicks of one link goes over the days with a small recursive list, so each day is one
+ * seek, not a read of every click of the domain on that day.
+ *
+ * D1 binds a JavaScript number as REAL. Comparisons do not care. Arithmetic on a bound
+ * number is cast to INTEGER first.
+ */
+
+/** The `rollup_day` of the domain `?1`, or -1. */
+const ROLLUP = `COALESCE((SELECT CAST(r.value AS INTEGER) FROM settings r
+    WHERE r.domain_id = ?1 AND r.key = 'rollup_day'), -1)`;
+
+/**
+ * The days from `lo` to `hi` that are after `rollup_day`, as a recursive list `days (day)`.
+ * `lo` and `hi` are SQL expressions.
+ */
+function rawDays(lo: string, hi: string): string {
+  return `days (day) AS (
+      SELECT CAST(MAX(${lo}, ${ROLLUP} + 1) AS INTEGER)
+      WHERE MAX(${lo}, ${ROLLUP} + 1) <= ${hi}
+      UNION ALL
+      SELECT day + 1 FROM days WHERE day + 1 <= ${hi}
+    )`;
+}
+
+/** A row of a daily series. The live numbers are 0 for days after `rollup_day`. */
+export interface DailyRow {
+  day: number;
+  clicks: number;
+  uniques: number;
+  bots: number;
+  imported: number;
+  imported_bots: number;
+}
+
+/** A row of the raw clicks of one day. */
+export interface RawDayRow {
+  day: number;
+  clicks: number;
+  uniques: number;
+  bots: number;
+}
+
+/** The rows of `daily_domain_stats` from `?2` to `?3`. */
+export function domainDailyRows(
+  db: D1Database,
+  domainId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT s.day,
+       CASE WHEN s.day <= ${ROLLUP} THEN s.clicks ELSE 0 END AS clicks,
+       CASE WHEN s.day <= ${ROLLUP} THEN s.uniques ELSE 0 END AS uniques,
+       CASE WHEN s.day <= ${ROLLUP} THEN s.bots ELSE 0 END AS bots,
+       s.imported, s.imported_bots
+     FROM daily_domain_stats s
+     WHERE s.domain_id = ?1 AND s.day BETWEEN ?2 AND ?3`,
+    domainId,
+    from,
+    to,
+  );
+}
+
+/**
+ * The raw clicks of the domain on each day from `?2` to `?3` that is after `rollup_day`.
+ * Uniques are counted for each link and day and then added up, as the rollup does.
+ */
+export function domainRawRows(
+  db: D1Database,
+  domainId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT g.day, SUM(g.clicks) AS clicks, SUM(g.uniques) AS uniques, SUM(g.bots) AS bots
+     FROM (
+       SELECT c.day, c.link_id, SUM(c.is_bot = 0) AS clicks,
+         COUNT(DISTINCT c.visitor_hash) AS uniques, SUM(c.is_bot) AS bots
+       FROM clicks c
+       WHERE c.domain_id = ?1 AND c.day >= MAX(?2, ${ROLLUP} + 1) AND c.day <= ?3
+       GROUP BY c.day, c.link_id
+     ) g
+     GROUP BY g.day`,
+    domainId,
+    from,
+    to,
+  );
+}
+
+/** The rows of `daily_link_stats` of one link from `?3` to `?4`. */
+export function linkDailyRows(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT s.day,
+       CASE WHEN s.day <= ${ROLLUP} THEN s.clicks ELSE 0 END AS clicks,
+       CASE WHEN s.day <= ${ROLLUP} THEN s.uniques ELSE 0 END AS uniques,
+       CASE WHEN s.day <= ${ROLLUP} THEN s.bots ELSE 0 END AS bots,
+       s.imported, s.imported_bots
+     FROM daily_link_stats s
+     WHERE s.domain_id = ?1 AND s.link_id = ?2 AND s.day BETWEEN ?3 AND ?4`,
+    domainId,
+    linkId,
+    from,
+    to,
+  );
+}
+
+/** The raw clicks of one link on each day from `?3` to `?4` that is after `rollup_day`. */
+export function linkRawRows(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH RECURSIVE ${rawDays("?3", "?4")}
+     SELECT c.day, SUM(c.is_bot = 0) AS clicks, COUNT(DISTINCT c.visitor_hash) AS uniques,
+       SUM(c.is_bot) AS bots
+     FROM days d
+     CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.day AND c.link_id = ?2
+     GROUP BY c.day`,
+    domainId,
+    linkId,
+    from,
+    to,
+  );
+}
+
+/** A breakdown row: one value of one dimension. */
+export interface DimRow {
+  dim: string;
+  value: string;
+  clicks: number;
+  imported: number;
+}
+
+/** The breakdowns of one link from `daily_dim_stats`, `?3` to `?4`, summed over the days. */
+export function linkDailyDims(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT s.dim, s.value,
+       SUM(CASE WHEN s.day <= ${ROLLUP} THEN s.clicks ELSE 0 END) AS clicks,
+       SUM(s.imported) AS imported
+     FROM daily_dim_stats s
+     WHERE s.domain_id = ?1 AND s.link_id = ?2 AND s.day BETWEEN ?3 AND ?4
+     GROUP BY s.dim, s.value`,
+    domainId,
+    linkId,
+    from,
+    to,
+  );
+}
+
+/**
+ * The five breakdowns of one link from the raw clicks of the days after `rollup_day`,
+ * `?3` to `?4`, in one statement. Bot clicks are not counted, as in `daily_dim_stats`. A
+ * click with no value counts as ''. Referrer hosts follow the rule of the rollup (Q69):
+ * for each day, the `?5` hosts with the most clicks, and `?6` for the others. So the
+ * numbers do not change when the day is rolled up.
+ */
+export function linkRawDims(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+  topHosts: number,
+  otherHosts: string,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH RECURSIVE ${rawDays("?3", "?4")},
+     raw AS (
+       SELECT c.day, c.referrer_host, c.country, c.device, c.browser, c.os
+       FROM days d
+       CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.day AND c.link_id = ?2
+       WHERE c.is_bot = 0
+     )
+     SELECT 'referrer_host' AS dim, h.value, SUM(h.n) AS clicks, 0 AS imported
+     FROM (
+       SELECT g.n,
+         CASE WHEN g.host = '' OR ROW_NUMBER() OVER (
+                PARTITION BY g.day, g.host = '' ORDER BY g.n DESC, g.host) <= ?5
+              THEN g.host ELSE ?6 END AS value
+       FROM (SELECT day, COALESCE(referrer_host, '') AS host, COUNT(*) AS n
+             FROM raw GROUP BY day, COALESCE(referrer_host, '')) g
+     ) h
+     GROUP BY h.value
+     UNION ALL
+     SELECT 'country', COALESCE(country, ''), COUNT(*), 0 FROM raw GROUP BY COALESCE(country, '')
+     UNION ALL
+     SELECT 'device', COALESCE(device, ''), COUNT(*), 0 FROM raw GROUP BY COALESCE(device, '')
+     UNION ALL
+     SELECT 'browser', COALESCE(browser, ''), COUNT(*), 0 FROM raw GROUP BY COALESCE(browser, '')
+     UNION ALL
+     SELECT 'os', COALESCE(os, ''), COUNT(*), 0 FROM raw GROUP BY COALESCE(os, '')`,
+    domainId,
+    linkId,
+    from,
+    to,
+    topHosts,
+    otherHosts,
+  );
+}
+
+/** A row of an hourly series. `hour` is the hour after `?3`, from 0. */
+export interface HourRow {
+  hour: number;
+  clicks: number;
+  bots: number;
+}
+
+/**
+ * The raw clicks of one link in each hour from `start` to `end` (`range=24h`, Q53). The
+ * hours touch at most three UTC days, given in `days`, so each day is one seek.
+ */
+export function linkHourRows(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  start: number,
+  end: number,
+  days: number[],
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT CAST((c.ts - CAST(?3 AS INTEGER)) / 3600000 AS INTEGER) AS hour,
+       SUM(c.is_bot = 0) AS clicks, SUM(c.is_bot) AS bots
+     FROM json_each(?5) d
+     CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.value AND c.link_id = ?2
+     WHERE c.ts >= ?3 AND c.ts < ?4
+     GROUP BY 1`,
+    domainId,
+    linkId,
+    start,
+    end,
+    JSON.stringify(days),
+  );
+}
+
+/**
+ * The five breakdowns of one link from its raw clicks from `start` to `end` (`range=24h`).
+ * Bot clicks are not counted. Referrer hosts: the `?6` hosts with the most clicks in these
+ * hours, and `?7` for the others.
+ */
+export function linkHourDims(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  start: number,
+  end: number,
+  days: number[],
+  topHosts: number,
+  otherHosts: string,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH raw AS (
+       SELECT c.referrer_host, c.country, c.device, c.browser, c.os
+       FROM json_each(?5) d
+       CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.value AND c.link_id = ?2
+       WHERE c.ts >= ?3 AND c.ts < ?4 AND c.is_bot = 0
+     )
+     SELECT 'referrer_host' AS dim, h.value, SUM(h.n) AS clicks, 0 AS imported
+     FROM (
+       SELECT g.n,
+         CASE WHEN g.host = '' OR ROW_NUMBER() OVER (
+                PARTITION BY g.host = '' ORDER BY g.n DESC, g.host) <= ?6
+              THEN g.host ELSE ?7 END AS value
+       FROM (SELECT COALESCE(referrer_host, '') AS host, COUNT(*) AS n
+             FROM raw GROUP BY COALESCE(referrer_host, '')) g
+     ) h
+     GROUP BY h.value
+     UNION ALL
+     SELECT 'country', COALESCE(country, ''), COUNT(*), 0 FROM raw GROUP BY COALESCE(country, '')
+     UNION ALL
+     SELECT 'device', COALESCE(device, ''), COUNT(*), 0 FROM raw GROUP BY COALESCE(device, '')
+     UNION ALL
+     SELECT 'browser', COALESCE(browser, ''), COUNT(*), 0 FROM raw GROUP BY COALESCE(browser, '')
+     UNION ALL
+     SELECT 'os', COALESCE(os, ''), COUNT(*), 0 FROM raw GROUP BY COALESCE(os, '')`,
+    domainId,
+    linkId,
+    start,
+    end,
+    JSON.stringify(days),
+    topHosts,
+    otherHosts,
+  );
+}
+
+/** The all-time totals of links up to `rollup_day` (`link_totals`), and the YOURLS offset. */
+export interface LinkTotalRow {
+  link_id: number;
+  /** `links.imported_click_offset` plus `clicks` and `imported` of `link_totals`. */
+  clicks: number;
+}
+
+/**
+ * For the links `?2` (a JSON array of IDs) of the domain: the all-time clicks without bots
+ * up to `rollup_day`, with the imported clicks and the YOURLS offset (Q51). A link with no
+ * `link_totals` row has its offset only. Links of another domain are not found.
+ */
+export function linkTotalRows(
+  db: D1Database,
+  domainId: number,
+  ids: number[],
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT l.id AS link_id,
+       l.imported_click_offset + COALESCE(t.clicks, 0) + COALESCE(t.imported, 0) AS clicks
+     FROM json_each(?2) j
+     CROSS JOIN links l ON l.id = j.value AND l.domain_id = ?1
+     LEFT JOIN link_totals t ON t.domain_id = l.domain_id AND t.link_id = l.id`,
+    domainId,
+    JSON.stringify(ids),
+  );
+}
+
+/** Live clicks without bots of one link on one raw day. */
+export interface LinkRawDayRow {
+  link_id: number;
+  day: number;
+  clicks: number;
+}
+
+/**
+ * For the links `?2` (a JSON array of IDs): their raw clicks without bots on each day after
+ * `rollup_day`, up to the newest raw click of the domain. With `linkTotalRows`, this gives
+ * the all-time clicks. Each day and link is one seek.
+ */
+export function linkRawDayRows(
+  db: D1Database,
+  domainId: number,
+  ids: number[],
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH RECURSIVE ${rawDays(
+      "(SELECT MIN(f.day) FROM clicks f WHERE f.domain_id = ?1)",
+      "(SELECT MAX(f.day) FROM clicks f WHERE f.domain_id = ?1)",
+    )}
+     SELECT c.link_id, c.day, SUM(c.is_bot = 0) AS clicks
+     FROM days d
+     CROSS JOIN json_each(?2) j
+     CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.day AND c.link_id = j.value
+     GROUP BY c.link_id, c.day`,
+    domainId,
+    JSON.stringify(ids),
+  );
+}
+
+/**
+ * For the links `?2`: the rows of `daily_link_stats` from `?3` to `?4` (the series of the
+ * links list). One range read for each link.
+ */
+export function linksDailyRows(
+  db: D1Database,
+  domainId: number,
+  ids: number[],
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT s.link_id, s.day,
+       CASE WHEN s.day <= ${ROLLUP} THEN s.clicks ELSE 0 END AS clicks,
+       s.imported
+     FROM json_each(?2) j
+     CROSS JOIN daily_link_stats s ON s.domain_id = ?1 AND s.link_id = j.value
+       AND s.day BETWEEN ?3 AND ?4`,
+    domainId,
+    JSON.stringify(ids),
+    from,
+    to,
+  );
+}
+
+/** The all-time clicks of every link of a domain that is not deleted, for YOURLS. */
+const ALL_TIME = `l.imported_click_offset + COALESCE(t.clicks, 0) + COALESCE(t.imported, 0)
+    + COALESCE(r.n, 0)`;
+
+/**
+ * The links of the domain that are not deleted, each with its all-time clicks without bots
+ * (Q51): `link_totals` (about two rows read for each link) and the raw clicks after
+ * `rollup_day`. No raw click of a day up to `rollup_day` is read.
+ */
+const LINKS_WITH_CLICKS = `raw AS (
+      SELECT c.link_id, SUM(c.is_bot = 0) AS n
+      FROM clicks c
+      WHERE c.domain_id = ?1 AND c.day > ${ROLLUP}
+      GROUP BY c.link_id
+    )`;
+const LINKS_WITH_CLICKS_FROM = `FROM links l
+    LEFT JOIN link_totals t ON t.domain_id = l.domain_id AND t.link_id = l.id
+    LEFT JOIN raw r ON r.link_id = l.id
+    WHERE l.domain_id = ?1 AND l.deleted_at IS NULL`;
+
+/** YOURLS `db-stats`: links that are not deleted, and the sum of their all-time clicks. */
+export function domainLinkTotals(db: D1Database, domainId: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH ${LINKS_WITH_CLICKS}
+     SELECT COUNT(*) AS total_links, COALESCE(SUM(${ALL_TIME}), 0) AS total_clicks
+     ${LINKS_WITH_CLICKS_FROM}`,
+    domainId,
+  );
+}
+
+export type StatsFilter = "top" | "bottom" | "last" | "random";
+
+const STATS_ORDER: Record<StatsFilter, string> = {
+  top: "clicks DESC, l.id ASC",
+  bottom: "clicks ASC, l.id ASC",
+  last: "l.created_at DESC, l.id DESC",
+  random: "RANDOM()",
+};
+
+export interface StatsLinkRow {
+  slug: string;
+  destination: string;
+  title: string | null;
+  created_at: number;
+  clicks: number;
+}
+
+/** YOURLS `stats`: a page of the links that are not deleted, in the order of the filter. */
+export function statsLinks(
+  db: D1Database,
+  domainId: number,
+  filter: StatsFilter,
+  limit: number,
+  start: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH ${LINKS_WITH_CLICKS}
+     SELECT l.slug, l.destination, l.title, l.created_at, ${ALL_TIME} AS clicks
+     ${LINKS_WITH_CLICKS_FROM}
+     ORDER BY ${STATS_ORDER[filter]}
+     LIMIT ?2 OFFSET ?3`,
+    domainId,
+    limit,
+    start,
+  );
+}
+
+/** A destination that a link had before a change at `changed_at`. Newest first. */
+export interface HistoryRow {
+  destination: string;
+  source: string;
+  changed_at: number;
+}
+
+export function destinationHistory(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  limit: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT destination, source, changed_at FROM destination_history
+     WHERE domain_id = ?1 AND link_id = ?2
+     ORDER BY changed_at DESC, id DESC LIMIT ?3`,
+    domainId,
+    linkId,
+    limit,
+  );
+}
+
+/** Today's row of `write_usage` (not a domain table: one row for the install and day). */
+export function usageToday(db: D1Database, day: number): D1PreparedStatement {
+  return stmt(db, "SELECT clicks_stopped FROM write_usage WHERE day = ?1", day);
+}
+
+/** The install settings of the daily job (`domain_id` 0), and the domain's `rollup_day`. */
+export function jobSettings(db: D1Database, domainId: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT domain_id, key, value FROM settings
+     WHERE (domain_id = 0 AND key IN ('cron_status', 'storage_warning'))
+        OR (domain_id = ?1 AND key = 'rollup_day')`,
+    domainId,
+  );
+}

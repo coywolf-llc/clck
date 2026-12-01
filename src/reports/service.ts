@@ -1,0 +1,648 @@
+import { toCsv } from "../../shared/csv";
+import { formatDay } from "../../shared/day";
+import {
+  type DailyRow,
+  type DimRow,
+  destinationHistory,
+  domainDailyRows,
+  domainLinkTotals,
+  domainRawRows,
+  type HistoryRow,
+  type HourRow,
+  jobSettings,
+  type LinkRawDayRow,
+  type LinkTotalRow,
+  linkDailyDims,
+  linkDailyRows,
+  linkHourDims,
+  linkHourRows,
+  linkRawDayRows,
+  linkRawDims,
+  linkRawRows,
+  linksDailyRows,
+  linkTotalRows,
+  type RawDayRow,
+  type StatsFilter,
+  type StatsLinkRow,
+  statsLinks,
+  usageToday,
+} from "../db/reports";
+import { OTHER_HOSTS, TOP_REFERRER_HOSTS } from "../db/stats";
+import type { StatsDim } from "../db/types";
+import {
+  type DayRange,
+  daysOfHours,
+  HOUR_MS,
+  HOURS_IN_RANGE,
+  type HourRange,
+  LIST_SERIES_DAYS,
+  previousHours,
+  previousRange,
+  rangeView,
+} from "./range";
+
+/**
+ * One service for every report (docs/plan-phase-2.md, Task 5): the admin, the REST API,
+ * the CSV files, and the YOURLS actions. Days up to the domain's `rollup_day` come from the
+ * daily tables, later days from the raw clicks (src/db/reports.ts). So a number is the same
+ * before and after the daily job.
+ *
+ * Every statement of one report runs in one `db.batch()`, so the report sees one state of
+ * the database. Every statement filters by `domain_id`.
+ *
+ * Numbers:
+ * - `clicks` has no bot clicks, unless the caller asks for them (`bots`). Then `clicks`
+ *   includes `bots`, and `imported` includes `imported_bots`.
+ * - `estimated_uniques` is the sum of the unique visitors of each link and day. A visitor
+ *   on two links or two days counts more than once, so it is an estimate.
+ * - `imported` is the clicks of an import (YOURLS), which have no uniques.
+ * - Breakdowns never count bot clicks: the daily breakdowns do not keep them.
+ */
+
+/** The five breakdowns, in the order of the admin screen. */
+export const DIMS: readonly StatsDim[] = ["referrer_host", "country", "device", "browser", "os"];
+
+export interface Totals {
+  clicks: number;
+  /** Null for `range=24h`: the hashes of a day are cleared when it is rolled up (Q70). */
+  estimated_uniques: number | null;
+  bots: number;
+  imported: number;
+  imported_bots: number;
+}
+
+export interface SeriesDay extends Totals {
+  /** `YYYY-MM-DD` (UTC). */
+  date: string;
+}
+
+export interface SeriesHour extends Totals {
+  /** The start of the hour, ISO 8601 (UTC). */
+  hour: string;
+}
+
+export interface BreakdownRow {
+  /** '' when the click had no value (for example no referrer). `(other)` for hosts after the top 20. */
+  value: string;
+  clicks: number;
+  imported: number;
+}
+
+export type Breakdowns = Record<StatsDim, BreakdownRow[]>;
+
+export interface DayReport {
+  from: string;
+  to: string;
+  days: number;
+  bots_included: boolean;
+  totals: Totals;
+  series: SeriesDay[];
+  previous: { from: string; to: string; days: number; totals: Totals; series: SeriesDay[] };
+}
+
+export interface LinkDayReport extends DayReport {
+  breakdowns: Breakdowns;
+}
+
+export interface HourReport {
+  range: "24h";
+  from: string;
+  to: string;
+  hours: number;
+  bots_included: boolean;
+  totals: Totals;
+  series: SeriesHour[];
+  previous: { from: string; to: string; hours: number; totals: Totals; series: SeriesHour[] };
+  breakdowns: Breakdowns;
+}
+
+/**
+ * Statements and the function that reads their results. Parts of several reports run in
+ * one `db.batch()` with `runParts()`.
+ */
+export interface Part<T> {
+  statements: D1PreparedStatement[];
+  read(results: D1Result[]): T;
+}
+
+type PartResults<T extends readonly Part<unknown>[]> = {
+  [K in keyof T]: T[K] extends Part<infer R> ? R : never;
+};
+
+/** Runs every part in one `db.batch()` (one transaction) and reads the results of each. */
+export async function runParts<T extends readonly Part<unknown>[]>(
+  db: D1Database,
+  parts: T,
+): Promise<PartResults<T>> {
+  const all = parts.flatMap((p) => p.statements);
+  const results = all.length > 0 ? await db.batch(all) : [];
+  let at = 0;
+  return parts.map((p) => {
+    const mine = results.slice(at, at + p.statements.length);
+    at += p.statements.length;
+    return p.read(mine);
+  }) as PartResults<T>;
+}
+
+function rowsOf<T>(result: D1Result | undefined): T[] {
+  return (result?.results ?? []) as T[];
+}
+
+const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+
+function emptyTotals(): Totals {
+  return { clicks: 0, estimated_uniques: 0, bots: 0, imported: 0, imported_bots: 0 };
+}
+
+/** Adds a row of the daily tables or of the raw clicks (they name the uniques `uniques`). */
+function addTotals(
+  into: Totals,
+  from: {
+    clicks?: unknown;
+    uniques?: unknown;
+    bots?: unknown;
+    imported?: unknown;
+    imported_bots?: unknown;
+  },
+): void {
+  into.clicks += num(from.clicks);
+  if (into.estimated_uniques !== null) into.estimated_uniques += num(from.uniques);
+  into.bots += num(from.bots);
+  into.imported += num(from.imported);
+  into.imported_bots += num(from.imported_bots);
+}
+
+/** With bots: `clicks` includes the bot clicks, and `imported` the imported bot clicks. */
+function withBots<T extends Totals>(t: T, bots: boolean): T {
+  if (!bots) return t;
+  return { ...t, clicks: t.clicks + t.bots, imported: t.imported + t.imported_bots };
+}
+
+function sumTotals(items: Totals[]): Totals {
+  const out = emptyTotals();
+  for (const t of items) {
+    out.clicks += t.clicks;
+    if (out.estimated_uniques !== null) {
+      out.estimated_uniques =
+        t.estimated_uniques === null ? null : out.estimated_uniques + t.estimated_uniques;
+    }
+    out.bots += t.bots;
+    out.imported += t.imported;
+    out.imported_bots += t.imported_bots;
+  }
+  return out;
+}
+
+/** The daily series of `range` and of the period before it, from daily rows and raw rows. */
+function buildDays(
+  range: DayRange,
+  daily: DailyRow[],
+  raw: RawDayRow[],
+  bots: boolean,
+): Pick<DayReport, "from" | "to" | "days" | "bots_included" | "totals" | "series" | "previous"> {
+  const prev = previousRange(range);
+  const byDay = new Map<number, Totals>();
+  const at = (day: number): Totals => {
+    let t = byDay.get(day);
+    if (!t) {
+      t = emptyTotals();
+      byDay.set(day, t);
+    }
+    return t;
+  };
+  for (const r of daily) addTotals(at(r.day), r);
+  for (const r of raw) addTotals(at(r.day), r);
+
+  const series = (r: DayRange): SeriesDay[] => {
+    const out: SeriesDay[] = [];
+    for (let day = r.from; day <= r.to; day++) {
+      const t = byDay.get(day) ?? emptyTotals();
+      out.push({ date: formatDay(day), ...withBots(t, bots) });
+    }
+    return out;
+  };
+  const current = series(range);
+  const before = series(prev);
+  return {
+    ...rangeView(range),
+    bots_included: bots,
+    totals: sumTotals(current),
+    series: current,
+    previous: { ...rangeView(prev), totals: sumTotals(before), series: before },
+  };
+}
+
+function emptyBreakdowns(): Breakdowns {
+  return { referrer_host: [], country: [], device: [], browser: [], os: [] };
+}
+
+/** Adds up breakdown rows by dimension and value, and sorts each list, most clicks first. */
+function buildBreakdowns(rows: DimRow[]): Breakdowns {
+  const maps = new Map<string, Map<string, BreakdownRow>>();
+  for (const r of rows) {
+    if (!(DIMS as readonly string[]).includes(r.dim)) continue;
+    let m = maps.get(r.dim);
+    if (!m) {
+      m = new Map();
+      maps.set(r.dim, m);
+    }
+    const value = typeof r.value === "string" ? r.value : "";
+    const row = m.get(value) ?? { value, clicks: 0, imported: 0 };
+    row.clicks += num(r.clicks);
+    row.imported += num(r.imported);
+    m.set(value, row);
+  }
+  const out = emptyBreakdowns();
+  for (const dim of DIMS) {
+    out[dim] = [...(maps.get(dim)?.values() ?? [])]
+      .filter((r) => r.clicks + r.imported > 0)
+      .sort(
+        (a, b) =>
+          b.clicks + b.imported - (a.clicks + a.imported) ||
+          (a.value < b.value ? -1 : a.value > b.value ? 1 : 0),
+      );
+  }
+  return out;
+}
+
+/** Dashboard totals of a domain: the series of `range` and of the period before it. */
+export function domainReportPart(
+  db: D1Database,
+  domainId: number,
+  range: DayRange,
+  bots: boolean,
+): Part<DayReport> {
+  const from = previousRange(range).from;
+  return {
+    statements: [
+      domainDailyRows(db, domainId, from, range.to),
+      domainRawRows(db, domainId, from, range.to),
+    ],
+    read: ([daily, raw]) => buildDays(range, rowsOf<DailyRow>(daily), rowsOf<RawDayRow>(raw), bots),
+  };
+}
+
+/**
+ * Link analytics: the series of `range` and of the period before it, and the five
+ * breakdowns of `range`. Call it only for a link of this domain (the routes check it).
+ */
+export function linkReportPart(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  range: DayRange,
+  bots: boolean,
+): Part<LinkDayReport> {
+  const from = previousRange(range).from;
+  return {
+    statements: [
+      linkDailyRows(db, domainId, linkId, from, range.to),
+      linkRawRows(db, domainId, linkId, from, range.to),
+      linkDailyDims(db, domainId, linkId, range.from, range.to),
+      linkRawDims(db, domainId, linkId, range.from, range.to, TOP_REFERRER_HOSTS, OTHER_HOSTS),
+    ],
+    read: ([daily, raw, dailyDims, rawDims]) => ({
+      ...buildDays(range, rowsOf<DailyRow>(daily), rowsOf<RawDayRow>(raw), bots),
+      breakdowns: buildBreakdowns([...rowsOf<DimRow>(dailyDims), ...rowsOf<DimRow>(rawDims)]),
+    }),
+  };
+}
+
+/**
+ * Link analytics for the last 24 hours (`range=24h`, Q53), by hour, from the raw clicks.
+ * Raw clicks of the last 3 days are always kept (retention is at least 2 days), so this
+ * does not change when a day is rolled up. Uniques are null: the rollup clears the hashes
+ * of yesterday (Q70). Imported clicks have no hours.
+ */
+export function linkHourPart(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  range: HourRange,
+  bots: boolean,
+): Part<HourReport> {
+  const prev = previousHours(range);
+  const both: HourRange = { start: prev.start, end: range.end };
+  return {
+    statements: [
+      linkHourRows(db, domainId, linkId, both.start, both.end, daysOfHours(both)),
+      linkHourDims(
+        db,
+        domainId,
+        linkId,
+        range.start,
+        range.end,
+        daysOfHours(range),
+        TOP_REFERRER_HOSTS,
+        OTHER_HOSTS,
+      ),
+    ],
+    read: ([hours, dims]) => {
+      const byHour = new Map<number, HourRow>();
+      for (const r of rowsOf<HourRow>(hours)) byHour.set(num(r.hour), r);
+      const series = (offset: number): SeriesHour[] => {
+        const out: SeriesHour[] = [];
+        for (let i = 0; i < HOURS_IN_RANGE; i++) {
+          const r = byHour.get(offset + i);
+          const t: Totals = {
+            clicks: num(r?.clicks),
+            estimated_uniques: null,
+            bots: num(r?.bots),
+            imported: 0,
+            imported_bots: 0,
+          };
+          const start = both.start + (offset + i) * HOUR_MS;
+          out.push({ hour: new Date(start).toISOString(), ...withBots(t, bots) });
+        }
+        return out;
+      };
+      const before = series(0);
+      const current = series(HOURS_IN_RANGE);
+      const view = (r: HourRange) => ({
+        from: new Date(r.start).toISOString(),
+        to: new Date(r.end).toISOString(),
+        hours: HOURS_IN_RANGE,
+      });
+      return {
+        range: "24h",
+        ...view(range),
+        bots_included: bots,
+        totals: sumTotals(current),
+        series: current,
+        previous: { ...view(prev), totals: sumTotals(before), series: before },
+        breakdowns: buildBreakdowns(rowsOf<DimRow>(dims)),
+      };
+    },
+  };
+}
+
+export interface ListStats {
+  /** The days of `last_14_days`. */
+  from: string;
+  to: string;
+  /** For each link: all-time clicks (Q51) and the clicks of each of the last 14 days. */
+  links: Map<number, { all_time: number; last_14_days: number[] }>;
+}
+
+/**
+ * The numbers of the links list (Task 5): for each link of the page, its all-time clicks
+ * without bots (`link_totals`, the raw clicks after `rollup_day`, the imported clicks, and
+ * the YOURLS offset), and its clicks of the last 14 days with the imported clicks. One
+ * range read for each link, not the link's history.
+ */
+export function listStatsPart(
+  db: D1Database,
+  domainId: number,
+  ids: number[],
+  today: number,
+): Part<ListStats> {
+  const from = today - (LIST_SERIES_DAYS - 1);
+  const view = { from: formatDay(from), to: formatDay(today) };
+  if (ids.length === 0) {
+    return { statements: [], read: () => ({ ...view, links: new Map() }) };
+  }
+  return {
+    statements: [
+      linkTotalRows(db, domainId, ids),
+      linksDailyRows(db, domainId, ids, from, today),
+      linkRawDayRows(db, domainId, ids),
+    ],
+    read: ([totals, daily, raw]) => {
+      const links = new Map<number, { all_time: number; last_14_days: number[] }>();
+      const entry = (id: number) => {
+        let e = links.get(id);
+        if (!e) {
+          e = { all_time: 0, last_14_days: new Array<number>(LIST_SERIES_DAYS).fill(0) };
+          links.set(id, e);
+        }
+        return e;
+      };
+      const addDay = (id: number, day: number, n: number) => {
+        const i = day - from;
+        if (i >= 0 && i < LIST_SERIES_DAYS) {
+          const e = entry(id);
+          e.last_14_days[i] = (e.last_14_days[i] ?? 0) + n;
+        }
+      };
+      for (const r of rowsOf<LinkTotalRow>(totals)) entry(r.link_id).all_time += num(r.clicks);
+      for (const r of rowsOf<{ link_id: number; day: number; clicks: number; imported: number }>(
+        daily,
+      )) {
+        addDay(r.link_id, r.day, num(r.clicks) + num(r.imported));
+      }
+      for (const r of rowsOf<LinkRawDayRow>(raw)) {
+        entry(r.link_id).all_time += num(r.clicks);
+        addDay(r.link_id, r.day, num(r.clicks));
+      }
+      for (const id of ids) entry(id);
+      return { ...view, links };
+    },
+  };
+}
+
+/** The all-time clicks without bots of some links (Q51), for the YOURLS answers. */
+export function allTimeClicksPart(
+  db: D1Database,
+  domainId: number,
+  ids: number[],
+): Part<Map<number, number>> {
+  if (ids.length === 0) return { statements: [], read: () => new Map() };
+  return {
+    statements: [linkTotalRows(db, domainId, ids), linkRawDayRows(db, domainId, ids)],
+    read: ([totals, raw]) => {
+      const out = new Map<number, number>();
+      for (const id of ids) out.set(id, 0);
+      for (const r of rowsOf<LinkTotalRow>(totals)) {
+        out.set(r.link_id, (out.get(r.link_id) ?? 0) + num(r.clicks));
+      }
+      for (const r of rowsOf<LinkRawDayRow>(raw)) {
+        out.set(r.link_id, (out.get(r.link_id) ?? 0) + num(r.clicks));
+      }
+      return out;
+    },
+  };
+}
+
+export interface DomainLinkTotals {
+  total_links: number;
+  total_clicks: number;
+}
+
+/** YOURLS `db-stats`: the links that are not deleted and their all-time clicks without bots. */
+export function domainLinkTotalsPart(db: D1Database, domainId: number): Part<DomainLinkTotals> {
+  return {
+    statements: [domainLinkTotals(db, domainId)],
+    read: ([r]) => {
+      const row = rowsOf<DomainLinkTotals>(r)[0];
+      return { total_links: num(row?.total_links), total_clicks: num(row?.total_clicks) };
+    },
+  };
+}
+
+/** YOURLS `stats`: a page of links in the order of the filter, with their all-time clicks. */
+export function statsLinksPart(
+  db: D1Database,
+  domainId: number,
+  filter: StatsFilter,
+  limit: number,
+  start: number,
+): Part<StatsLinkRow[]> {
+  return {
+    statements: [statsLinks(db, domainId, filter, limit, start)],
+    read: ([r]) => rowsOf<StatsLinkRow>(r),
+  };
+}
+
+export interface HistoryItem {
+  /** The destination that the link had before the change. */
+  destination: string;
+  /** Who changed it: `admin`, `api`, or `emdash`. */
+  source: string;
+  /** When it changed, ISO 8601. */
+  changed_at: string;
+}
+
+/** The last 50 destination changes of a link, newest first (Q53: a list, no restore). */
+export function historyPart(db: D1Database, domainId: number, linkId: number): Part<HistoryItem[]> {
+  return {
+    statements: [destinationHistory(db, domainId, linkId, 50)],
+    read: ([r]) =>
+      rowsOf<HistoryRow>(r).map((h) => ({
+        destination: h.destination,
+        source: h.source,
+        changed_at: new Date(h.changed_at).toISOString(),
+      })),
+  };
+}
+
+/** The steps of the daily job, as `src/cron/status.ts` writes them. */
+const STEP_NAMES = ["salts", "rollup", "prune", "storage", "housekeeping"] as const;
+const STEP_CODES = ["ok", "budget", "calls", "d1_error"] as const;
+
+/**
+ * The usage notes for the owner (Tasks 4 and 7): raw facts, no thresholds. Only known
+ * fields of known types are passed on, so a stored value cannot add other data.
+ */
+export interface UsageNotes {
+  /** Today the click limit or the write budget was reached, so clicks are not recorded. */
+  clicks_stopped: boolean;
+  /** The storage warning of the daily job, or null. */
+  storage_warning: { at: string; size_bytes: number; guard_mb: number } | null;
+  /** The status of the last run of the daily job, or null before the first run. */
+  cron_status: {
+    started_at: string | null;
+    ended_at: string | null;
+    last_ok_at: string | null;
+    lag_days: number | null;
+    steps: Partial<Record<(typeof STEP_NAMES)[number], (typeof STEP_CODES)[number]>>;
+  } | null;
+  /** The last day of this domain whose totals are in the daily tables, or null. */
+  rollup_day: string | null;
+}
+
+function parseJson(text: unknown): Record<string, unknown> | null {
+  if (typeof text !== "string") return null;
+  try {
+    const v: unknown = JSON.parse(text);
+    return typeof v === "object" && v !== null && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isoOrNull(v: unknown): string | null {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0
+    ? new Date(v).toISOString()
+    : null;
+}
+
+function intOrNull(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
+}
+
+export function usagePart(db: D1Database, domainId: number, today: number): Part<UsageNotes> {
+  return {
+    statements: [usageToday(db, today), jobSettings(db, domainId)],
+    read: ([usage, settings]) => {
+      const notes: UsageNotes = {
+        clicks_stopped: num(rowsOf<{ clicks_stopped: number }>(usage)[0]?.clicks_stopped) === 1,
+        storage_warning: null,
+        cron_status: null,
+        rollup_day: null,
+      };
+      for (const s of rowsOf<{ domain_id: number; key: string; value: string }>(settings)) {
+        if (s.domain_id === 0 && s.key === "storage_warning") {
+          const v = parseJson(s.value);
+          const at = isoOrNull(v?.at);
+          const size = intOrNull(v?.size_bytes);
+          const guard = intOrNull(v?.guard_mb);
+          if (at !== null && size !== null && guard !== null) {
+            notes.storage_warning = { at, size_bytes: size, guard_mb: guard };
+          }
+        } else if (s.domain_id === 0 && s.key === "cron_status") {
+          const v = parseJson(s.value);
+          if (!v) continue;
+          const steps: NonNullable<UsageNotes["cron_status"]>["steps"] = {};
+          const raw = v.steps;
+          if (typeof raw === "object" && raw !== null) {
+            for (const name of STEP_NAMES) {
+              const code = (raw as Record<string, unknown>)[name];
+              if ((STEP_CODES as readonly unknown[]).includes(code)) {
+                steps[name] = code as (typeof STEP_CODES)[number];
+              }
+            }
+          }
+          notes.cron_status = {
+            started_at: isoOrNull(v.started_at),
+            ended_at: isoOrNull(v.ended_at),
+            last_ok_at: isoOrNull(v.last_ok_at),
+            lag_days: intOrNull(v.lag_days),
+            steps,
+          };
+        } else if (s.domain_id === domainId && s.key === "rollup_day") {
+          const day = Number(s.value);
+          notes.rollup_day = Number.isSafeInteger(day) ? formatDay(day) : null;
+        }
+      }
+      return notes;
+    },
+  };
+}
+
+/* CSV (shared/csv.ts guards every text cell). */
+
+export const CSV_REPORTS = ["daily", ...DIMS] as const;
+export type CsvReport = (typeof CSV_REPORTS)[number];
+
+/** The daily series as CSV. With bots, the click columns include the bot clicks. */
+export function dailyCsv(report: DayReport): string {
+  const b = report.bots_included;
+  return toCsv(
+    [
+      "date",
+      b ? "clicks_with_bots" : "clicks",
+      "estimated_unique_visitors",
+      "bot_clicks",
+      b ? "imported_clicks_with_bots" : "imported_clicks",
+      "imported_bot_clicks",
+    ],
+    report.series.map((d) => [
+      d.date,
+      d.clicks,
+      d.estimated_uniques,
+      d.bots,
+      d.imported,
+      d.imported_bots,
+    ]),
+  );
+}
+
+/** One breakdown as CSV. Breakdowns never count bot clicks. */
+export function breakdownCsv(report: LinkDayReport, dim: StatsDim): string {
+  return toCsv(
+    [dim, "clicks", "imported_clicks"],
+    report.breakdowns[dim].map((r) => [r.value, r.clicks, r.imported]),
+  );
+}

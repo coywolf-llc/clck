@@ -266,8 +266,10 @@ export interface ListFilter {
   tag?: string | undefined;
   source?: string | undefined;
   campaign?: string | undefined;
-  /** Rows older than this position (created_at, id). */
+  /** Rows older than this position (created_at, id). For the order "newest". */
   before?: { createdAt: number; id: number } | undefined;
+  /** Rows after this position (all-time clicks, id). For the order "clicks". */
+  afterClicks?: { clicks: number; id: number } | undefined;
   limit: number;
 }
 
@@ -276,10 +278,10 @@ function likePattern(q: string): string {
   return `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 }
 
-/** Links of one domain, newest first. Returns `limit + 1` rows so the caller can tell if more exist. */
-export function listLinks(db: D1Database, domainId: number, f: ListFilter): Promise<LinkRow[]> {
+/** The conditions of a filter (search, source, campaign, tag) on `links`, without the position. */
+function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
   const where: string[] = [];
-  const params: Param[] = [domainId];
+  const params: Param[] = [];
   if (f.q) {
     const p = likePattern(f.q);
     where.push(
@@ -302,17 +304,65 @@ export function listLinks(db: D1Database, domainId: number, f: ListFilter): Prom
     );
     params.push(f.tag);
   }
+  return { where, params };
+}
+
+/** Links of one domain, newest first. Returns `limit + 1` rows so the caller can tell if more exist. */
+export function listLinks(db: D1Database, domainId: number, f: ListFilter): Promise<LinkRow[]> {
+  const { where, params } = filterWhere(f);
   if (f.before) {
     where.push("(created_at < ? OR (created_at = ? AND id < ?))");
     params.push(f.before.createdAt, f.before.createdAt, f.before.id);
   }
-  params.push(f.limit + 1);
   return all<LinkRow>(
     db,
     `SELECT * FROM links WHERE domain_id = ? AND deleted_at IS NULL
      ${where.map((w) => `AND ${w}`).join("\n")}
      ORDER BY created_at DESC, id DESC LIMIT ?`,
+    domainId,
     ...params,
+    f.limit + 1,
+  );
+}
+
+/**
+ * The all-time clicks of a link for the order "Clicks, all time" (Q52): the YOURLS offset
+ * and `link_totals` (live and imported clicks up to the last rollup). Clicks of the days
+ * that are not rolled up yet (today) are not in the order.
+ */
+const SORT_CLICKS =
+  "(links.imported_click_offset + COALESCE(t.clicks, 0) + COALESCE(t.imported, 0))";
+
+export type LinkRowWithClicks = LinkRow & { sort_clicks: number };
+
+/**
+ * Links of one domain, most all-time clicks first (Q52). It reads every link of the domain
+ * with its `link_totals` row (about two rows for each link) and sorts in D1. There is no
+ * index on the clicks, so the rollup writes no more rows. Returns `limit + 1` rows.
+ */
+export function listLinksByClicks(
+  db: D1Database,
+  domainId: number,
+  f: ListFilter,
+): Promise<LinkRowWithClicks[]> {
+  const { where, params } = filterWhere(f);
+  if (f.afterClicks) {
+    where.push(`(${SORT_CLICKS} < ? OR (${SORT_CLICKS} = ? AND links.id < ?))`);
+    params.push(f.afterClicks.clicks, f.afterClicks.clicks, f.afterClicks.id);
+  }
+  // The filters name the columns of `links` without a table name. `link_totals` has none
+  // of these names except `domain_id`, which is always written with its table here.
+  return all<LinkRowWithClicks>(
+    db,
+    `SELECT links.*, ${SORT_CLICKS} AS sort_clicks
+     FROM links
+     LEFT JOIN link_totals t ON t.domain_id = links.domain_id AND t.link_id = links.id
+     WHERE links.domain_id = ? AND deleted_at IS NULL
+     ${where.map((w) => `AND ${w}`).join("\n")}
+     ORDER BY sort_clicks DESC, links.id DESC LIMIT ?`,
+    domainId,
+    ...params,
+    f.limit + 1,
   );
 }
 

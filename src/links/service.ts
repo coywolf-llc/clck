@@ -23,6 +23,7 @@ import {
   type LinkChanges,
   type ListFilter,
   listLinks,
+  listLinksByClicks,
   softDeleteLink,
   tagsForLinks,
   updateLink,
@@ -413,6 +414,10 @@ export async function removeLink(db: D1Database, domainId: number, id: number): 
   }
 }
 
+/** The order of a links list: newest first, or most all-time clicks first (Q52). */
+export const LINK_SORTS = ["newest", "clicks"] as const;
+export type LinkSort = (typeof LINK_SORTS)[number];
+
 export interface ListQuery {
   q?: string | undefined;
   tag?: string | undefined;
@@ -420,23 +425,44 @@ export interface ListQuery {
   campaign?: string | undefined;
   cursor?: string | undefined;
   limit?: number | undefined;
+  /** Default "newest". */
+  sort?: LinkSort | undefined;
+  /** The largest page. Default 100. */
+  maxLimit?: number | undefined;
 }
 
 export function encodeCursor(row: LinkRow): string {
   return btoa(`${row.created_at}:${row.id}`).replace(/=+$/, "");
 }
 
+function cursorText(cursor: string): string {
+  try {
+    return atob(cursor);
+  } catch {
+    return "";
+  }
+}
+
+function invalidCursor(): ServiceError {
+  return new ServiceError(400, "invalid_cursor", "The cursor is not valid.", "cursor");
+}
+
 /** The position of a list cursor. Throws ServiceError (400) when the cursor is not valid. */
 export function decodeCursor(cursor: string): { createdAt: number; id: number } {
-  let text = "";
-  try {
-    text = atob(cursor);
-  } catch {
-    // handled below
-  }
-  const m = /^(\d+):(\d+)$/.exec(text);
-  if (!m) throw new ServiceError(400, "invalid_cursor", "The cursor is not valid.", "cursor");
+  const m = /^(\d+):(\d+)$/.exec(cursorText(cursor));
+  if (!m) throw invalidCursor();
   return { createdAt: Number(m[1]), id: Number(m[2]) };
+}
+
+/** The cursor of the order "clicks": `c:<all-time clicks>:<id>`. */
+function encodeClicksCursor(clicks: number, id: number): string {
+  return btoa(`c:${clicks}:${id}`).replace(/=+$/, "");
+}
+
+function decodeClicksCursor(cursor: string): { clicks: number; id: number } {
+  const m = /^c:(\d{1,15}):(\d{1,15})$/.exec(cursorText(cursor));
+  if (!m) throw invalidCursor();
+  return { clicks: Number(m[1]), id: Number(m[2]) };
 }
 
 export async function searchLinks(
@@ -444,16 +470,29 @@ export async function searchLinks(
   domainId: number,
   query: ListQuery,
 ): Promise<{ links: { link: LinkRow; tags: string[] }[]; nextCursor: string | null }> {
-  const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50) || 50, 1), 100);
+  const max = query.maxLimit ?? 100;
+  const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50) || 50, 1), max);
+  const byClicks = query.sort === "clicks";
   const filter: ListFilter = {
     q: query.q?.trim() || undefined,
     tag: query.tag?.trim().toLowerCase() || undefined,
     source: query.source?.trim() || undefined,
     campaign: query.campaign?.trim().toLowerCase() || undefined,
-    before: query.cursor ? decodeCursor(query.cursor) : undefined,
+    before: query.cursor && !byClicks ? decodeCursor(query.cursor) : undefined,
+    afterClicks: query.cursor && byClicks ? decodeClicksCursor(query.cursor) : undefined,
     limit,
   };
-  const rows = await listLinks(db, domainId, filter);
+  let rows: LinkRow[];
+  let next: ((last: LinkRow) => string) | null;
+  if (byClicks) {
+    const sorted = await listLinksByClicks(db, domainId, filter);
+    const clicksOf = new Map(sorted.map((r) => [r.id, r.sort_clicks]));
+    rows = sorted;
+    next = (last) => encodeClicksCursor(clicksOf.get(last.id) ?? 0, last.id);
+  } else {
+    rows = await listLinks(db, domainId, filter);
+    next = encodeCursor;
+  }
   const page = rows.slice(0, limit);
   const tags = await tagsForLinks(
     db,
@@ -463,6 +502,6 @@ export async function searchLinks(
   const last = page[page.length - 1];
   return {
     links: page.map((link) => ({ link, tags: tags.get(link.id) ?? [] })),
-    nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
+    nextCursor: rows.length > limit && last ? next(last) : null,
   };
 }

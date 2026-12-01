@@ -137,7 +137,7 @@ describe("REST API", () => {
     expect(list.links).toHaveLength(0);
   });
 
-  it("serves an OpenAPI 3.1 document with every Phase 1 route", async () => {
+  it("serves an OpenAPI 3.1 document with every route", async () => {
     const res = await call(A, "/openapi.json", null);
     expect(res.status).toBe(200);
     const doc = (await res.json()) as {
@@ -147,6 +147,9 @@ describe("REST API", () => {
     expect(doc.openapi).toBe("3.1.0");
     expect(Object.keys(doc.paths["/links"] ?? {}).sort()).toEqual(["get", "post"]);
     expect(Object.keys(doc.paths["/links/{id}"] ?? {}).sort()).toEqual(["delete", "get", "patch"]);
+    expect(Object.keys(doc.paths["/links/{id}/stats"] ?? {})).toEqual(["get"]);
+    expect(Object.keys(doc.paths["/stats"] ?? {})).toEqual(["get"]);
+    expect(JSON.stringify(doc.paths["/stats"])).toContain("stats:read");
   });
 
   it("answers 400 for a body that is not JSON", async () => {

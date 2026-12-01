@@ -1,0 +1,204 @@
+import { createExecutionContext, env } from "cloudflare:test";
+import { beforeAll, describe, expect, it } from "vitest";
+import { dayOf, dayStart } from "../../shared/day";
+import { handleRequest } from "../../src/app";
+import { createApiToken } from "../../src/auth/api-tokens";
+import type { AppEnv } from "../../src/env";
+import { resetDb } from "./helpers/db";
+import { readMeter, setRollupDay } from "./helpers/reports";
+import { api, type Owner, PRIMARY, setupOwner } from "./helpers/request";
+
+/**
+ * The rows-read budget of the reports (docs/plan-phase-2.md, Task 5). The D1 read limit is
+ * for the whole account, and at the limit every redirect fails (R10). So each report call
+ * must read a bounded number of rows, not the history of a domain.
+ *
+ * The seeded domain: 5,000 links, 90 days of totals (1,000 links with clicks each day,
+ * five breakdown rows for each), `link_totals` for every link, the daily job done up to
+ * yesterday, and 3,000 raw clicks today. Each call is measured with `meta.rows_read`.
+ */
+
+const LINKS = 5_000;
+const CLICKS_TODAY = 3_000;
+const T = dayOf(Date.now());
+
+/**
+ * The caps for each call. They are the plan's numbers, except the order by clicks: the plan
+ * counted two rows read for each link (the link and its `link_totals` row), but D1 also
+ * counts each row that goes through the sort (the temporary B-tree). So the order "Clicks,
+ * all time" reads three rows for each link of the domain: 15,000 at 5,000 links, plus the
+ * numbers of the page.
+ */
+const BUDGET = {
+  listPage: 2_500,
+  listByClicks: 16_000,
+  dashboard: 3_500,
+  linkAnalytics30: 2_500,
+};
+
+let owner: Owner;
+let domainId: number;
+let firstLink: number;
+/** The link with the most raw clicks today. */
+let busyLink: number;
+
+async function seed(): Promise<void> {
+  const db = env.DB;
+  const base = Date.now() - 10 * 86_400_000;
+  await db
+    .prepare(
+      `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?3)
+       INSERT INTO links (domain_id, slug, destination, status_code, query_mode, source,
+         created_at, updated_at)
+       SELECT ?1, 'link' || i, 'https://example.com/page/' || i, 301, 'pass', 'admin',
+         ?2 + i, ?2 + i
+       FROM seq`,
+    )
+    .bind(domainId, base, LINKS)
+    .run();
+  firstLink = (await db
+    .prepare("SELECT MIN(id) AS id FROM links WHERE domain_id = ?")
+    .bind(domainId)
+    .first<number>("id")) as number;
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO link_totals (domain_id, link_id, clicks, bots)
+         SELECT domain_id, id, (id * 7) % 500, id % 3 FROM links WHERE domain_id = ?1`,
+      )
+      .bind(domainId),
+    db
+      .prepare(
+        `WITH RECURSIVE d (day) AS (SELECT ?2 UNION ALL SELECT day + 1 FROM d WHERE day < ?3)
+         INSERT INTO daily_link_stats (domain_id, link_id, day, clicks, uniques, bots)
+         SELECT ?1, l.id, d.day, 3, 2, 1
+         FROM d JOIN links l ON l.domain_id = ?1 AND (l.id + d.day) % 5 = 0`,
+      )
+      .bind(domainId, T - 90, T - 1),
+    db
+      .prepare(
+        `WITH RECURSIVE d (day) AS (SELECT ?2 UNION ALL SELECT day + 1 FROM d WHERE day < ?3),
+         v (dim, value) AS (VALUES ('referrer_host', 'news.example'), ('country', 'US'),
+           ('device', 'desktop'), ('browser', 'Chrome'), ('os', 'macOS'))
+         INSERT INTO daily_dim_stats (domain_id, link_id, day, dim, value, clicks)
+         SELECT ?1, l.id, d.day, v.dim, v.value, 3
+         FROM d JOIN links l ON l.domain_id = ?1 AND (l.id + d.day) % 5 = 0 JOIN v`,
+      )
+      .bind(domainId, T - 90, T - 1),
+    db
+      .prepare(
+        `WITH RECURSIVE d (day) AS (SELECT ?2 UNION ALL SELECT day + 1 FROM d WHERE day < ?3)
+         INSERT INTO daily_domain_stats (domain_id, day, clicks, uniques, bots)
+         SELECT ?1, day, 3000, 2000, 1000 FROM d`,
+      )
+      .bind(domainId, T - 90, T - 1),
+    db
+      .prepare(
+        `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?4)
+         INSERT INTO clicks (domain_id, day, link_id, id, ts, referrer, referrer_host, country,
+           device, browser, os, is_bot, visitor_hash)
+         SELECT ?1, ?2, ?3 + (i * i) % 2000, i, ?2 * 86400000 + i, 'https://news.example/a',
+           'news.example', 'US', 'mobile', 'Safari', 'iOS', i % 10 = 0,
+           CASE WHEN i % 10 = 0 THEN NULL ELSE randomblob(8) END
+         FROM seq`,
+      )
+      .bind(domainId, T, firstLink, CLICKS_TODAY),
+  ]);
+  await setRollupDay(domainId, T - 1);
+  busyLink = (await db
+    .prepare(
+      `SELECT link_id FROM clicks WHERE domain_id = ? AND day = ?
+       GROUP BY link_id ORDER BY COUNT(*) DESC LIMIT 1`,
+    )
+    .bind(domainId, T)
+    .first<number>("link_id")) as number;
+}
+
+async function measure(path: string): Promise<{ rowsRead: number; body: unknown }> {
+  const meter = readMeter();
+  const res = await api(path, { cookie: owner.cookie, env: { DB: meter.db } });
+  expect(res.status).toBe(200);
+  const body = await res.json();
+  return { rowsRead: meter.rowsRead, body };
+}
+
+describe("rows read by the reports", () => {
+  beforeAll(async () => {
+    await resetDb();
+    owner = await setupOwner();
+    domainId = (await env.DB.prepare("SELECT id FROM domains WHERE is_primary = 1").first<number>(
+      "id",
+    )) as number;
+    await seed();
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE day = ?")
+        .bind(T)
+        .first<number>("n"),
+    ).toBe(CLICKS_TODAY);
+  }, 120_000);
+
+  it("a page of the links list with numbers", async () => {
+    const { rowsRead, body } = await measure(`/domains/${domainId}/links?stats=1`);
+    const page = body as { links: { stats: { all_time: number } }[]; nextCursor: string };
+    expect(page.links).toHaveLength(50);
+    expect(rowsRead).toBeLessThan(BUDGET.listPage);
+    const next = await measure(
+      `/domains/${domainId}/links?stats=1&cursor=${encodeURIComponent(page.nextCursor)}`,
+    );
+    expect(next.rowsRead).toBeLessThan(BUDGET.listPage);
+  });
+
+  it("the links list sorted by all-time clicks (Q52)", async () => {
+    const { rowsRead, body } = await measure(`/domains/${domainId}/links?stats=1&sort=clicks`);
+    const page = body as { links: { id: number }[]; nextCursor: string };
+    expect(page.links).toHaveLength(50);
+    expect(rowsRead).toBeLessThan(BUDGET.listByClicks);
+    const next = await measure(
+      `/domains/${domainId}/links?stats=1&sort=clicks&cursor=${encodeURIComponent(page.nextCursor)}`,
+    );
+    expect(next.rowsRead).toBeLessThan(BUDGET.listByClicks);
+  });
+
+  it("the dashboard totals, with the usage notes of the owner", async () => {
+    const { rowsRead, body } = await measure(`/domains/${domainId}/stats`);
+    const report = body as { totals: { clicks: number }; usage: unknown };
+    expect(report.totals.clicks).toBe(29 * 3000 + CLICKS_TODAY * 0.9);
+    expect(report.usage).toBeDefined();
+    expect(rowsRead).toBeLessThan(BUDGET.dashboard);
+  });
+
+  it("link analytics for 30 days, and for 24 hours", async () => {
+    const { rowsRead, body } = await measure(`/domains/${domainId}/links/${busyLink}/stats`);
+    expect((body as { series: unknown[] }).series).toHaveLength(30);
+    expect(rowsRead).toBeLessThan(BUDGET.linkAnalytics30);
+    const hours = await measure(`/domains/${domainId}/links/${busyLink}/stats?range=24h`);
+    expect(hours.rowsRead).toBeLessThan(BUDGET.linkAnalytics30);
+    const year = await measure(
+      `/domains/${domainId}/links/${busyLink}/stats?from=${new Date(dayStart(T - 365)).toISOString().slice(0, 10)}`,
+    );
+    expect(year.rowsRead).toBeLessThan(BUDGET.linkAnalytics30 * 2);
+  });
+
+  it("the REST stats routes", async () => {
+    const { token } = await createApiToken(env.DB, domainId, {
+      name: "stats",
+      scopes: ["stats:read"],
+      expiresAt: null,
+      createdBy: null,
+    });
+    const rest = async (path: string) => {
+      const meter = readMeter();
+      const res = await handleRequest(
+        new Request(`${PRIMARY}/api/v1${path}`, { headers: { Authorization: `Bearer ${token}` } }),
+        { ...env, DB: meter.db } as AppEnv,
+        createExecutionContext(),
+      );
+      expect(res.status).toBe(200);
+      await res.arrayBuffer();
+      return meter.rowsRead;
+    };
+    expect(await rest("/stats")).toBeLessThan(BUDGET.dashboard);
+    expect(await rest(`/links/${busyLink}/stats`)).toBeLessThan(BUDGET.linkAnalytics30);
+  });
+});
