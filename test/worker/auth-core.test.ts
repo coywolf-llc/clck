@@ -79,7 +79,9 @@ describe("encryption", () => {
   it("refuses a changed ciphertext and another context", async () => {
     const value = await encrypt(appEnv, "secret", "totp:1");
     const [v, iv, ct] = value.split(".") as [string, string, string];
-    const flipped = `${v}.${iv}.${ct.slice(0, -2)}${ct.endsWith("A") ? "B" : "A"}${ct.slice(-1)}`;
+    // Change the second-to-last character. It is always a full 6 bits of the ciphertext.
+    const flipped = `${v}.${iv}.${ct.slice(0, -2)}${ct.at(-2) === "A" ? "B" : "A"}${ct.slice(-1)}`;
+    expect(flipped).not.toBe(value);
     await expect(decrypt(appEnv, flipped, "totp:1")).rejects.toThrow();
     await expect(decrypt(appEnv, value, "totp:2")).rejects.toThrow();
   });
