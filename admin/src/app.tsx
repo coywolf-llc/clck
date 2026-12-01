@@ -6,6 +6,7 @@ import { Sidebar } from "./components/sidebar";
 import { Account } from "./screens/Account";
 import { Cloudflare } from "./screens/Cloudflare";
 import { Domains } from "./screens/Domains";
+import { LinkDetail } from "./screens/LinkDetail";
 import { LinkForm } from "./screens/LinkForm";
 import { Links } from "./screens/Links";
 import { Login } from "./screens/Login";
@@ -98,6 +99,8 @@ function Screen() {
   if (path === "/admin/links/new") return <LinkForm />;
   const edit = /^\/admin\/links\/(\d+)$/.exec(path);
   if (edit) return <LinkForm id={Number(edit[1])} />;
+  const stats = /^\/admin\/links\/(\d+)\/stats$/.exec(path);
+  if (stats) return <LinkDetail id={Number(stats[1])} />;
   if (path === "/admin/domains")
     return (
       <OwnerOnly>

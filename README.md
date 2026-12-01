@@ -21,7 +21,7 @@ You install it in your own Cloudflare account. Your links and click data stay in
 
 ## Status
 
-CLCK is built in phases. Phase 1 of 5 is done:
+CLCK is built in phases. Phase 1 of 5 is done, and Phase 2 is in progress:
 
 - Short links on one or more domains, with each domain's root and not-found settings.
 - Passkey sign-in, authenticator-app codes, recovery codes, and a password as a fallback.
@@ -29,8 +29,10 @@ CLCK is built in phases. Phase 1 of 5 is done:
 - The REST API (`/api/v1`) and the YOURLS-compatible `shorturl` and `expand` actions.
 - Setup with one command and a Cloudflare API token (`npm run setup`), and `npm run cf` for secrets, variables, versions, rollback, and custom domains.
 - An optional Cloudflare screen in the admin: domain checks, edge security, WAF and cache rules, the sign-in rate limit, cache purge, and the Worker's status.
+- Click recording without IP addresses, and the daily job that rolls up clicks into daily totals.
+- Click reports: totals for each domain, all-time clicks and a 14-day sparkline for each link, and link analytics with clicks for each day or hour, the previous period, referrers, countries, devices, browsers, operating systems, the destination history, and CSV export. The REST API has `/links/{id}/stats` and `/stats`, and the YOURLS-compatible API has `url-stats`, `stats`, and `db-stats`.
 
-Not built yet: click recording and reports, YOURLS import, UTM templates and channel links, QR codes, Fathom, Safe Browsing, link rules (expiry, password, preview), and link-in-bio pages. See [docs/spec.md](docs/spec.md#16-phases).
+Not built yet: invites and roles for each domain, YOURLS import, UTM templates and channel links, QR codes, Fathom, Safe Browsing, link rules (expiry, password, preview), and link-in-bio pages. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 

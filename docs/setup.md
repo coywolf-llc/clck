@@ -299,6 +299,9 @@ npm run cf -- secrets delete SETUP_TOKEN
 1. Sign in at `https://<primary-domain>/login`.
 2. In **Links**, select **New link**. Type a destination and select **Create link**.
 3. Open the short link in a private browser window. Make sure that it redirects.
+4. Make sure that the click shows in the report. In **Links**, select the slug of the link. The click is in **Clicks per day**, on today's date (UTC). It shows at once. If the report was open before the click, reload the page.
+
+   Use a private window or another browser for step 3. The app does not count your own clicks while you are signed in to the admin (on the primary domain only). It does not count a request from `curl` either: that is a bot click.
 
 ## 10. Set the root of each domain
 

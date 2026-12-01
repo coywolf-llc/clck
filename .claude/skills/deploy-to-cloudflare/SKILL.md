@@ -81,7 +81,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 11. Delete the setup token: `npx wrangler secret delete SETUP_TOKEN`.
 12. Test:
     - `curl -sI https://<primary domain>/_health` must return `200`.
-    - Tell the user to make a test link and open it.
+    - Tell the user to make a test link and open it in a private browser window. Then tell them to select the slug in **Links** and check that the click shows in **Clicks per day**. Clicks of a signed-in admin on the primary domain and `curl` requests are not counted.
 13. Ask the user where the root of the primary domain must go: a redirect URL, or not found (the default). Tell them to set it in the admin: **Domains and API** > **Settings** for the domain > **Root of the domain** > **Save settings**. Recommend 302 until they are sure about the target.
 14. Tell the user what you did. Include the sign-in URL `https://<primary domain>/login`. Tell them to commit the changed `wrangler.jsonc` if they want to keep it.
 

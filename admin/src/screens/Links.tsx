@@ -272,14 +272,21 @@ export function Links() {
                 <tr key={`${link.domain ?? ""}${link.id}`}>
                   <td>
                     <div class="stack-sm">
-                      <a
-                        class="slug"
-                        href={link.short_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        /{link.slug}
-                      </a>
+                      {all ? (
+                        <a
+                          class="slug"
+                          href={link.short_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          /{link.slug}
+                        </a>
+                      ) : (
+                        // The report of the link (LinkDetail.dc.html), as in Main.dc.html.
+                        <a class="slug" href={`/admin/links/${link.id}/stats`}>
+                          /{link.slug}
+                        </a>
+                      )}
                       <CopyButton text={link.short_url} label="Copy" small />
                     </div>
                   </td>
