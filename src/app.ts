@@ -2,10 +2,12 @@ import { reservedSegment } from "../shared/reserved";
 import { slugProblem } from "../shared/slug";
 import { findDomainByHostname } from "./db/domains";
 import type { AppEnv } from "./env";
+import { requestDomain } from "./http/context";
 import { jsonError, methodNotAllowed, plainNotFound, redirect } from "./http/errors";
 import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
 import { adminApi } from "./routes/admin-api/app";
 import { adminShell } from "./routes/admin-shell";
+import { apiV1 } from "./routes/api-v1/index";
 import { health } from "./routes/health";
 import { notFound } from "./routes/not-found";
 import { lookupRedirect } from "./routes/redirect";
@@ -94,7 +96,10 @@ export async function handleRequest(
   if (!domain) return plainNotFound();
 
   // 4. REST API for this domain.
-  if (reserved === "api") return jsonError(404, "not_found", "Not found.");
+  if (reserved === "api") {
+    requestDomain.set(request, domain);
+    return apiV1.fetch(request, env, ctx);
+  }
 
   // 5. YOURLS-compatible API for this domain.
   if (reserved === "yourls-api.php") return jsonError(404, "not_found", "Not found.");
