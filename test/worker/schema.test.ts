@@ -67,6 +67,40 @@ describe("schema", () => {
     }
   });
 
+  it("the five large tables have no foreign keys (Q68)", async () => {
+    for (const table of [
+      "clicks",
+      "daily_link_stats",
+      "daily_dim_stats",
+      "daily_domain_stats",
+      "link_totals",
+    ]) {
+      const fks = await env.DB.prepare(`PRAGMA foreign_key_list(${table})`).all();
+      expect(fks.results, table).toEqual([]);
+    }
+  });
+
+  it("clicks has only its primary key, so a click writes one row (Q36)", async () => {
+    const sql = await env.DB.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'clicks'",
+    ).first<{ sql: string }>();
+    expect(sql?.sql).toMatch(/WITHOUT ROWID/);
+    expect(sql?.sql).toMatch(/PRIMARY KEY \(domain_id, day, link_id, id\)/);
+    const indexes = await env.DB.prepare("PRAGMA index_list(clicks)").all<{ origin: string }>();
+    expect(indexes.results.map((i) => i.origin)).toEqual(["pk"]);
+  });
+
+  it("new columns whose list of values can grow have no CHECK list", async () => {
+    for (const table of ["clicks", "daily_dim_stats"]) {
+      const row = await env.DB.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+      )
+        .bind(table)
+        .first<{ sql: string }>();
+      expect(row?.sql).not.toMatch(/CHECK\s*\(\s*(device|browser|os|dim)\b/i);
+    }
+  });
+
   it("a slug is unique on its own domain only", async () => {
     const a = await seedDomain({ hostname: "a.example" });
     const b = await seedDomain({ hostname: "b.example" });

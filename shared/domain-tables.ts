@@ -5,4 +5,9 @@ export const DOMAIN_TABLES = [
   "destination_history",
   "api_tokens",
   "settings",
+  "clicks",
+  "daily_link_stats",
+  "daily_dim_stats",
+  "daily_domain_stats",
+  "link_totals",
 ] as const;

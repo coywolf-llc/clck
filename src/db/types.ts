@@ -1,4 +1,4 @@
-/** Row types for the Phase 1 tables (migrations/0001_init.sql). */
+/** Row types for the D1 tables (migrations/). */
 
 export type RootMode = "redirect" | "bio" | "not_found";
 export type NotFoundMode = "page" | "redirect_root";
@@ -117,4 +117,86 @@ export interface ApiTokenRow {
   last_used_at: number | null;
   created_by: number | null;
   created_at: number;
+}
+
+/* Row types for the Phase 2 click and report tables (migrations/0003_clicks_reports.sql). */
+
+/** The device of a click. The column has no CHECK list. The code checks the value. */
+export type Device = "desktop" | "mobile" | "tablet";
+
+/** A breakdown in daily_dim_stats. The column has no CHECK list. The code checks the value. */
+export type StatsDim = "referrer_host" | "country" | "device" | "browser" | "os";
+
+export interface ClickRow {
+  domain_id: number;
+  /** The UTC day of `ts` (shared/day.ts). */
+  day: number;
+  link_id: number;
+  /** A random 53-bit number, made in the Worker. */
+  id: number;
+  ts: number;
+  referrer: string | null;
+  referrer_host: string | null;
+  country: string | null;
+  device: Device | null;
+  browser: string | null;
+  os: string | null;
+  is_bot: 0 | 1;
+  /** The first 8 bytes of the uniques hash, until the daily job rolls up the day (Q70). */
+  visitor_hash: ArrayBuffer | null;
+}
+
+export interface SaltRow {
+  day: number;
+  salt: ArrayBuffer;
+}
+
+export interface DailyLinkStatsRow {
+  domain_id: number;
+  link_id: number;
+  day: number;
+  clicks: number;
+  uniques: number;
+  bots: number;
+  imported: number;
+  imported_bots: number;
+}
+
+export interface DailyDimStatsRow {
+  domain_id: number;
+  link_id: number;
+  day: number;
+  dim: StatsDim;
+  /** '' when the click had no value. '(other)' for referrer hosts after the top 20 (Q69). */
+  value: string;
+  clicks: number;
+  imported: number;
+}
+
+export interface DailyDomainStatsRow {
+  domain_id: number;
+  day: number;
+  clicks: number;
+  uniques: number;
+  bots: number;
+  imported: number;
+  imported_bots: number;
+}
+
+export interface LinkTotalsRow {
+  domain_id: number;
+  link_id: number;
+  clicks: number;
+  bots: number;
+  imported: number;
+  imported_bots: number;
+}
+
+export interface WriteUsageRow {
+  day: number;
+  /** An estimate: 1 click in 16 adds 16. */
+  click_rows: number;
+  import_rows: number;
+  cron_rows: number;
+  clicks_stopped: 0 | 1;
 }

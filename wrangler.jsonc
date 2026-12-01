@@ -37,6 +37,15 @@
     "PRIMARY_DOMAIN": "links.example.com",
     "UNIQUE_VISITORS": "on",
     "RAW_CLICK_RETENTION_DAYS": "90",
+    // Daily limits for the Workers Free plan. The D1 limits are shared by every database
+    // in the account, and at a limit no query runs, so redirects fail. Clicks, the daily
+    // job, and imports stop before that. 0 means no limit (Workers Paid plan).
+    // D1_WRITE_BUDGET: rows that this install writes to D1 in one UTC day.
+    // MAX_CLICKS_PER_DAY: clicks recorded in one UTC day. Redirects go on after it.
+    // STORAGE_GUARD_MB: database size at which the daily job warns and deletes old raw clicks.
+    "D1_WRITE_BUDGET": "90000",
+    "MAX_CLICKS_PER_DAY": "8000",
+    "STORAGE_GUARD_MB": "400",
     // The Worker name and account for the optional Cloudflare screen in the admin.
     // WORKER_NAME must match "name" above. `npm run setup` sets CF_ACCOUNT_ID.
     "WORKER_NAME": "clck",

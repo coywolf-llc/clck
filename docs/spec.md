@@ -46,7 +46,10 @@ Do not use KV, Queues, Durable Objects, R2, or external databases. One Worker an
 |---|---|
 | `PRIMARY_DOMAIN` | Domain for the admin, sign-in, and passkeys (WebAuthn RP ID) |
 | `UNIQUE_VISITORS` | `on` or `off` |
-| `RAW_CLICK_RETENTION_DAYS` | Default `90` |
+| `RAW_CLICK_RETENTION_DAYS` | Default `90`. A whole number from 2 to 3650. |
+| `D1_WRITE_BUDGET` | Rows that the install may write to D1 in one UTC day. Default `90000`. `0` means no budget. Clicks, the daily job, and imports check it, and 5,000 rows of it are kept for the admin and the APIs. |
+| `MAX_CLICKS_PER_DAY` | Clicks recorded in one UTC day. Default `8000`. `0` means no limit. After the limit, redirects work and clicks are not recorded until 00:00 UTC. |
+| `STORAGE_GUARD_MB` | Database size at which the daily job warns and deletes the oldest rolled-up raw clicks, then the oldest breakdown rows. Default `400`. `0` turns it off. |
 | `WORKER_NAME` | The Worker name, default `clck`. Must match `name`. The Cloudflare screen reads the Worker with it. |
 | `CF_ACCOUNT_ID` | The Cloudflare account ID for the Cloudflare screen. `npm run setup` writes it. When empty, the account is the only one that the token can see. |
 
@@ -60,6 +63,10 @@ Secrets:
 | `FATHOM_API_TOKEN` | No | Fathom reports |
 | `SAFE_BROWSING_API_KEY` | No | Destination checks |
 | `CF_API_TOKEN` | No | The one optional token for Cloudflare management in the admin (the admin token) |
+
+A number var with a value that is not a whole number in its range uses its default.
+
+The D1 daily limits are for the whole Cloudflare account, and at a limit no query runs, so redirects fail too. The write budget and the click limit keep the install under the Free plan limit.
 
 `observability.enabled` is `false`. Do not change it.
 
@@ -95,7 +102,7 @@ Order of checks for each request:
 
 ## 6. Data model
 
-All tables that hold domain data have `domain_id`. Every query filters by `domain_id`. Times are UTC, stored as integer milliseconds.
+All tables that hold domain data have `domain_id`. Every query filters by `domain_id`. Times are UTC, stored as integer milliseconds. A `day` is a UTC day, stored as the number of days since 1970-01-01 (`ts / 86400000`, rounded down).
 
 No table has a column for an IP address. A test checks this.
 
@@ -103,7 +110,7 @@ No table has a column for an IP address. A test checks this.
 |---|---|
 | `domains` | `id`, `hostname` (unique, lowercase), `is_primary`, `case_sensitive` (default off), `root_mode` (`redirect`, `bio`, `not_found`), `root_url`, `root_status` (301/302), `not_found_mode` (`page`, `redirect_root`), `default_status` (default 301), `fathom_site_id`, `created_at` |
 | `users` | `id`, `email`, `webauthn_user_id` (random user handle), `password_hash` (nullable), `role` (`owner`, `editor`, `viewer`), `locked_until`, `failed_attempts`, `created_at` |
-| `user_domains` | `user_id`, `domain_id`, `role` |
+| `user_domains` | `user_id`, `domain_id`, `role`, `created_at` |
 | `passkeys` | `id`, `user_id`, `credential_id`, `public_key`, `counter`, `transports`, `device_type`, `backed_up`, `aaguid`, `name`, `created_at`, `last_used_at` |
 | `totp` | `user_id`, `secret_encrypted`, `confirmed_at`, `last_used_step` (a code works one time) |
 | `recovery_codes` | `id`, `user_id`, `code_hash`, `used_at` |
@@ -116,22 +123,27 @@ No table has a column for an IP address. A test checks this.
 | `destination_groups` | `id`, `domain_id`, `name`, `destination` (shared destination for channel links) |
 | `destination_history` | `id`, `domain_id`, `link_id`, `destination`, `changed_by`, `source`, `changed_at` |
 | `utm_templates` | `id`, `domain_id`, `name`, `source`, `medium`, `campaign`, `term`, `content`, `extra`, `channels` (JSON) |
-| `clicks` | `id`, `domain_id`, `link_id`, `ts`, `referrer`, `referrer_host`, `country`, `device`, `browser`, `os`, `is_bot`, `visitor_hash`, `source` (`live`, `import`) |
-| `daily_link_stats` | `domain_id`, `link_id`, `day`, `clicks`, `uniques`, `bots` |
-| `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks` |
+| `clicks` | `domain_id`, `day`, `link_id`, `id` (random 53-bit number), `ts`, `referrer`, `referrer_host`, `country`, `device`, `browser`, `os`, `is_bot`, `visitor_hash`. Live clicks only. Imported clicks are daily totals. |
+| `daily_link_stats` | `domain_id`, `link_id`, `day`, `clicks`, `uniques`, `bots` (the daily job), `imported`, `imported_bots` (the importer) |
+| `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks`, `imported` |
+| `daily_domain_stats` | `domain_id`, `day`, `clicks`, `uniques`, `bots`, `imported`, `imported_bots` (dashboard totals) |
+| `link_totals` | `domain_id`, `link_id`, `clicks`, `bots`, `imported`, `imported_bots` (all-time totals up to the last rolled-up day) |
+| `write_usage` | `day`, `click_rows`, `import_rows`, `cron_rows`, `clicks_stopped` (rows written on one day, for the write budget) |
 | `salts` | `day`, `salt` (only the current day is kept) |
 | `api_tokens` | `id`, `domain_id`, `name`, `prefix`, `token_hash`, `scopes`, `expires_at`, `last_used_at`, `created_by`, `created_at` |
 | `fathom_daily` | `domain_id`, `campaign`, `source`, `day`, `visits`, `conversions` |
 | `bio_pages`, `bio_items` | Link-in-bio page for a domain |
 | `webhooks` | `id`, `domain_id`, `url`, `events`, `secret_encrypted` |
-| `import_runs` | `id`, `kind`, `status`, `report` (JSON), `created_at` |
-| `settings` | `domain_id` (`0` = the whole install), `key`, `value` |
+| `import_runs` | `id`, `domain_id`, `kind`, `source`, `status`, `fingerprint`, `settings` (JSON), `report` (JSON), `links_total`, `links_done`, `totals_total`, `totals_done`, `rows_written`, `created_by`, `created_at`, `updated_at` |
+| `settings` | `domain_id` (`0` = the whole install), `key`, `value`. Keys include `rollup_day` and `import_fingerprint` for a domain, and `cron_status` and `storage_warning` for the install. |
 
 Indexes:
 - `links (domain_id, slug)` unique. On a case-insensitive domain, store `slug` in lowercase.
 - `links (domain_id, external_key)` unique where `external_key` is not null.
-- `clicks (domain_id, link_id, ts)`.
+- `clicks` is a `WITHOUT ROWID` table with the primary key `(domain_id, day, link_id, id)` and no other index. So a click writes one row, and the clicks of one domain and day are one range.
 - Keep indexes on `clicks` to the minimum. Each index adds a written row for each click.
+
+Foreign keys: `clicks`, `daily_link_stats`, `daily_dim_stats`, `daily_domain_stats`, and `link_totals` have none, so a later rebuild of `links` or `domains` does not have to copy them. The code writes their rows only for a link that it just read. Links are soft-deleted, and a domain with links cannot be removed. A test looks for rows without a link.
 
 Slugs:
 - Allowed characters: `A-Z a-z 0-9 - _ .`. Length 1 to 100. Not `.` or `..`. No `~` at the end (the preview suffix). No `/`.

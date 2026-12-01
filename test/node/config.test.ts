@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error plain JavaScript module without types
+import { varProblem } from "../../scripts/cf.mjs";
+// @ts-expect-error plain JavaScript module without types
 import { checkConfig, configWarnings } from "../../scripts/check-config.mjs";
 // @ts-expect-error plain JavaScript module without types
 import { parseJsonc } from "../../scripts/jsonc.mjs";
+import { CONFIG_DEFAULTS, CONFIG_RANGES, numberVar, readConfig } from "../../src/config";
 
 const config = parseJsonc(readFileSync("wrangler.jsonc", "utf8"));
 
@@ -29,8 +32,11 @@ describe("wrangler.jsonc", () => {
     const vars = Object.keys(config.vars ?? {});
     expect(vars.sort()).toEqual([
       "CF_ACCOUNT_ID",
+      "D1_WRITE_BUDGET",
+      "MAX_CLICKS_PER_DAY",
       "PRIMARY_DOMAIN",
       "RAW_CLICK_RETENTION_DAYS",
+      "STORAGE_GUARD_MB",
       "UNIQUE_VISITORS",
       "WORKER_NAME",
     ]);
@@ -42,6 +48,136 @@ describe("wrangler.jsonc", () => {
 
   it("has a daily cron trigger", () => {
     expect(config.triggers.crons).toHaveLength(1);
+  });
+
+  it("has the default limits of the Free plan, and the Worker reads the same values", () => {
+    expect(config.vars).toMatchObject({
+      RAW_CLICK_RETENTION_DAYS: "90",
+      D1_WRITE_BUDGET: "90000",
+      MAX_CLICKS_PER_DAY: "8000",
+      STORAGE_GUARD_MB: "400",
+    });
+    expect(readConfig(config.vars)).toEqual({
+      rawClickRetentionDays: 90,
+      d1WriteBudget: 90_000,
+      maxClicksPerDay: 8_000,
+      storageGuardMb: 400,
+      uniqueVisitors: true,
+    });
+  });
+});
+
+describe("src/config.ts", () => {
+  const defaults = readConfig({});
+
+  it("uses the defaults when a var is missing", () => {
+    expect(defaults).toEqual({
+      rawClickRetentionDays: 90,
+      d1WriteBudget: 90_000,
+      maxClicksPerDay: 8_000,
+      storageGuardMb: 400,
+      uniqueVisitors: false,
+    });
+    expect(CONFIG_DEFAULTS).toEqual({
+      RAW_CLICK_RETENTION_DAYS: 90,
+      D1_WRITE_BUDGET: 90_000,
+      MAX_CLICKS_PER_DAY: 8_000,
+      STORAGE_GUARD_MB: 400,
+    });
+  });
+
+  it("reads whole numbers, also with spaces around them, and 0 for no limit", () => {
+    expect(
+      readConfig({
+        RAW_CLICK_RETENTION_DAYS: " 30 ",
+        D1_WRITE_BUDGET: "0",
+        MAX_CLICKS_PER_DAY: "0",
+        STORAGE_GUARD_MB: "0",
+      }),
+    ).toMatchObject({
+      rawClickRetentionDays: 30,
+      d1WriteBudget: 0,
+      maxClicksPerDay: 0,
+      storageGuardMb: 0,
+    });
+    expect(readConfig({ D1_WRITE_BUDGET: 6000, MAX_CLICKS_PER_DAY: 3 })).toMatchObject({
+      d1WriteBudget: 6000,
+      maxClicksPerDay: 3,
+    });
+  });
+
+  it("falls back to the default for values that are not whole numbers in range", () => {
+    for (const bad of [
+      "",
+      " ",
+      "abc",
+      "90 days",
+      "-1",
+      "+5",
+      "1.5",
+      "1e3",
+      "0x10",
+      "Infinity",
+      "NaN",
+      "99999999999",
+      null,
+      true,
+      1.5,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      {},
+    ]) {
+      expect(
+        readConfig({
+          RAW_CLICK_RETENTION_DAYS: bad,
+          D1_WRITE_BUDGET: bad,
+          MAX_CLICKS_PER_DAY: bad,
+          STORAGE_GUARD_MB: bad,
+        }),
+        String(bad),
+      ).toEqual(defaults);
+    }
+  });
+
+  it("keeps raw clicks for 2 to 3650 days", () => {
+    expect(readConfig({ RAW_CLICK_RETENTION_DAYS: "1" }).rawClickRetentionDays).toBe(90);
+    expect(readConfig({ RAW_CLICK_RETENTION_DAYS: "0" }).rawClickRetentionDays).toBe(90);
+    expect(readConfig({ RAW_CLICK_RETENTION_DAYS: "2" }).rawClickRetentionDays).toBe(2);
+    expect(readConfig({ RAW_CLICK_RETENTION_DAYS: "3650" }).rawClickRetentionDays).toBe(3650);
+    expect(readConfig({ RAW_CLICK_RETENTION_DAYS: "3651" }).rawClickRetentionDays).toBe(90);
+  });
+
+  it("counts unique visitors only when UNIQUE_VISITORS is on", () => {
+    expect(readConfig({ UNIQUE_VISITORS: "on" }).uniqueVisitors).toBe(true);
+    expect(readConfig({ UNIQUE_VISITORS: " ON " }).uniqueVisitors).toBe(true);
+    for (const v of ["off", "", "yes", "true", "1", undefined, true]) {
+      expect(readConfig({ UNIQUE_VISITORS: v }).uniqueVisitors, String(v)).toBe(false);
+    }
+  });
+
+  it("accepts the same values as `npm run cf -- vars set`", () => {
+    const c = parseJsonc(readFileSync("wrangler.jsonc", "utf8"));
+    const names = Object.keys(CONFIG_RANGES) as (keyof typeof CONFIG_RANGES)[];
+    for (const name of names) {
+      for (const value of [
+        "0",
+        "1",
+        "2",
+        "30",
+        "3650",
+        "3651",
+        "1000000000",
+        "1000000001",
+        "-1",
+        "1.5",
+        "x",
+      ]) {
+        const cliAccepts = varProblem(name, value, c) === null;
+        const workerUses = numberVar(name, value) === Number(value);
+        expect(cliAccepts, `${name}=${value}`).toBe(workerUses);
+      }
+    }
   });
 });
 

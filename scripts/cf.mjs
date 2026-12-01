@@ -148,10 +148,16 @@ export function varProblem(name, value, config) {
   if (name === "UNIQUE_VISITORS" && value !== "on" && value !== "off") {
     return "UNIQUE_VISITORS is on or off.";
   }
+  // The same ranges as src/config.ts. The Worker uses the default for any other value.
   if (name === "RAW_CLICK_RETENTION_DAYS") {
     const n = Number(value);
-    if (!/^\d+$/.test(value) || n < 1 || n > 3650) {
-      return "RAW_CLICK_RETENTION_DAYS is a whole number of days, 1 to 3650.";
+    if (!/^\d{1,10}$/.test(value) || n < 2 || n > 3650) {
+      return "RAW_CLICK_RETENTION_DAYS is a whole number of days, 2 to 3650.";
+    }
+  }
+  if (["D1_WRITE_BUDGET", "MAX_CLICKS_PER_DAY", "STORAGE_GUARD_MB"].includes(name)) {
+    if (!/^\d{1,10}$/.test(value) || Number(value) > 1_000_000_000) {
+      return `${name} is a whole number from 0 to 1000000000. 0 means no limit.`;
     }
   }
   if (name === "PRIMARY_DOMAIN") {

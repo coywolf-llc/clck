@@ -524,6 +524,14 @@ describe("npm run cf", () => {
     expect(varProblem("RAW_CLICK_RETENTION_DAYS", "0", c)).toMatch(/whole number/);
     expect(varProblem("RAW_CLICK_RETENTION_DAYS", "1.5", c)).toMatch(/whole number/);
     expect(varProblem("RAW_CLICK_RETENTION_DAYS", "30", c)).toBeNull();
+    expect(varProblem("RAW_CLICK_RETENTION_DAYS", "1", c)).toMatch(/2 to 3650/);
+    for (const name of ["D1_WRITE_BUDGET", "MAX_CLICKS_PER_DAY", "STORAGE_GUARD_MB"]) {
+      expect(varProblem(name, "0", c)).toBeNull();
+      expect(varProblem(name, "50000", c)).toBeNull();
+      expect(varProblem(name, "-1", c)).toMatch(/whole number/);
+      expect(varProblem(name, "5k", c)).toMatch(/whole number/);
+      expect(varProblem(name, "1000000001", c)).toMatch(/whole number/);
+    }
     expect(varProblem("SESSION_SECRET", "x", c)).toMatch(/is a secret/);
     expect(varProblem("lower", "x", c)).toMatch(/capital/);
     expect(varProblem("PRIMARY_DOMAIN", "go.example.org", c)).toMatch(/not in routes/);

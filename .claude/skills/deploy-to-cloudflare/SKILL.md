@@ -64,6 +64,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
    - `d1_databases[0].database_id`: the value from step 5.
    - `vars.PRIMARY_DOMAIN`: the primary domain.
    - `routes`: one entry `{ "pattern": "<primary domain>", "custom_domain": true }`.
+   - Keep the limits `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` at their defaults on the Free plan. The D1 limits are for the whole account. If other D1 databases in the account write, tell the user to lower `D1_WRITE_BUDGET` (see "Edit `wrangler.jsonc`" in `docs/setup.md`).
 7. Set the required secrets. Do not show the values:
 
    ```sh

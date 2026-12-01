@@ -158,6 +158,16 @@ Open `wrangler.jsonc` and change these values:
 | `routes[0].pattern` | Your primary domain |
 | `vars.CF_ACCOUNT_ID` | Optional. Your account ID, for the **Cloudflare** screen in the admin. `npx wrangler whoami` shows it. |
 
+These limits have defaults that fit the Workers Free plan. Change them only when you need to:
+
+| Key | Default | Use |
+|---|---|---|
+| `vars.D1_WRITE_BUDGET` | `90000` | Rows that this install may write to D1 in one UTC day. Clicks, the daily job, and imports stop before it. The D1 limits are for the whole account, so lower this value when other D1 databases in the account write too. `0` means no budget (Workers Paid plan). |
+| `vars.MAX_CLICKS_PER_DAY` | `8000` | Clicks recorded in one UTC day. After it, redirects still work, but clicks are not recorded until 00:00 UTC. `0` means no limit (Workers Paid plan). |
+| `vars.STORAGE_GUARD_MB` | `400` | Database size in MB. Above it, the daily job shows a warning in the admin and deletes the oldest raw clicks that are already in the daily totals, never the last 7 days. If that is not enough, it deletes the oldest breakdown rows (referrer, country, device, browser, OS). Link and domain totals are never deleted. `0` turns it off. The Free plan allows 500 MB. |
+
+Each value is a whole number. Any other value means the default.
+
 Do not change `observability.enabled`. It is `false` so that Cloudflare does not keep request logs. Request logs can contain IP addresses.
 
 ## 5. Add the secrets
@@ -423,7 +433,7 @@ These changes need you to type the name first (or `--confirm <NAME>` without a t
 
 `secrets set` checks the length: `ENCRYPTION_KEY` and `SESSION_SECRET` need at least 32 characters, and `SETUP_TOKEN` needs at least 16. The value that you type is hidden. If your terminal cannot hide it, the command stops. Then pipe the value in through stdin, for example `npm run cf -- secrets set <NAME> --confirm <NAME> < file-with-the-value`. Delete the file after that.
 
-`vars set` checks the value: `UNIQUE_VISITORS` is `on` or `off`, and `RAW_CLICK_RETENTION_DAYS` is a whole number of days. A deploy writes the variables from `wrangler.jsonc`, so change them there (or with `vars set`), not in the dashboard. Secrets are not in `wrangler.jsonc`. A deploy keeps them.
+`vars set` checks the value: `UNIQUE_VISITORS` is `on` or `off`, `RAW_CLICK_RETENTION_DAYS` is a whole number of days from 2 to 3650, and `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` are whole numbers (`0` means no limit). A deploy writes the variables from `wrangler.jsonc`, so change them there (or with `vars set`), not in the dashboard. Secrets are not in `wrangler.jsonc`. A deploy keeps them.
 
 Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 

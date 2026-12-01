@@ -1,7 +1,16 @@
 import { env } from "cloudflare:test";
 
 /** Tables in an order that respects foreign keys when rows are deleted. */
-const TABLES = [
+export const TABLES = [
+  // Phase 2 click and report tables. They have no foreign keys (Q68).
+  "clicks",
+  "salts",
+  "daily_link_stats",
+  "daily_dim_stats",
+  "daily_domain_stats",
+  "link_totals",
+  "write_usage",
+  // Phase 1 tables.
   "link_tags",
   "destination_history",
   "links",
@@ -21,6 +30,47 @@ const TABLES = [
 /** Deletes every row, so that each test starts from an empty database. */
 export async function resetDb(): Promise<void> {
   await env.DB.batch(TABLES.map((t) => env.DB.prepare(`DELETE FROM ${t}`)));
+}
+
+/**
+ * The five large tables have no foreign keys (Q68). This finds their rows that have no
+ * link on the same domain (or, for daily_domain_stats, no domain). A test that writes
+ * clicks, totals, or imports calls it at its end and expects an empty list.
+ */
+export async function orphanRows(): Promise<string[]> {
+  const checks: [string, string][] = [
+    [
+      "clicks",
+      `SELECT t.domain_id, t.link_id FROM clicks t
+       LEFT JOIN links l ON l.id = t.link_id AND l.domain_id = t.domain_id WHERE l.id IS NULL`,
+    ],
+    [
+      "daily_link_stats",
+      `SELECT t.domain_id, t.link_id FROM daily_link_stats t
+       LEFT JOIN links l ON l.id = t.link_id AND l.domain_id = t.domain_id WHERE l.id IS NULL`,
+    ],
+    [
+      "daily_dim_stats",
+      `SELECT t.domain_id, t.link_id FROM daily_dim_stats t
+       LEFT JOIN links l ON l.id = t.link_id AND l.domain_id = t.domain_id WHERE l.id IS NULL`,
+    ],
+    [
+      "link_totals",
+      `SELECT t.domain_id, t.link_id FROM link_totals t
+       LEFT JOIN links l ON l.id = t.link_id AND l.domain_id = t.domain_id WHERE l.id IS NULL`,
+    ],
+    [
+      "daily_domain_stats",
+      `SELECT t.domain_id, NULL AS link_id FROM daily_domain_stats t
+       LEFT JOIN domains d ON d.id = t.domain_id WHERE d.id IS NULL`,
+    ],
+  ];
+  const results = await env.DB.batch<{ domain_id: number; link_id: number | null }>(
+    checks.map(([, sql]) => env.DB.prepare(sql)),
+  );
+  return results.flatMap((r, i) =>
+    r.results.map((row) => `${checks[i]?.[0]}: domain ${row.domain_id}, link ${row.link_id}`),
+  );
 }
 
 export interface SeedDomain {
