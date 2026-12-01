@@ -15,7 +15,7 @@ If the user asks to install, deploy, update, or add a domain, follow `.claude/sk
 - An API token works on one domain only. Check the token's domain against the request `Host`.
 - Do not add telemetry, update checks that send data, or calls to services that the user did not configure.
 - Schema changes go in a new file in `migrations/`. Never edit a migration that is already released.
-- Reserved paths on every domain: `/`, `/login`, `/admin/*`, `/api/*`, `/yourls-api.php`, `/_health`. Compare them without case. Refuse them as slugs, in the UI, the API, and the importers.
+- Reserved paths on every domain: `/`, `/login`, `/admin/*`, `/api/*`, `/yourls-api.php`, `/_health`, `/robots.txt`, `/favicon.ico`. Compare them without case. Refuse them as slugs, in the UI, the API, and the importers. The list is in `shared/reserved.ts`.
 - The root (`/`) of each domain follows that domain's root setting: redirect (301 or 302), link-in-bio page, or 404.
 - `/login` and `/admin/*` work only on `PRIMARY_DOMAIN`. On other domains, redirect them to the same path on `PRIMARY_DOMAIN`.
 - Keep the redirect path fast. It must not wait for the click write. Use `ctx.waitUntil()`.

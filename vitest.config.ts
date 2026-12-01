@@ -21,6 +21,8 @@ export default defineConfig(async () => {
               wrangler: { configPath: "./wrangler.jsonc" },
               miniflare: {
                 bindings: { ...testSecrets, TEST_MIGRATIONS: migrations },
+                // A stand-in for the built admin, so tests do not need `npm run build`.
+                assets: { directory: "./test/fixtures/dist", binding: "ASSETS" },
               },
             }),
           ],

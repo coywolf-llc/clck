@@ -162,10 +162,12 @@ These paths are used by the app on every domain. You cannot use them as slugs.
 | `/api/*` | API for the domain |
 | `/yourls-api.php` | YOURLS-compatible API |
 | `/_health` | Health check. It returns `200`. |
+| `/robots.txt` | Tells search engines not to crawl `/admin`, `/login`, `/api`, and `/yourls-api.php` |
+| `/favicon.ico` | Returns `404` |
 
 The admin and the sign-in page work only on the primary domain. On other domains, `/login` and `/admin` redirect to the same path on the primary domain.
 
-Reserved paths are not case-sensitive. `/Admin` is also reserved.
+Reserved paths are not case-sensitive. `/Admin` is also reserved. A request for `/Admin` redirects to `/admin`.
 
 ## Add more domains
 

@@ -1,21 +1,120 @@
+import { reservedSegment } from "../shared/reserved";
+import { findDomainByHostname } from "./db/domains";
+import type { DomainRow } from "./db/types";
 import type { AppEnv } from "./env";
+import { jsonError, methodNotAllowed, plainNotFound, redirect } from "./http/errors";
+import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
+import { adminShell } from "./routes/admin-shell";
 import { health } from "./routes/health";
+import { notFound } from "./routes/not-found";
+import { favicon, robotsTxt } from "./routes/reserved-files";
+import { root } from "./routes/root";
+
+export interface RequestInfo {
+  request: Request;
+  env: AppEnv;
+  ctx: ExecutionContext;
+  url: URL;
+  hostname: string;
+  isPrimary: boolean;
+}
+
+/** The first path segment (decoded) and the rest of the path. */
+export function splitPath(pathname: string): { segment: string; rest: string; raw: string } {
+  const trimmed = pathname.replace(/^\/+/, "");
+  const slash = trimmed.indexOf("/");
+  const raw = slash === -1 ? trimmed : trimmed.slice(0, slash);
+  const rest = slash === -1 ? "" : trimmed.slice(slash + 1);
+  let segment = raw;
+  try {
+    segment = decodeURIComponent(raw);
+  } catch {
+    // Not valid percent-encoding: keep the raw text. It is never a valid slug.
+  }
+  return { segment, rest, raw };
+}
+
+const isRead = (method: string) => method === "GET" || method === "HEAD";
 
 /**
  * The request router. Checks run in the order of spec section 5.
- * Later tasks add the host check, the admin, the APIs, the root, and redirects.
+ * An unknown host gets 404 on every path except /_health and /admin/assets/*.
  */
 export async function handleRequest(
   request: Request,
-  _env: AppEnv,
-  _ctx: ExecutionContext,
+  env: AppEnv,
+  ctx: ExecutionContext,
 ): Promise<Response> {
   const url = new URL(request.url);
+  const method = request.method;
 
   // 1. Health check: every host, no database read.
-  if (url.pathname === "/_health" && (request.method === "GET" || request.method === "HEAD")) {
-    return health(request);
+  if (url.pathname === "/_health") {
+    return isRead(method) ? health(request) : methodNotAllowed("GET, HEAD");
   }
 
-  return new Response("Not found", { status: 404 });
+  // 2. Admin files are served before the Worker runs (run_worker_first). A request
+  //    that reaches the Worker here is for a file that does not exist.
+  if (url.pathname.startsWith("/admin/assets/")) return plainNotFound();
+
+  const hostname = requestHostname(url);
+  const isPrimary = hostname !== "" && hostname === primaryHostname(env);
+  const info: RequestInfo = { request, env, ctx, url, hostname, isPrimary };
+  const { segment, rest } = splitPath(url.pathname);
+  const reserved = segment === "" ? undefined : reservedSegment(segment);
+
+  // A reserved path in another case (for example /Admin): 302 to the lowercase path.
+  if (reserved && reserved !== segment) {
+    if (!isPrimary && !(await findDomainByHostname(env.DB, hostname))) return plainNotFound();
+    const path = `/${reserved}${rest ? `/${rest}` : ""}`;
+    return redirect(`${path}${url.search}`, 302);
+  }
+
+  // 3. Sign-in and admin: on the primary domain only.
+  if (reserved === "login" || reserved === "admin") {
+    if (isPrimary) return admin(info, reserved, rest);
+    if (!(await findDomainByHostname(env.DB, hostname))) return plainNotFound();
+    return redirect(primaryUrl(env, url), 302);
+  }
+
+  // Everything below needs a known domain.
+  const domain = await findDomainByHostname(env.DB, hostname);
+  if (!domain) return plainNotFound();
+
+  // 4. REST API for this domain.
+  if (reserved === "api") return jsonError(404, "not_found", "Not found.");
+
+  // 5. YOURLS-compatible API for this domain.
+  if (reserved === "yourls-api.php") return jsonError(404, "not_found", "Not found.");
+
+  if (!isRead(method)) return methodNotAllowed("GET, HEAD");
+
+  // 6. Root of the domain.
+  if (segment === "") return root(env.DB, domain);
+
+  // Reserved files.
+  if (reserved === "robots.txt" && rest === "") return robotsTxt();
+  if (reserved === "favicon.ico") return favicon();
+  if (reserved) return notFound(env.DB, domain, null);
+
+  // 7. Link redirect.
+  return linkOrNotFound(info, domain, segment);
+}
+
+async function admin(info: RequestInfo, reserved: string, rest: string): Promise<Response> {
+  const { request, env, url } = info;
+  if (reserved === "admin" && (rest === "api" || rest.startsWith("api/"))) {
+    return jsonError(404, "not_found", "Not found.");
+  }
+  if (!isRead(request.method)) return methodNotAllowed("GET, HEAD");
+  return adminShell(env, url, request.method);
+}
+
+async function linkOrNotFound(
+  info: RequestInfo,
+  domain: DomainRow,
+  segment: string,
+): Promise<Response> {
+  // 8. Not-found behavior of the domain. The redirect path arrives in Task 6.
+  return notFound(info.env.DB, domain, segment);
 }

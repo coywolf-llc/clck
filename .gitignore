@@ -9,3 +9,4 @@ coverage/
 .DS_Store
 !migrations/*.sql
 worker-configuration.d.ts
+!test/fixtures/dist/
