@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EmDash short links panel</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#2450C4}a:hover{color:#1A3C96}
+</style>
+</helmet>
+<div style="width: 400px; height: 860px; box-sizing: border-box; background: #FFFFFF; border-left: 1px solid #E4E4DF; font-family: Inter, system-ui, sans-serif; color: #17181C; font-size: 14px; padding: 20px; display: flex; flex-direction: column; gap: 18px; overflow: hidden">
+
+  <div style="display: flex; justify-content: space-between; align-items: center">
+    <div style="display: flex; flex-direction: column; gap: 2px">
+      <h1 style="margin: 0; font-size: 16px; font-weight: 600">Short links</h1>
+      <span style="font-size: 12px; color: #5A5F6B">Coywolf Pack · connected to clck.io</span>
+    </div>
+    <span style="font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #EAF0FD; color: #1A3C96">Published</span>
+  </div>
+
+  <div style="padding: 14px; border: 1px solid #E4E4DF; border-radius: 12px; display: flex; flex-direction: column; gap: 10px">
+    <span style="font-size: 12px; font-weight: 500; color: #5A5F6B">Main link</span>
+    <div style="display: flex; align-items: center; gap: 8px">
+      <span style="flex: 1; font-weight: 600; font-size: 15px">clck.io/emdash-review</span>
+      <button type="button" style="height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: #2450C4; color: #FFFFFF; font: inherit; font-weight: 600; font-size: 13px; cursor: pointer">Copy</button>
+    </div>
+    <span style="font-size: 12px; color: #5A5F6B">2,914 clicks · 64 conversions · last 30 days</span>
+  </div>
+
+  <div style="display: flex; flex-direction: column; gap: 4px">
+    <span style="font-size: 12px; font-weight: 500; color: #5A5F6B; margin-bottom: 4px">Channel links (template: Article launch)</span>
+    <sc-for list="{{channels}}" as="c" hint-placeholder-count="4">
+      <div style="display: flex; align-items: center; gap: 10px; min-height: 52px; border-bottom: 1px solid #EFEFEA">
+        <div style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+          <span style="font-weight: 500">{{c.name}}</span>
+          <span style="font-size: 12px; color: #5A5F6B; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{c.link}} · {{c.clicks}} clicks</span>
+        </div>
+        <button type="button" aria-label="Copy {{c.name}} link" style="width: 36px; height: 36px; border: 1px solid #E4E4DF; border-radius: 8px; background: #FFFFFF; display: flex; align-items: center; justify-content: center; cursor: pointer">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3A3E47" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15V5a2 2 0 0 1 2-2h8"></path></svg>
+        </button>
+      </div>
+    </sc-for>
+    <button type="button" style="margin-top: 8px; height: 40px; border: 1px dashed #A9ADB6; border-radius: 10px; background: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">Add channel</button>
+  </div>
+
+  <fieldset style="margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 4px">
+    <legend style="font-size: 12px; font-weight: 500; color: #5A5F6B; margin-bottom: 8px">Automation</legend>
+    <label style="display: flex; align-items: center; gap: 10px; min-height: 44px">
+      <input type="checkbox" checked style="width: 18px; height: 18px">
+      Create links when the post is published
+    </label>
+    <label style="display: flex; align-items: center; gap: 10px; min-height: 44px">
+      <input type="checkbox" checked style="width: 18px; height: 18px">
+      Update destination when the permalink changes
+    </label>
+    <label style="display: flex; align-items: center; gap: 10px; min-height: 44px">
+      <input type="checkbox" style="width: 18px; height: 18px">
+      Show QR code in the post footer
+    </label>
+  </fieldset>
+
+  <div style="margin-top: auto; display: flex; flex-direction: column; gap: 6px">
+    <a href="LinkDetail.dc.html" style="font-weight: 500; min-height: 44px; display: flex; align-items: center">Open analytics</a>
+    <span style="font-size: 12px; color: #5A5F6B">Re-publishing does not make duplicate links.</span>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":400,"height":860}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {
+      channels: [
+        { name: 'Bluesky', link: 'clck.io/emdash-review-bs', clicks: '1,212' },
+        { name: 'Newsletter', link: 'clck.io/emdash-review-nl', clicks: '904' },
+        { name: 'Mastodon', link: 'clck.io/emdash-review-ma', clicks: '512' },
+        { name: 'LinkedIn', link: 'clck.io/emdash-review-li', clicks: '286' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

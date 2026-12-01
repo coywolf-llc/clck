@@ -1,0 +1,35 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "clck",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-15",
+
+  // Admin interface files. The build writes them to ./dist/admin, so they are served from /admin/*.
+  // /admin, /login, /api, /yourls-api.php and /_health are reserved paths. They cannot be slugs.
+  "assets": { "directory": "./dist", "binding": "ASSETS" },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "clck",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Daily job: rollups, raw-click pruning, salt rotation, link health, Fathom pull.
+  "triggers": { "crons": ["17 6 * * *"] },
+
+  // Keep false. Request logs can contain IP addresses.
+  "observability": { "enabled": false },
+
+  "vars": {
+    "PRIMARY_DOMAIN": "links.example.com",
+    "UNIQUE_VISITORS": "on",
+    "RAW_CLICK_RETENTION_DAYS": "90"
+  },
+
+  // One entry for each domain. The first one is the primary domain.
+  // Change these to your own domains before you deploy.
+  "routes": [{ "pattern": "links.example.com", "custom_domain": true }]
+}

@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>YOURLS import</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#F6F6F3}
+a{color:#2450C4}a:hover{color:#1A3C96}
+</style>
+</helmet>
+<div style="min-height: 1250px; background: #F6F6F3; font-family: Inter, system-ui, sans-serif; color: #17181C; font-size: 14px">
+  <div style="max-width: 1240px; margin: 0 auto; box-sizing: border-box; padding: 24px 32px 56px; display: flex; flex-direction: column; gap: 24px">
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 6px; text-decoration: none; font-weight: 500; min-height: 44px">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+        All links
+      </a>
+      <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 28px; font-weight: 600; flex: 1 1 260px">Import from YOURLS</h1>
+    </div>
+
+    <ol aria-label="Import steps" style="list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px">
+      <sc-for list="{{steps}}" as="s" hint-placeholder-count="5">
+        <li style="{{s.style}}">
+          <span style="{{s.dot}}">{{s.n}}</span>
+          <span>{{s.label}}</span>
+        </li>
+      </sc-for>
+    </ol>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+
+      <div style="flex: 3 1 600px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+
+        <section aria-labelledby="sum" style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 16px">
+          <div style="display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; align-items: baseline">
+            <h2 id="sum" style="margin: 0; font-size: 16px; font-weight: 600">Dry run result</h2>
+            <span style="font-size: 12px; color: #5A5F6B">yourls-backup-2026-12-01.sql · 48.2 MB · nothing written yet</span>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px">
+            <sc-for list="{{counts}}" as="c" hint-placeholder-count="4">
+              <div style="padding: 14px; border-radius: 10px; background: #F6F6F3; display: flex; flex-direction: column; gap: 4px">
+                <span style="font-size: 12px; color: #5A5F6B">{{c.label}}</span>
+                <span style="font-family: 'Space Grotesk', sans-serif; font-size: 24px; font-weight: 600">{{c.value}}</span>
+              </div>
+            </sc-for>
+          </div>
+        </section>
+
+        <section aria-labelledby="iss" style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 4px">
+          <h2 id="iss" style="margin: 0 0 8px; font-size: 16px; font-weight: 600">Needs a decision</h2>
+          <sc-for list="{{issues}}" as="i" hint-placeholder-count="5">
+            <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 14px 0; border-top: 1px solid #EFEFEA">
+              <span style="{{i.badge}}">{{i.level}}</span>
+              <div style="flex: 1 1 300px; min-width: 0; display: flex; flex-direction: column; gap: 2px">
+                <span style="font-weight: 600">{{i.title}}</span>
+                <span style="font-size: 13px; color: #5A5F6B">{{i.detail}}</span>
+              </div>
+              <label style="display: flex; flex-direction: column; gap: 4px; flex: 0 1 240px">
+                <span style="position: absolute; width: 1px; height: 1px; overflow: hidden">Action for {{i.title}}</span>
+                <select style="height: 40px; border: 1px solid #D6D6D0; border-radius: 8px; padding: 0 8px; font: inherit; background: #FFFFFF">
+                  <option>{{i.action}}</option>
+                  <option>Skip these</option>
+                </select>
+              </label>
+            </div>
+          </sc-for>
+        </section>
+
+        <section aria-labelledby="plg" style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 12px">
+          <h2 id="plg" style="margin: 0; font-size: 16px; font-weight: 600">Active YOURLS plugins</h2>
+          <div style="overflow-x: auto">
+            <table style="width: 100%; min-width: 620px; border-collapse: collapse">
+              <thead>
+                <tr style="text-align: left; font-size: 12px; color: #5A5F6B; border-bottom: 1px solid #E4E4DF">
+                  <th scope="col" style="padding: 10px 8px; font-weight: 500">Plugin</th>
+                  <th scope="col" style="padding: 10px 8px; font-weight: 500">Maps to</th>
+                  <th scope="col" style="padding: 10px 8px; font-weight: 500">Data carried over</th>
+                </tr>
+              </thead>
+              <tbody>
+                <sc-for list="{{plugins}}" as="p" hint-placeholder-count="5">
+                  <tr style="border-bottom: 1px solid #EFEFEA">
+                    <td style="padding: 12px 8px; font-weight: 500">{{p.name}}</td>
+                    <td style="padding: 12px 8px"><span style="{{p.badge}}">{{p.mapsTo}}</span></td>
+                    <td style="padding: 12px 8px; color: #3A3E47">{{p.data}}</td>
+                  </tr>
+                </sc-for>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <aside aria-label="Import settings" style="flex: 2 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+        <section style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px">
+          <h2 style="margin: 0; font-size: 16px; font-weight: 600">Settings from config.php</h2>
+          <label style="display: flex; flex-direction: column; gap: 6px">
+            <span style="font-size: 13px; font-weight: 500">Table prefix</span>
+            <input value="yourls_" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+            <span style="font-size: 12px; color: #5A5F6B">Detected in dump</span>
+          </label>
+          <label style="display: flex; flex-direction: column; gap: 6px">
+            <span style="font-size: 13px; font-weight: 500">YOURLS_URL_CONVERT</span>
+            <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>62 · case-sensitive slugs</option><option>36 · lowercase slugs</option></select>
+          </label>
+          <label style="display: flex; flex-direction: column; gap: 6px">
+            <span style="font-size: 13px; font-weight: 500">Source timezone</span>
+            <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>America/Chicago</option><option>UTC</option></select>
+            <span style="font-size: 12px; color: #5A5F6B">Applies to timestamp and click_time</span>
+          </label>
+          <div style="padding: 12px 14px; border-radius: 10px; background: #F6F6F3; display: flex; flex-direction: column; gap: 4px">
+            <span style="font-size: 13px; font-weight: 600">IP addresses are not imported</span>
+            <span style="font-size: 12px; color: #5A5F6B; line-height: 1.5">The ip and ip_address columns are skipped while the dump is read. Referrer, country and user agent are imported.</span>
+          </div>
+        </section>
+
+        <section style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 12px">
+          <h2 style="margin: 0; font-size: 16px; font-weight: 600">Next</h2>
+          <p style="margin: 0; color: #3A3E47; line-height: 1.5">Import is safe to run again. Links are matched on domain + slug. Imported clicks are tagged so you can remove them.</p>
+          <button type="button" style="height: 48px; border: 0; border-radius: 12px; background: #2450C4; color: #FFFFFF; font: inherit; font-weight: 600; cursor: pointer">Import 4,812 links and 386,120 clicks</button>
+          <button type="button" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; background: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">Download dry-run report (CSV)</button>
+          <a href="#" style="font-size: 13px; font-weight: 500; min-height: 44px; display: flex; align-items: center">Large dump? Use the CLI importer</a>
+        </section>
+      </aside>
+    </div>
+    <p style="margin: 0; font-size: 12px; color: #5A5F6B">Sample data.</p>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1250}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var labels = ['Source', 'Settings', 'Dry run', 'Import', 'Verify and cut over'];
+    var current = 2;
+    var steps = labels.map(function (l, i) {
+      var done = i < current, now = i === current;
+      return {
+        n: done ? '✓' : String(i + 1),
+        label: l,
+        style: 'display:flex;align-items:center;gap:8px;height:40px;padding:0 14px 0 6px;border-radius:999px;font-weight:' + (now ? '600' : '500') + ';background:' + (now ? '#FFFFFF' : 'transparent') + ';border:1px solid ' + (now ? '#2450C4' : '#E4E4DF') + ';color:' + (done || now ? '#17181C' : '#5A5F6B'),
+        dot: 'width:28px;height:28px;border-radius:999px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;background:' + (done || now ? '#2450C4' : '#E4E4DF') + ';color:' + (done || now ? '#FFFFFF' : '#3A3E47')
+      };
+    });
+    var b = function (bg, fg) { return 'font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;background:' + bg + ';color:' + fg + ';white-space:nowrap'; };
+    var warn = b('#FBF1EA', '#8A3A10'), info = b('#EAF0FD', '#1A3C96'), neutral = b('#F1F1EC', '#3A3E47');
+    return {
+      steps: steps,
+      counts: [
+        { label: 'Links', value: '4,812' },
+        { label: 'Click log rows', value: '386,120' },
+        { label: 'Active plugins', value: '9' },
+        { label: 'Issues', value: '5' }
+      ],
+      issues: [
+        { level: 'Conflict', badge: warn, title: '14 slugs collide in lowercase', detail: 'For example Abc and abc. Keep case-sensitive mode to import both.', action: 'Keep case-sensitive' },
+        { level: 'Conflict', badge: warn, title: '3 slugs match reserved words', detail: 'admin, api, login', action: 'Rename with -1 suffix' },
+        { level: 'Check', badge: info, title: '27 non-HTTP destinations', detail: 'itms-apps:// and mailto: from the Custom Protocol plugin', action: 'Import, allow protocol' },
+        { level: 'Check', badge: info, title: '211 links: clicks counter ≠ log rows', detail: 'Log was pruned in 2021. Counter kept as baseline offset.', action: 'Keep counter as offset' },
+        { level: 'Info', badge: neutral, title: '2 users in config.php', detail: 'Password hashes are not migrated. Each user gets an invite to enroll a passkey.', action: 'Send invites' }
+      ],
+      plugins: [
+        { name: '302-Instead', mapsTo: 'Built in', badge: info, data: 'Status 302 set on 118 links' },
+        { name: 'Expiry', mapsTo: 'Built in', badge: info, data: '41 date and click limits' },
+        { name: 'Password Protection', mapsTo: 'Built in', badge: info, data: '6 protected links (passwords re-hashed)' },
+        { name: 'Forward Query Strings', mapsTo: 'Built in', badge: info, data: 'Passthrough on all links' },
+        { name: 'Don’t Log Bots', mapsTo: 'Built in', badge: info, data: 'Bot filter on by default' },
+        { name: 'Sleeky', mapsTo: 'Not needed', badge: neutral, data: 'Theme only' },
+        { name: '[Custom plugin]', mapsTo: 'No match', badge: warn, data: 'Options saved to report' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

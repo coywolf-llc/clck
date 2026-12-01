@@ -1,0 +1,17 @@
+# Required. A long random string. Used one time to make the owner account. Delete it after setup.
+SETUP_TOKEN=
+
+# Required. A long random string. Signs sign-in sessions.
+SESSION_SECRET=
+
+# Required. A long random string. Encrypts authenticator secrets and stored tokens. Keep a copy.
+ENCRYPTION_KEY=
+
+# Optional. Fathom API token with read access. Enables Fathom funnel reports.
+FATHOM_API_TOKEN=
+
+# Optional. Google Safe Browsing API key. Checks destinations when a link is made.
+SAFE_BROWSING_API_KEY=
+
+# Optional. Cloudflare API token that can edit Workers custom domains. Lets you add domains from the admin.
+CF_DOMAINS_API_TOKEN=

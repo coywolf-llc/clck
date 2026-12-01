@@ -1,0 +1,46 @@
+# CLCK
+
+A self-hosted URL shortener for Cloudflare Workers.
+
+Website: [get.clck.io](https://get.clck.io)
+
+You install it in your own Cloudflare account. Your links and click data stay in your account. Nothing is sent to the project or to any other service unless you connect it.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/coywolf-llc/clck)
+
+## Features
+
+- Short links on one or more of your own domains. Each domain has its own settings and API.
+- Click reports: referrers, countries, devices, browsers, and campaigns.
+- UTM parameters: type them manually or use templates. One link for each channel is optional.
+- Privacy by design. IP addresses are never stored or logged. Referrer data is kept for reports.
+- Passkey sign-in. Authenticator-app (TOTP) codes and recovery codes as a fallback.
+- QR codes (SVG and PNG).
+- Optional: Fathom Analytics reports, Google Safe Browsing checks, EmDash integration through Coywolf Pack.
+- YOURLS import, plus a YOURLS-compatible API (`/yourls-api.php`).
+
+## Cost
+
+The app runs on the Cloudflare Workers Free plan. It uses one Worker, one D1 database, and one Cron Trigger.
+
+The Free plan has daily limits. When a limit is reached, the operations of that type fail until the limit resets at 00:00 UTC. Redirects continue to work when the click-write limit is reached, but those clicks are not recorded. For high traffic, use the Workers Paid plan. See [docs/setup.md](docs/setup.md#plan-limits).
+
+## Install
+
+There are three methods. All three give the same result.
+
+1. **Deploy button.** Click the button above. Then do the steps in [After the deploy](docs/setup.md#after-the-deploy).
+2. **Command line.** Follow [docs/setup.md](docs/setup.md).
+3. **AI coding tool.** Open this repository in a tool that reads skills or `AGENTS.md` (for example Claude Code). Tell it: "Set this up on my Cloudflare account." It uses [.claude/skills/deploy-to-cloudflare/SKILL.md](.claude/skills/deploy-to-cloudflare/SKILL.md).
+
+## What this project does not do
+
+- It does not host links for other people. Each person installs their own copy.
+- It does not collect telemetry.
+- It does not charge money.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+This project reads the YOURLS database and API formats for compatibility. YOURLS is also MIT-licensed.

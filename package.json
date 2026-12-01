@@ -1,0 +1,28 @@
+{
+  "name": "clck",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "vite build --config admin/vite.config.ts",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "deploy": "npm run build && npm run db:migrate:remote && wrangler deploy",
+    "import:yourls": "node scripts/import-yourls.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "cloudflare": {
+    "bindings": {
+      "SETUP_TOKEN": { "description": "A long random string. You type it one time at /admin/setup to make the owner account." },
+      "SESSION_SECRET": { "description": "A long random string. Make one with: openssl rand -base64 32" },
+      "ENCRYPTION_KEY": { "description": "A long random string. Encrypts authenticator secrets. Keep a copy in a password manager." },
+      "FATHOM_API_TOKEN": { "description": "Optional. Fathom API token with read access, from app.usefathom.com/api." },
+      "SAFE_BROWSING_API_KEY": { "description": "Optional. Google Safe Browsing API key." },
+      "CF_DOMAINS_API_TOKEN": { "description": "Optional. Cloudflare API token that can edit Workers custom domains." },
+      "PRIMARY_DOMAIN": { "description": "The domain for the admin and passkeys. It must use Cloudflare DNS in this account." }
+    }
+  }
+}

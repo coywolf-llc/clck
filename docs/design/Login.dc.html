@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sign in</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#F6F6F3}
+a{color:#2450C4}a:hover{color:#1A3C96}
+</style>
+</helmet>
+<div style="min-height: 900px; box-sizing: border-box; padding: 64px 24px; background: #F6F6F3; font-family: Inter, system-ui, sans-serif; color: #17181C; font-size: 14px; display: flex; flex-direction: column; align-items: center; gap: 40px">
+
+  <div style="display: flex; align-items: center; gap: 10px">
+    <div style="width: 36px; height: 36px; border-radius: 9px; background: #17181C; color: #FFFFFF; display: flex; align-items: center; justify-content: center; font-family: 'Space Grotesk', sans-serif; font-weight: 600; font-size: 18px">/</div>
+    <div style="font-family: 'Space Grotesk', sans-serif; font-weight: 600; font-size: 20px">CLCK</div>
+    <span style="font-size: 13px; color: #5A5F6B; padding: 4px 10px; border: 1px solid #E4E4DF; border-radius: 999px; background: #FFFFFF">clck.io/login</span>
+  </div>
+
+  <div style="width: 100%; max-width: 1040px; display: flex; flex-wrap: wrap; gap: 32px; justify-content: center">
+
+    <section aria-labelledby="s1" style="flex: 1 1 420px; max-width: 480px; display: flex; flex-direction: column; gap: 12px">
+      <span style="font-size: 12px; font-weight: 600; color: #5A5F6B; letter-spacing: 0.04em; text-transform: uppercase">State 1 · Default</span>
+      <div style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 16px; padding: 36px; display: flex; flex-direction: column; gap: 20px">
+        <h1 id="s1" style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 26px; font-weight: 600">Sign in</h1>
+        <button type="button" style="height: 52px; border: 0; border-radius: 12px; background: #2450C4; color: #FFFFFF; font: inherit; font-size: 15px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 10px; cursor: pointer">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="9" cy="8" r="4"></circle><path d="M2 21c0-3.9 3.1-7 7-7 1.4 0 2.7.4 3.8 1.1"></path><circle cx="18" cy="15" r="2.5"></circle><path d="M18 17.5V22M18 20h2"></path></svg>
+          Sign in with a passkey
+        </button>
+        <div style="display: flex; align-items: center; gap: 12px; color: #5A5F6B; font-size: 12px">
+          <span style="flex: 1; height: 1px; background: #E4E4DF"></span>or<span style="flex: 1; height: 1px; background: #E4E4DF"></span>
+        </div>
+        <label style="display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 13px; font-weight: 500">Email</span>
+          <input type="email" autocomplete="username webauthn" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+        </label>
+        <label style="display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 13px; font-weight: 500">Password</span>
+          <input type="password" autocomplete="current-password" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+        </label>
+        <button type="button" style="height: 48px; border: 1px solid #17181C; border-radius: 12px; background: #FFFFFF; color: #17181C; font: inherit; font-weight: 600; cursor: pointer">Continue</button>
+        <p style="margin: 0; font-size: 12px; color: #5A5F6B; line-height: 1.5">Password sign-in always asks for a second factor. Accounts are invite-only.</p>
+      </div>
+    </section>
+
+    <section aria-labelledby="s2" style="flex: 1 1 420px; max-width: 480px; display: flex; flex-direction: column; gap: 12px">
+      <span style="font-size: 12px; font-weight: 600; color: #5A5F6B; letter-spacing: 0.04em; text-transform: uppercase">State 2 · Second factor after password</span>
+      <div style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 16px; padding: 36px; display: flex; flex-direction: column; gap: 20px">
+        <h2 id="s2" style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 26px; font-weight: 600">Enter your code</h2>
+        <p style="margin: 0; color: #3A3E47; line-height: 1.5">Open your authenticator app and type the 6-digit code.</p>
+        <fieldset style="border: 0; padding: 0; margin: 0; display: flex; gap: 8px">
+          <legend style="position: absolute; width: 1px; height: 1px; overflow: hidden">Authentication code</legend>
+          <input aria-label="Digit 1" value="4" maxlength="1" style="width: 52px; height: 60px; text-align: center; font: inherit; font-family: 'Space Grotesk', sans-serif; font-size: 24px; border: 1px solid #D6D6D0; border-radius: 10px">
+          <input aria-label="Digit 2" value="8" maxlength="1" style="width: 52px; height: 60px; text-align: center; font: inherit; font-family: 'Space Grotesk', sans-serif; font-size: 24px; border: 1px solid #D6D6D0; border-radius: 10px">
+          <input aria-label="Digit 3" value="1" maxlength="1" style="width: 52px; height: 60px; text-align: center; font: inherit; font-family: 'Space Grotesk', sans-serif; font-size: 24px; border: 1px solid #D6D6D0; border-radius: 10px">
+          <input aria-label="Digit 4" maxlength="1" style="width: 52px; height: 60px; text-align: center; font: inherit; font-family: 'Space Grotesk', sans-serif; font-size: 24px; border: 2px solid #2450C4; border-radius: 10px">
+          <input aria-label="Digit 5" maxlength="1" style="width: 52px; height: 60px; text-align: center; font: inherit; font-family: 'Space Grotesk', sans-serif; font-size: 24px; border: 1px solid #D6D6D0; border-radius: 10px">
+          <input aria-label="Digit 6" maxlength="1" style="width: 52px; height: 60px; text-align: center; font: inherit; font-family: 'Space Grotesk', sans-serif; font-size: 24px; border: 1px solid #D6D6D0; border-radius: 10px">
+        </fieldset>
+        <label style="display: flex; align-items: center; gap: 10px; font-size: 13px">
+          <input type="checkbox" style="width: 18px; height: 18px">
+          Trust this browser for 30 days
+        </label>
+        <button type="button" style="height: 48px; border: 0; border-radius: 12px; background: #2450C4; color: #FFFFFF; font: inherit; font-weight: 600; cursor: pointer">Verify</button>
+        <div style="display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px">
+          <a href="#">Use a passkey instead</a>
+          <a href="#">Use a recovery code</a>
+        </div>
+        <div style="padding: 14px; border-radius: 10px; background: #FBF1EA; color: #8A3A10; font-size: 13px; line-height: 1.5">After 5 wrong codes, sign-in is locked for 15 minutes and the attempt is written to the audit log.</div>
+      </div>
+    </section>
+
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

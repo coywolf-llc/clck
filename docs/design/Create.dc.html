@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>New link</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#F6F6F3}
+a{color:#2450C4}a:hover{color:#1A3C96}
+</style>
+</helmet>
+<div style="min-height: 1250px; background: #F6F6F3; font-family: Inter, system-ui, sans-serif; color: #17181C; font-size: 14px">
+  <div style="max-width: 1240px; margin: 0 auto; box-sizing: border-box; padding: 24px 32px 56px; display: flex; flex-direction: column; gap: 24px">
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 6px; text-decoration: none; font-weight: 500; min-height: 44px">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+        All links
+      </a>
+      <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 28px; font-weight: 600; flex: 1 1 200px">New link</h1>
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; height: 44px; padding: 0 16px; border: 1px solid #D6D6D0; border-radius: 10px; background: #FFFFFF; color: #17181C; text-decoration: none; font-weight: 500">Cancel</a>
+      <a href="LinkDetail.dc.html" style="display: inline-flex; align-items: center; height: 44px; padding: 0 20px; border-radius: 10px; background: #2450C4; color: #FFFFFF; text-decoration: none; font-weight: 600">Create 4 links</a>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start">
+
+      <form style="flex: 3 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+
+        <fieldset style="margin: 0; border: 1px solid #E4E4DF; border-radius: 14px; background: #FFFFFF; padding: 20px; display: flex; flex-direction: column; gap: 14px">
+          <legend style="font-weight: 600; font-size: 15px; padding: 0 6px">Destination</legend>
+          <label style="display: flex; flex-direction: column; gap: 6px">
+            <span style="font-size: 13px; font-weight: 500">Long URL</span>
+            <input value="https://coywolf.com/news/[post-slug]/" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+          </label>
+          <div style="display: flex; flex-wrap: wrap; gap: 8px">
+            <span style="font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #EAF0FD; color: #1A3C96; font-weight: 500">200 OK · no redirect chain</span>
+            <span style="font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #EAF0FD; color: #1A3C96; font-weight: 500">Safe Browsing: clean</span>
+            <span style="font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #F1F1EC; color: #3A3E47; font-weight: 500">Title: [Fetched page title]</span>
+          </div>
+        </fieldset>
+
+        <fieldset style="margin: 0; border: 1px solid #E4E4DF; border-radius: 14px; background: #FFFFFF; padding: 20px; display: flex; flex-direction: column; gap: 14px">
+          <legend style="font-weight: 600; font-size: 15px; padding: 0 6px">Short link</legend>
+          <div style="display: flex; flex-wrap: wrap; gap: 12px">
+            <label style="flex: 1 1 160px; display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 13px; font-weight: 500">Domain</span>
+              <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>clck.io</option><option>coywolf.io</option></select>
+            </label>
+            <label style="flex: 3 1 280px; display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 13px; font-weight: 500">Slug</span>
+              <input value="emdash-review" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+              <span style="font-size: 12px; color: #1A3C96; font-weight: 500">Available</span>
+            </label>
+          </div>
+          <div role="group" aria-label="Slug style" style="display: flex; flex-wrap: wrap; gap: 8px">
+            <button type="button" style="height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid #17181C; background: #17181C; color: #FFFFFF; font: inherit; font-size: 13px">From title</button>
+            <button type="button" style="height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid #D6D6D0; background: #FFFFFF; font: inherit; font-size: 13px">Random</button>
+            <button type="button" style="height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid #D6D6D0; background: #FFFFFF; font: inherit; font-size: 13px">Words</button>
+            <button type="button" style="height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid #D6D6D0; background: #FFFFFF; font: inherit; font-size: 13px">Custom</button>
+          </div>
+        </fieldset>
+
+        <fieldset style="margin: 0; border: 1px solid #E4E4DF; border-radius: 14px; background: #FFFFFF; padding: 20px; display: flex; flex-direction: column; gap: 14px">
+          <legend style="font-weight: 600; font-size: 15px; padding: 0 6px">UTM parameters</legend>
+          <div role="group" aria-label="UTM mode" style="display: flex; padding: 4px; background: #F6F6F3; border: 1px solid #E4E4DF; border-radius: 10px; gap: 2px; align-self: flex-start">
+            <button type="button" style="height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; font: inherit; cursor: pointer">None</button>
+            <button type="button" style="height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; font: inherit; cursor: pointer">From template</button>
+            <button type="button" aria-pressed="true" style="height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: #17181C; color: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">Manual</button>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px">
+            <label style="display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 13px; font-weight: 500">utm_source <span style="color: #8A3A10">*</span></span>
+              <input value="bluesky" list="src" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 13px; font-weight: 500">utm_medium</span>
+              <input value="social" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 13px; font-weight: 500">utm_campaign</span>
+              <input value="emdash-review" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 13px; font-weight: 500">utm_term</span>
+              <input placeholder="Optional" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 13px; font-weight: 500">utm_content</span>
+              <input placeholder="Optional" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 13px; font-weight: 500">Custom parameter</span>
+              <input placeholder="key=value" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+            </label>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: center">
+            <span style="font-size: 12px; color: #5A5F6B">Fields suggest values you used before. Values are made lowercase.</span>
+            <button type="button" style="height: 36px; padding: 0 12px; border: 1px solid #D6D6D0; border-radius: 8px; background: #FFFFFF; font: inherit; font-size: 13px; cursor: pointer">Save as template</button>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 8px">
+            <span style="font-size: 13px; font-weight: 500">Also make one link for each channel (optional, sets utm_source and utm_medium)</span>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px">
+              <sc-for list="{{channels}}" as="c" hint-placeholder-count="6">
+                <label style="display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 12px; border: 1px solid #E4E4DF; border-radius: 10px">
+                  <input type="checkbox" checked="{{c.on}}" style="width: 18px; height: 18px">
+                  <span style="display: flex; flex-direction: column">
+                    <span style="font-weight: 500">{{c.name}}</span>
+                    <span style="font-size: 12px; color: #5A5F6B">{{c.utm}}</span>
+                  </span>
+                </label>
+              </sc-for>
+            </div>
+          </div>
+          <div style="padding: 12px 14px; border-radius: 10px; background: #FBF1EA; color: #8A3A10; font-size: 13px">utm_source “Bluesky” changed to “bluesky” to match 212 existing links.</div>
+        </fieldset>
+
+        <details open style="border: 1px solid #E4E4DF; border-radius: 14px; background: #FFFFFF; padding: 20px">
+          <summary style="font-weight: 600; font-size: 15px; cursor: pointer; min-height: 28px">Redirect rules</summary>
+          <div style="display: flex; flex-direction: column; gap: 14px; margin-top: 16px">
+            <div style="display: flex; flex-wrap: wrap; gap: 12px">
+              <label style="flex: 1 1 200px; display: flex; flex-direction: column; gap: 6px">
+                <span style="font-size: 13px; font-weight: 500">Status code</span>
+                <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>301 Permanent</option><option>302 Temporary</option><option>307</option><option>308</option></select>
+              </label>
+              <label style="flex: 1 1 200px; display: flex; flex-direction: column; gap: 6px">
+                <span style="font-size: 13px; font-weight: 500">Query string</span>
+                <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>Pass through, link UTMs win</option><option>Drop</option></select>
+              </label>
+              <label style="flex: 1 1 200px; display: flex; flex-direction: column; gap: 6px">
+                <span style="font-size: 13px; font-weight: 500">Expires</span>
+                <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>Never</option><option>On a date</option><option>After N clicks</option></select>
+              </label>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 20px">
+              <label style="display: flex; align-items: center; gap: 8px; min-height: 44px"><input type="checkbox" style="width: 18px; height: 18px">Password</label>
+              <label style="display: flex; align-items: center; gap: 8px; min-height: 44px"><input type="checkbox" style="width: 18px; height: 18px">Preview page (~)</label>
+              <label style="display: flex; align-items: center; gap: 8px; min-height: 44px"><input type="checkbox" style="width: 18px; height: 18px">Path passthrough</label>
+            </div>
+            <button type="button" style="align-self: flex-start; height: 40px; padding: 0 14px; border: 1px dashed #A9ADB6; border-radius: 10px; background: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">Add targeting rule (country, device, A/B split)</button>
+          </div>
+        </details>
+
+        <fieldset style="margin: 0; border: 1px solid #E4E4DF; border-radius: 14px; background: #FFFFFF; padding: 20px; display: flex; flex-wrap: wrap; gap: 12px">
+          <legend style="font-weight: 600; font-size: 15px; padding: 0 6px">Organize</legend>
+          <label style="flex: 1 1 240px; display: flex; flex-direction: column; gap: 6px">
+            <span style="font-size: 13px; font-weight: 500">Tags</span>
+            <input value="review, newsletter" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+          </label>
+          <label style="flex: 2 1 320px; display: flex; flex-direction: column; gap: 6px">
+            <span style="font-size: 13px; font-weight: 500">Note (private)</span>
+            <input placeholder="Why this link exists" style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+          </label>
+        </fieldset>
+      </form>
+
+      <aside aria-label="Preview" style="flex: 2 1 340px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+        <section style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px">
+          <h2 style="margin: 0; font-size: 15px; font-weight: 600">Links to create</h2>
+          <sc-for list="{{previews}}" as="p" hint-placeholder-count="4">
+            <div style="display: flex; flex-direction: column; gap: 4px; padding-bottom: 12px; border-bottom: 1px solid #EFEFEA">
+              <div style="display: flex; justify-content: space-between; gap: 8px; align-items: center">
+                <span style="font-weight: 600">{{p.short}}</span>
+                <button type="button" aria-label="Copy {{p.short}}" style="width: 36px; height: 36px; border: 1px solid #E4E4DF; border-radius: 8px; background: #FFFFFF; display: flex; align-items: center; justify-content: center; cursor: pointer">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3A3E47" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15V5a2 2 0 0 1 2-2h8"></path></svg>
+                </button>
+              </div>
+              <code style="font-size: 12px; color: #5A5F6B; word-break: break-all">{{p.final}}</code>
+            </div>
+          </sc-for>
+        </section>
+
+        <section style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px">
+          <div style="display: flex; justify-content: space-between; align-items: center">
+            <h2 style="margin: 0; font-size: 15px; font-weight: 600">QR code</h2>
+            <a href="#" style="font-size: 13px; font-weight: 500">Customize</a>
+          </div>
+          <div style="display: flex; gap: 16px; align-items: center; flex-wrap: wrap">
+            <svg role="img" aria-label="QR code placeholder for clck.io/emdash-review" width="128" height="128" viewBox="0 0 21 21" shape-rendering="crispEdges" style="border: 8px solid #FFFFFF; outline: 1px solid #E4E4DF; border-radius: 4px">
+              <rect width="21" height="21" fill="#FFFFFF"></rect>
+              <path fill="#17181C" d="M0 0h7v7H0zM1 1v5h5V1zM2 2h3v3H2zM14 0h7v7h-7zM15 1v5h5V1zM16 2h3v3h-3zM0 14h7v7H0zM1 15v5h5v-5zM2 16h3v3H2zM8 0h1v1H8zM10 1h2v1h-2zM8 3h1v2H8zM11 3h2v1h-2zM9 6h1v2H9zM12 5h1v3h-1zM0 8h2v1H0zM3 8h3v1H3zM7 9h3v1H7zM11 9h1v2h-1zM14 8h2v1h-2zM17 8h4v1h-4zM1 10h2v2H1zM5 10h1v2H5zM8 11h2v1H8zM13 10h3v1h-3zM18 10h1v3h-1zM2 12h2v1H2zM9 12h1v2H9zM12 12h3v1h-3zM16 12h1v2h-1zM20 12h1v2h-1zM8 14h3v1H8zM13 14h2v2h-2zM17 15h3v1h-3zM9 16h2v2H9zM12 17h1v3h-1zM15 17h2v1h-2zM19 17h2v2h-2zM8 19h3v1H8zM14 19h3v2h-3zM18 20h1v1h-1z"></path>
+            </svg>
+            <div style="display: flex; flex-direction: column; gap: 8px; flex: 1 1 140px">
+              <button type="button" style="height: 40px; border: 1px solid #D6D6D0; border-radius: 10px; background: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">Download SVG</button>
+              <button type="button" style="height: 40px; border: 1px solid #D6D6D0; border-radius: 10px; background: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">Download PNG</button>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1250}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {
+      channels: [
+        { name: 'Bluesky', utm: 'bluesky / social', on: true },
+        { name: 'Mastodon', utm: 'mastodon / social', on: true },
+        { name: 'Newsletter', utm: 'newsletter / email', on: true },
+        { name: 'LinkedIn', utm: 'linkedin / social', on: true },
+        { name: 'Threads', utm: 'threads / social', on: false },
+        { name: 'Print / QR', utm: 'print / qr', on: false }
+      ],
+      previews: [
+        { short: 'clck.io/emdash-review-bs', final: '…/[post-slug]/?utm_source=bluesky&utm_medium=social&utm_campaign=emdash-review' },
+        { short: 'clck.io/emdash-review-ma', final: '…/[post-slug]/?utm_source=mastodon&utm_medium=social&utm_campaign=emdash-review' },
+        { short: 'clck.io/emdash-review-nl', final: '…/[post-slug]/?utm_source=newsletter&utm_medium=email&utm_campaign=emdash-review' },
+        { short: 'clck.io/emdash-review-li', final: '…/[post-slug]/?utm_source=linkedin&utm_medium=social&utm_campaign=emdash-review' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

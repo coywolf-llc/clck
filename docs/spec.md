@@ -1,0 +1,346 @@
+# CLCK specification
+
+CLCK is a self-hosted URL shortener for Cloudflare Workers. Each person installs it in their own Cloudflare account. It is open source (MIT) and free. The project does not host data for other people.
+
+This file is the source of truth for what to build. `AGENTS.md` has the rules for all code. `docs/setup.md` has the install steps. `docs/design/` has the screen mockups.
+
+## 1. Goals
+
+- Better UX than YOURLS. Common tasks take one screen.
+- Better reports than YOURLS, with no plugins.
+- Privacy by design. IP addresses are never stored.
+- Runs on the Cloudflare Workers Free plan for personal use.
+- Installs with the Deploy to Cloudflare button, the command line, or an AI coding tool.
+- Imports from YOURLS and stays compatible with the YOURLS API.
+
+## 2. Non-goals
+
+- Hosting links for other people (no SaaS, no sign-up, no billing).
+- Telemetry or update checks that send data.
+- Ads, interstitial pages for money, or affiliate rewriting.
+- A plugin system. Features are built in.
+
+## 3. Stack
+
+| Part | Choice |
+|---|---|
+| Language | TypeScript (strict) |
+| Runtime | One Cloudflare Worker |
+| Router | Hono |
+| Database | D1. SQL migrations in `migrations/`. Typed queries (Drizzle or hand-written). |
+| Scheduled jobs | One Cron Trigger, daily |
+| Passkeys | `@simplewebauthn/server`, `@simplewebauthn/browser` |
+| TOTP | `otpauth` |
+| Admin interface | Preact or React, built with Vite to `dist/admin`, served as static assets at `/admin/*` |
+| QR codes | Made in the browser as SVG and PNG |
+| YOURLS import CLI | Node.js script in `scripts/` |
+| Tests | Vitest with `@cloudflare/vitest-pool-workers` and a local D1 database |
+
+Do not use KV, Queues, Durable Objects, R2, or external databases. One Worker and one D1 database keep the install simple and inside the Free plan.
+
+## 4. Configuration
+
+`wrangler.jsonc` vars:
+
+| Var | Use |
+|---|---|
+| `PRIMARY_DOMAIN` | Domain for the admin, sign-in, and passkeys (WebAuthn RP ID) |
+| `UNIQUE_VISITORS` | `on` or `off` |
+| `RAW_CLICK_RETENTION_DAYS` | Default `90` |
+
+Secrets:
+
+| Secret | Required | Use |
+|---|---|---|
+| `SETUP_TOKEN` | First run only | Makes the owner account at `/admin/setup` |
+| `SESSION_SECRET` | Yes | Signs session cookies |
+| `ENCRYPTION_KEY` | Yes | Encrypts TOTP secrets and stored third-party tokens (AES-GCM) |
+| `FATHOM_API_TOKEN` | No | Fathom reports |
+| `SAFE_BROWSING_API_KEY` | No | Destination checks |
+| `CF_DOMAINS_API_TOKEN` | No | Add Workers custom domains from the admin |
+
+`observability.enabled` is `false`. Do not change it.
+
+## 5. Request routing
+
+The Worker finds the domain from the `Host` header. An unknown host returns `404`.
+
+Order of checks for each request:
+
+1. `/_health` → `200` with body `ok`.
+2. `/admin/assets/*` → static assets.
+3. `/login`, `/admin`, `/admin/*`:
+   - On `PRIMARY_DOMAIN`: the admin interface and the admin API (`/admin/api/*`).
+   - On other domains: `302` to the same path on `PRIMARY_DOMAIN`.
+4. `/api/*` → REST API for this domain.
+5. `/yourls-api.php` → YOURLS-compatible API for this domain.
+6. `/` → the domain's root setting (section 7).
+7. `/<slug>` and `/<slug>/<rest>` → link redirect (section 8).
+8. Else → the domain's not-found behavior.
+
+**Reserved paths** (compare without case): `/`, `/login`, `/admin`, `/api`, `/yourls-api.php`, `/_health`. Also reserve `/robots.txt` and `/favicon.ico`. These are never slugs. Check this in the UI, the API, and the importers.
+
+## 6. Data model
+
+All tables that hold domain data have `domain_id`. Every query filters by `domain_id`. Times are UTC, stored as integer milliseconds.
+
+No table has a column for an IP address. A test checks this.
+
+| Table | Main columns |
+|---|---|
+| `domains` | `id`, `hostname` (unique), `is_primary`, `case_sensitive`, `root_mode` (`redirect`, `bio`, `not_found`), `root_url`, `root_status` (301/302), `not_found_mode` (`page`, `redirect_root`), `default_status`, `fathom_site_id`, `created_at` |
+| `users` | `id`, `email`, `password_hash` (nullable), `role` (`owner`, `editor`, `viewer`), `locked_until`, `failed_attempts`, `created_at` |
+| `user_domains` | `user_id`, `domain_id`, `role` |
+| `passkeys` | `id`, `user_id`, `credential_id`, `public_key`, `counter`, `transports`, `name`, `created_at`, `last_used_at` |
+| `totp` | `user_id`, `secret_encrypted`, `confirmed_at` |
+| `recovery_codes` | `user_id`, `code_hash`, `used_at` |
+| `sessions` | `id_hash`, `user_id`, `created_at`, `expires_at`, `trusted_until`, `ua_summary` |
+| `auth_events` | `id`, `user_id`, `type`, `created_at`, `ua_summary` (audit log) |
+| `links` | `id`, `domain_id`, `slug`, `destination`, `title`, `status_code`, `query_mode`, `path_passthrough`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_extra` (JSON), `group_id`, `password_hash`, `preview`, `expires_at`, `max_clicks`, `note`, `source` (`admin`, `api`, `emdash`, `yourls-import`, `csv-import`), `external_key`, `imported_click_offset`, `health_status`, `health_checked_at`, `created_by`, `created_at`, `updated_at`, `deleted_at` |
+| `link_tags` | `link_id`, `tag` |
+| `destination_groups` | `id`, `domain_id`, `name`, `destination` (shared destination for channel links) |
+| `destination_history` | `id`, `link_id`, `destination`, `changed_by`, `source`, `changed_at` |
+| `utm_templates` | `id`, `domain_id`, `name`, `source`, `medium`, `campaign`, `term`, `content`, `extra`, `channels` (JSON) |
+| `clicks` | `id`, `domain_id`, `link_id`, `ts`, `referrer`, `referrer_host`, `country`, `device`, `browser`, `os`, `is_bot`, `visitor_hash`, `source` (`live`, `import`) |
+| `daily_link_stats` | `domain_id`, `link_id`, `day`, `clicks`, `uniques`, `bots` |
+| `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks` |
+| `salts` | `day`, `salt` (only the current day is kept) |
+| `api_tokens` | `id`, `domain_id`, `name`, `prefix`, `token_hash`, `scopes`, `expires_at`, `last_used_at`, `created_by` |
+| `fathom_daily` | `domain_id`, `campaign`, `source`, `day`, `visits`, `conversions` |
+| `bio_pages`, `bio_items` | Link-in-bio page for a domain |
+| `webhooks` | `id`, `domain_id`, `url`, `events`, `secret_encrypted` |
+| `import_runs` | `id`, `kind`, `status`, `report` (JSON), `created_at` |
+| `settings` | `key`, `value` |
+
+Indexes:
+- `links (domain_id, slug)` unique. On a case-insensitive domain, store `slug` in lowercase.
+- `links (domain_id, external_key)` unique where `external_key` is not null.
+- `clicks (domain_id, link_id, ts)`.
+- Keep indexes on `clicks` to the minimum. Each index adds a written row for each click.
+
+## 7. Domain root and not found
+
+Root (`/`) follows `root_mode`:
+- `redirect`: send `root_status` (301 or 302) to `root_url`.
+- `bio`: show the domain's link-in-bio page.
+- `not_found`: the not-found behavior. This is the default.
+
+Not found:
+- `page`: a `404` page. It shows up to 5 slugs on this domain that are similar to the requested slug.
+- `redirect_root`: `302` to the root.
+
+## 8. Redirect path
+
+This is the hot path. Keep it small.
+
+1. Look up the link by `domain_id` and `slug`. On a case-insensitive domain, lowercase the slug first.
+2. If there is no link, or it is deleted, or it has expired, or it has `max_clicks` reached: not-found behavior.
+3. If `password_hash` is set: show the password form. Verify. Then continue.
+4. If `preview` is on, or the request path ends with `~`: show the preview page.
+5. Build the final URL:
+   - Start with `destination`. If `group_id` is set, use the group's destination.
+   - Add `path_passthrough` path parts if on.
+   - Merge the incoming query string if `query_mode` is `pass`. The link's UTM values win.
+   - Add the link's UTM values.
+6. Send the redirect with `status_code`. For 301 and 308, add `Cache-Control: private, max-age=90` so that browsers do not cache the redirect for long and clicks are still counted. Do not set a `Referrer-Policy` header.
+7. Record the click in `ctx.waitUntil()`. The response must not wait for it.
+
+Click record:
+- `referrer`: the full `Referer` header, as received. `referrer_host`: its host.
+- `country`: `request.cf.country`. Do not read the IP address to get it.
+- `device`, `browser`, `os`: parsed from the user agent. Do not store the full user agent.
+- `is_bot`: user-agent bot list (for example the `isbot` package). Bot clicks are stored but not counted by default.
+- Skip the click if the request has a valid admin session cookie.
+- `visitor_hash`: only if `UNIQUE_VISITORS` is `on`. It is SHA-256 of today's salt, the `CF-Connecting-IP` value, the user agent, and the link ID. Compute it in memory. Never write the IP address or the salt input anywhere.
+
+If the click write fails (for example the D1 daily write limit), the redirect still works.
+
+## 9. Privacy rules
+
+- Never write an IP address to D1, to logs, to `console.log`, to webhooks, or to third parties.
+- `salts` keeps only today's salt. The cron job deletes older salts. So hashes from different days cannot be joined.
+- `UNIQUE_VISITORS=off` removes all IP use, also in memory.
+- Keep the full referrer.
+- `sessions` and `auth_events` do not store IP addresses.
+- Login protection does not use IP addresses. Lock an account for 15 minutes after 5 failed password or second-factor attempts. `docs/setup.md` tells the owner to add a Cloudflare rate-limiting rule for `/login` if they want one.
+- The YOURLS importer does not read IP columns.
+- Fathom integration only reads reports. It never sends click data to Fathom.
+
+## 10. Authentication
+
+- First run: if no user exists and `SETUP_TOKEN` is set, `/admin/setup` asks for the token, an email address, and a passkey. Then it shows 10 recovery codes. After that, `/admin/setup` returns "Not available".
+- Sign-in (`/login`) has two methods:
+  - Passkey. This is the main method (conditional UI with `autocomplete="username webauthn"`). A passkey is enough by itself.
+  - Email and password, then a second factor. The second factor is a TOTP code or a recovery code. A user can only set a password after TOTP is set up.
+- Hash passwords with PBKDF2-SHA256 in Web Crypto (at least 600,000 iterations) or another algorithm that runs in Workers within the CPU limit. Store the algorithm and parameters with the hash.
+- Users can add more passkeys, set up TOTP, set or remove a password, and make new recovery codes.
+- The owner invites users by link. The invite link expires after 7 days. Invited users add a passkey.
+- Session cookie: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only on `PRIMARY_DOMAIN`, 30 days. "Trust this browser" skips the second factor for 30 days.
+- Admin API (`/admin/api/*`) uses the session cookie. Check the `Origin` header on every request that changes data.
+- WebAuthn RP ID is `PRIMARY_DOMAIN`.
+## 11. APIs
+
+### REST API
+
+Base: `https://<domain>/api/v1`. Auth: `Authorization: Bearer <token>`. A token works only on its own domain. Compare `token.domain_id` with the domain from `Host`.
+
+Scopes: `links:read`, `links:write`, `stats:read`.
+
+| Method and path | Use |
+|---|---|
+| `GET /links` | List and search. Filters: `q`, `tag`, `source`, `campaign`, `health`. Cursor pagination. |
+| `POST /links` | Make a link. Optional `external_key` makes the call idempotent. |
+| `POST /links/bulk` | Make up to 100 links |
+| `GET /links/{id}` | One link |
+| `PATCH /links/{id}` | Change a link. A destination change writes `destination_history`. |
+| `DELETE /links/{id}` | Soft delete |
+| `GET /links/{id}/stats?from&to` | Totals, daily series, breakdowns |
+| `GET /stats?from&to` | Domain totals |
+| `GET /utm-templates` | Templates for this domain |
+| `GET /openapi.json` | OpenAPI 3.1 description |
+
+`POST /links` body includes `destination`, optional `slug`, `title`, `tags`, `utm` (manual values), `template` (template ID), `channels` (list of channel names that make one link each), `status_code`, and the redirect options. The response lists every link that was made.
+
+### YOURLS-compatible API
+
+`/yourls-api.php` supports the actions `shorturl`, `expand`, `url-stats`, `stats`, and `db-stats`, with `format=json|xml|simple`. Auth: `signature=<api token>`. Behavior matches YOURLS 1.9 for these actions.
+
+### EmDash / Coywolf Pack contract
+
+- On publish: `POST /links` with `destination` (canonical URL), `template`, `channels`, and `external_key = "emdash:<siteId>:<postId>"`. Channel links get `external_key = "emdash:<siteId>:<postId>:<channel>"`.
+- Re-publish: the same keys return the existing links. No duplicates.
+- Permalink change: `PATCH /links/{id}` with the new destination for each link.
+
+## 12. Admin interface
+
+Screens (see `docs/design/`):
+
+| Screen | File |
+|---|---|
+| Links list | `Main.dc.html` |
+| Link analytics | `LinkDetail.dc.html` |
+| New link | `Create.dc.html` |
+| Sign in | `Login.dc.html` |
+| YOURLS import | `Import.dc.html` |
+| Domains and API | `Domains.dc.html` |
+| EmDash panel (built in the Coywolf Pack repo, not here) | `EmDashPanel.dc.html` |
+
+Rules:
+- The domain switcher in the sidebar sets the active domain. All screens show data for the active domain. "All domains" is read-only.
+- The search box is directly above the links table. It searches the active domain only.
+- ⌘K (Ctrl+K) opens a command palette: jump to a link, make a link, switch domain.
+- The new-link form has three UTM modes: none, template, manual. Manual has `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, and one or more custom parameters. Values are made lowercase. Fields suggest values used before on the domain.
+- The slug field shows "Available" or the reason it is not (taken, reserved).
+- All screens work at phone width.
+- Accessible: real buttons, links, and labels; keyboard use; 4.5:1 text contrast.
+
+## 13. Scheduled job (daily cron)
+
+Run these in order. Do heavy work in SQL (`INSERT ... SELECT`), not in Worker code. The Free plan allows 10 ms of CPU for each invocation.
+
+1. Make a new salt for today. Delete older salts.
+2. Roll up yesterday's clicks into `daily_link_stats` and `daily_dim_stats`.
+3. Delete raw clicks older than `RAW_CLICK_RETENTION_DAYS`.
+4. Check link health for up to 40 links (oldest `health_checked_at` first). The Free plan limits subrequests for each invocation. Record the final status and redirect chain length.
+5. If Fathom is configured: pull yesterday's aggregation for each domain's Fathom site, grouped by `utm_campaign` and `utm_source`. Store in `fathom_daily`.
+6. Send webhook events that are due (for example click thresholds).
+
+## 14. Reports
+
+- Totals: clicks, uniques (sum of daily uniques, shown as "estimated"), bots filtered, Fathom visits and conversions.
+- Daily series with comparison to the previous period.
+- Breakdowns: referrer host, country, device, browser, OS.
+- Channel links: clicks and conversions for each link in a group.
+- Fathom funnel: clicks → Fathom visits → conversions, matched by `utm_campaign`.
+- CSV export for any report. PDF export in a later phase.
+
+Reports read `daily_*` tables for past days and `clicks` for today.
+
+## 15. Importers
+
+All importers use one interface: `detect`, `dryRun`, `import`, `sync`. All are idempotent. They match links on `domain_id` and `slug`.
+
+### YOURLS
+
+Input: a `mysqldump` file (admin upload for small files, CLI for large files) or a read-only MySQL connection (CLI only).
+
+| YOURLS | CLCK |
+|---|---|
+| `yourls_url.keyword` | `slug` (exact) |
+| `yourls_url.url` | `destination`. Existing `utm_*` parameters move to the UTM fields. |
+| `yourls_url.title` | `title` |
+| `yourls_url.timestamp` | `created_at` (convert from the source timezone) |
+| `yourls_url.clicks` | `imported_click_offset` (the counter minus the imported log rows) |
+| `yourls_url.ip` | Not read |
+| `yourls_log.*` | `clicks` with `source = import`. `ip_address` is not read. |
+| `yourls_options.active_plugins` | Report. Map known plugins to built-in features. |
+| `yourls_options.next_id` | Reserve all sequential keywords already used |
+
+Settings from the user: table prefix, `YOURLS_URL_CONVERT` (62 = case-sensitive, 36 = lowercase), source timezone.
+
+Dry-run report: counts, invalid destinations, reserved-path slugs, case collisions, counter mismatches, unmapped plugins. Nothing is written until the user approves.
+
+Users from `config.php` are not migrated. The owner invites them.
+
+### Others
+
+Bitly CSV and a generic CSV (`slug,destination,title,tags,created_at`).
+
+## 16. Phases
+
+Each phase ends with tests that pass, updated docs, and a working `wrangler dev`.
+
+### Phase 1: Core
+
+- Project layout, `wrangler.jsonc`, `package.json` scripts, TypeScript config, lint, tests.
+- D1 schema and migrations for: domains, users, passkeys, totp, recovery codes, sessions, auth events, links, tags, destination history, api tokens, settings.
+- Routing (section 5), reserved paths, domain root and not found (section 7).
+- Redirect path (section 8) without click recording.
+- Setup, sign-in, passkeys, TOTP, recovery codes, sessions (section 10).
+- Admin: links list with search above the table, new link (manual UTM fields), edit, delete; domains and root settings; API tokens.
+- REST API for links (section 11). YOURLS-compatible `shorturl` and `expand`.
+- `/_health`.
+
+### Phase 2: Clicks, reports, import
+
+- Click recording, bot filter, uniques hash, salts.
+- Daily cron: salts, rollups, pruning.
+- Link analytics screen, dashboard totals, sparklines, CSV export.
+- Remaining YOURLS-compatible actions.
+- YOURLS importer: CLI and admin upload, with dry run. Click-log import.
+
+After Phase 2, `clck.io` can move from YOURLS to CLCK.
+
+### Phase 3: Campaigns
+
+- UTM templates, channel links, destination groups.
+- QR codes.
+- EmDash contract (idempotent `external_key`), bulk create, webhooks.
+- Command palette.
+
+### Phase 4: Link rules and integrations
+
+- Fathom pull and funnel report.
+- Safe Browsing check on create. Daily link health check and the "broken destinations" filter.
+- Expiry, click limits, password, preview page, path passthrough, query modes, 301/302/307/308.
+- Country, device, and weighted A/B targeting.
+- Link-in-bio pages.
+
+### Phase 5: Extras
+
+- Bitly and CSV importers.
+- PDF report export.
+- Add domains from the admin with `CF_DOMAINS_API_TOKEN`.
+- MCP server for the domain API.
+
+## 17. Tests that must exist
+
+- No migration makes a column with `ip` in its name.
+- A click record has no IP value in any column.
+- Reserved paths are refused as slugs, in any case.
+- A token for one domain gets `403` on another domain.
+- `/login` on a non-primary domain redirects to the primary domain.
+- Root redirect uses the configured status and URL.
+- The redirect response does not wait for the click write.
+- Re-posting the same `external_key` returns the same link.
+- 301 and 308 responses have `Cache-Control: private, max-age=90`.

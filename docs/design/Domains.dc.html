@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Domains and API</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#F6F6F3}
+a{color:#2450C4}a:hover{color:#1A3C96}
+</style>
+</helmet>
+<div style="min-height: 1300px; background: #F6F6F3; font-family: Inter, system-ui, sans-serif; color: #17181C; font-size: 14px">
+  <div style="max-width: 1240px; margin: 0 auto; box-sizing: border-box; padding: 24px 32px 56px; display: flex; flex-direction: column; gap: 24px">
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 6px; text-decoration: none; font-weight: 500; min-height: 44px">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+        All links
+      </a>
+      <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 28px; font-weight: 600; flex: 1 1 260px">Domains and API</h1>
+    </div>
+
+    <section aria-labelledby="dl" style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 12px">
+      <h2 id="dl" style="margin: 0; font-size: 16px; font-weight: 600">Your domains</h2>
+      <div style="overflow-x: auto">
+        <table style="width: 100%; min-width: 960px; border-collapse: collapse">
+          <thead>
+            <tr style="text-align: left; font-size: 12px; color: #5A5F6B; border-bottom: 1px solid #E4E4DF">
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Domain</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Status</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Links</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Root goes to</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">API base URL</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Members</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500; text-align: right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <sc-for list="{{domains}}" as="d" hint-placeholder-count="3">
+              <tr style="border-bottom: 1px solid #EFEFEA">
+                <td style="padding: 14px 8px">
+                  <div style="display: flex; flex-direction: column; gap: 2px">
+                    <span style="font-weight: 600">{{d.name}}</span>
+                    <span style="font-size: 12px; color: #5A5F6B">{{d.kind}}</span>
+                  </div>
+                </td>
+                <td style="padding: 14px 8px"><span style="{{d.badge}}">{{d.status}}</span></td>
+                <td style="padding: 14px 8px; font-variant-numeric: tabular-nums">{{d.links}}</td>
+                <td style="padding: 14px 8px; color: #3A3E47">{{d.root}}</td>
+                <td style="padding: 14px 8px"><code style="font-size: 13px">{{d.api}}</code></td>
+                <td style="padding: 14px 8px">{{d.members}}</td>
+                <td style="padding: 14px 8px; text-align: right"><button type="button" style="height: 36px; padding: 0 12px; border: 1px solid #D6D6D0; border-radius: 8px; background: #FFFFFF; font: inherit; font-size: 13px; cursor: pointer">Settings</button></td>
+              </tr>
+            </sc-for>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+
+      <section aria-labelledby="add" style="flex: 3 1 560px; min-width: 0; background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 16px">
+        <div style="display: flex; flex-direction: column; gap: 4px">
+          <h2 id="add" style="margin: 0; font-size: 16px; font-weight: 600">Add a custom domain</h2>
+          <span style="font-size: 13px; color: #5A5F6B">The domain must use Cloudflare DNS in the same account as CLCK. No DNS records to add.</span>
+        </div>
+        <label style="display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 13px; font-weight: 500">Domain</span>
+          <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF">
+            <option>Select a domain from your Cloudflare account</option>
+            <option>[another-domain]</option>
+          </select>
+          <span style="font-size: 12px; color: #5A5F6B">The list comes from your Cloudflare account. It needs the optional CF_DOMAINS_API_TOKEN secret. Without it, add the domain to wrangler.jsonc and deploy.</span>
+        </label>
+        <ol style="margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px">
+          <li style="display: flex; gap: 10px; align-items: center"><span style="width: 24px; height: 24px; border-radius: 999px; background: #2450C4; color: #FFFFFF; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center">✓</span>Zone found in your Cloudflare account</li>
+          <li style="display: flex; gap: 10px; align-items: center"><span style="width: 24px; height: 24px; border-radius: 999px; background: #2450C4; color: #FFFFFF; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center">✓</span>No CNAME record on the hostname</li>
+          <li style="display: flex; gap: 10px; align-items: center"><span style="width: 24px; height: 24px; border-radius: 999px; background: #2450C4; color: #FFFFFF; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center">3</span>Attached to the CLCK Worker as a custom domain</li>
+          <li style="display: flex; gap: 10px; align-items: center; color: #5A5F6B"><span style="width: 24px; height: 24px; border-radius: 999px; background: #E4E4DF; color: #3A3E47; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center">4</span>TLS certificate issued (automatic)</li>
+        </ol>
+        <div style="padding: 12px 14px; border-radius: 10px; background: #FBF1EA; color: #8A3A10; font-size: 13px; line-height: 1.5">Also add this domain to <code>routes</code> in wrangler.jsonc. If you do not, the next deploy can remove it.</div>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px">
+          <button type="button" style="height: 44px; padding: 0 18px; border: 0; border-radius: 10px; background: #2450C4; color: #FFFFFF; font: inherit; font-weight: 600; cursor: pointer">Add domain</button>
+        </div>
+      </section>
+
+      <section aria-labelledby="ds" style="flex: 2 1 340px; min-width: 0; background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px">
+        <h2 id="ds" style="margin: 0; font-size: 16px; font-weight: 600">Settings for clck.io</h2>
+        <fieldset style="margin: 0; padding: 14px; border: 1px solid #E4E4DF; border-radius: 10px; display: flex; flex-direction: column; gap: 10px">
+          <legend style="font-size: 13px; font-weight: 600; padding: 0 4px">Root of the domain (clck.io/)</legend>
+          <label style="display: flex; align-items: center; gap: 8px; min-height: 36px"><input type="radio" name="root" checked style="width: 18px; height: 18px">Redirect to a URL</label>
+          <div style="display: flex; flex-wrap: wrap; gap: 8px; padding-left: 26px">
+            <input aria-label="Root redirect URL" value="https://get.clck.io/" style="flex: 1 1 180px; min-width: 0; height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 12px; font: inherit">
+            <select aria-label="Root redirect status" style="flex: 0 0 auto; height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>302 Temporary</option><option>301 Permanent</option></select>
+          </div>
+          <label style="display: flex; align-items: center; gap: 8px; min-height: 36px"><input type="radio" name="root" style="width: 18px; height: 18px">Link-in-bio page</label>
+          <label style="display: flex; align-items: center; gap: 8px; min-height: 36px"><input type="radio" name="root" style="width: 18px; height: 18px">Not found (404)</label>
+        </fieldset>
+        <div style="font-size: 12px; color: #5A5F6B; line-height: 1.5">Reserved on every domain: /login, /admin, /api, /yourls-api.php. Sign-in works on clck.io only.</div>
+        <label style="display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 13px; font-weight: 500">Unknown slug</span>
+          <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>404 page with similar slugs</option><option>Redirect to root</option></select>
+        </label>
+        <label style="display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 13px; font-weight: 500">Slugs</span>
+          <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>Case-sensitive</option><option>Case-insensitive</option></select>
+        </label>
+        <label style="display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 13px; font-weight: 500">Default status code</span>
+          <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>301 Permanent</option><option>302 Temporary</option></select>
+        </label>
+        <label style="display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 13px; font-weight: 500">Fathom site</span>
+          <select style="height: 44px; border: 1px solid #D6D6D0; border-radius: 10px; padding: 0 10px; font: inherit; background: #FFFFFF"><option>coywolf.com ([site-id])</option><option>Not connected</option></select>
+        </label>
+      </section>
+    </div>
+
+    <section aria-labelledby="api" style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 14px">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+        <div style="display: flex; flex-direction: column; gap: 4px">
+          <h2 id="api" style="margin: 0; font-size: 16px; font-weight: 600">API tokens for clck.io</h2>
+          <span style="font-size: 13px; color: #5A5F6B">Each token works on one domain only. Base URL: <code>https://clck.io/api/v1</code> · YOURLS-compatible: <code>https://clck.io/yourls-api.php</code></span>
+        </div>
+        <button type="button" style="height: 44px; padding: 0 16px; border: 0; border-radius: 10px; background: #17181C; color: #FFFFFF; font: inherit; font-weight: 600; cursor: pointer">Create token</button>
+      </div>
+      <div style="overflow-x: auto">
+        <table style="width: 100%; min-width: 760px; border-collapse: collapse">
+          <thead>
+            <tr style="text-align: left; font-size: 12px; color: #5A5F6B; border-bottom: 1px solid #E4E4DF">
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Name</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Scopes</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Last used</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Expires</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500; text-align: right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <sc-for list="{{tokens}}" as="t" hint-placeholder-count="3">
+              <tr style="border-bottom: 1px solid #EFEFEA">
+                <td style="padding: 12px 8px"><div style="display: flex; flex-direction: column"><span style="font-weight: 600">{{t.name}}</span><code style="font-size: 12px; color: #5A5F6B">{{t.prefix}}</code></div></td>
+                <td style="padding: 12px 8px">{{t.scopes}}</td>
+                <td style="padding: 12px 8px; color: #3A3E47">{{t.used}}</td>
+                <td style="padding: 12px 8px; color: #3A3E47">{{t.expires}}</td>
+                <td style="padding: 12px 8px; text-align: right"><button type="button" style="height: 36px; padding: 0 12px; border: 1px solid #C9A28B; border-radius: 8px; background: #FFFFFF; color: #8A3A10; font: inherit; font-size: 13px; cursor: pointer">Revoke</button></td>
+              </tr>
+            </sc-for>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <p style="margin: 0; font-size: 12px; color: #5A5F6B">Sample data.</p>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1300}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var b = function (bg, fg) { return 'font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;background:' + bg + ';color:' + fg + ';white-space:nowrap'; };
+    return {
+      domains: [
+        { name: 'clck.io', kind: 'Primary domain · admin and passkeys', status: 'Active', badge: b('#EAF0FD', '#1A3C96'), links: '1,284', root: '302 → get.clck.io', api: 'clck.io/api/v1', members: '1' },
+        { name: 'coywolf.io', kind: 'Domain', status: 'Active', badge: b('#EAF0FD', '#1A3C96'), links: '212', root: '301 → coywolf.com', api: 'coywolf.io/api/v1', members: '1' }
+      ],
+      tokens: [
+        { name: 'EmDash · coywolf.com', prefix: 'sk_shrt_7Kq…', scopes: 'links:write, stats:read', used: 'Today, 08:02', expires: 'Never' },
+        { name: 'Browser extension', prefix: 'sk_shrt_p2D…', scopes: 'links:write', used: 'Nov 29', expires: 'Mar 1, 2027' },
+        { name: 'Reporting script', prefix: 'sk_shrt_Xw9…', scopes: 'stats:read', used: 'Nov 30', expires: 'Jun 1, 2027' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

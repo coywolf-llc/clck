@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Link analytics</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Space+Grotesk:wght@500;600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#F6F6F3}
+a{color:#2450C4}a:hover{color:#1A3C96}
+</style>
+</helmet>
+<div style="min-height: 1500px; background: #F6F6F3; font-family: Inter, system-ui, sans-serif; color: #17181C; font-size: 14px">
+  <div style="max-width: 1240px; margin: 0 auto; box-sizing: border-box; padding: 24px 32px 56px; display: flex; flex-direction: column; gap: 24px">
+
+    <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 6px; text-decoration: none; font-weight: 500; min-height: 44px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+      All links
+    </a>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+      <div style="flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 8px">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px">
+          <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 30px; font-weight: 600">clck.io/emdash-review</h1>
+          <span style="font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #EAF0FD; color: #1A3C96">Active · 301</span>
+          <span style="font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #F1F1EC; color: #3A3E47">From EmDash</span>
+        </div>
+        <div style="color: #3A3E47; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">→ https://coywolf.com/news/[post-slug]/</div>
+        <div style="font-size: 13px; color: #5A5F6B">Created Nov 28, 2026 · Tags: review, newsletter · Campaign: <a href="#">emdash-review</a></div>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 8px">
+        <button type="button" style="height: 44px; padding: 0 16px; border: 1px solid #D6D6D0; border-radius: 10px; background: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">Copy</button>
+        <button type="button" style="height: 44px; padding: 0 16px; border: 1px solid #D6D6D0; border-radius: 10px; background: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">QR code</button>
+        <button type="button" style="height: 44px; padding: 0 16px; border: 1px solid #D6D6D0; border-radius: 10px; background: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">Export CSV</button>
+        <a href="Create.dc.html" style="display: inline-flex; align-items: center; height: 44px; padding: 0 18px; border-radius: 10px; background: #17181C; color: #FFFFFF; font-weight: 600; text-decoration: none">Edit link</a>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center">
+      <div role="group" aria-label="Date range" style="display: flex; padding: 4px; background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 10px; gap: 2px">
+        <button type="button" style="height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; font: inherit; cursor: pointer">24 h</button>
+        <button type="button" style="height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; font: inherit; cursor: pointer">7 days</button>
+        <button type="button" aria-pressed="true" style="height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: #17181C; color: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">30 days</button>
+        <button type="button" style="height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; font: inherit; cursor: pointer">90 days</button>
+        <button type="button" style="height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: transparent; font: inherit; cursor: pointer">Custom</button>
+      </div>
+      <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; min-height: 44px">
+        <input type="checkbox" checked style="width: 18px; height: 18px">
+        Compare with previous period
+      </label>
+      <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; min-height: 44px">
+        <input type="checkbox" style="width: 18px; height: 18px">
+        Include bots
+      </label>
+    </div>
+
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px">
+      <sc-for list="{{kpis}}" as="k" hint-placeholder-count="4">
+        <div style="padding: 18px 20px; background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; display: flex; flex-direction: column; gap: 6px">
+          <span style="font-size: 13px; color: #5A5F6B">{{k.label}}</span>
+          <span style="font-family: 'Space Grotesk', sans-serif; font-size: 28px; font-weight: 600">{{k.value}}</span>
+          <span style="font-size: 12px; color: #5A5F6B">{{k.sub}}</span>
+        </div>
+      </sc-for>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 16px">
+      <section aria-labelledby="ch" style="flex: 2 1 560px; min-width: 0; background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 16px">
+        <div style="display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px">
+          <h2 id="ch" style="margin: 0; font-size: 16px; font-weight: 600">Clicks per day</h2>
+          <div style="display: flex; gap: 16px; font-size: 12px; color: #5A5F6B">
+            <span style="display: flex; align-items: center; gap: 6px"><span style="width: 10px; height: 10px; border-radius: 2px; background: #2450C4"></span>This period</span>
+            <span style="display: flex; align-items: center; gap: 6px"><span style="width: 10px; height: 10px; border-radius: 2px; background: #C9CDD6"></span>Previous period</span>
+          </div>
+        </div>
+        <div role="img" aria-label="Daily clicks over 30 days, rising after publication on Nov 28" style="display: flex; align-items: flex-end; gap: 4px; height: 220px; border-bottom: 1px solid #E4E4DF; padding-bottom: 2px">
+          <sc-for list="{{days}}" as="d" hint-placeholder-count="30">
+            <div style="flex: 1; display: flex; align-items: flex-end; gap: 1px; height: 100%">
+              <span style="{{d.prev}}"></span>
+              <span style="{{d.cur}}"></span>
+            </div>
+          </sc-for>
+        </div>
+        <div style="display: flex; justify-content: space-between; font-size: 12px; color: #5A5F6B"><span>Nov 1</span><span>Nov 15</span><span>Nov 30</span></div>
+      </section>
+
+      <section aria-labelledby="fn" style="flex: 1 1 300px; min-width: 0; background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 16px">
+        <div style="display: flex; flex-direction: column; gap: 4px">
+          <h2 id="fn" style="margin: 0; font-size: 16px; font-weight: 600">Fathom funnel</h2>
+          <span style="font-size: 12px; color: #5A5F6B">Matched by utm_campaign=emdash-review · updated daily at 06:00</span>
+        </div>
+        <sc-for list="{{funnel}}" as="f" hint-placeholder-count="3">
+          <div style="display: flex; flex-direction: column; gap: 6px">
+            <div style="display: flex; justify-content: space-between; font-size: 13px"><span>{{f.label}}</span><span style="font-weight: 600; font-variant-numeric: tabular-nums">{{f.value}}</span></div>
+            <div style="height: 10px; background: #F1F1EC; border-radius: 999px; overflow: hidden"><div style="{{f.bar}}"></div></div>
+            <span style="font-size: 12px; color: #5A5F6B">{{f.note}}</span>
+          </div>
+        </sc-for>
+        <a href="#" style="font-size: 13px; font-weight: 500; min-height: 44px; display: flex; align-items: center">Open in Fathom</a>
+      </section>
+    </div>
+
+    <section aria-labelledby="cl" style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 12px">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+        <h2 id="cl" style="margin: 0; font-size: 16px; font-weight: 600">Channel links</h2>
+        <button type="button" style="height: 40px; padding: 0 14px; border: 1px solid #D6D6D0; border-radius: 10px; background: #FFFFFF; font: inherit; font-weight: 500; cursor: pointer">Add channel</button>
+      </div>
+      <div style="overflow-x: auto">
+        <table style="width: 100%; min-width: 720px; border-collapse: collapse">
+          <thead>
+            <tr style="text-align: left; font-size: 12px; color: #5A5F6B; border-bottom: 1px solid #E4E4DF">
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">Short link</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500">utm_source / utm_medium</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500; text-align: right">Clicks</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500; text-align: right">Conversions</th>
+              <th scope="col" style="padding: 10px 8px; font-weight: 500; width: 30%">Share of clicks</th>
+            </tr>
+          </thead>
+          <tbody>
+            <sc-for list="{{channels}}" as="c" hint-placeholder-count="4">
+              <tr style="border-bottom: 1px solid #EFEFEA">
+                <td style="padding: 12px 8px; font-weight: 600">{{c.link}}</td>
+                <td style="padding: 12px 8px; color: #3A3E47"><code style="font-size: 13px">{{c.utm}}</code></td>
+                <td style="padding: 12px 8px; text-align: right; font-variant-numeric: tabular-nums">{{c.clicks}}</td>
+                <td style="padding: 12px 8px; text-align: right; font-variant-numeric: tabular-nums">{{c.conv}}</td>
+                <td style="padding: 12px 8px"><div style="height: 8px; background: #F1F1EC; border-radius: 999px; overflow: hidden"><div style="{{c.bar}}"></div></div></td>
+              </tr>
+            </sc-for>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px">
+      <sc-for list="{{breakdowns}}" as="b" hint-placeholder-count="4">
+        <section style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 12px">
+          <h2 style="margin: 0; font-size: 16px; font-weight: 600">{{b.title}}</h2>
+          <sc-for list="{{b.items}}" as="i" hint-placeholder-count="5">
+            <div style="display: flex; flex-direction: column; gap: 4px">
+              <div style="display: flex; justify-content: space-between; font-size: 13px"><span>{{i.name}}</span><span style="font-variant-numeric: tabular-nums; color: #3A3E47">{{i.value}}</span></div>
+              <div style="height: 6px; background: #F1F1EC; border-radius: 999px; overflow: hidden"><div style="{{i.bar}}"></div></div>
+            </div>
+          </sc-for>
+        </section>
+      </sc-for>
+    </div>
+
+    <section aria-labelledby="hi" style="background: #FFFFFF; border: 1px solid #E4E4DF; border-radius: 14px; padding: 20px; display: flex; flex-direction: column; gap: 12px">
+      <h2 id="hi" style="margin: 0; font-size: 16px; font-weight: 600">Destination history</h2>
+      <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 0; border-bottom: 1px solid #EFEFEA">
+        <span style="flex: 0 0 140px; font-size: 13px; color: #5A5F6B">Nov 29, 10:14</span>
+        <span style="flex: 1 1 320px; min-width: 0">Permalink changed by EmDash → <code style="font-size: 13px">/news/[post-slug]/</code></span>
+        <span style="font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #EAF0FD; color: #1A3C96">Current</span>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 0">
+        <span style="flex: 0 0 140px; font-size: 13px; color: #5A5F6B">Nov 28, 08:02</span>
+        <span style="flex: 1 1 320px; min-width: 0">Created → <code style="font-size: 13px">/news/[draft-slug]/</code></span>
+        <button type="button" style="height: 36px; padding: 0 12px; border: 1px solid #D6D6D0; border-radius: 8px; background: #FFFFFF; font: inherit; font-size: 13px; cursor: pointer">Restore</button>
+      </div>
+    </section>
+
+    <p style="margin: 0; font-size: 12px; color: #5A5F6B">Sample data.</p>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1500}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var cur = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,180,120,95];
+    var extra = [6,4,5,8,6,7,5,9,7,6,8,10,7,9,8,6,7,9,10,8,9,7,6,8,9,11,10,0,0,0];
+    var prev = [40,36,44,38,42,50,46,39,41,45,48,52,44,40,38,42,47,51,49,43,40,44,46,48,50,45,42,47,49,44];
+    var max = 260;
+    var days = cur.map(function (v, i) {
+      var c = v + extra[i] + (i >= 27 ? 60 : 0);
+      return {
+        prev: 'display:block;flex:1;border-radius:2px 2px 0 0;background:#C9CDD6;height:' + Math.round(prev[i] / max * 100) + '%',
+        cur: 'display:block;flex:1;border-radius:2px 2px 0 0;background:#2450C4;height:' + Math.max(1, Math.round(c / max * 100)) + '%'
+      };
+    });
+    var pct = function (p, color) { return 'height:100%;border-radius:999px;background:' + (color || '#2450C4') + ';width:' + p + '%'; };
+    var list = function (rows) {
+      var top = rows[0][1];
+      return rows.map(function (r) { return { name: r[0], value: r[1].toLocaleString('en-US'), bar: pct(Math.round(r[1] / top * 100), '#7E9BE0') }; });
+    };
+    return {
+      kpis: [
+        { label: 'Clicks', value: '2,914', sub: 'Previous period: no data' },
+        { label: 'Unique visitors', value: '2,201', sub: 'Estimated. IP addresses are never stored' },
+        { label: 'Fathom visits', value: '1,980', sub: '68% of clicks reached the page' },
+        { label: 'Conversions', value: '64', sub: 'Event: Newsletter signup' }
+      ],
+      days: days,
+      funnel: [
+        { label: 'Short-link clicks', value: '2,914', bar: pct(100), note: 'Recorded at the edge' },
+        { label: 'Fathom visits', value: '1,980', bar: pct(68), note: '68% of clicks' },
+        { label: 'Newsletter signups', value: '64', bar: pct(3, '#B4501A'), note: '3.2% of visits' }
+      ],
+      channels: [
+        { link: 'clck.io/emdash-review-bs', utm: 'bluesky / social', clicks: '1,212', conv: '22', bar: pct(42) },
+        { link: 'clck.io/emdash-review-nl', utm: 'newsletter / email', clicks: '904', conv: '31', bar: pct(31) },
+        { link: 'clck.io/emdash-review-ma', utm: 'mastodon / social', clicks: '512', conv: '7', bar: pct(18) },
+        { link: 'clck.io/emdash-review-li', utm: 'linkedin / social', clicks: '286', conv: '4', bar: pct(10) }
+      ],
+      breakdowns: [
+        { title: 'Referrers', items: list([['bsky.app', 1180], ['Email clients', 860], ['mastodon.social', 470], ['linkedin.com', 270], ['Direct', 134]]) },
+        { title: 'Countries', items: list([['United States', 1420], ['United Kingdom', 310], ['Germany', 280], ['Canada', 240], ['Netherlands', 150]]) },
+        { title: 'Devices', items: list([['Mobile', 1610], ['Desktop', 1190], ['Tablet', 114]]) },
+        { title: 'Browsers', items: list([['Safari', 1240], ['Chrome', 1080], ['Firefox', 330], ['Edge', 160], ['Other', 104]]) }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>
