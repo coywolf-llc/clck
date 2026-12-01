@@ -45,6 +45,7 @@ export default defineConfig(async () => {
             name: "admin",
             include: ["admin/test/**/*.test.tsx"],
             environment: "happy-dom",
+            environmentOptions: { happyDOM: { url: "https://links.example.com/" } },
           },
         },
       ],

@@ -1,12 +1,11 @@
+import "./styles/base.css";
+import "./styles/tokens.css";
+import "./styles/layout.css";
+import "./styles/components.css";
+import "@fontsource-variable/inter";
+import "@fontsource-variable/space-grotesk";
 import { render } from "preact";
-
-function App() {
-  return (
-    <main>
-      <h1>CLCK</h1>
-    </main>
-  );
-}
+import { App } from "./app";
 
 const root = document.getElementById("app");
 if (root) render(<App />, root);

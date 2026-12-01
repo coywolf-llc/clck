@@ -1,6 +1,6 @@
+import { buildDestination } from "../../shared/build-url";
 import { first } from "../db/query";
 import type { DomainRow, QueryMode, StatusCode } from "../db/types";
-import { buildDestination } from "../links/build-url";
 import { utmOf } from "../links/service";
 
 /** Domain columns, prefixed with d_, and the link columns that a redirect needs. */

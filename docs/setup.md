@@ -273,6 +273,40 @@ npm run deploy
 
 If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically.
 
+## Run it on your computer
+
+Use this to try the app or to work on the code. Nothing is sent to Cloudflare.
+
+1. Make a file named `.dev.vars` in the repository. Git ignores it. Put these lines in it, with your own random values:
+
+   ```sh
+   PRIMARY_DOMAIN=localhost
+   SETUP_TOKEN=<a random string>
+   SESSION_SECRET=<a random string>
+   ENCRYPTION_KEY=<a random string>
+   ```
+
+   Do not add `PRIMARY_DOMAIN` to `.dev.vars.example`. The Deploy button reads that file as the list of secrets.
+
+2. Make the local database and the admin interface:
+
+   ```sh
+   npm run db:migrate:local
+   npm run build
+   ```
+
+3. Start the app:
+
+   ```sh
+   npm run dev
+   ```
+
+4. Open `http://localhost:8787/admin/setup` and make the owner account.
+
+To test a second domain, add `two.localhost` in **Domains and API**. Then open `http://two.localhost:8787/`. Browsers send `*.localhost` names to your computer.
+
+Use Chrome for passkeys on `http://localhost`.
+
 ## Back up
 
 ```sh

@@ -1,5 +1,6 @@
-import { type Utm, utmParams } from "../../shared/utm";
-import type { QueryMode } from "../db/types";
+import { type Utm, utmParams } from "./utm";
+
+export type QueryMode = "pass" | "drop";
 
 interface RawPair {
   key: string;

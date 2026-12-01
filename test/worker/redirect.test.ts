@@ -1,9 +1,9 @@
 import { createExecutionContext, env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
+import { buildDestination } from "../../shared/build-url";
 import { handleRequest } from "../../src/app";
 import type { AppEnv } from "../../src/env";
-import { buildDestination } from "../../src/links/build-url";
 import { resetDb, seedDomain, seedLink } from "./helpers/db";
 
 const HOST = "https://two.example.net";
