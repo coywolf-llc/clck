@@ -62,7 +62,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 12. Test:
     - `curl -sI https://<primary domain>/_health` must return `200`.
     - Tell the user to make a test link and open it.
-13. Ask the user where the root of the primary domain must go: a redirect URL, the link-in-bio page, or not found (the default). Tell them to set it in the admin: **Domains and API** > the domain > **Root of the domain**. Recommend 302 until they are sure about the target.
+13. Ask the user where the root of the primary domain must go: a redirect URL, or not found (the default). Tell them to set it in the admin: **Domains and API** > **Settings** for the domain > **Root of the domain** > **Save settings**. Recommend 302 until they are sure about the target.
 14. Tell the user what you did. Include the sign-in URL `https://<primary domain>/login`. Tell them to commit the changed `wrangler.jsonc` if they want to keep it.
 
 ## Update
@@ -78,7 +78,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 2. Check for a CNAME record on the hostname. If one exists, get approval before you delete it.
 3. Add `{ "pattern": "<domain>", "custom_domain": true }` to `routes` in `wrangler.jsonc`.
 4. Run `npm run deploy`.
-5. Tell the user to open **Domains and API** in the admin and add the domain there. That makes the domain's settings and API.
+5. Tell the user to open **Domains and API** in the admin. In **Add a domain**, they type the domain and select **Add domain**. That makes the domain's settings and API.
 6. Ask the user where the root of the new domain must go. Tell them to set it in **Root of the domain**.
 
 ## Back up before risky changes

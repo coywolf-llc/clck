@@ -157,14 +157,17 @@ npx wrangler secret delete SETUP_TOKEN
 The root is the domain without a path, for example `https://example.com/`. Each domain has its own root setting.
 
 1. In the admin, go to **Domains and API**.
-2. Select the domain.
+2. Select **Settings** for the domain.
 3. In **Root of the domain**, select one option:
 
 | Option | Result |
 |---|---|
 | Redirect to a URL | Sends visitors to the URL that you type. You select 301 (permanent) or 302 (temporary). |
-| Link-in-bio page | Shows the domain's link-in-bio page. |
-| Not found | Shows the 404 page. This is the default. |
+| Not found (404) | Shows the 404 page. This is the default. |
+
+4. Select **Save settings**.
+
+A link-in-bio page for the root arrives in a later version.
 
 Example: redirect `clck.io` to `https://get.clck.io/` and `coywolf.io` to `https://coywolf.com/`.
 
@@ -205,10 +208,12 @@ Each domain must use Cloudflare DNS in the same account.
    ```
 
 2. Run `npm run deploy`.
-3. In the admin, go to **Domains and API** > **Add domain**. Type the domain.
+3. In the admin, go to **Domains and API**. In **Add a domain**, type the domain and select **Add domain**.
 4. Set the root of the domain. See [Set the root of each domain](#10-set-the-root-of-each-domain).
 
 **Method B: from the admin**
+
+This method arrives in a later version. Until then, use method A.
 
 1. Make a Cloudflare API token that can edit Workers custom domains for your account and zones.
 2. Set it as the `CF_DOMAINS_API_TOKEN` secret.
@@ -216,12 +221,12 @@ Each domain must use Cloudflare DNS in the same account.
 
 With method B, also add the route to `wrangler.jsonc`. If you do not, the next deploy can remove the domain.
 
-Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API**.
+Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 
 ## Connect EmDash (Coywolf Pack)
 
-1. In the admin, select the domain.
-2. Go to **Domains and API** > **Create token**. Select the scopes `links:write` and `stats:read`.
+1. In the admin, go to **Domains and API** and select **Settings** for the domain.
+2. In **API tokens**, type a name, select the scopes `links:write` and `stats:read`, and select **Create token**. Copy the token. You cannot see it again.
 3. In EmDash, open the Coywolf Pack settings.
 4. Set the API base URL to `https://<domain>/api/v1`.
 5. Paste the token.
