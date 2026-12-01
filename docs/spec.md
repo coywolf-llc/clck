@@ -183,8 +183,8 @@ Click record:
 - `country`: `request.cf.country`. Do not read the IP address to get it.
 - `device`, `browser`, `os`: parsed from the user agent. Do not store the full user agent.
 - `is_bot`: user-agent bot list (for example the `isbot` package). Bot clicks are stored but not counted by default.
-- Skip the click if the request has a valid admin session cookie.
-- `visitor_hash`: only if `UNIQUE_VISITORS` is `on`. It is SHA-256 of today's salt, the `CF-Connecting-IP` value, the user agent, and the link ID. Compute it in memory. Never write the IP address or the salt input anywhere.
+- Skip the click if the request has a valid admin session cookie. The cookie is host-only on `PRIMARY_DOMAIN`, so this works on the primary domain only. Clicks of a signed-in user on other domains are counted.
+- `visitor_hash`: only if `UNIQUE_VISITORS` is `on`, and not for a bot click. The daily key is HMAC-SHA-256 of today's salt with a key derived from `ENCRYPTION_KEY`, so the database alone is not enough to test a hash. `visitor_hash` is the first 8 bytes of HMAC-SHA-256 with the daily key over the `CF-Connecting-IP` value, `0x00`, the user agent, `0x00`, and the link ID. Compute it in memory. Never write the IP address or the salt input anywhere. The first click of a day makes that day's salt. The daily job sets `visitor_hash` to NULL when it rolls up the day (section 13).
 
 If the click write fails (for example the D1 daily write limit), the redirect still works.
 
@@ -287,14 +287,26 @@ Cloudflare screen (owner only):
 
 ## 13. Scheduled job (daily cron)
 
-Run these in order. Do heavy work in SQL (`INSERT ... SELECT`), not in Worker code. The Free plan allows 10 ms of CPU for each invocation.
+The job runs each day at 06:17 UTC. Run these steps in order. Do heavy work in SQL (`INSERT ... SELECT`), not in Worker code. The Free plan allows 10 ms of CPU and 50 D1 calls for each invocation. The job makes at most 40 D1 calls. A `db.batch()` is one call.
 
-1. Make a new salt for today. Delete older salts.
-2. Roll up yesterday's clicks into `daily_link_stats` and `daily_dim_stats`.
-3. Delete raw clicks older than `RAW_CLICK_RETENTION_DAYS`.
-4. Check link health for up to 40 links (oldest `health_checked_at` first). The Free plan limits subrequests for each invocation. Record the final status and redirect chain length.
-5. If Fathom is configured: pull yesterday's aggregation for each domain's Fathom site, grouped by `utm_campaign` and `utm_source`. Store in `fathom_daily`.
-6. Send webhook events that are due (for example click thresholds).
+1. Write the start time to `cron_status` (`settings`, domain `0`), so a run that dies is visible.
+2. Delete the salts of days before today. The day starts at 00:00 UTC, before the job runs, so the first click of a day makes that day's salt and deletes older salts (section 8). The job deletes them for a day with no clicks.
+3. Roll up the raw clicks of past days that are not rolled up yet into `daily_link_stats`, `daily_dim_stats`, `daily_domain_stats`, and `link_totals`. Then set the domain's `rollup_day` to the day. The domain that is the most days behind goes first. Today is never rolled up.
+   - One domain-day is one transaction. Every statement checks that the day is after `rollup_day` and that the domain has no raw clicks between `rollup_day` and the day. So a day is rolled up one time only, and a failed transaction leaves no totals.
+   - The rollup writes only `clicks`, `uniques`, and `bots`. It never writes the `imported` columns.
+   - Bot clicks are not counted in the breakdowns. A click with no value counts as `''`.
+   - For `referrer_host`, a link and day keeps the 20 hosts with the most clicks. The other hosts are one row with the value `(other)`. Clicks with no referrer (`''`) keep their own row.
+   - After the uniques are counted, set `visitor_hash` to NULL on the raw clicks of the day, in the same transaction.
+   - Write budget: before each domain-day, estimate its rows: 8 for each raw click, plus 3. When that does not fit in what is left of `D1_WRITE_BUDGET` after the reserve of 5,000 rows, count the rows that the day really writes. When that does not fit either, stop. The rest waits for the next day.
+4. Delete raw clicks older than `RAW_CLICK_RETENTION_DAYS` (with 90, day `today - 90` stays and day `today - 91` goes). Delete only days up to the domain's `rollup_day`. Take the oldest days first, while they fit in the budget.
+5. Storage guard: when the database is larger than `STORAGE_GUARD_MB`, store `storage_warning` for the admin. Delete the oldest rolled-up day of raw clicks of each domain, never one of the last 7 days. When no raw clicks older than 7 days are left and the size is still above the guard, delete the oldest day of `daily_dim_stats` rows of each domain. Never delete link or domain totals. Stay within the budget.
+6. Housekeeping: delete expired sessions, trusted browsers, and sign-in challenges, and `write_usage` rows older than 35 days.
+7. Check link health for up to 40 links (oldest `health_checked_at` first). The Free plan limits subrequests for each invocation. Record the final status and redirect chain length.
+8. If Fathom is configured: pull yesterday's aggregation for each domain's Fathom site, grouped by `utm_campaign` and `utm_source`. Store in `fathom_daily`.
+9. Send webhook events that are due (for example click thresholds).
+10. Write `cron_status`: the end time, the last time that every step ended with `ok`, the largest lag in days over all domains, and one code for each step: `ok`, `budget` (stopped at the write budget), `calls` (stopped at the call limit), or `d1_error`. Store only these fixed codes, never an error message.
+
+Every D1 call adds the rows that the job wrote to `write_usage.cron_rows`. Each step has its own error handling: a failed step gets its code, and the next step runs. Pruning and the storage guard never delete raw clicks of a day that is not rolled up. The job logs nothing.
 
 ## 14. Reports
 

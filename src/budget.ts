@@ -13,6 +13,9 @@ import type { Config } from "./config";
  *   small, are not counted, and are never refused by the budget.
  * - Clicks stop when `click_rows` reaches `MAX_CLICKS_PER_DAY`, or when the used rows reach
  *   `D1_WRITE_BUDGET` minus the reserve. Redirects go on. `0` means no limit.
+ * - The daily job checks the budget before each domain-day of the rollup, before pruning,
+ *   and before the storage guard deletes (src/cron/). What does not fit waits for the next
+ *   day.
  *
  * The click rule runs inside the click statements (src/db/clicks.ts and
  * src/db/write-usage.ts), with the numbers of `clickLimits()`, so the check and the write
@@ -23,6 +26,19 @@ export const ADMIN_RESERVE_ROWS = 5_000;
 
 /** 1 click in this many adds this many to `write_usage.click_rows`. */
 export const CLICK_USAGE_SAMPLE = 16;
+
+/**
+ * The rows that the rollup of one raw click can write, in the worst case: 1 link row,
+ * 5 breakdown rows, 1 `link_totals` row (each click on another link), and 1 for the hash
+ * clear (Q70).
+ */
+export const ROLLUP_ROWS_PER_CLICK = 8;
+
+/**
+ * The rows of one domain-day that do not depend on the clicks: 1 domain row, and 2 for
+ * `rollup_day` (the `settings` table has an index on its primary key, measured locally).
+ */
+export const ROLLUP_ROWS_PER_DAY = 3;
 
 /** The numbers that the click statements bind. `0` means no limit. */
 export interface ClickLimits {
@@ -42,4 +58,31 @@ export function clickLimits(
     budget: config.d1WriteBudget,
     reserve: ADMIN_RESERVE_ROWS,
   };
+}
+
+/** Today's `write_usage` numbers. A day with no row counts as 0. */
+export interface UsageNumbers {
+  click_rows: number;
+  import_rows: number;
+  cron_rows: number;
+}
+
+/** The rows that the large writers used today. */
+export function usedRows(usage: UsageNumbers | null | undefined): number {
+  if (!usage) return 0;
+  return usage.click_rows + usage.import_rows + usage.cron_rows;
+}
+
+/**
+ * The rows that a large writer may still write today: the budget minus the reserve minus
+ * the rows used. Never below 0. `Infinity` when there is no budget (`D1_WRITE_BUDGET=0`).
+ */
+export function rowsLeft(config: Pick<Config, "d1WriteBudget">, used: number): number {
+  if (config.d1WriteBudget === 0) return Number.POSITIVE_INFINITY;
+  return Math.max(0, config.d1WriteBudget - ADMIN_RESERVE_ROWS - used);
+}
+
+/** The rows that the rollup of one domain-day may write, from its number of raw clicks. */
+export function rollupEstimate(rawClicks: number): number {
+  return ROLLUP_ROWS_PER_CLICK * rawClicks + ROLLUP_ROWS_PER_DAY;
 }

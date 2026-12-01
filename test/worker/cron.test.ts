@@ -1,0 +1,877 @@
+import {
+  createExecutionContext,
+  createScheduledController,
+  env,
+  waitOnExecutionContext,
+} from "cloudflare:test";
+import { beforeEach, describe, expect, it } from "vitest";
+import { DAY_MS, dayStart } from "../../shared/day";
+import { ADMIN_RESERVE_ROWS } from "../../src/budget";
+import { DOMAIN_TABLES } from "../../src/db/query";
+import type { AppEnv } from "../../src/env";
+import worker from "../../src/index";
+import { blobBytes, hex, writeUsage } from "./helpers/clicks";
+import { orphanRows, resetDb, seedDomain, seedLink } from "./helpers/db";
+
+/**
+ * The daily job (docs/plan-phase-2.md, Task 4). Every run goes through the `scheduled`
+ * handler with `createScheduledController()`, so the day of a run is set by the test.
+ */
+
+/** Today in these tests: 2025-12-01. The job runs at 06:17 UTC. */
+const T = 20_423;
+const at = (day: number) => dayStart(day) + (6 * 60 + 17) * 60_000;
+
+const HASH_A = new Uint8Array(8).fill(0xa1);
+const HASH_B = new Uint8Array(8).fill(0xb2);
+
+interface ClickSeed {
+  domainId: number;
+  linkId: number;
+  day: number;
+  referrerHost?: string | null;
+  country?: string | null;
+  device?: string | null;
+  browser?: string | null;
+  os?: string | null;
+  isBot?: boolean;
+  hash?: Uint8Array | null;
+}
+
+let nextClickId = 1;
+
+/** Inserts click rows as the click path stores them. */
+async function addClicks(clicks: ClickSeed[]): Promise<void> {
+  const statements = clicks.map((c) => {
+    const id = nextClickId++;
+    return env.DB.prepare(
+      `INSERT INTO clicks (domain_id, day, link_id, id, ts, referrer, referrer_host, country,
+         device, browser, os, is_bot, visitor_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      c.domainId,
+      c.day,
+      c.linkId,
+      id,
+      dayStart(c.day) + (id % DAY_MS),
+      c.referrerHost ? `https://${c.referrerHost}/page` : null,
+      c.referrerHost ?? null,
+      c.country === undefined ? "US" : c.country,
+      c.device === undefined ? "desktop" : c.device,
+      c.browser === undefined ? "Chrome" : c.browser,
+      c.os === undefined ? "macOS" : c.os,
+      c.isBot ? 1 : 0,
+      c.hash === undefined ? (c.isBot ? null : HASH_A) : c.hash,
+    );
+  });
+  for (let i = 0; i < statements.length; i += 50) {
+    await env.DB.batch(statements.slice(i, i + 50));
+  }
+}
+
+/** `n` clicks on one link and day, made in SQL. Each click has its own hash. */
+async function addManyClicks(
+  domainId: number,
+  linkId: number,
+  day: number,
+  n: number,
+): Promise<void> {
+  const first = nextClickId;
+  nextClickId += n;
+  await env.DB.prepare(
+    `WITH RECURSIVE seq (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM seq WHERE i + 1 < ?4)
+     INSERT INTO clicks (domain_id, day, link_id, id, ts, referrer, referrer_host, country,
+       device, browser, os, is_bot, visitor_hash)
+     SELECT ?1, ?2, ?3, ?5 + i, ?2 * 86400000 + i, NULL, NULL, 'US', 'desktop', 'Chrome',
+       'macOS', 0, randomblob(8)
+     FROM seq`,
+  )
+    .bind(domainId, day, linkId, n, first)
+    .run();
+}
+
+interface Spy {
+  db: D1Database;
+  /** D1 calls: each `batch()` and each statement run alone. */
+  calls: number;
+  /** Every SQL text that the job prepared. */
+  sql: string[];
+}
+
+/**
+ * A D1 binding for the job that counts calls and records SQL. `size` replaces
+ * `meta.size_after`. `failLast` adds a statement that fails at the end of a matching batch,
+ * so the batch runs and then rolls back. `throwOn` makes a matching batch throw before it
+ * runs.
+ */
+function spyDb(
+  o: {
+    size?: number;
+    failLast?: (sql: string[]) => boolean;
+    throwOn?: (sql: string[]) => Error | null;
+  } = {},
+): Spy {
+  const real = env.DB;
+  const sqlOf = new WeakMap<object, string>();
+  const unwrap = new WeakMap<object, D1PreparedStatement>();
+  const spy: Spy = { db: real, calls: 0, sql: [] };
+
+  const track = (s: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    const bind = s.bind.bind(s);
+    const proxy = new Proxy(s, {
+      get(target, prop) {
+        if (prop === "bind") {
+          return (...args: unknown[]) => track(bind(...args), sql);
+        }
+        if (prop === "first" || prop === "run" || prop === "all" || prop === "raw") {
+          spy.calls += 1;
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    sqlOf.set(proxy, sql);
+    unwrap.set(proxy, s);
+    return proxy;
+  };
+
+  spy.db = new Proxy(real, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (sql: string) => {
+          spy.sql.push(sql);
+          return track(target.prepare(sql), sql);
+        };
+      }
+      if (prop === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          spy.calls += 1;
+          const sql = statements.map((s) => sqlOf.get(s) ?? "");
+          const error = o.throwOn?.(sql);
+          if (error) throw error;
+          const list = statements.map((s) => unwrap.get(s) ?? s);
+          if (o.failLast?.(sql)) {
+            list.push(
+              target.prepare(
+                "INSERT INTO settings (domain_id, key, value) VALUES (0, 'fail', NULL)",
+              ),
+            );
+          }
+          const results = await target.batch(list);
+          if (o.size !== undefined) {
+            for (const r of results) r.meta.size_after = o.size;
+          }
+          return results;
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return spy;
+}
+
+/** Runs the job through the `scheduled` handler at 06:17 UTC of `day`. */
+async function runJob(day: number, vars: Record<string, unknown> = {}, db?: D1Database) {
+  const ctx = createExecutionContext();
+  const testEnv = { ...env, ...vars, ...(db ? { DB: db } : {}) } as AppEnv;
+  await worker.scheduled(createScheduledController({ scheduledTime: at(day) }), testEnv, ctx);
+  await waitOnExecutionContext(ctx);
+}
+
+interface StatusValue {
+  started_at: number;
+  ended_at: number;
+  last_ok_at: number | null;
+  lag_days: number;
+  steps: Record<string, string>;
+}
+
+async function cronStatus(): Promise<StatusValue | null> {
+  const row = await env.DB.prepare(
+    "SELECT value FROM settings WHERE domain_id = 0 AND key = 'cron_status'",
+  ).first<{ value: string }>();
+  return row ? (JSON.parse(row.value) as StatusValue) : null;
+}
+
+async function setting(domainId: number, key: string): Promise<string | null> {
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE domain_id = ? AND key = ?")
+    .bind(domainId, key)
+    .first<{ value: string }>();
+  return row?.value ?? null;
+}
+
+async function rows<T>(sql: string, ...params: (string | number)[]): Promise<T[]> {
+  const r = await env.DB.prepare(sql)
+    .bind(...params)
+    .all<T>();
+  return r.results;
+}
+
+/** Every row of the rollup tables, for "nothing changed" checks. */
+async function snapshot() {
+  return {
+    link: await rows("SELECT * FROM daily_link_stats ORDER BY domain_id, link_id, day"),
+    dim: await rows("SELECT * FROM daily_dim_stats ORDER BY domain_id, link_id, day, dim, value"),
+    domain: await rows("SELECT * FROM daily_domain_stats ORDER BY domain_id, day"),
+    totals: await rows("SELECT * FROM link_totals ORDER BY domain_id, link_id"),
+    rollupDays: await rows(
+      "SELECT domain_id, value FROM settings WHERE key = 'rollup_day' ORDER BY domain_id",
+    ),
+  };
+}
+
+async function rawDays(domainId: number): Promise<number[]> {
+  const r = await rows<{ day: number }>(
+    "SELECT DISTINCT day FROM clicks WHERE domain_id = ? ORDER BY day",
+    domainId,
+  );
+  return r.map((x) => x.day);
+}
+
+const ALL_OK = { salts: "ok", rollup: "ok", prune: "ok", storage: "ok", housekeeping: "ok" };
+
+describe("daily job: rollup", () => {
+  let domainId: number;
+  let l1: number;
+  let l2: number;
+
+  beforeEach(async () => {
+    await resetDb();
+    domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    l1 = await seedLink(domainId, "one", "https://example.org/1");
+    l2 = await seedLink(domainId, "two", "https://example.org/2");
+  });
+
+  it("rolls up clicks, uniques, bots, and each breakdown, and clears the hashes", async () => {
+    const y = T - 1;
+    await addClicks([
+      { domainId, linkId: l1, day: y, referrerHost: "a.example", hash: HASH_A },
+      {
+        domainId,
+        linkId: l1,
+        day: y,
+        referrerHost: "a.example",
+        country: "DE",
+        device: "mobile",
+        browser: "Safari",
+        os: "iOS",
+        hash: HASH_A,
+      },
+      { domainId, linkId: l1, day: y, hash: HASH_B },
+      { domainId, linkId: l1, day: y, isBot: true, referrerHost: "bot.example" },
+      {
+        domainId,
+        linkId: l2,
+        day: y,
+        country: null,
+        device: null,
+        browser: null,
+        os: null,
+        hash: null,
+      },
+      // Today is not rolled up.
+      { domainId, linkId: l1, day: T, hash: HASH_B },
+    ]);
+
+    await runJob(T);
+
+    expect(
+      await rows("SELECT link_id, day, clicks, uniques, bots, imported FROM daily_link_stats"),
+    ).toEqual(
+      expect.arrayContaining([
+        { link_id: l1, day: y, clicks: 3, uniques: 2, bots: 1, imported: 0 },
+        { link_id: l2, day: y, clicks: 1, uniques: 0, bots: 0, imported: 0 },
+      ]),
+    );
+    expect(await rows("SELECT * FROM daily_link_stats")).toHaveLength(2);
+
+    const dims = await rows<{ link_id: number; dim: string; value: string; clicks: number }>(
+      "SELECT link_id, dim, value, clicks FROM daily_dim_stats WHERE day = ? ORDER BY link_id, dim, value",
+      y,
+    );
+    expect(dims).toEqual([
+      { link_id: l1, dim: "browser", value: "Chrome", clicks: 2 },
+      { link_id: l1, dim: "browser", value: "Safari", clicks: 1 },
+      { link_id: l1, dim: "country", value: "DE", clicks: 1 },
+      { link_id: l1, dim: "country", value: "US", clicks: 2 },
+      { link_id: l1, dim: "device", value: "desktop", clicks: 2 },
+      { link_id: l1, dim: "device", value: "mobile", clicks: 1 },
+      { link_id: l1, dim: "os", value: "iOS", clicks: 1 },
+      { link_id: l1, dim: "os", value: "macOS", clicks: 2 },
+      { link_id: l1, dim: "referrer_host", value: "", clicks: 1 },
+      { link_id: l1, dim: "referrer_host", value: "a.example", clicks: 2 },
+      { link_id: l2, dim: "browser", value: "", clicks: 1 },
+      { link_id: l2, dim: "country", value: "", clicks: 1 },
+      { link_id: l2, dim: "device", value: "", clicks: 1 },
+      { link_id: l2, dim: "os", value: "", clicks: 1 },
+      { link_id: l2, dim: "referrer_host", value: "", clicks: 1 },
+    ]);
+
+    expect(
+      await rows("SELECT day, clicks, uniques, bots, imported FROM daily_domain_stats"),
+    ).toEqual([{ day: y, clicks: 4, uniques: 2, bots: 1, imported: 0 }]);
+    expect(
+      await rows("SELECT link_id, clicks, bots, imported FROM link_totals ORDER BY link_id"),
+    ).toEqual([
+      { link_id: l1, clicks: 3, bots: 1, imported: 0 },
+      { link_id: l2, clicks: 1, bots: 0, imported: 0 },
+    ]);
+
+    // Q70: no raw click of the rolled-up day has a hash. Today's click keeps its hash.
+    const hashes = await rows<{ day: number; visitor_hash: unknown }>(
+      "SELECT day, visitor_hash FROM clicks ORDER BY day",
+    );
+    expect(hashes.filter((h) => h.day === y).every((h) => h.visitor_hash === null)).toBe(true);
+    const today = hashes.find((h) => h.day === T);
+    expect(hex(blobBytes(today?.visitor_hash) ?? new Uint8Array())).toBe(hex(HASH_B));
+
+    expect(await setting(domainId, "rollup_day")).toBe(String(y));
+    const status = await cronStatus();
+    expect(status).toMatchObject({ steps: ALL_OK, lag_days: 0, started_at: at(T) });
+    expect(status?.last_ok_at).toBe(status?.ended_at);
+    expect(status?.ended_at).toBeGreaterThanOrEqual(at(T));
+    expect(await orphanRows()).toEqual([]);
+  });
+
+  it("keeps the 20 referrer hosts with the most clicks and puts the rest in (other)", async () => {
+    const y = T - 1;
+    const clicks: ClickSeed[] = [];
+    // Host h01 has 1 click, h02 has 2, ... h25 has 25. Plus 3 clicks with no referrer.
+    for (let h = 1; h <= 25; h++) {
+      const host = `h${String(h).padStart(2, "0")}.example`;
+      for (let i = 0; i < h; i++) clicks.push({ domainId, linkId: l1, day: y, referrerHost: host });
+    }
+    for (let i = 0; i < 3; i++) clicks.push({ domainId, linkId: l1, day: y });
+    await addClicks(clicks);
+
+    await runJob(T);
+
+    const hosts = await rows<{ value: string; clicks: number }>(
+      "SELECT value, clicks FROM daily_dim_stats WHERE dim = 'referrer_host' ORDER BY clicks DESC, value",
+    );
+    expect(hosts).toHaveLength(22);
+    const named = hosts.filter((r) => r.value.endsWith(".example"));
+    expect(named.map((r) => r.clicks)).toEqual(Array.from({ length: 20 }, (_, i) => 25 - i));
+    // h01 to h05: 1 + 2 + 3 + 4 + 5.
+    expect(hosts.find((r) => r.value === "(other)")?.clicks).toBe(15);
+    expect(hosts.find((r) => r.value === "")?.clicks).toBe(3);
+    const total = hosts.reduce((sum, r) => sum + r.clicks, 0);
+    expect(total).toBe(clicks.length);
+  });
+
+  it("changes no number on a second run, and a missed day is rolled up by the next run", async () => {
+    // The job did not run on T - 1, so T - 2 and T - 1 both wait.
+    await addClicks([
+      { domainId, linkId: l1, day: T - 2 },
+      { domainId, linkId: l1, day: T - 2, isBot: true },
+      { domainId, linkId: l2, day: T - 1, hash: HASH_B },
+    ]);
+    await runJob(T);
+    const first = await snapshot();
+    expect(first.domain).toHaveLength(2);
+    expect(first.totals).toEqual([
+      expect.objectContaining({ link_id: l1, clicks: 1, bots: 1 }),
+      expect.objectContaining({ link_id: l2, clicks: 1, bots: 0 }),
+    ]);
+
+    await runJob(T);
+    expect(await snapshot()).toEqual(first);
+    expect((await cronStatus())?.steps).toEqual(ALL_OK);
+  });
+
+  it("starts at the earliest click day when there is no rollup_day, and skips a domain with no clicks", async () => {
+    const empty = await seedDomain({ hostname: "two.example.com" });
+    await addClicks([
+      { domainId, linkId: l1, day: T - 5 },
+      { domainId, linkId: l1, day: T - 3 },
+    ]);
+    expect(await setting(domainId, "rollup_day")).toBeNull();
+
+    await runJob(T);
+
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 3));
+    expect(await setting(empty, "rollup_day")).toBeNull();
+    expect(
+      await rows("SELECT domain_id, day, clicks FROM daily_domain_stats ORDER BY day"),
+    ).toEqual([
+      { domain_id: domainId, day: T - 5, clicks: 1 },
+      { domain_id: domainId, day: T - 3, clicks: 1 },
+    ]);
+  });
+
+  it("never writes an imported column", async () => {
+    const y = T - 1;
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO daily_link_stats (domain_id, link_id, day, imported, imported_bots) VALUES (?, ?, ?, 7, 2)",
+      ).bind(domainId, l1, y),
+      env.DB.prepare(
+        "INSERT INTO daily_dim_stats (domain_id, link_id, day, dim, value, imported) VALUES (?, ?, ?, 'country', 'US', 5)",
+      ).bind(domainId, l1, y),
+      env.DB.prepare(
+        "INSERT INTO daily_domain_stats (domain_id, day, imported, imported_bots) VALUES (?, ?, 7, 2)",
+      ).bind(domainId, y),
+      env.DB.prepare(
+        "INSERT INTO link_totals (domain_id, link_id, imported, imported_bots) VALUES (?, ?, 40, 3)",
+      ).bind(domainId, l1),
+    ]);
+    await addClicks([{ domainId, linkId: l1, day: y }]);
+
+    await runJob(T);
+
+    expect(await rows("SELECT clicks, imported, imported_bots FROM daily_link_stats")).toEqual([
+      { clicks: 1, imported: 7, imported_bots: 2 },
+    ]);
+    expect(
+      await rows(
+        "SELECT clicks, imported FROM daily_dim_stats WHERE dim = 'country' AND value = 'US'",
+      ),
+    ).toEqual([{ clicks: 1, imported: 5 }]);
+    expect(await rows("SELECT clicks, imported, imported_bots FROM daily_domain_stats")).toEqual([
+      { clicks: 1, imported: 7, imported_bots: 2 },
+    ]);
+    expect(await rows("SELECT clicks, imported, imported_bots FROM link_totals")).toEqual([
+      { clicks: 1, imported: 40, imported_bots: 3 },
+    ]);
+  });
+
+  it("leaves no totals and no new rollup_day when a batch fails in its last statement", async () => {
+    await addClicks([
+      { domainId, linkId: l1, day: T - 1 },
+      { domainId, linkId: l1, day: T - 1, isBot: true },
+    ]);
+    const spy = spyDb({ failLast: (sql) => sql.some((s) => s.includes("INTO daily_link_stats")) });
+
+    await runJob(T, {}, spy.db);
+
+    const after = await snapshot();
+    expect(after).toEqual({ link: [], dim: [], domain: [], totals: [], rollupDays: [] });
+    // The hash clear was rolled back too.
+    const hashes = await rows<{ visitor_hash: unknown }>(
+      "SELECT visitor_hash FROM clicks WHERE is_bot = 0",
+    );
+    expect(hashes.every((h) => h.visitor_hash !== null)).toBe(true);
+    expect((await cronStatus())?.steps.rollup).toBe("d1_error");
+    expect((await cronStatus())?.lag_days).toBe(1);
+
+    // The next run, with a working database, does the day.
+    await runJob(T);
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 1));
+    expect((await cronStatus())?.steps).toEqual(ALL_OK);
+  });
+
+  it("counts the rows a day really writes when the worst case does not fit", async () => {
+    // 200 clicks on one link with no hash write 10 rows, not 8 * 200 + 3.
+    for (let i = 0; i < 4; i++) {
+      await addClicks(
+        Array.from({ length: 50 }, () => ({ domainId, linkId: l1, day: T - 1, hash: null })),
+      );
+    }
+    await runJob(T, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 200) });
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 1));
+    expect(await rows("SELECT clicks FROM daily_domain_stats")).toEqual([{ clicks: 200 }]);
+    expect((await cronStatus())?.steps.rollup).toBe("ok");
+  });
+});
+
+describe("daily job: budget and calls", () => {
+  beforeEach(resetDb);
+
+  it("rolls up the older day when the budget fits one, and does the second day on the next run", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const links: number[] = [];
+    for (let i = 0; i < 10; i++) links.push(await seedLink(domainId, `l${i}`, "https://e.org/"));
+    // Each click on another link, with its own values: the worst case of 8 rows a click.
+    const day = (d: number) =>
+      links.map((linkId, i) => ({
+        domainId,
+        linkId,
+        day: d,
+        referrerHost: `r${i}.example`,
+        hash: new Uint8Array(8).fill(i + 1),
+      }));
+    await addClicks([...day(T - 2), ...day(T - 1)]);
+    // One day writes 83 rows. The budget leaves about 100 rows after the reserve.
+    const vars = { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 100) };
+
+    await runJob(T, vars);
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 2));
+    const status = await cronStatus();
+    expect(status?.steps).toMatchObject({ rollup: "budget", prune: "ok" });
+    expect(status?.lag_days).toBe(1);
+    expect(status?.last_ok_at).toBeNull();
+    expect(await rawDays(domainId)).toEqual([T - 2, T - 1]);
+    const usage = await writeUsage(T);
+    expect(usage?.cron_rows).toBeLessThanOrEqual(100);
+
+    await runJob(T + 1, vars);
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 1));
+    expect((await cronStatus())?.steps).toEqual(ALL_OK);
+    expect((await writeUsage(T + 1))?.cron_rows).toBeLessThanOrEqual(100);
+  });
+
+  it("prunes a backlog over several runs when the retention is lowered, and never passes the budget", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const linkId = await seedLink(domainId, "one", "https://e.org/");
+    for (let d = T - 90; d < T; d++) await addManyClicks(domainId, linkId, d, 10);
+    // First, roll up the 90 days with no budget.
+    await runJob(T, { D1_WRITE_BUDGET: "0" });
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 1));
+    expect(await rawDays(domainId)).toHaveLength(90);
+
+    // Retention 30: 60 days (600 rows) to delete, with a budget of 150 rows each day.
+    const vars = {
+      RAW_CLICK_RETENTION_DAYS: "30",
+      D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 150),
+    };
+    const codes: string[] = [];
+    let day = T + 1;
+    for (; day < T + 20; day++) {
+      await runJob(day, vars);
+      const usage = await writeUsage(day);
+      expect((usage?.cron_rows ?? 0) + (usage?.click_rows ?? 0)).toBeLessThanOrEqual(150);
+      codes.push((await cronStatus())?.steps.prune ?? "");
+      const left = await rawDays(domainId);
+      if ((left[0] ?? day) >= day - 30) break;
+    }
+    expect(codes.length).toBeGreaterThan(3);
+    expect(codes[0]).toBe("budget");
+    expect(codes.at(-1)).toBe("ok");
+    // Day today - 30 stays.
+    expect((await rawDays(domainId))[0]).toBe(day - 30);
+  });
+
+  it("rolls up the domain that is the most days behind first", async () => {
+    const a = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const b = await seedDomain({ hostname: "two.example.com" });
+    const la = await seedLink(a, "one", "https://e.org/");
+    const lb = await seedLink(b, "one", "https://e.org/");
+    await addClicks([
+      { domainId: a, linkId: la, day: T - 1, hash: null },
+      { domainId: b, linkId: lb, day: T - 3, hash: null },
+      { domainId: b, linkId: lb, day: T - 1, hash: null },
+    ]);
+    // Room for one domain-day (8 + 3 rows) and not for two.
+    await runJob(T, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 15) });
+    expect(await setting(a, "rollup_day")).toBeNull();
+    expect(await setting(b, "rollup_day")).toBe(String(T - 3));
+    expect((await cronStatus())?.lag_days).toBe(1);
+  });
+
+  it("rolls up 60 domains with one day each in one run, with fewer than 50 D1 calls", async () => {
+    const domains: number[] = [];
+    for (let i = 0; i < 60; i++) {
+      const domainId = await seedDomain({ hostname: `d${i}.example.com`, is_primary: i ? 0 : 1 });
+      const linkId = await seedLink(domainId, "one", "https://e.org/");
+      await addClicks([{ domainId, linkId, day: T - 1 }]);
+      domains.push(domainId);
+    }
+    const spy = spyDb();
+
+    await runJob(T, {}, spy.db);
+
+    const done = await rows<{ domain_id: number; value: string }>(
+      "SELECT domain_id, value FROM settings WHERE key = 'rollup_day'",
+    );
+    expect(done).toHaveLength(60);
+    expect(done.every((r) => r.value === String(T - 1))).toBe(true);
+    expect(spy.calls).toBeLessThan(50);
+    expect(spy.calls).toBeLessThanOrEqual(40);
+    expect((await cronStatus())?.steps).toEqual(ALL_OK);
+  });
+
+  it("stops at the call limit and goes on the next run", async () => {
+    // 200 domain-days: more than the 150 of one run.
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const linkId = await seedLink(domainId, "one", "https://e.org/");
+    for (let d = T - 200; d < T; d++) await addManyClicks(domainId, linkId, d, 1);
+    const spy = spyDb();
+
+    await runJob(T, { D1_WRITE_BUDGET: "0", RAW_CLICK_RETENTION_DAYS: "3650" }, spy.db);
+
+    expect(spy.calls).toBeLessThanOrEqual(40);
+    const status = await cronStatus();
+    expect(status?.steps.rollup).toBe("calls");
+    const done = Number(await setting(domainId, "rollup_day"));
+    expect(done).toBeGreaterThanOrEqual(T - 200 + 140);
+    expect(status?.lag_days).toBe(T - (done + 1));
+
+    await runJob(T, { D1_WRITE_BUDGET: "0", RAW_CLICK_RETENTION_DAYS: "3650" });
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 1));
+    expect((await cronStatus())?.lag_days).toBe(0);
+  });
+
+  it("adds the rows that it wrote to cron_rows", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const linkId = await seedLink(domainId, "one", "https://e.org/");
+    await addManyClicks(domainId, linkId, T - 1, 30);
+    let written = 0;
+    const real = env.DB;
+    const counting = new Proxy(real, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (s: D1PreparedStatement[]) => {
+            const results = await target.batch(s);
+            for (const r of results) written += r.meta.rows_written;
+            return results;
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    await runJob(T, {}, counting);
+
+    const cronRows = (await writeUsage(T))?.cron_rows ?? 0;
+    // The last call counts its own statements as one row each.
+    expect(cronRows).toBeGreaterThanOrEqual(written);
+    expect(cronRows).toBeLessThanOrEqual(written + 3);
+  });
+});
+
+describe("daily job: pruning and the storage guard", () => {
+  let domainId: number;
+  let linkId: number;
+
+  beforeEach(async () => {
+    await resetDb();
+    domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    linkId = await seedLink(domainId, "one", "https://e.org/");
+  });
+
+  it("keeps day today - 90 and deletes day today - 91", async () => {
+    await addClicks([
+      { domainId, linkId, day: T - 92 },
+      { domainId, linkId, day: T - 91 },
+      { domainId, linkId, day: T - 90 },
+      { domainId, linkId, day: T - 1 },
+    ]);
+    await runJob(T);
+    expect(await rawDays(domainId)).toEqual([T - 90, T - 1]);
+    // The totals stay.
+    expect(await rows("SELECT day FROM daily_domain_stats ORDER BY day")).toEqual([
+      { day: T - 92 },
+      { day: T - 91 },
+      { day: T - 90 },
+      { day: T - 1 },
+    ]);
+  });
+
+  it("never deletes a day that is not rolled up, also with the storage guard", async () => {
+    await addClicks([
+      { domainId, linkId, day: T - 100 },
+      { domainId, linkId, day: T - 20 },
+    ]);
+    // Every rollup batch fails, and the size is above the guard.
+    const spy = spyDb({
+      size: 450 * 1_000_000,
+      failLast: (sql) => sql.some((s) => s.includes("INTO daily_link_stats")),
+    });
+    await runJob(T, {}, spy.db);
+    await runJob(T + 1, {}, spy.db);
+
+    expect(await rawDays(domainId)).toEqual([T - 100, T - 20]);
+    expect(await setting(domainId, "rollup_day")).toBeNull();
+    const status = await cronStatus();
+    expect(status?.steps.rollup).toBe("d1_error");
+    expect(await setting(0, "storage_warning")).not.toBeNull();
+
+    // A rollup_day before the raw days protects them too.
+    await env.DB.prepare("INSERT INTO settings (domain_id, key, value) VALUES (?, 'rollup_day', ?)")
+      .bind(domainId, String(T - 200))
+      .run();
+    await runJob(T + 2, {}, spy.db);
+    expect(await rawDays(domainId)).toEqual([T - 100, T - 20]);
+  });
+
+  it("deletes old raw clicks first, then breakdown rows, and never totals", async () => {
+    for (const d of [T - 20, T - 19, T - 5]) {
+      await addClicks([{ domainId, linkId, day: d, referrerHost: "a.example" }]);
+    }
+    await runJob(T);
+    const totals = {
+      link: await rows("SELECT * FROM daily_link_stats ORDER BY day"),
+      domain: await rows("SELECT * FROM daily_domain_stats ORDER BY day"),
+      all: await rows("SELECT * FROM link_totals"),
+    };
+    const dimDays = async () =>
+      (await rows<{ day: number }>("SELECT DISTINCT day FROM daily_dim_stats ORDER BY day")).map(
+        (r) => r.day,
+      );
+    expect(await dimDays()).toEqual([T - 20, T - 19, T - 5]);
+    const big = spyDb({ size: 450 * 1_000_000 });
+
+    // Run 1: the oldest raw day goes.
+    await runJob(T, {}, big.db);
+    expect(await rawDays(domainId)).toEqual([T - 19, T - 5]);
+    expect(await dimDays()).toEqual([T - 20, T - 19, T - 5]);
+    const warning = JSON.parse((await setting(0, "storage_warning")) ?? "{}");
+    expect(warning).toMatchObject({ size_bytes: 450 * 1_000_000, guard_mb: 400 });
+
+    // Run 2: the next raw day.
+    await runJob(T, {}, big.db);
+    expect(await rawDays(domainId)).toEqual([T - 5]);
+
+    // Run 3: raw clicks are down to the last 7 days, so the oldest breakdown day goes.
+    await runJob(T, {}, big.db);
+    expect(await rawDays(domainId)).toEqual([T - 5]);
+    expect(await dimDays()).toEqual([T - 19, T - 5]);
+
+    // Totals are never deleted.
+    expect({
+      link: await rows("SELECT * FROM daily_link_stats ORDER BY day"),
+      domain: await rows("SELECT * FROM daily_domain_stats ORDER BY day"),
+      all: await rows("SELECT * FROM link_totals"),
+    }).toEqual(totals);
+    expect((await cronStatus())?.steps.storage).toBe("ok");
+
+    // Below the guard, the warning is removed.
+    await runJob(T);
+    expect(await setting(0, "storage_warning")).toBeNull();
+
+    // STORAGE_GUARD_MB=0 turns the guard off.
+    await runJob(T, { STORAGE_GUARD_MB: "0" }, big.db);
+    expect(await dimDays()).toEqual([T - 19, T - 5]);
+    expect(await setting(0, "storage_warning")).toBeNull();
+  });
+});
+
+describe("daily job: salts, housekeeping, status, errors", () => {
+  beforeEach(resetDb);
+
+  it("deletes old salts, expired sign-in rows, and old usage rows", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const now = at(T);
+    const user = await env.DB.prepare(
+      "INSERT INTO users (email, webauthn_user_id, role, created_at) VALUES ('o@example.com', 'u1', 'owner', 0) RETURNING id",
+    ).first<{ id: number }>();
+    const userId = user?.id ?? 0;
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO salts (day, salt) VALUES (?, randomblob(32))").bind(T - 1),
+      env.DB.prepare("INSERT INTO salts (day, salt) VALUES (?, randomblob(32))").bind(T),
+      ...[
+        ["old", now - 1],
+        ["new", now + 60_000],
+      ].flatMap(([id, expires]) => [
+        env.DB.prepare(
+          "INSERT INTO sessions (id_hash, user_id, created_at, expires_at) VALUES (?, ?, 0, ?)",
+        ).bind(`s-${id}`, userId, expires as number),
+        env.DB.prepare(
+          "INSERT INTO trusted_browsers (id_hash, user_id, created_at, expires_at) VALUES (?, ?, 0, ?)",
+        ).bind(`t-${id}`, userId, expires as number),
+        env.DB.prepare(
+          "INSERT INTO auth_challenges (id_hash, kind, created_at, expires_at) VALUES (?, 'passkey_auth', 0, ?)",
+        ).bind(`c-${id}`, expires as number),
+      ]),
+      env.DB.prepare("INSERT INTO write_usage (day, click_rows) VALUES (?, 1)").bind(T - 36),
+      env.DB.prepare("INSERT INTO write_usage (day, click_rows) VALUES (?, 1)").bind(T - 35),
+    ]);
+
+    await runJob(T);
+
+    expect(await rows("SELECT day FROM salts")).toEqual([{ day: T }]);
+    expect(await rows("SELECT id_hash FROM sessions")).toEqual([{ id_hash: "s-new" }]);
+    expect(await rows("SELECT id_hash FROM trusted_browsers")).toEqual([{ id_hash: "t-new" }]);
+    expect(await rows("SELECT id_hash FROM auth_challenges")).toEqual([{ id_hash: "c-new" }]);
+    expect(
+      (await rows<{ day: number }>("SELECT day FROM write_usage ORDER BY day")).map((r) => r.day),
+    ).toEqual([T - 35, T]);
+    expect(domainId).toBeGreaterThan(0);
+  });
+
+  it("stores d1_error and no message when the rollup fails, and still runs the housekeeping", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const linkId = await seedLink(domainId, "one", "https://e.org/");
+    await addClicks([{ domainId, linkId, day: T - 1 }]);
+    await env.DB.prepare(
+      "INSERT INTO auth_challenges (id_hash, kind, created_at, expires_at) VALUES ('c-old', 'passkey_auth', 0, 1)",
+    ).run();
+    const secret = "D1_ERROR: some text with data 203.0.113.7";
+    const spy = spyDb({
+      throwOn: (sql) =>
+        sql.some((s) => s.includes("WITH RECURSIVE pending")) ? new Error(secret) : null,
+    });
+
+    await runJob(T, {}, spy.db);
+
+    const raw = (await setting(0, "cron_status")) ?? "";
+    expect(raw).not.toContain("203.0.113.7");
+    expect(raw).not.toContain("D1_ERROR");
+    const status = JSON.parse(raw) as StatusValue;
+    expect(Object.keys(status).sort()).toEqual([
+      "ended_at",
+      "lag_days",
+      "last_ok_at",
+      "started_at",
+      "steps",
+    ]);
+    expect(status.steps).toEqual({ ...ALL_OK, rollup: "d1_error" });
+    expect(status.lag_days).toBe(1);
+    expect(await rows("SELECT id_hash FROM auth_challenges")).toEqual([]);
+  });
+
+  it("shows a run that dies: the start time is newer than the end time", async () => {
+    await runJob(T);
+    const first = await cronStatus();
+    expect(first?.last_ok_at).toBe(first?.ended_at);
+
+    // Every call after the start fails.
+    let calls = 0;
+    const spy = spyDb({ throwOn: () => (calls++ > 0 ? new Error("down") : null) });
+    await runJob(T + 1, {}, spy.db);
+
+    const status = await cronStatus();
+    expect(status?.started_at).toBe(at(T + 1));
+    expect(status?.ended_at).toBe(first?.ended_at);
+    expect(status?.last_ok_at).toBe(first?.last_ok_at);
+  });
+
+  it("filters every statement on a domain table by domain_id", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const linkId = await seedLink(domainId, "one", "https://e.org/");
+    for (const d of [T - 100, T - 20, T - 1]) await addClicks([{ domainId, linkId, day: d }]);
+    await runJob(T);
+    await addClicks(Array.from({ length: 20 }, () => ({ domainId, linkId, day: T })));
+    const spy = spyDb({ size: 450 * 1_000_000 });
+
+    // Run 1: the worst case of day T does not fit, so the job counts its rows. The storage
+    // guard deletes raw day T - 20.
+    await runJob(T + 1, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 60) }, spy.db);
+    expect(await setting(domainId, "rollup_day")).toBe(String(T));
+    // Run 2: raw clicks are down to 7 days, so the guard deletes breakdown rows.
+    await runJob(T + 1, {}, spy.db);
+
+    const all = spy.sql.join("\n");
+    for (const part of [
+      "WITH RECURSIVE pending",
+      "INSERT INTO daily_link_stats",
+      "INSERT INTO daily_dim_stats",
+      "INSERT INTO daily_domain_stats",
+      "INSERT INTO link_totals",
+      "UPDATE clicks SET visitor_hash = NULL",
+      "AS row_count",
+      "JOIN daily_domain_stats s",
+      "AS raw_clicks",
+      "DELETE FROM clicks",
+      "AS dim_rows",
+      "DELETE FROM daily_dim_stats",
+      "'cron_status'",
+      "'storage_warning'",
+      "DELETE FROM salts",
+      "DELETE FROM sessions",
+      "cron_rows",
+    ]) {
+      expect(all).toContain(part);
+    }
+    for (const sql of spy.sql) {
+      const tables = [...sql.matchAll(/\b(?:FROM|JOIN|INTO|UPDATE)\s+([a-z_]+)/gi)].map((m) =>
+        (m[1] ?? "").toLowerCase(),
+      );
+      if (tables.some((t) => (DOMAIN_TABLES as readonly string[]).includes(t))) {
+        expect(sql).toMatch(/\bdomain_id\b/);
+      }
+    }
+  });
+});

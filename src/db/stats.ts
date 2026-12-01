@@ -1,0 +1,480 @@
+import { stmt } from "./query";
+import type { StatsDim } from "./types";
+
+/*
+ * The statements of the daily job (src/cron/, docs/plan-phase-2.md, Task 4). The job only
+ * builds them. The grouping runs in D1, so the Worker stays inside its CPU time.
+ *
+ * Settings keys of the job:
+ * - `rollup_day` (for each domain): the last day that is rolled up. Its totals are in the
+ *   daily tables, and its raw clicks may be pruned.
+ * - `cron_status` and `storage_warning` (domain_id 0, the whole install).
+ *
+ * D1 binds a JavaScript number as REAL. Comparisons do not care, but a number that becomes
+ * text (a setting, a JSON value) is cast to INTEGER first, so it reads `20423`, not
+ * `20423.0`.
+ */
+
+/** The `rollup_day` of the domain `?1`, or NULL. */
+const ROLLUP_DAY = `(SELECT CAST(r.value AS INTEGER) FROM settings r
+    WHERE r.domain_id = ?1 AND r.key = 'rollup_day')`;
+
+/**
+ * The guard of every rollup statement, for the domain `?1` and the day `?2`: the day is after
+ * `rollup_day`, and the domain has no raw clicks between `rollup_day` and the day. A domain
+ * with no `rollup_day` reads it as -1, so its first day is its earliest raw click.
+ *
+ * The last statement of a domain-day writes `rollup_day`, so a second rollup of the same
+ * day matches no row and changes nothing.
+ */
+const GUARD = `?2 > COALESCE(${ROLLUP_DAY}, -1)
+    AND NOT EXISTS (SELECT 1 FROM clicks p
+      WHERE p.domain_id = ?1 AND p.day < ?2 AND p.day > COALESCE(${ROLLUP_DAY}, -1))`;
+
+/** The four breakdowns that are one row for each value. Fixed names, never user input. */
+const PLAIN_DIMS: readonly Exclude<StatsDim, "referrer_host">[] = [
+  "country",
+  "device",
+  "browser",
+  "os",
+];
+
+/** Referrer hosts kept for each link and day. The rest is one `(other)` row (Q69). */
+export const TOP_REFERRER_HOSTS = 20;
+
+/** The value of the row that holds the referrer hosts after the top 20 (Q69). */
+export const OTHER_HOSTS = "(other)";
+
+/**
+ * The statements that roll up one domain-day, in order (docs/plan-phase-2.md, Task 4).
+ * They run in one transaction (one `db.batch()`), and each one has the guard, so a day is
+ * marked as done only together with its totals. They write only `clicks`, `uniques`, and
+ * `bots`, never an `imported` column.
+ *
+ * 1. `daily_link_stats`: clicks without bots, uniques (distinct hashes), bots.
+ * 2. `daily_dim_stats`: country, device, browser, OS. Bot clicks are not counted. A click
+ *    with no value counts as ''.
+ * 3. `daily_dim_stats` for `referrer_host`: the 20 hosts with the most clicks for each link,
+ *    and one `(other)` row for the rest (Q69). '' (no referrer) is not a host: it always
+ *    keeps its own row.
+ * 4. `daily_domain_stats`: the sums over the links. Uniques are the sum of the link uniques.
+ * 5. `link_totals`: adds the day to the all-time totals.
+ * 6. Sets `visitor_hash` to NULL on the raw clicks of the day, after the uniques are
+ *    counted (Q70).
+ * 7. `rollup_day`.
+ */
+export function rollupStatements(
+  db: D1Database,
+  domainId: number,
+  day: number,
+): D1PreparedStatement[] {
+  const out: D1PreparedStatement[] = [];
+
+  out.push(
+    stmt(
+      db,
+      `INSERT INTO daily_link_stats (domain_id, link_id, day, clicks, uniques, bots)
+       SELECT ?1, c.link_id, ?2, SUM(c.is_bot = 0), COUNT(DISTINCT c.visitor_hash), SUM(c.is_bot)
+       FROM clicks c
+       WHERE c.domain_id = ?1 AND c.day = ?2 AND ${GUARD}
+       GROUP BY c.link_id
+       ON CONFLICT (domain_id, link_id, day) DO UPDATE SET
+         clicks = excluded.clicks, uniques = excluded.uniques, bots = excluded.bots`,
+      domainId,
+      day,
+    ),
+  );
+
+  for (const dim of PLAIN_DIMS) {
+    out.push(
+      stmt(
+        db,
+        `INSERT INTO daily_dim_stats (domain_id, link_id, day, dim, value, clicks)
+         SELECT ?1, c.link_id, ?2, ?3, COALESCE(c.${dim}, ''), COUNT(*)
+         FROM clicks c
+         WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0 AND ${GUARD}
+         GROUP BY c.link_id, COALESCE(c.${dim}, '')
+         ON CONFLICT (domain_id, link_id, day, dim, value) DO UPDATE SET clicks = excluded.clicks`,
+        domainId,
+        day,
+        dim,
+      ),
+    );
+  }
+
+  out.push(
+    stmt(
+      db,
+      `INSERT INTO daily_dim_stats (domain_id, link_id, day, dim, value, clicks)
+       SELECT ?1, h.link_id, ?2, 'referrer_host', h.value, SUM(h.n)
+       FROM (
+         SELECT g.link_id, g.n,
+           CASE WHEN g.host = '' OR ROW_NUMBER() OVER (
+                  PARTITION BY g.link_id, g.host = '' ORDER BY g.n DESC, g.host) <= ?3
+                THEN g.host ELSE ?4 END AS value
+         FROM (
+           SELECT c.link_id, COALESCE(c.referrer_host, '') AS host, COUNT(*) AS n
+           FROM clicks c
+           WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0 AND ${GUARD}
+           GROUP BY c.link_id, COALESCE(c.referrer_host, '')
+         ) g
+       ) h
+       WHERE true
+       GROUP BY h.link_id, h.value
+       ON CONFLICT (domain_id, link_id, day, dim, value) DO UPDATE SET clicks = excluded.clicks`,
+      domainId,
+      day,
+      TOP_REFERRER_HOSTS,
+      OTHER_HOSTS,
+    ),
+  );
+
+  out.push(
+    stmt(
+      db,
+      `INSERT INTO daily_domain_stats (domain_id, day, clicks, uniques, bots)
+       SELECT ?1, ?2, t.clicks, t.uniques, t.bots
+       FROM (
+         SELECT COUNT(*) AS links, SUM(l.clicks) AS clicks, SUM(l.uniques) AS uniques,
+           SUM(l.bots) AS bots
+         FROM (
+           SELECT SUM(c.is_bot = 0) AS clicks, COUNT(DISTINCT c.visitor_hash) AS uniques,
+             SUM(c.is_bot) AS bots
+           FROM clicks c
+           WHERE c.domain_id = ?1 AND c.day = ?2 AND ${GUARD}
+           GROUP BY c.link_id
+         ) l
+       ) t
+       WHERE t.links > 0
+       ON CONFLICT (domain_id, day) DO UPDATE SET
+         clicks = excluded.clicks, uniques = excluded.uniques, bots = excluded.bots`,
+      domainId,
+      day,
+    ),
+  );
+
+  out.push(
+    stmt(
+      db,
+      `INSERT INTO link_totals (domain_id, link_id, clicks, bots)
+       SELECT ?1, c.link_id, SUM(c.is_bot = 0), SUM(c.is_bot)
+       FROM clicks c
+       WHERE c.domain_id = ?1 AND c.day = ?2 AND ${GUARD}
+       GROUP BY c.link_id
+       ON CONFLICT (domain_id, link_id) DO UPDATE SET
+         clicks = clicks + excluded.clicks, bots = bots + excluded.bots`,
+      domainId,
+      day,
+    ),
+  );
+
+  out.push(
+    stmt(
+      db,
+      `UPDATE clicks SET visitor_hash = NULL
+       WHERE domain_id = ?1 AND day = ?2 AND visitor_hash IS NOT NULL AND ${GUARD}`,
+      domainId,
+      day,
+    ),
+  );
+
+  out.push(
+    stmt(
+      db,
+      `INSERT INTO settings (domain_id, key, value)
+       SELECT ?1, 'rollup_day', CAST(CAST(?2 AS INTEGER) AS TEXT) WHERE ${GUARD}
+       ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value`,
+      domainId,
+      day,
+    ),
+  );
+
+  return out;
+}
+
+/** One domain-day that has raw clicks and is not rolled up. */
+export interface PendingDayRow {
+  domain_id: number;
+  day: number;
+  raw_clicks: number;
+}
+
+/**
+ * The work list of the rollup: for each domain, up to `perDomain` days before `today` that
+ * have raw clicks and are after `rollup_day`, oldest first, with their number of raw
+ * clicks. Each next day is a seek on the primary key of `clicks`.
+ */
+export function pendingDays(db: D1Database, today: number, perDomain: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH RECURSIVE pending (domain_id, day, n) AS (
+       SELECT d.id,
+         (SELECT MIN(c.day) FROM clicks c
+           WHERE c.domain_id = d.id AND c.day < ?1
+             AND c.day > COALESCE((SELECT CAST(r.value AS INTEGER) FROM settings r
+                                   WHERE r.domain_id = d.id AND r.key = 'rollup_day'), -1)),
+         1
+       FROM domains d
+       UNION ALL
+       SELECT p.domain_id,
+         (SELECT MIN(c.day) FROM clicks c
+           WHERE c.domain_id = p.domain_id AND c.day < ?1 AND c.day > p.day),
+         p.n + 1
+       FROM pending p
+       WHERE p.day IS NOT NULL AND p.n < ?2
+     )
+     SELECT p.domain_id, p.day,
+       (SELECT COUNT(*) FROM clicks c WHERE c.domain_id = p.domain_id AND c.day = p.day)
+         AS raw_clicks
+     FROM pending p
+     WHERE p.day IS NOT NULL
+     ORDER BY p.day, p.domain_id`,
+    today,
+    perDomain,
+  );
+}
+
+/**
+ * The rows that the rollup of one domain-day writes, counted from its raw clicks, without
+ * the rows of every day (`ROLLUP_ROWS_PER_DAY`: the domain row and `rollup_day`). The job asks for it only when
+ * the worst case (8 rows for each click) does not fit in the budget. Each upsert writes one
+ * row, so this is the number that `meta.rows_written` shows.
+ */
+export function exactRollupRows(
+  db: D1Database,
+  domainId: number,
+  day: number,
+): D1PreparedStatement {
+  const dimRows = PLAIN_DIMS.map(
+    (dim) => `(SELECT COUNT(*) FROM (SELECT 1 FROM clicks c
+        WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0
+        GROUP BY c.link_id, COALESCE(c.${dim}, '')))`,
+  ).join(" + ");
+  return stmt(
+    db,
+    `SELECT
+       2 * (SELECT COUNT(*) FROM (SELECT 1 FROM clicks c
+              WHERE c.domain_id = ?1 AND c.day = ?2 GROUP BY c.link_id))
+       + ${dimRows}
+       + (SELECT COALESCE(SUM(MIN(h.hosts, ?3) + (h.hosts > ?3) + h.direct), 0) FROM (
+            SELECT g.link_id, SUM(g.host <> '') AS hosts, MAX(g.host = '') AS direct
+            FROM (SELECT c.link_id, COALESCE(c.referrer_host, '') AS host FROM clicks c
+                  WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0
+                  GROUP BY c.link_id, COALESCE(c.referrer_host, '')) g
+            GROUP BY g.link_id) h)
+       + (SELECT COUNT(*) FROM clicks c
+           WHERE c.domain_id = ?1 AND c.day = ?2 AND c.visitor_hash IS NOT NULL)
+       AS row_count`,
+    domainId,
+    day,
+    TOP_REFERRER_HOSTS,
+  );
+}
+
+/** A rolled-up day with raw clicks that the pruning may delete. */
+export interface PruneDayRow {
+  domain_id: number;
+  day: number;
+  /** Clicks plus bots of `daily_domain_stats`: the raw clicks of the day. */
+  raw_clicks: number;
+}
+
+/**
+ * The days that the pruning may delete, oldest first: days before `beforeDay`, from the
+ * oldest raw click of the domain up to its `rollup_day`. A domain with no `rollup_day` has
+ * no row. The size of a day comes from `daily_domain_stats` (clicks plus bots).
+ */
+export function pruneDays(db: D1Database, beforeDay: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT s.domain_id, s.day, s.clicks + s.bots AS raw_clicks
+     FROM (
+       SELECT d.id AS domain_id,
+         (SELECT MIN(c.day) FROM clicks c WHERE c.domain_id = d.id) AS first_day,
+         (SELECT CAST(r.value AS INTEGER) FROM settings r
+           WHERE r.domain_id = d.id AND r.key = 'rollup_day') AS rollup_day
+       FROM domains d
+     ) w
+     JOIN daily_domain_stats s
+       ON s.domain_id = w.domain_id AND s.day >= w.first_day AND s.day <= w.rollup_day
+         AND s.day < ?1
+     ORDER BY s.day, s.domain_id`,
+    beforeDay,
+  );
+}
+
+/** The oldest day of raw clicks of a domain, for the storage guard. */
+export interface OldestRawDayRow {
+  domain_id: number;
+  day: number;
+  rollup_day: number | null;
+  raw_clicks: number;
+}
+
+/**
+ * For each domain whose oldest raw click is before `beforeDay`: that day, the domain's
+ * `rollup_day`, and the number of raw clicks of the day. Oldest first.
+ */
+export function oldestRawDays(db: D1Database, beforeDay: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT w.domain_id, w.first_day AS day, w.rollup_day,
+       (SELECT COUNT(*) FROM clicks c WHERE c.domain_id = w.domain_id AND c.day = w.first_day)
+         AS raw_clicks
+     FROM (
+       SELECT d.id AS domain_id,
+         (SELECT MIN(c.day) FROM clicks c WHERE c.domain_id = d.id) AS first_day,
+         (SELECT CAST(r.value AS INTEGER) FROM settings r
+           WHERE r.domain_id = d.id AND r.key = 'rollup_day') AS rollup_day
+       FROM domains d
+     ) w
+     WHERE w.first_day < ?1
+     ORDER BY w.first_day, w.domain_id`,
+    beforeDay,
+  );
+}
+
+/**
+ * Deletes the raw clicks of a domain up to `upToDay`, only for days before `beforeDay` and
+ * only up to the domain's `rollup_day`. So a day that is not rolled up is never deleted,
+ * also when the caller is wrong. A domain with no `rollup_day` loses nothing.
+ */
+export function deleteRawClicks(
+  db: D1Database,
+  domainId: number,
+  upToDay: number,
+  beforeDay: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `DELETE FROM clicks
+     WHERE domain_id = ?1 AND day <= ?2 AND day < ?3 AND day <= ${ROLLUP_DAY}`,
+    domainId,
+    upToDay,
+    beforeDay,
+  );
+}
+
+/** The oldest day of breakdown rows of a domain, for the storage guard. */
+export interface OldestDimDayRow {
+  domain_id: number;
+  day: number;
+  dim_rows: number;
+}
+
+/**
+ * For each domain whose oldest breakdown row is before `beforeDay`: that day and its number
+ * of rows. The primary key of `daily_dim_stats` starts with the link, so the query seeks
+ * once for each link of the domain (deleted links too), not through every row.
+ */
+export function oldestDimDays(db: D1Database, beforeDay: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH f AS (
+       SELECT d.id AS domain_id,
+         (SELECT MIN((SELECT MIN(s.day) FROM daily_dim_stats s
+                      WHERE s.domain_id = l.domain_id AND s.link_id = l.id))
+          FROM links l WHERE l.domain_id = d.id) AS first_day
+       FROM domains d
+     )
+     SELECT f.domain_id, f.first_day AS day,
+       (SELECT COUNT(*) FROM links l
+          JOIN daily_dim_stats s
+            ON s.domain_id = l.domain_id AND s.link_id = l.id AND s.day = f.first_day
+        WHERE l.domain_id = f.domain_id) AS dim_rows
+     FROM f
+     WHERE f.first_day < ?1
+     ORDER BY f.first_day, f.domain_id`,
+    beforeDay,
+  );
+}
+
+/** Deletes the breakdown rows of one domain and day, only for a day before `beforeDay`. */
+export function deleteDimDay(
+  db: D1Database,
+  domainId: number,
+  day: number,
+  beforeDay: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `DELETE FROM daily_dim_stats
+     WHERE domain_id = ?1 AND day = ?2 AND day < ?3
+       AND link_id IN (SELECT l.id FROM links l WHERE l.domain_id = ?1)`,
+    domainId,
+    day,
+    beforeDay,
+  );
+}
+
+/**
+ * Sets `started_at` in `cron_status` and keeps the rest of the last run's status, so a run
+ * that dies shows as a start after the last end.
+ */
+export function cronStatusStart(db: D1Database, startedAt: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO settings (domain_id, key, value)
+     VALUES (0, 'cron_status', json_object('started_at', CAST(?1 AS INTEGER)))
+     ON CONFLICT (domain_id, key) DO UPDATE SET value =
+       CASE WHEN json_valid(value)
+         THEN CASE WHEN json_type(value) = 'object'
+           THEN json_set(value, '$.started_at', CAST(?1 AS INTEGER)) ELSE excluded.value END
+         ELSE excluded.value END`,
+    startedAt,
+  );
+}
+
+/**
+ * Writes `cron_status` at the end of a run: the start and end times, the last time that
+ * every step ended with `ok`, the largest lag in days over all domains, and the step codes.
+ * `stepsJson` holds only fixed codes, never an error message.
+ *
+ * The lag of a domain is `today` minus its oldest day that has raw clicks and is not rolled
+ * up. 0 when every day before today is rolled up. It is computed here, after the rollup.
+ */
+export function cronStatusEnd(
+  db: D1Database,
+  s: { startedAt: number; endedAt: number; allOk: boolean; today: number; stepsJson: string },
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO settings (domain_id, key, value)
+     SELECT 0, 'cron_status', json_object(
+       'started_at', CAST(?1 AS INTEGER),
+       'ended_at', CAST(?2 AS INTEGER),
+       'last_ok_at', CASE WHEN ?3 = 1 THEN CAST(?2 AS INTEGER) ELSE (
+         SELECT CASE WHEN json_valid(o.value) THEN json_extract(o.value, '$.last_ok_at') END
+         FROM settings o WHERE o.domain_id = 0 AND o.key = 'cron_status') END,
+       'lag_days', (
+         SELECT CAST(COALESCE(MAX(?4 - w.next_day), 0) AS INTEGER) FROM (
+           SELECT (SELECT MIN(c.day) FROM clicks c
+                   WHERE c.domain_id = d.id AND c.day < ?4
+                     AND c.day > COALESCE((SELECT CAST(r.value AS INTEGER) FROM settings r
+                                           WHERE r.domain_id = d.id AND r.key = 'rollup_day'),
+                                          -1)) AS next_day
+           FROM domains d) w),
+       'steps', json(?5))
+     WHERE true
+     ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value`,
+    s.startedAt,
+    s.endedAt,
+    s.allOk ? 1 : 0,
+    s.today,
+    s.stepsJson,
+  );
+}
+
+/** Stores the storage warning for the admin (Q48). `valueJson` holds only numbers. */
+export function setStorageWarning(db: D1Database, valueJson: string): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO settings (domain_id, key, value) VALUES (0, 'storage_warning', ?1)
+     ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value`,
+    valueJson,
+  );
+}
+
+export function clearStorageWarning(db: D1Database): D1PreparedStatement {
+  return stmt(db, "DELETE FROM settings WHERE domain_id = 0 AND key = 'storage_warning'");
+}

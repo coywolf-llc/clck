@@ -39,3 +39,8 @@ export async function daySalt(
   const row = results[2]?.results[0];
   return row ? bytesOf(row.salt) : null;
 }
+
+/** Deletes the salts of days before `today`. The daily job runs it for a day with no clicks. */
+export function deleteOldSalts(db: D1Database, today: number): D1PreparedStatement {
+  return stmt(db, "DELETE FROM salts WHERE day < ?1", today);
+}

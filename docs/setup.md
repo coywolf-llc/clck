@@ -526,6 +526,12 @@ Use this to try the app or to work on the code. Nothing is sent to Cloudflare.
 
 4. Open `http://localhost:8787/admin/setup` and make the owner account.
 
+To run the daily job by hand while `npm run dev` runs:
+
+```sh
+curl "http://localhost:8787/__scheduled?cron=17+6+*+*+*"
+```
+
 To test a second domain, add `two.localhost` in **Domains and API**. Then open `http://two.localhost:8787/`. Browsers send `*.localhost` names to your computer.
 
 Use Chrome for passkeys on `http://localhost`.
@@ -556,12 +562,27 @@ These are the Workers Free plan limits that apply to this app:
 | Limit | Free plan | Effect |
 |---|---|---|
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
-| CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. |
-| D1 rows read | 5 million each day | A redirect reads 1 or 2 rows. A search in the admin reads every link of the domain. |
-| D1 rows written | 100,000 each day | Now: a new or changed link and a sign-in write a few rows. A redirect writes none. From Phase 2 (click recording): each click writes about 3 rows. That is about 30,000 clicks each day. |
-| D1 storage | 500 MB for one database (5 GB for the account) | From Phase 2: raw clicks are kept for 90 days. Daily totals are kept permanently. |
+| CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself. |
+| D1 queries | 50 for each request or job run | The daily job makes at most 40. |
+| D1 rows read | 5 million each day | A redirect and its click read about 3 rows. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. |
+| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 7 rows for it in the daily totals (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 10 rows. That is why `MAX_CLICKS_PER_DAY` is 8,000. A new or changed link and a sign-in write a few rows. |
+| D1 storage | 500 MB for one database (5 GB for the account) | A raw click uses about 130 bytes, and up to 1.2 KB with a long referrer. At 8,000 clicks each day, 90 days of raw clicks use about 95 MB. Daily totals are kept permanently: 20 to 230 bytes for each click. The storage guard (`STORAGE_GUARD_MB`) acts at 400 MB. |
 
-For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/).
+The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, and imports check it. 5,000 rows of it are kept for the admin and the APIs.
+
+- When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC.
+- The daily job stops where the budget ends and goes on the next day.
+- If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
+- 8,000 clicks each day fit in every case. When most clicks go to a few links, the daily job writes fewer rows, and about 18,000 clicks each day fit. If you raise `MAX_CLICKS_PER_DAY`, check the daily job (see [Troubleshooting](#the-daily-job)). A domain that falls behind more each day needs a lower limit.
+
+For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/). On the Paid plan, set `D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY` to `0` (no limit) and `STORAGE_GUARD_MB` to `8000`:
+
+```sh
+npm run cf -- vars set D1_WRITE_BUDGET 0 --no-deploy
+npm run cf -- vars set MAX_CLICKS_PER_DAY 0 --no-deploy
+npm run cf -- vars set STORAGE_GUARD_MB 8000 --no-deploy
+npm run deploy
+```
 
 ## Troubleshooting
 
@@ -572,7 +593,10 @@ For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](ht
 | Passkey sign-in fails | You opened the sign-in page on a different domain | Use `https://<primary-domain>/login`. |
 | The root of a domain redirects to an old URL | The browser keeps 301 redirects in its cache | Change the root redirect to 302. Clear the browser cache. |
 | (Phase 2) An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | Rename the slug in the import dry run. |
-| (Phase 2) Clicks do not show | The daily D1 write limit was reached | Wait until 00:00 UTC, or use the Workers Paid plan. |
+| Clicks of today are not counted after some time | The click limit (`MAX_CLICKS_PER_DAY`) or the write budget (`D1_WRITE_BUDGET`) was reached. Redirects still work. | Wait until 00:00 UTC. If it happens often, see [Plan limits](#plan-limits). |
+| Every redirect fails until 00:00 UTC | The account reached a D1 daily limit. The writes and reads of other D1 databases in the account count too. | Lower `D1_WRITE_BUDGET` by the rows that the other databases write each day. Or use the Workers Paid plan. |
+| The admin says that the daily job is late, behind, or has a step that failed | The daily job stopped at a limit, D1 refused a query, or the job did not run | Read the result of the last run. See [The daily job](#the-daily-job). |
+| The admin shows a storage warning | The database is larger than `STORAGE_GUARD_MB`. The daily job deletes the oldest raw clicks that are already in the daily totals, then the oldest breakdown rows. | Lower `RAW_CLICK_RETENTION_DAYS`, or use the Workers Paid plan. |
 | The admin shows "The SETUP_TOKEN secret is too short" | `SETUP_TOKEN` has fewer than 16 characters | Set a longer token: `npx wrangler secret put SETUP_TOKEN`. |
 | `npm run deploy` prints a WARNING about `PRIMARY_DOMAIN` | `vars.PRIMARY_DOMAIN` is still `links.example.com`, or it is not in `routes` | Set your own domain in `wrangler.jsonc`, in both places. |
 | `/admin/setup` shows "Not available" | An owner account exists | Sign in at `/login`. |
@@ -584,3 +608,31 @@ For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](ht
 | The Cloudflare screen says that the token cannot read a Worker | `vars.WORKER_NAME` is not the `name` in `wrangler.jsonc` | Run `npm run cf -- vars set WORKER_NAME <name>`. |
 | The Cloudflare screen says "Missing" for a feature | The admin token does not have that permission | Add the permission that the screen names to the admin token. |
 | A Cloudflare change says "sign in again" | Changes need a sign-in in the last 15 minutes | Sign out, sign in, and try again. |
+
+### The daily job
+
+The daily job runs at 06:17 UTC. It rolls up the clicks of past days into daily totals and clears their unique-visitor hashes. It deletes raw clicks after `RAW_CLICK_RETENTION_DAYS`, deletes old salts, runs the storage guard, and deletes expired sign-in data. It logs nothing. It stores the result of its last run in the database. The admin shows a warning on the links screen when the last good run is more than 36 hours ago, when a domain is more than one day behind, or when a step did not end with `ok`.
+
+To read the result yourself:
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT value FROM settings WHERE domain_id = 0 AND key = 'cron_status'"
+```
+
+The value has these fields. Times are milliseconds since 1970-01-01 UTC.
+
+| Field | Meaning |
+|---|---|
+| `started_at` | The start of the last run. When it is later than `ended_at`, the last run did not end. |
+| `ended_at` | The end of the last run. |
+| `last_ok_at` | The end of the last run in which every step had the code `ok`. |
+| `lag_days` | How many days the domain that is the most behind waits for its rollup. `0` means that every day before today is rolled up. |
+| `steps` | One code for each step: `salts`, `rollup`, `prune`, `storage`, `housekeeping`. |
+
+| Code | Meaning | Fix |
+|---|---|---|
+| `ok` | The step finished. | None. |
+| `budget` | The step stopped at the write budget. The rest waits for the next day. | None, if `lag_days` goes down in the next days. If it grows, lower `MAX_CLICKS_PER_DAY`, or use the Workers Paid plan. |
+| `calls` | The step stopped at the limit of 40 D1 calls for each run. The rest waits for the next day. | None. This happens after a long pause, or with many domains. |
+| `d1_error` | D1 refused a query. The other steps still ran. Pruning and the storage guard never delete raw clicks that are not in the daily totals. | Wait for the next run. If the code stays for several days, check the [Cloudflare status page](https://www.cloudflarestatus.com/) and open an issue. |
+

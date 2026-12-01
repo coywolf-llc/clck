@@ -1,4 +1,4 @@
-import { all, first, run } from "./query";
+import { all, first, run, stmt } from "./query";
 import type { SessionRow, UserRow } from "./types";
 
 export async function insertSession(
@@ -90,8 +90,9 @@ export async function deleteOtherSessions(
   await run(db, "DELETE FROM sessions WHERE user_id = ? AND id_hash <> ?", userId, keepIdHash);
 }
 
-export async function deleteExpiredSessions(db: D1Database, now: number): Promise<void> {
-  await run(db, "DELETE FROM sessions WHERE expires_at <= ?", now);
+/** Expired sessions. The daily job deletes them (src/cron/housekeeping.ts). */
+export function deleteExpiredSessions(db: D1Database, now: number): D1PreparedStatement {
+  return stmt(db, "DELETE FROM sessions WHERE expires_at <= ?", now);
 }
 
 export function listUserSessions(

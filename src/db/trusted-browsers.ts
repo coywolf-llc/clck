@@ -1,4 +1,4 @@
-import { all, first, run } from "./query";
+import { all, first, run, stmt } from "./query";
 
 export interface TrustedBrowserRow {
   id_hash: string;
@@ -9,14 +9,23 @@ export interface TrustedBrowserRow {
 }
 
 export async function insertTrustedBrowser(db: D1Database, row: TrustedBrowserRow): Promise<void> {
-  await db.batch([
-    db.prepare("DELETE FROM trusted_browsers WHERE expires_at <= ?").bind(row.created_at),
-    db
-      .prepare(
-        "INSERT INTO trusted_browsers (id_hash, user_id, created_at, expires_at, ua_summary) VALUES (?, ?, ?, ?, ?)",
-      )
-      .bind(row.id_hash, row.user_id, row.created_at, row.expires_at, row.ua_summary),
-  ]);
+  await run(
+    db,
+    "INSERT INTO trusted_browsers (id_hash, user_id, created_at, expires_at, ua_summary) VALUES (?, ?, ?, ?, ?)",
+    row.id_hash,
+    row.user_id,
+    row.created_at,
+    row.expires_at,
+    row.ua_summary,
+  );
+}
+
+/**
+ * Expired trusted browsers. Every read checks `expires_at`. The daily job deletes them
+ * (src/cron/housekeeping.ts).
+ */
+export function deleteExpiredTrustedBrowsers(db: D1Database, now: number): D1PreparedStatement {
+  return stmt(db, "DELETE FROM trusted_browsers WHERE expires_at <= ?", now);
 }
 
 export function findTrustedBrowser(

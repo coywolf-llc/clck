@@ -62,3 +62,24 @@ export async function markClicksStopped(
     limits.reserve,
   );
 }
+
+/** Today's numbers, for the budget of the daily job. No row means nothing was written. */
+export function readUsage(db: D1Database, day: number): D1PreparedStatement {
+  return stmt(db, "SELECT click_rows, import_rows, cron_rows FROM write_usage WHERE day = ?1", day);
+}
+
+/** Adds rows that the daily job wrote (`meta.rows_written`) to the day's `cron_rows`. */
+export function addCronRows(db: D1Database, day: number, rows: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, cron_rows) VALUES (?1, ?2)
+     ON CONFLICT (day) DO UPDATE SET cron_rows = cron_rows + excluded.cron_rows`,
+    day,
+    rows,
+  );
+}
+
+/** Deletes the rows of days before `beforeDay`. */
+export function deleteOldUsage(db: D1Database, beforeDay: number): D1PreparedStatement {
+  return stmt(db, "DELETE FROM write_usage WHERE day < ?1", beforeDay);
+}

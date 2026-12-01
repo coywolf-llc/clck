@@ -25,7 +25,10 @@
     }
   ],
 
-  // Daily job: rollups, raw-click pruning, salt rotation, link health, Fathom pull.
+  // Daily job at 06:17 UTC: rolls up the clicks of past days into daily totals, deletes
+  // raw clicks after RAW_CLICK_RETENTION_DAYS, deletes old salts, runs the storage guard,
+  // and deletes expired sign-in data. With `npm run dev`, start it by hand:
+  // curl "http://localhost:8787/__scheduled?cron=17+6+*+*+*"
   "triggers": { "crons": ["17 6 * * *"] },
 
   // Keep false. Request logs can contain IP addresses.

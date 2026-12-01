@@ -1,10 +1,4 @@
-import {
-  deleteExpiredSessions,
-  deleteSession,
-  findSession,
-  insertSession,
-  type SessionWithUser,
-} from "../db/sessions";
+import { deleteSession, findSession, insertSession, type SessionWithUser } from "../db/sessions";
 import type { AppEnv } from "../env";
 import { randomId, sha256Hex, signValue, verifySignedValue } from "./crypto";
 
@@ -49,7 +43,6 @@ export async function createSession(
 ): Promise<{ setCookie: string; idHash: string }> {
   const id = randomId();
   const idHash = await sha256Hex(id);
-  await deleteExpiredSessions(env.DB, now);
   await insertSession(env.DB, idHash, userId, now, now + SESSION_MS, uaSummary);
   const value = await signValue(env, id);
   return { setCookie: cookieHeader(SESSION_COOKIE, value, SESSION_MS / 1000), idHash };

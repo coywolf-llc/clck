@@ -7,7 +7,7 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "dev": "wrangler dev --infer-origin-from-routes=false",
+    "dev": "wrangler dev --infer-origin-from-routes=false --test-scheduled",
     "build": "vite build --config admin/vite.config.ts && node scripts/check-build.mjs",
     "types": "wrangler types --strict-vars=false",
     "typecheck": "wrangler types --strict-vars=false >/dev/null && tsc -p tsconfig.worker.json && tsc -p tsconfig.node.json && tsc -p admin/tsconfig.json",
