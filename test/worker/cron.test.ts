@@ -4,7 +4,7 @@ import {
   env,
   waitOnExecutionContext,
 } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DAY_MS, dayStart } from "../../shared/day";
 import {
   ADMIN_RESERVE_ROWS,
@@ -12,6 +12,7 @@ import {
   ROLLUP_ROWS_PER_DAY,
   rollupEstimate,
 } from "../../src/budget";
+import { runClock } from "../../src/cron/index";
 import { DOMAIN_TABLES } from "../../src/db/query";
 import { exactRollupRows, rollupStatements } from "../../src/db/stats";
 import type { AppEnv } from "../../src/env";
@@ -82,7 +83,7 @@ async function addClicks(clicks: ClickSeed[]): Promise<void> {
   }
 }
 
-/** `n` clicks on one link and day, made in SQL. Each click has its own hash. */
+/** `n` clicks on one link and day, made in SQL. Each click has its own hash (its ID as 8 bytes). */
 async function addManyClicks(
   domainId: number,
   linkId: number,
@@ -96,7 +97,7 @@ async function addManyClicks(
      INSERT INTO clicks (domain_id, day, link_id, id, ts, referrer, referrer_host, country,
        device, browser, os, is_bot, visitor_hash)
      SELECT ?1, ?2, ?3, ?5 + i, ?2 * 86400000 + i, NULL, NULL, 'US', 'desktop', 'Chrome',
-       'macOS', 0, randomblob(8)
+       'macOS', 0, unhex(printf('%016x', ?5 + i))
      FROM seq`,
   )
     .bind(domainId, day, linkId, n, first)
@@ -805,8 +806,8 @@ describe("daily job: salts, housekeeping, status, errors", () => {
     ).first<{ id: number }>();
     const userId = user?.id ?? 0;
     await env.DB.batch([
-      env.DB.prepare("INSERT INTO salts (day, salt) VALUES (?, randomblob(32))").bind(T - 1),
-      env.DB.prepare("INSERT INTO salts (day, salt) VALUES (?, randomblob(32))").bind(T),
+      env.DB.prepare("INSERT INTO salts (day, salt) VALUES (?, zeroblob(32))").bind(T - 1),
+      env.DB.prepare("INSERT INTO salts (day, salt) VALUES (?, zeroblob(32))").bind(T),
       ...[
         ["old", now - 1],
         ["new", now + 60_000],
@@ -866,6 +867,29 @@ describe("daily job: salts, housekeeping, status, errors", () => {
     expect(status.steps).toEqual({ ...ALL_OK, rollup: "d1_error" });
     expect(status.lag_days).toBe(1);
     expect(await rows("SELECT id_hash FROM auth_challenges")).toEqual([]);
+  });
+
+  it("starts the run at the scheduled time, also when the real clock moves between reads", async () => {
+    // The real clock moves 1 ms at each read. The first reading of the run's clock is still
+    // the scheduled time, and later readings move on from there.
+    let real = 1_000_000;
+    const clock = runClock(at(T), () => real++);
+    expect([clock(), clock(), clock()]).toEqual([at(T), at(T) + 1, at(T) + 2]);
+    // A real clock that goes back never moves the run's clock before its start.
+    const back = runClock(at(T), () => (real -= 5));
+    expect([back(), back()]).toEqual([at(T), at(T)]);
+
+    const now = vi.spyOn(Date, "now");
+    let ms = Date.UTC(2026, 11, 1, 9, 0, 0);
+    now.mockImplementation(() => ms++);
+    try {
+      await runJob(T);
+    } finally {
+      now.mockRestore();
+    }
+    const status = await cronStatus();
+    expect(status?.started_at).toBe(at(T));
+    expect(status?.ended_at).toBeGreaterThan(at(T));
   });
 
   it("shows a run that dies: the start time is newer than the end time", async () => {

@@ -78,7 +78,21 @@ export async function runDailyJob(env: AppEnv, now: () => number): Promise<JobRe
 }
 
 /**
- * The `scheduled` handler. The clock of the run starts at the scheduled time and moves with
+ * The clock of a run. Its first reading is exactly `scheduledTime`. Later readings add the
+ * real time that passed since the first reading. (A clock that read the real time once
+ * before its first reading made the start of a run 1 ms late now and then.)
+ */
+export function runClock(scheduledTime: number, realNow: () => number = Date.now): () => number {
+  let start: number | null = null;
+  return () => {
+    const t = realNow();
+    start ??= t;
+    return scheduledTime + Math.max(0, t - start);
+  };
+}
+
+/**
+ * The `scheduled` handler. The run starts at the scheduled time and its clock moves with
  * real time, so `createScheduledController({ scheduledTime })` sets the day in tests.
  */
 export async function runScheduled(
@@ -86,6 +100,5 @@ export async function runScheduled(
   env: AppEnv,
   _ctx: ExecutionContext,
 ): Promise<void> {
-  const start = Date.now();
-  await runDailyJob(env, () => controller.scheduledTime + (Date.now() - start));
+  await runDailyJob(env, runClock(controller.scheduledTime));
 }
