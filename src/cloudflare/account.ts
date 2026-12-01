@@ -1,3 +1,4 @@
+import { inspectAdminToken, type TokenInspection } from "../../shared/cloudflare";
 import type { AppEnv } from "../env";
 import { CfClient, CfError, type CfFetch } from "./client";
 
@@ -87,32 +88,37 @@ export async function resolveAccount(client: CfClient, env: AppEnv): Promise<Acc
   return only ? { id: only.id, name: only.name ?? null } : null;
 }
 
-/** A secret name that CLCK never uses. The check below asks to delete it. */
-export const PERMISSION_CHECK_SECRET = "CLCK_PERMISSION_CHECK_NOT_A_SECRET";
+/** A Worker name that Cloudflare accepts: letters, digits, "-" and "_". */
+export function workerNameProblem(name: string): string | null {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/.test(name)
+    ? null
+    : 'vars.WORKER_NAME is not a Worker name. Set it to the "name" in wrangler.jsonc and deploy.';
+}
 
 /**
- * Can the token edit Workers scripts? It must not.
- *
- * Cloudflare has no read-only way to ask a token for its own permissions. So the check
- * sends one request that cannot change anything: delete a secret that does not exist.
- * - A permission error means the token cannot edit Workers scripts: correct.
- * - "Not found" (or success) means the token has the permission: too broad.
- * - Anything else (timeout, server error) means unknown. Callers treat unknown as unsafe.
+ * Is the token safe for changes? The check is read-only and runs for every request, so
+ * there is no stored result that someone could influence. It verifies the token, reads
+ * the token's own policies, and compares every permission group with the allow-list
+ * (`ADMIN_TOKEN_PERMISSIONS`). An extra permission, a resource outside this account, a
+ * token that is not active, or a check that fails means `ok: false`: changes stay off.
  */
-export async function canEditWorkers(
+export async function tokenGate(
   client: CfClient,
   accountId: string,
-  worker: string,
-): Promise<boolean | null> {
+  zoneIds: Iterable<string>,
+): Promise<TokenInspection> {
   try {
-    await client.delete(
-      `/accounts/${accountId}/workers/scripts/${encodeURIComponent(worker)}/secrets/${PERMISSION_CHECK_SECRET}`,
-    );
-    return true;
+    return await inspectAdminToken(client, { accountId, zoneIds });
   } catch (error) {
     if (!(error instanceof CfError)) throw error;
-    if (error.kind === "permission") return false;
-    if (error.kind === "not_found") return true;
-    return null;
+    const problem = `Could not check the token: ${error.message}`;
+    return {
+      ok: false,
+      checked: false,
+      extra: [],
+      problems: [problem],
+      kind: null,
+      message: problem,
+    };
   }
 }

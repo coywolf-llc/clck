@@ -1,35 +1,29 @@
 /**
  * The Cloudflare API token that the admin uses (the Worker secret CF_API_TOKEN).
  *
- * The admin token has zone-level permissions and read-only Workers access. It must never
- * have "Workers Scripts: Edit": with that permission, a stolen admin session or a flaw in
- * the Worker could upload new code or change the secrets. Changes to the Worker itself
- * (code, secrets, variables, versions, custom domains) happen on the command line with a
+ * The admin token has zone-level permissions, read-only Workers access, and read access
+ * to its own details. It must never have a permission that is not on this list: with
+ * "Workers Scripts: Edit", for example, a stolen admin session or a flaw in the Worker
+ * could upload new code or change the secrets. Changes to the Worker itself (code,
+ * secrets, variables, versions, custom domains) happen on the command line with a
  * separate setup token that stays on the owner's computer (`npm run cf`).
  *
- * The names are the labels of the Cloudflare dashboard: scope > permission group > access.
- * `docs/setup.md` lists the same permissions. A Node test checks that they match.
+ * The list and the check are in `token-policy.mjs`, so the Node scripts use the same
+ * code. Before every change, the admin reads the token's own policies (read-only) and
+ * makes the change only when every permission group is on the list.
  */
-export const ADMIN_TOKEN_PERMISSIONS = [
-  { id: "workers_read", label: "Account > Workers Scripts > Read", use: "Worker status" },
-  { id: "zone_read", label: "Zone > Zone > Read", use: "List the zones" },
-  { id: "dns_read", label: "Zone > DNS > Read", use: "Check a domain's DNS records" },
-  {
-    id: "ssl_read",
-    label: "Zone > SSL and Certificates > Read",
-    use: "Check the TLS certificate",
-  },
-  {
-    id: "zone_settings",
-    label: "Zone > Zone Settings > Edit",
-    use: "Edge security and security level",
-  },
-  { id: "cache_purge", label: "Zone > Cache Purge > Purge", use: "Purge the cache" },
-  { id: "cache_rules", label: "Zone > Cache Rules > Edit", use: "Cache rules" },
-  { id: "waf", label: "Zone > Zone WAF > Edit", use: "Custom rules and the sign-in rate limit" },
-] as const;
+import { ADMIN_TOKEN_PERMISSIONS, type AdminPermissionId } from "./token-policy.mjs";
 
-export type AdminPermissionId = (typeof ADMIN_TOKEN_PERMISSIONS)[number]["id"];
+export {
+  ACCOUNT_TOKENS_READ_LABEL,
+  ADMIN_TOKEN_PERMISSIONS,
+  type AdminPermissionId,
+  adminTokenMessage,
+  evaluateAdminToken,
+  inspectAdminToken,
+  type TokenCheck,
+  type TokenInspection,
+} from "./token-policy.mjs";
 
 export function permissionLabel(id: AdminPermissionId): string {
   return ADMIN_TOKEN_PERMISSIONS.find((p) => p.id === id)?.label ?? id;
@@ -76,6 +70,23 @@ export function pathPrefixProblem(value: string): string | null {
   }
   return null;
 }
+
+/** Paths of the admin and sign-in on the primary domain. A rule must not block them. */
+export const ADMIN_PATHS = ["/admin", "/login"] as const;
+
+/**
+ * True when a rule for requests whose path starts with `pathPrefix` would match the
+ * admin or the sign-in page: `/admin`, `/admin/*` (with `/admin/api/*`), or `/login`.
+ * An empty prefix matches every path. The comparison ignores case, to be safe.
+ */
+export function matchesAdminPaths(pathPrefix: string): boolean {
+  const prefix = pathPrefix.toLowerCase();
+  if (ADMIN_PATHS.some((p) => p.startsWith(prefix))) return true;
+  return prefix === "/admin" || prefix.startsWith("/admin/");
+}
+
+export const ADMIN_LOCKOUT_MESSAGE =
+  "This rule would block or challenge the admin or the sign-in page (/admin, /admin/api, /login) on the primary domain, and could lock you out. Choose a path that does not cover them, or the skip action.";
 
 /** The command that changes a secret, on the owner's computer. */
 export function secretCommand(name: string, action: "set" | "delete" = "set"): string {

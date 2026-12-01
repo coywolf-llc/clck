@@ -14,5 +14,6 @@ FATHOM_API_TOKEN=
 SAFE_BROWSING_API_KEY=
 
 # Optional. A Cloudflare admin token for the Cloudflare screen in the admin. It needs zone
-# permissions and Workers Scripts Read only. Never give it Workers Scripts Edit. See docs/setup.md.
+# permissions, Workers Scripts Read, and API Tokens Read only. Never give it Workers Scripts Edit
+# or another permission: the admin then makes no changes. See docs/setup.md.
 CF_API_TOKEN=

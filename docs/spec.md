@@ -65,7 +65,7 @@ Secrets:
 
 Cloudflare tokens:
 
-- **Admin token** (`CF_API_TOKEN`, stored in the Worker): zone permissions for zone settings, cache rules, WAF custom and rate-limiting rules, and cache purge, plus read-only access to the Worker, DNS, and certificates. It must never have Workers Scripts Edit. The Worker never writes its own code, secrets, variables, versions, DNS records, or custom domains. Before each change, the admin checks that the token cannot edit Workers scripts. If it can, the admin makes no change.
+- **Admin token** (`CF_API_TOKEN`, stored in the Worker): zone permissions for zone settings, cache rules, WAF custom and rate-limiting rules, and cache purge, plus read-only access to the Worker, DNS, certificates, and its own token details. It must never have Workers Scripts Edit or any other permission outside the allow-list. The Worker never writes its own code, secrets, variables, versions, DNS records, or custom domains. Before each change, the admin reads the token's own policies (a read-only check, for each request) and compares them with the allow-list. If the token has another permission, is not limited to the account and its zones, is not active, or the check fails, the admin makes no change.
 - **Setup token** (`CLOUDFLARE_API_TOKEN` in the owner's shell, never stored): used by `npm run setup`, `npm run cf`, and `npm run deploy` for everything that changes the Worker, D1, DNS records, and custom domains.
 
 `docs/setup.md` lists the exact permissions of both tokens.
@@ -263,12 +263,15 @@ Rules:
 Domains and API with `CF_API_TOKEN`: "Add a custom domain" picks a zone from the Cloudflare account (the hostname is the zone apex or a subdomain the owner types) and shows four checks: zone found, no CNAME, A, or AAAA record on the hostname, attached to the CLCK Worker as a custom domain, and TLS certificate issued. The admin does not attach domains or change DNS records. It shows the command that does (`npm run cf -- domains add <host>`). Without the token, the manual "Add a domain" form stays. The owner can remove a domain that never had links (deleted links count) and that is not the primary domain, after typing its hostname.
 
 Cloudflare screen (owner only):
-- Connection: account, Worker, and the token permissions that are missing (from failed calls). A red warning, and no changes, when the token can edit Workers scripts.
+- Connection: account, Worker, and the token permissions that are missing (from failed calls). A red warning, and no changes, when the token has a permission outside the allow-list or the token check fails. The warning lists the extra permissions or the error. An error when `WORKER_NAME` is not a Worker that the token can read.
 - Worker, read only: deployed version, recent versions, secret names (never values), missing required secrets (`SESSION_SECRET`, `ENCRYPTION_KEY`), `SETUP_TOKEN` still present, and the variables with values. Each item shows the `npm run cf` command that changes it. No rollback button.
 - For each zone that holds a CLCK domain: the edge security baseline (Always Use HTTPS, minimum TLS 1.2, HSTS with a 30-day max-age, without includeSubDomains and preload), security level, Browser Integrity Check, custom (WAF) rules, cache rules, and purge by hostname. Settings that the plan does not allow show as unavailable.
 - The sign-in rate-limiting rule on the primary domain's zone (section 9).
 - Only rules whose description starts with `CLCK:` can change. Other rules in the zone are read-only. Rules change one at a time, so other rules stay.
-- Every change needs a session younger than 15 minutes and a confirm. Deleting a rule, purging, and changing the security level also need the name typed, checked on the server. Each change writes an `auth_events` row with the type and the name of the target, never a value or a token.
+- Every change needs a session younger than 15 minutes and a confirm. Applying the edge security baseline, changing the security level, turning Browser Integrity Check off, deleting a rule, and purging also need the name typed, checked on the server. An empty name can never be confirmed.
+- On the primary domain, a custom rule that blocks or challenges must not match `/admin`, `/admin/*`, `/admin/api/*`, or `/login`. The server refuses it, so the owner cannot lock themselves out.
+- An edit keeps a rule on or off. A missing entry point is created with `POST /zones/{zone_id}/rulesets`, never with a `PUT` of the entry point.
+- Each change writes an `auth_events` row before the Cloudflare write, with the type and the name of the target, never a value or a token. A failed write adds a `cf_change_failed` row.
 
 ## 13. Scheduled job (daily cron)
 

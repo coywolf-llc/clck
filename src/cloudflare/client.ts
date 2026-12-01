@@ -22,7 +22,8 @@ export type CfErrorKind =
   | "not_found"
   | "timeout"
   | "network"
-  | "api";
+  | "api"
+  | "unknown";
 
 /** An error from the Cloudflare API, safe to show to the owner. */
 export class CfError extends Error {
@@ -57,7 +58,8 @@ interface Envelope {
 }
 
 // Cloudflare error codes: 1000 and 1001 = invalid token; 10000 = authentication error
-// (the token lacks the permission); 9109 = not allowed to access the resource.
+// (the token lacks the permission); 9109 = not allowed to access the resource. Only these
+// codes, in a JSON envelope, mean "permission". A bare 401 or 403 does not.
 const INVALID_TOKEN_CODES = new Set([1000, 1001]);
 const PERMISSION_CODES = new Set([10000, 9109]);
 
@@ -102,7 +104,7 @@ export class CfClient {
     } catch {
       data = null;
     }
-    if (res.ok && data && data.success !== false) {
+    if (res.ok && data && data.success === true) {
       return {
         result: data.result as T,
         ...(data.result_info ? { resultInfo: data.result_info } : {}),
@@ -148,9 +150,18 @@ function toError(
   data: Envelope | null,
   permission: AdminPermissionId | null,
 ): CfError {
-  const first = data?.errors?.[0];
+  // Only a JSON envelope from the Cloudflare API says what went wrong. A block page, an
+  // empty body, or other text (401, 403, 429, 5xx from a proxy or the edge) says nothing
+  // about the token's permissions, so it is "unknown". Callers treat unknown as unsafe.
+  const envelope =
+    typeof data === "object" && data !== null && Array.isArray(data.errors) ? data : null;
+  if (!envelope) {
+    return new CfError("unknown", status, `Cloudflare answered with status ${status}.`);
+  }
+  const first = envelope.errors?.[0];
   const code = typeof first?.code === "number" ? first.code : null;
-  const text = clip(first?.message?.trim() || `Cloudflare answered with status ${status}.`);
+  const message = typeof first?.message === "string" ? first.message.trim() : "";
+  const text = clip(message || `Cloudflare answered with status ${status}.`);
   if (code !== null && INVALID_TOKEN_CODES.has(code)) {
     return new CfError(
       "invalid_token",
@@ -159,9 +170,12 @@ function toError(
       code,
     );
   }
-  if (status === 401 || status === 403 || (code !== null && PERMISSION_CODES.has(code))) {
+  if (code !== null && PERMISSION_CODES.has(code)) {
     return new CfError("permission", status, text, code, permission);
   }
   if (status === 404) return new CfError("not_found", status, text, code, permission);
+  if (status === 401 || status === 403 || status === 429 || status >= 500) {
+    return new CfError("unknown", status, text, code);
+  }
   return new CfError("api", status, text, code, permission);
 }

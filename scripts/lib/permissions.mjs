@@ -14,17 +14,8 @@ export const SETUP_TOKEN_PERMISSIONS = [
   { label: "Zone > Zone WAF > Edit", use: "The sign-in rate-limiting rule (optional)" },
 ];
 
-/** The admin token is stored in the Worker as CF_API_TOKEN. Same list as shared/cloudflare.ts. */
-export const ADMIN_TOKEN_PERMISSIONS = [
-  { label: "Account > Workers Scripts > Read", use: "Worker status" },
-  { label: "Zone > Zone > Read", use: "List the zones" },
-  { label: "Zone > DNS > Read", use: "Check a domain's DNS records" },
-  { label: "Zone > SSL and Certificates > Read", use: "Check the TLS certificate" },
-  { label: "Zone > Zone Settings > Edit", use: "Edge security and security level" },
-  { label: "Zone > Cache Purge > Purge", use: "Purge the cache" },
-  { label: "Zone > Cache Rules > Edit", use: "Cache rules" },
-  { label: "Zone > Zone WAF > Edit", use: "Custom rules and the sign-in rate limit" },
-];
+/** The admin token is stored in the Worker as CF_API_TOKEN. The list is in shared/. */
+export { ADMIN_TOKEN_PERMISSIONS } from "../../shared/token-policy.mjs";
 
 export function printPermissions(io, list) {
   for (const p of list) io.print(`  - ${p.label} (${p.use})`);

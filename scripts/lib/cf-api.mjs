@@ -53,21 +53,32 @@ export function createCf(token, { fetch: fetchImpl = globalThis.fetch, timeoutMs
     } catch {
       data = null;
     }
-    if (res.ok && data && data.success !== false) {
+    if (res.ok && data && data.success === true) {
       return { result: data.result, resultInfo: data.result_info };
     }
-    const first = data?.errors?.[0];
+    // Only a JSON envelope from the Cloudflare API says what went wrong. Anything else
+    // (a block page, an empty body) is "unknown", never "permission".
+    const envelope =
+      typeof data === "object" && data !== null && Array.isArray(data.errors) ? data : null;
+    if (!envelope) {
+      throw new CfError("unknown", res.status, `Cloudflare answered with status ${res.status}.`);
+    }
+    const first = envelope.errors[0];
     const code = typeof first?.code === "number" ? first.code : null;
     const message = String(
-      first?.message || `Cloudflare answered with status ${res.status}.`,
+      (typeof first?.message === "string" && first.message.trim()) ||
+        `Cloudflare answered with status ${res.status}.`,
     ).slice(0, 300);
     if (code !== null && INVALID_TOKEN_CODES.has(code)) {
       throw new CfError("invalid_token", res.status, "Cloudflare does not accept the token.", code);
     }
-    if (res.status === 401 || res.status === 403 || (code !== null && PERMISSION_CODES.has(code))) {
+    if (code !== null && PERMISSION_CODES.has(code)) {
       throw new CfError("permission", res.status, message, code);
     }
     if (res.status === 404) throw new CfError("not_found", res.status, message, code);
+    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
+      throw new CfError("unknown", res.status, message, code);
+    }
     throw new CfError("api", res.status, message, code);
   }
 
@@ -164,6 +175,37 @@ export async function deleteDnsRecord(cf, zoneId, recordId) {
   await cf.delete(`/zones/${zoneId}/dns_records/${recordId}`);
 }
 
+/** The fields of a DNS record that are needed to make it again. */
+const DNS_FIELDS = [
+  "type",
+  "name",
+  "content",
+  "ttl",
+  "proxied",
+  "priority",
+  "data",
+  "comment",
+  "tags",
+  "settings",
+];
+
+/** A DNS record as it is saved in a backup: every field that recreates it. */
+export function dnsRecordForBackup(record) {
+  const out = {};
+  for (const key of DNS_FIELDS) {
+    if (record[key] !== undefined && record[key] !== null) out[key] = record[key];
+  }
+  return out;
+}
+
+/** Makes a DNS record again from a backup entry. */
+export async function createDnsRecord(cf, zoneId, record) {
+  const { result } = await cf.post(`/zones/${zoneId}/dns_records`, {
+    body: dnsRecordForBackup(record),
+  });
+  return result;
+}
+
 export async function workerDomains(cf, accountId, { service, hostname } = {}) {
   const { result } = await cf.get(`/accounts/${accountId}/workers/domains`, {
     query: { service, hostname },
@@ -195,26 +237,23 @@ export async function createD1(cf, accountId, name) {
   return result;
 }
 
-/** A secret name that CLCK never uses. The check below asks to delete it. */
-export const PERMISSION_CHECK_SECRET = "CLCK_PERMISSION_CHECK_NOT_A_SECRET";
-
 /**
- * Can the token edit Workers scripts? An admin token must not. There is no read-only way
- * to ask, so this sends one request that cannot change anything: delete a secret that
- * does not exist. A permission error means "no" (correct); not found means "yes".
- * Anything else means unknown, which callers treat as unsafe.
+ * The secret names of a Worker, from the API. Null when the Worker does not exist yet:
+ * only Cloudflare's own "script not found" answer (404 with code 10007) means that. Any
+ * other failure is thrown, so a caller never reads "no secrets" from an error.
  */
-export async function canEditWorkers(cf, accountId, worker) {
+export async function workerSecretNames(cf, accountId, worker) {
   try {
-    await cf.delete(
-      `/accounts/${accountId}/workers/scripts/${encodeURIComponent(worker)}/secrets/${PERMISSION_CHECK_SECRET}`,
+    const { result } = await cf.get(
+      `/accounts/${accountId}/workers/scripts/${encodeURIComponent(worker)}/secrets`,
     );
-    return true;
+    if (!Array.isArray(result)) {
+      throw new CfError("unknown", 502, "Cloudflare did not return the list of secrets.");
+    }
+    return result.map((s) => String(s.name));
   } catch (error) {
-    if (!(error instanceof CfError)) throw error;
-    if (error.kind === "permission") return false;
-    if (error.kind === "not_found") return true;
-    return null;
+    if (error instanceof CfError && error.kind === "not_found" && error.code === 10007) return null;
+    throw error;
   }
 }
 
@@ -240,27 +279,48 @@ export function signInRule(primaryHost) {
   };
 }
 
-/** Adds the sign-in rule, or updates the one CLCK made. Other rules are never sent. */
+/**
+ * Adds the sign-in rule, or updates the one CLCK made. Other rules are never sent.
+ * - An update keeps the rule on or off, as it is now.
+ * - When the zone has no entry point for the phase, it is created with POST, which fails
+ *   when one exists. A PUT of the entry point would replace rules that someone added in
+ *   the meantime. On that failure, the entry point is read again and the rule is added.
+ */
 export async function upsertSignInRule(cf, zoneId, primaryHost) {
   const phase = "http_ratelimit";
-  let entry = null;
-  try {
-    entry = (await cf.get(`/zones/${zoneId}/rulesets/phases/${phase}/entrypoint`)).result;
-  } catch (error) {
-    if (!(error instanceof CfError) || error.kind !== "not_found") throw error;
-  }
+  const read = async () => {
+    try {
+      return (await cf.get(`/zones/${zoneId}/rulesets/phases/${phase}/entrypoint`)).result;
+    } catch (error) {
+      if (!(error instanceof CfError) || error.kind !== "not_found") throw error;
+      return null;
+    }
+  };
+  const entry = await read();
   const rule = signInRule(primaryHost);
   const found = entry?.rules?.find((r) => r.description === SIGN_IN_RULE_DESCRIPTION && r.id);
   if (entry && found) {
-    await cf.patch(`/zones/${zoneId}/rulesets/${entry.id}/rules/${found.id}`, { body: rule });
+    await cf.patch(`/zones/${zoneId}/rulesets/${entry.id}/rules/${found.id}`, {
+      body: { ...rule, enabled: found.enabled !== false },
+    });
     return "updated";
   }
   if (entry) {
     await cf.post(`/zones/${zoneId}/rulesets/${entry.id}/rules`, { body: rule });
-  } else {
-    await cf.put(`/zones/${zoneId}/rulesets/phases/${phase}/entrypoint`, {
-      body: { rules: [rule] },
+    return "added";
+  }
+  try {
+    await cf.post(`/zones/${zoneId}/rulesets`, {
+      body: { name: "default", kind: "zone", phase, rules: [rule] },
     });
+  } catch (error) {
+    if (!(error instanceof CfError)) throw error;
+    // A write that got no answer may have worked. Never send it a second time.
+    if (error.kind === "timeout" || error.kind === "network") throw error;
+    const now = await read();
+    if (!now) throw error;
+    if ((now.rules ?? []).some((r) => r.description === SIGN_IN_RULE_DESCRIPTION)) return "added";
+    await cf.post(`/zones/${zoneId}/rulesets/${now.id}/rules`, { body: rule });
   }
   return "added";
 }

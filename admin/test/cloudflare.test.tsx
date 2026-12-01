@@ -15,8 +15,9 @@ const STATUS = {
   account: { id: "acc", name: "Owner account" },
   worker: "clck",
   primaryZone: { id: ZONE, name: "example.com" },
-  canEditWorkers: false,
+  workerError: null,
   writesEnabled: true,
+  tokenCheck: { ok: true, checked: true, extra: [], problems: [], message: "" },
   features: ADMIN_TOKEN_PERMISSIONS.map((p) => ({
     id: p.id,
     label: p.label,
@@ -109,6 +110,11 @@ describe("Cloudflare screen", () => {
     expect(await screen.findByRole("heading", { name: "Not connected" })).toBeTruthy();
     expect(screen.getAllByText("CF_API_TOKEN").length).toBeGreaterThan(0);
     for (const p of ADMIN_TOKEN_PERMISSIONS) expect(screen.getByText(p.label)).toBeTruthy();
+    expect(screen.getByText("User > API Tokens > Read")).toBeTruthy();
+    expect(screen.getByText(/and no others/)).toBeTruthy();
+    expect(screen.getByText(/reads the token's own permissions before every change/)).toBeTruthy();
+    // No account-level write permission is ever suggested.
+    expect(document.body.textContent).not.toMatch(/Rulesets/);
     expect(screen.getByText("npm run cf -- secrets set CF_API_TOKEN")).toBeTruthy();
     expect(calls.some((c) => c.path.startsWith("/cloudflare"))).toBe(false);
   });
@@ -141,21 +147,60 @@ describe("Cloudflare screen", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("shows a red warning and turns changes off for a token that can edit Workers", async () => {
+  it("shows a red warning with the extra permissions, and turns changes off", async () => {
     mockApi(
       connectedRoutes({
         "GET /cloudflare/status": () => ({
-          body: { ...STATUS, canEditWorkers: true, writesEnabled: false },
+          body: {
+            ...STATUS,
+            writesEnabled: false,
+            tokenCheck: {
+              ok: false,
+              checked: true,
+              extra: ["Workers Scripts Write", "DNS Write"],
+              problems: [],
+              message: "",
+            },
+          },
         }),
       }),
     );
     render(<App />);
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("This token can edit Workers scripts.");
+    expect(alert.textContent).toContain("Changes from the admin are off.");
+    expect(within(alert).getByText("Workers Scripts Write")).toBeTruthy();
+    expect(within(alert).getByText("DNS Write")).toBeTruthy();
     const add = await screen.findByRole("button", { name: "Add the rule" });
     expect((add as HTMLButtonElement).disabled).toBe(true);
     const purge = await screen.findByRole("button", { name: "Purge the cache" });
     expect((purge as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows the error when the token check failed or WORKER_NAME is wrong", async () => {
+    mockApi(
+      connectedRoutes({
+        "GET /cloudflare/status": () => ({
+          body: {
+            ...STATUS,
+            workerError: "The token cannot read a Worker named other in this account.",
+            writesEnabled: false,
+            tokenCheck: {
+              ok: false,
+              checked: false,
+              extra: [],
+              problems: ["Could not check the token: Cloudflare answered with status 403."],
+              message: "",
+            },
+          },
+        }),
+      }),
+    );
+    render(<App />);
+    const alerts = await screen.findAllByRole("alert");
+    const text = alerts.map((a) => a.textContent).join(" ");
+    expect(text).toContain("The token cannot read a Worker named other");
+    expect(text).toContain("Cloudflare answered with status 403.");
+    expect(text).toContain("could not confirm");
   });
 
   it("shows rules that CLCK did not make as read-only", async () => {
@@ -192,7 +237,7 @@ describe("Cloudflare screen", () => {
     });
   });
 
-  it("applies the baseline after a confirm", async () => {
+  it("applies the baseline only after the zone name is typed", async () => {
     const { calls } = mockApi(
       connectedRoutes({
         [`POST /cloudflare/zones/${ZONE}/baseline`]: () => ({
@@ -202,15 +247,58 @@ describe("Cloudflare screen", () => {
     );
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Apply the chosen settings" }));
-    expect(
-      await screen.findByRole("heading", { name: "Change 1 setting(s) on example.com?" }),
-    ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Apply settings" }));
+    const dialog = (
+      await screen.findByRole("heading", { name: "Change 1 setting(s) on example.com?" })
+    ).closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Apply settings" }));
+    expect(await within(dialog).findByText("Type example.com exactly.")).toBeTruthy();
+    expect(calls.some((c) => c.path.endsWith("/baseline"))).toBe(false);
+    fireEvent.input(within(dialog).getByLabelText(/To confirm, type/), {
+      target: { value: "example.com" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Apply settings" }));
     await waitFor(() =>
       expect(calls.find((c) => c.path.endsWith("/baseline"))?.body).toEqual({
         items: ["always_use_https"],
+        confirm: "example.com",
       }),
     );
+  });
+
+  it("turns Browser Integrity Check off only after the zone name is typed", async () => {
+    const { calls } = mockApi(
+      connectedRoutes({
+        [`POST /cloudflare/zones/${ZONE}/browser-check`]: () => ({ body: { browserCheck: "off" } }),
+      }),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Turn it off" }));
+    const dialog = (
+      await screen.findByRole("heading", { name: "Turn Browser Integrity Check off?" })
+    ).closest("dialog") as HTMLElement;
+    fireEvent.input(within(dialog).getByLabelText(/To confirm, type/), {
+      target: { value: "example.com" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Turn it off" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.path.endsWith("/browser-check"))?.body).toEqual({
+        value: "off",
+        confirm: "example.com",
+      }),
+    );
+  });
+
+  it("explains why a block rule on the admin paths is refused", async () => {
+    const { calls } = mockApi(connectedRoutes());
+    render(<App />);
+    const buttons = await screen.findAllByRole("button", { name: "Add a rule" });
+    fireEvent.click(buttons[0] as HTMLElement); // custom rules (WAF) come first
+    fireEvent.input(await screen.findByLabelText("Path starts with (optional)"), {
+      target: { value: "/admin" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }));
+    expect((await screen.findAllByText(/could lock you out/)).length).toBeGreaterThan(0);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
   });
 });
 

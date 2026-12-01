@@ -1,17 +1,30 @@
 import { EventEmitter } from "node:events";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 // @ts-expect-error plain JavaScript module without types
-import { runCf, varProblem } from "../../scripts/cf.mjs";
+import { runCf, typedConfirm, varProblem } from "../../scripts/cf.mjs";
 // @ts-expect-error plain JavaScript module without types
 import { configWarnings } from "../../scripts/check-config.mjs";
 // @ts-expect-error plain JavaScript module without types
 import { parseJsonc } from "../../scripts/jsonc.mjs";
 // @ts-expect-error plain JavaScript module without types
+import * as cfApi from "../../scripts/lib/cf-api.mjs";
+// @ts-expect-error plain JavaScript module without types
+import { createIo } from "../../scripts/lib/io.mjs";
+// @ts-expect-error plain JavaScript module without types
 import * as perms from "../../scripts/lib/permissions.mjs";
+// @ts-expect-error plain JavaScript module without types
+import { isScriptNotFound, secretNames } from "../../scripts/lib/wrangler.mjs";
 // @ts-expect-error plain JavaScript module without types
 import * as wc from "../../scripts/lib/wrangler-config.mjs";
 // @ts-expect-error plain JavaScript module without types
@@ -25,9 +38,43 @@ const SETUP = "setup-token-0123456789-secret";
 const ADMIN = "admin-token-9876543210-secret";
 const ACCOUNT = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6";
 const ZONE = "0123456789abcdef0123456789abcdef";
-const PROBE = `DELETE /accounts/${ACCOUNT}/workers/scripts/clck/secrets/CLCK_PERMISSION_CHECK_NOT_A_SECRET`;
+const TOKEN_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TOKEN_DETAILS = `GET /user/tokens/${TOKEN_ID}`;
+const SECRETS = `GET /accounts/${ACCOUNT}/workers/scripts/clck/secrets`;
+const ADMIN_GROUPS = [
+  "API Tokens Read",
+  "Workers Scripts Read",
+  "Zone Read",
+  "DNS Read",
+  "SSL and Certificates Read",
+  "Zone Settings Write",
+  "Cache Purge",
+  "Cache Settings Write",
+  "Zone WAF Write",
+];
 
-type Reply = { status?: number; result?: unknown; errors?: unknown[]; resultInfo?: unknown };
+/** The details of an admin token, as "Token Details" returns them. */
+function tokenDetails(groups: string[] = ADMIN_GROUPS, resources?: Record<string, unknown>) {
+  return {
+    id: TOKEN_ID,
+    status: "active",
+    policies: [
+      {
+        id: "p1",
+        effect: "allow",
+        permission_groups: groups.map((name, i) => ({ id: `g${i}`, name })),
+        resources: resources ?? {
+          [`com.cloudflare.api.account.${ACCOUNT}`]: "*",
+          [`com.cloudflare.api.account.zone.${ZONE}`]: "*",
+        },
+      },
+    ],
+  };
+}
+
+type Reply =
+  | { status?: number; result?: unknown; errors?: unknown[]; resultInfo?: unknown }
+  | { raw: Response };
 type Route = (call: FetchCall) => Reply;
 interface FetchCall {
   method: string;
@@ -63,6 +110,7 @@ function fakeFetch(routes: Record<string, Route>) {
     const reply = route
       ? route(call)
       : { status: 400, errors: [{ code: 1, message: `No fake ${call.method} ${path}` }] };
+    if ("raw" in reply) return reply.raw;
     const status = reply.status ?? 200;
     return Response.json(
       {
@@ -262,9 +310,15 @@ describe("sync-routes", () => {
     expect(printed.join("\n")).not.toContain(SETUP);
   });
 
-  it("does nothing without a token, and fails (stopping the deploy) when the API fails", async () => {
+  it("warns loudly without a token and continues, and fails (stopping the deploy) when the API fails", async () => {
     const before = read();
-    expect((await syncRoutes({ configPath, token: "", print: () => {} })).skipped).toBe(true);
+    const warned: string[] = [];
+    const res = await syncRoutes({ configPath, token: "", print: (t: string) => warned.push(t) });
+    expect(res.skipped).toBe(true); // the deploy continues: `wrangler login` still works
+    const text = warned.join("\n");
+    expect(text).toContain("WARNING");
+    expect(text).toContain("DETACHES every custom domain");
+    expect(text).toContain("set CLOUDFLARE_API_TOKEN");
     expect(read()).toBe(before);
     const { fetch } = fakeFetch({ [`GET /accounts/${ACCOUNT}/workers/domains`]: () => denied() });
     await expect(
@@ -355,45 +409,103 @@ describe("npm run cf", () => {
     expect(out.join("\n")).not.toContain(value);
   });
 
-  it("stores CF_API_TOKEN only when it is a narrow admin token", async () => {
+  it("stores CF_API_TOKEN only when every permission is on the admin allow-list", async () => {
     const { spawn, calls } = fakeSpawn();
-    const routes = (probe: () => Reply) =>
-      base({ "GET /user/tokens/verify": () => ok({ status: "active" }), [PROBE]: probe });
-
-    const same = fakeIo([SETUP], false);
-    expect(
-      await runCf(
+    const routes = (details: () => Reply) =>
+      base({
+        "GET /user/tokens/verify": () => ok({ id: TOKEN_ID, status: "active" }),
+        "GET /zones": () => ok([{ id: ZONE, name: "example.com" }]),
+        [TOKEN_DETAILS]: details,
+      });
+    const set = async (answer: string, details: () => Reply) => {
+      const io = fakeIo([answer], false);
+      const fetch = routes(details);
+      const code = await runCf(
         ["secrets", "set", "CF_API_TOKEN", "--confirm", "CF_API_TOKEN"],
-        deps({ fetch: routes(denied).fetch, spawn, io: same.io }),
-      ),
-    ).toBe(1);
-    expect(same.out.join("\n")).toContain("This is your setup token");
+        deps({ fetch: fetch.fetch, spawn, io: io.io }),
+      );
+      // The check is read-only: it never sends a write, with either token.
+      expect(fetch.calls.filter((c) => c.method !== "GET")).toEqual([]);
+      return { code, text: io.out.join("\n"), calls: fetch.calls };
+    };
 
-    const broad = fakeIo([ADMIN], false);
-    const broadFetch = routes(missing);
-    expect(
-      await runCf(
-        ["secrets", "set", "CF_API_TOKEN", "--confirm", "CF_API_TOKEN"],
-        deps({ fetch: broadFetch.fetch, spawn, io: broad.io }),
-      ),
-    ).toBe(1);
-    expect(broad.out.join("\n")).toContain("can edit Workers scripts");
-    expect(broadFetch.calls.find((c) => c.method === "DELETE")?.auth).toBe(`Bearer ${ADMIN}`);
+    const same = await set(SETUP, () => ok(tokenDetails()));
+    expect(same.code).toBe(1);
+    expect(same.text).toContain("This is your setup token");
+
+    const broad = await set(ADMIN, () =>
+      ok(tokenDetails([...ADMIN_GROUPS, "Workers Scripts Write", "Account Rulesets Write"])),
+    );
+    expect(broad.code).toBe(1);
+    expect(broad.text).toContain("Workers Scripts Write, Account Rulesets Write");
+    expect(broad.calls.find((c) => c.path === `/user/tokens/${TOKEN_ID}`)?.auth).toBe(
+      `Bearer ${ADMIN}`,
+    );
+
+    for (const [details, text] of [
+      [(): Reply => ({ raw: new Response("<html>error 1020</html>", { status: 403 }) }), "403"],
+      [(): Reply => denied(), "User > API Tokens > Read"],
+      [(): Reply => ({ status: 429, errors: [{ code: 971, message: "rate" }] }), "rate"],
+      [(): Reply => ok(tokenDetails([...ADMIN_GROUPS, "Brand New Power"])), "Brand New Power"],
+      [
+        (): Reply => ok(tokenDetails(ADMIN_GROUPS, { "com.cloudflare.api.account.zone.*": "*" })),
+        "all zones of all accounts",
+      ],
+    ] as const) {
+      const res = await set(ADMIN, details);
+      expect(res.code).toBe(1);
+      expect(res.text).toContain("The token was not stored");
+      expect(res.text).toContain(text);
+      expect(res.text).not.toContain(ADMIN);
+    }
     expect(calls).toEqual([]);
 
-    const narrow = fakeIo([ADMIN], false);
-    expect(
-      await runCf(
-        ["secrets", "set", "CF_API_TOKEN", "--confirm", "CF_API_TOKEN"],
-        deps({ fetch: routes(denied).fetch, spawn, io: narrow.io }),
-      ),
-    ).toBe(0);
+    const narrow = await set(ADMIN, () => ok(tokenDetails()));
+    expect(narrow.code).toBe(0);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
       args: ["wrangler", "secret", "put", "CF_API_TOKEN"],
       input: ADMIN,
     });
-    expect(narrow.out.join("\n")).not.toContain(ADMIN);
+    expect(narrow.text).not.toContain(ADMIN);
+  });
+
+  it("refuses secrets that are too short", async () => {
+    const { spawn, calls } = fakeSpawn();
+    for (const [name, value, min] of [
+      ["ENCRYPTION_KEY", "x".repeat(31), 32],
+      ["SESSION_SECRET", "x".repeat(31), 32],
+      ["SETUP_TOKEN", "x".repeat(15), 16],
+    ] as const) {
+      const { io, out } = fakeIo([value], false);
+      const code = await runCf(
+        ["secrets", "set", name, "--confirm", name],
+        deps({ fetch: base().fetch, spawn, io }),
+      );
+      expect(code).toBe(1);
+      expect(out.join("\n")).toContain(`at least ${min} characters`);
+      expect(out.join("\n")).not.toContain(value);
+    }
+    expect(calls).toEqual([]);
+    const { io } = fakeIo(["x".repeat(16)], false);
+    expect(
+      await runCf(["secrets", "set", "SETUP_TOKEN"], deps({ fetch: base().fetch, spawn, io })),
+    ).toBe(0);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("never confirms an empty name", async () => {
+    const { io, out } = fakeIo([""], true);
+    expect(await typedConfirm(io, {}, "", "warning")).toBe(false);
+    expect(await typedConfirm(io, { confirm: "" }, "", "warning")).toBe(false);
+    expect(out.join("\n")).toContain("no name to confirm");
+    const real = createIo({
+      input: Object.assign(new PassThrough(), { isTTY: false }),
+      output: new PassThrough(),
+      errors: new PassThrough(),
+    });
+    expect(await real.typed("")).toBe(false);
+    real.close();
   });
 
   it("lists secret names from wrangler", async () => {
@@ -479,6 +591,8 @@ describe("npm run cf", () => {
     expect(calls.filter((c) => c.method === "DELETE").map((c) => c.path)).toEqual([
       `/zones/${ZONE}/dns_records/r1`,
     ]);
+    // The records were saved before the delete.
+    expect(readdirSync(dir).filter((f) => f.startsWith(".clck-dns-backup-"))).toHaveLength(1);
     expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
       hostname: "go.example.com",
       service: "clck",
@@ -509,13 +623,122 @@ describe("npm run cf", () => {
     expect(wc.routePatterns(parseJsonc(read()))).not.toContain("go.example.com");
   });
 
+  it("backs up DNS records before the delete, and restores them when the attach fails", async () => {
+    const records = [
+      {
+        id: "r1",
+        type: "CNAME",
+        name: "go.example.com",
+        content: "old.example.net",
+        ttl: 1,
+        proxied: true,
+        comment: "old site",
+        tags: ["team:web"],
+        zone_id: ZONE,
+        created_on: "2026-01-01T00:00:00Z",
+      },
+      {
+        id: "r2",
+        type: "A",
+        name: "go.example.com",
+        content: "192.0.2.7",
+        ttl: 300,
+        proxied: false,
+      },
+    ];
+    const { fetch, calls } = base({
+      [`GET /accounts/${ACCOUNT}/workers/domains`]: () => ok([]),
+      "GET /zones": () => ok([{ id: ZONE, name: "example.com" }]),
+      [`GET /zones/${ZONE}/dns_records`]: () => ok(records),
+      [`DELETE /zones/${ZONE}/dns_records/r1`]: () => ok({ id: "r1" }),
+      [`DELETE /zones/${ZONE}/dns_records/r2`]: () => ok({ id: "r2" }),
+      [`PUT /accounts/${ACCOUNT}/workers/domains`]: () => ({
+        status: 409,
+        errors: [{ code: 100117, message: "hostname is in use" }],
+      }),
+      [`POST /zones/${ZONE}/dns_records`]: (c) => ok({ id: "new", ...(c.body as object) }),
+    });
+    const { io, out } = fakeIo(["y"], true);
+    const code = await runCf(["domains", "add", "go.example.com"], {
+      ...deps({ fetch, io }),
+      now: () => new Date("2026-12-01T10:00:00.000Z"),
+    });
+    expect(code).toBe(1);
+    const file = join(dir, ".clck-dns-backup-go.example.com-2026-12-01T10-00-00-000Z.json");
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    const expected = [
+      {
+        type: "CNAME",
+        name: "go.example.com",
+        content: "old.example.net",
+        ttl: 1,
+        proxied: true,
+        comment: "old site",
+        tags: ["team:web"],
+      },
+      { type: "A", name: "go.example.com", content: "192.0.2.7", ttl: 300, proxied: false },
+    ];
+    expect(saved).toMatchObject({
+      hostname: "go.example.com",
+      zone: { id: ZONE },
+      records: expected,
+    });
+    const text = out.join("\n");
+    expect(text).toContain(file);
+    expect(text).toContain("Restored 2 DNS record(s)");
+    // The backup is written before the first delete, and the records are made again.
+    expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual(expected);
+    expect(wc.routePatterns(parseJsonc(read()))).not.toContain("go.example.com");
+    expect(readFileSync(".gitignore", "utf8")).toContain(".clck-dns-backup-*.json");
+  });
+
+  it("compares the primary domain without case", async () => {
+    writeFileSync(
+      configPath,
+      read().replace(
+        /"PRIMARY_DOMAIN": "links.example.com"/,
+        '"PRIMARY_DOMAIN": "Links.Example.COM"',
+      ),
+    );
+    expect(parseJsonc(read()).vars.PRIMARY_DOMAIN).toBe("Links.Example.COM");
+    const { fetch, calls } = base({
+      [`GET /accounts/${ACCOUNT}/workers/domains`]: () =>
+        ok([{ id: "d1", hostname: "links.example.com", service: "clck" }]),
+    });
+    const { io, out } = fakeIo(["links.example.com"], true);
+    expect(await runCf(["domains", "remove", "links.example.com"], deps({ fetch, io }))).toBe(1);
+    expect(out.join("\n")).toContain("primary domain cannot be removed");
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+    // The same domain in another case is not a change of PRIMARY_DOMAIN.
+    const same = fakeIo([], false);
+    expect(
+      await runCf(
+        ["vars", "set", "PRIMARY_DOMAIN", "links.example.com", "--no-deploy"],
+        deps({ io: same.io }),
+      ),
+    ).toBe(0);
+  });
+
   it("runs wrangler for versions and rollback, with the token in the env only", async () => {
     const { spawn, calls } = fakeSpawn();
     const { io } = fakeIo();
     expect(await runCf(["versions", "list"], deps({ fetch: base().fetch, spawn, io }))).toBe(0);
+    // A rollback needs "rollback" typed. --yes is not enough.
+    const refused = fakeIo([], false);
     expect(
       await runCf(
-        ["rollback", "0f1e2d3c-aaaa-bbbb-cccc-0123456789ab"],
+        ["rollback", "0f1e2d3c-aaaa-bbbb-cccc-0123456789ab", "--yes"],
+        deps({ fetch: base().fetch, spawn, io: refused.io }),
+      ),
+    ).toBe(1);
+    expect(refused.out.join("\n")).toContain("also its secrets and variables");
+    expect(refused.out.join("\n")).toContain("--confirm rollback");
+    const wrong = fakeIo(["yes"], true);
+    expect(await runCf(["rollback"], deps({ fetch: base().fetch, spawn, io: wrong.io }))).toBe(1);
+    expect(calls.map((c) => c.args)).toEqual([["wrangler", "versions", "list"]]);
+    expect(
+      await runCf(
+        ["rollback", "0f1e2d3c-aaaa-bbbb-cccc-0123456789ab", "--confirm", "rollback"],
         deps({ fetch: base().fetch, spawn, io }),
       ),
     ).toBe(0);
@@ -538,11 +761,17 @@ describe("npm run cf", () => {
 
 describe("npm run setup", () => {
   function setupFetch(
-    state: { d1: boolean; conflicts?: boolean },
+    state: { d1: boolean; conflicts?: boolean; secrets?: () => string[] | null },
     extra: Record<string, Route> = {},
   ) {
     return fakeFetch({
-      "GET /user/tokens/verify": () => ok({ status: "active" }),
+      "GET /user/tokens/verify": () => ok({ id: TOKEN_ID, status: "active" }),
+      [TOKEN_DETAILS]: () => ok(tokenDetails()),
+      // The Worker's secret names. Null: the Worker does not exist yet (code 10007).
+      [SECRETS]: () => {
+        const names = state.secrets ? state.secrets() : [];
+        return names ? ok(names.map((name) => ({ name, type: "secret_text" }))) : missing();
+      },
       "GET /accounts": () => ok([{ id: ACCOUNT, name: "Owner" }]),
       "GET /zones": () => ok([{ id: ZONE, name: "example.com" }]),
       [`GET /accounts/${ACCOUNT}/workers/domains`]: () => ok([]),
@@ -558,22 +787,20 @@ describe("npm run setup", () => {
         state.d1 = true;
         return ok({ uuid: "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b", name: "clck" });
       },
-      [PROBE]: () => denied(),
       [`GET /zones/${ZONE}/rulesets/phases/http_ratelimit/entrypoint`]: () => missing(),
-      [`PUT /zones/${ZONE}/rulesets/phases/http_ratelimit/entrypoint`]: () => ok({ id: "rs" }),
+      [`POST /zones/${ZONE}/rulesets`]: () => ok({ id: "rs" }),
       ...extra,
     });
   }
 
   it("sets everything up, shows two secrets one time, and never prints a token", async () => {
-    const state = { d1: false };
+    let secrets: string[] | null = null; // the Worker does not exist before the first put
+    const state = { d1: false, secrets: () => secrets };
     const { fetch, calls } = setupFetch(state);
-    let secrets: string[] = [];
     const { spawn, calls: runs } = fakeSpawn((c) => {
-      if (c.args[1] === "secret" && c.args[2] === "list") {
-        return { stdout: JSON.stringify(secrets.map((name) => ({ name, type: "secret_text" }))) };
+      if (c.args[1] === "secret" && c.args[2] === "put") {
+        secrets = [...(secrets ?? []), c.args[3] as string];
       }
-      if (c.args[1] === "secret" && c.args[2] === "put") secrets.push(c.args[3] as string);
       return {};
     });
     const { io, out } = fakeIo();
@@ -620,10 +847,14 @@ describe("npm run setup", () => {
     expect(printed).not.toContain(ADMIN);
     for (const r of runs) expect(r.args.join(" ")).not.toMatch(/token-/);
 
-    const rule = calls.find((x) => x.method === "PUT" && x.path.includes("http_ratelimit"))
+    expect(calls.some((x) => x.method === "PUT" && x.path.includes("rulesets"))).toBe(false);
+    const rule = calls.find((x) => x.method === "POST" && x.path === `/zones/${ZONE}/rulesets`)
       ?.body as {
+      kind: string;
+      phase: string;
       rules: { ratelimit: { period: number }; expression: string }[];
     };
+    expect(rule).toMatchObject({ kind: "zone", phase: "http_ratelimit" });
     expect(rule.rules[0]?.ratelimit.period).toBe(10);
     expect(rule.rules[0]?.expression).toContain('http.host eq "go.example.com"');
     expect(runs.at(-1)).toMatchObject({ command: "npm", args: ["run", "deploy"], inherit: true });
@@ -648,7 +879,6 @@ describe("npm run setup", () => {
     ).toBe(false);
     expect(runs.slice(runsBefore).filter((r) => r.args[2] === "put")).toEqual([]);
     expect(again.out.join("\n")).toContain("ENCRYPTION_KEY exists");
-    secrets = [];
   });
 
   it("asks before it deletes DNS records, and stops without a yes", async () => {
@@ -682,15 +912,18 @@ describe("npm run setup", () => {
     expect(out.join("\n")).toContain("No zone in this account holds go.nowhere.test");
   });
 
-  it("never stores the setup token, or a token that can edit Workers, as CF_API_TOKEN", async () => {
-    for (const [admin, probe, message] of [
-      [SETUP, denied, "This is your setup token"],
-      [ADMIN, missing, "can edit Workers scripts"],
+  it("never stores the setup token, or a token with an extra permission, as CF_API_TOKEN", async () => {
+    for (const [admin, details, message] of [
+      [SETUP, () => ok(tokenDetails()), "This is your setup token"],
+      [
+        ADMIN,
+        () => ok(tokenDetails([...ADMIN_GROUPS, "Workers Scripts Write"])),
+        "must not have: Workers Scripts Write",
+      ],
+      [ADMIN, () => denied(), "Could not read the token's own permissions"],
     ] as const) {
-      const { fetch } = setupFetch({ d1: true }, { [PROBE]: probe });
-      const { spawn, calls: runs } = fakeSpawn((c) =>
-        c.args[2] === "list" ? { stdout: "[]" } : {},
-      );
+      const { fetch, calls } = setupFetch({ d1: true }, { [TOKEN_DETAILS]: details });
+      const { spawn, calls: runs } = fakeSpawn();
       const { io, out } = fakeIo();
       const code = await setup(["--domain", "go.example.com", "--yes", "--skip-deploy"], {
         env: { CLOUDFLARE_API_TOKEN: SETUP, CLCK_ADMIN_TOKEN: admin },
@@ -702,12 +935,333 @@ describe("npm run setup", () => {
       expect(code).toBe(0);
       expect(out.join("\n")).toContain(message);
       expect(runs.some((r) => r.args[3] === "CF_API_TOKEN")).toBe(false);
+      // No write is ever sent with the admin token.
+      expect(calls.filter((c) => c.auth === `Bearer ${ADMIN}` && c.method !== "GET")).toEqual([]);
     }
+  });
+
+  const run = (
+    argv: string[],
+    o: { fetch: unknown; spawn?: unknown; io: unknown; env?: Record<string, string> },
+  ) =>
+    setup(argv, {
+      env: { CLOUDFLARE_API_TOKEN: SETUP, ...(o.env ?? {}) },
+      configPath,
+      io: o.io,
+      fetch: o.fetch,
+      spawn: o.spawn ?? fakeSpawn().spawn,
+      sleep: async () => {},
+      now: () => new Date("2026-12-01T10:00:00.000Z"),
+    });
+
+  it("changes PRIMARY_DOMAIN only after the name is typed; --yes is not enough", async () => {
+    writeFileSync(configPath, wc.setVar(read(), "PRIMARY_DOMAIN", "old.example.com"));
+    const { fetch, calls } = setupFetch({ d1: true });
+    const { spawn, calls: runs } = fakeSpawn();
+    const args = ["--domain", "go.example.com", "--yes", "--skip-deploy"];
+
+    const yesOnly = fakeIo([], false);
+    expect(await run(args, { fetch, spawn, io: yesOnly.io })).toBe(1);
+    expect(yesOnly.out.join("\n")).toContain("every passkey stops working");
+    expect(yesOnly.out.join("\n")).toContain("--confirm PRIMARY_DOMAIN");
+    const wrong = fakeIo(["y"], true);
+    expect(
+      await run(["--domain", "go.example.com", "--skip-deploy"], { fetch, spawn, io: wrong.io }),
+    ).toBe(1);
+    expect(parseJsonc(read()).vars.PRIMARY_DOMAIN).toBe("old.example.com");
+    expect(calls.some((c) => c.method !== "GET")).toBe(false);
+    expect(runs).toEqual([]);
+
+    const flag = fakeIo([], false);
+    expect(await run([...args, "--confirm", "PRIMARY_DOMAIN"], { fetch, spawn, io: flag.io })).toBe(
+      0,
+    );
+    expect(parseJsonc(read()).vars.PRIMARY_DOMAIN).toBe("go.example.com");
+
+    // The same domain in another case is not a change.
+    writeFileSync(configPath, wc.setVar(read(), "PRIMARY_DOMAIN", "GO.Example.com"));
+    expect(await run(args, { fetch, spawn, io: fakeIo([], false).io })).toBe(0);
+
+    // Typed on a terminal.
+    writeFileSync(configPath, wc.setVar(read(), "PRIMARY_DOMAIN", "old.example.com"));
+    const typed = fakeIo(["PRIMARY_DOMAIN"], true);
+    expect(await run(args, { fetch, spawn, io: typed.io })).toBe(0);
+  });
+
+  it("rotates ENCRYPTION_KEY, SESSION_SECRET, and CF_API_TOKEN only after each name is typed", async () => {
+    const all = ["SESSION_SECRET", "ENCRYPTION_KEY", "SETUP_TOKEN", "CF_API_TOKEN"];
+    const { fetch } = setupFetch({ d1: true, secrets: () => all });
+    const args = ["--domain", "go.example.com", "--yes", "--skip-deploy", "--rotate"];
+    const put = (runs: SpawnCall[]) =>
+      runs.filter((r) => r.args[2] === "put").map((r) => r.args[3]);
+
+    // --yes and --rotate alone: only SETUP_TOKEN changes.
+    const a = fakeSpawn();
+    const aIo = fakeIo([], false);
+    expect(
+      await run(args, { fetch, spawn: a.spawn, io: aIo.io, env: { CLCK_ADMIN_TOKEN: ADMIN } }),
+    ).toBe(0);
+    expect(put(a.calls)).toEqual(["SETUP_TOKEN"]);
+    const text = aIo.out.join("\n");
+    for (const name of ["ENCRYPTION_KEY", "SESSION_SECRET", "CF_API_TOKEN"]) {
+      expect(text).toContain(`${name} stays as it is.`);
+      expect(text).toContain(`--confirm ${name}`);
+    }
+
+    // One name confirmed: only that secret (and SETUP_TOKEN) changes.
+    const b = fakeSpawn();
+    expect(
+      await run([...args, "--confirm", "SESSION_SECRET"], {
+        fetch,
+        spawn: b.spawn,
+        io: fakeIo([], false).io,
+        env: { CLCK_ADMIN_TOKEN: ADMIN },
+      }),
+    ).toBe(0);
+    expect(put(b.calls)).toEqual(["SESSION_SECRET", "SETUP_TOKEN"]);
+
+    // Every name confirmed, each with its own --confirm.
+    const c = fakeSpawn();
+    expect(
+      await run(
+        [
+          ...args,
+          "--confirm",
+          "ENCRYPTION_KEY",
+          "--confirm",
+          "SESSION_SECRET",
+          "--confirm",
+          "CF_API_TOKEN",
+        ],
+        { fetch, spawn: c.spawn, io: fakeIo([], false).io, env: { CLCK_ADMIN_TOKEN: ADMIN } },
+      ),
+    ).toBe(0);
+    expect(put(c.calls)).toEqual([
+      "SESSION_SECRET",
+      "ENCRYPTION_KEY",
+      "SETUP_TOKEN",
+      "CF_API_TOKEN",
+    ]);
+
+    // On a terminal, each name is typed. A wrong answer keeps that secret.
+    const d = fakeSpawn();
+    const dIo = fakeIo(["SESSION_SECRET", "nope", "CF_API_TOKEN", ADMIN], true);
+    expect(
+      await run(["--domain", "go.example.com", "--skip-deploy", "--rotate"], {
+        fetch,
+        spawn: d.spawn,
+        io: dIo.io,
+      }),
+    ).toBe(0);
+    expect(put(d.calls)).toEqual(["SESSION_SECRET", "SETUP_TOKEN", "CF_API_TOKEN"]);
+  });
+
+  it("stops when the secret names cannot be read, and never makes new secrets from an error", async () => {
+    for (const reply of [
+      (): Reply => ({ raw: new Response("npm error: wrangler not found", { status: 502 }) }),
+      (): Reply => denied(),
+      (): Reply => ({ status: 404, errors: [{ code: 7003, message: "route not found" }] }),
+      (): Reply => ({ status: 500, errors: [{ code: 10013, message: "does not exist" }] }),
+    ]) {
+      const { fetch } = setupFetch({ d1: true }, { [SECRETS]: reply });
+      const { spawn, calls: runs } = fakeSpawn();
+      const { io, out } = fakeIo([], false);
+      expect(
+        await run(["--domain", "go.example.com", "--yes", "--skip-deploy"], { fetch, spawn, io }),
+      ).toBe(1);
+      expect(runs.filter((r) => r.args[2] === "put")).toEqual([]);
+      expect(out.join("\n")).toContain("Setup stopped");
+    }
+  });
+
+  it("restores the deleted DNS records when setup stops before the domain is attached", async () => {
+    const { fetch, calls } = setupFetch(
+      { d1: true, conflicts: true },
+      {
+        [`DELETE /zones/${ZONE}/dns_records/r1`]: () => ok({ id: "r1" }),
+        [`POST /zones/${ZONE}/dns_records`]: (c) => ok({ id: "new", ...(c.body as object) }),
+      },
+    );
+    // The deploy (which attaches the domain) fails.
+    const { spawn } = fakeSpawn((c) => (c.command === "npm" ? { code: 1 } : {}));
+    const { io, out } = fakeIo([], false);
+    expect(await run(["--domain", "go.example.com", "--yes"], { fetch, spawn, io })).toBe(1);
+    const text = out.join("\n");
+    const file = join(dir, ".clck-dns-backup-go.example.com-2026-12-01T10-00-00-000Z.json");
+    expect(text).toContain(file);
+    expect(JSON.parse(readFileSync(file, "utf8")).records).toEqual([
+      { type: "A", name: "go.example.com", content: "192.0.2.1" },
+    ]);
+    expect(text).toContain("Restored 1 DNS record(s)");
+    expect(
+      calls
+        .filter((c) => c.method === "POST" && c.path.endsWith("/dns_records"))
+        .map((c) => c.body),
+    ).toEqual([{ type: "A", name: "go.example.com", content: "192.0.2.1" }]);
+    const deleteAt = calls.findIndex((c) => c.method === "DELETE");
+    const restoreAt = calls.findIndex(
+      (c) => c.method === "POST" && c.path.endsWith("/dns_records"),
+    );
+    expect(deleteAt).toBeGreaterThan(-1);
+    expect(restoreAt).toBeGreaterThan(deleteAt);
   });
 
   it("explains the setup token's permissions when it is missing", async () => {
     const { io, out } = fakeIo();
     expect(await setup([], { env: {}, configPath, io })).toBe(1);
     expect(out.join("\n")).toContain("Account > Workers Scripts > Edit");
+  });
+});
+
+describe("script libraries", () => {
+  const child = (code: number, stdout: string, stderr: string) => () => {
+    const c = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    c.stdout = new EventEmitter();
+    c.stderr = new EventEmitter();
+    c.stdin = { end() {} };
+    setImmediate(() => {
+      (c.stdout as EventEmitter).emit("data", stdout);
+      (c.stderr as EventEmitter).emit("data", stderr);
+      c.emit("close", code);
+    });
+    return c;
+  };
+
+  it("reads 'no secrets yet' only from Cloudflare's script-not-found answer for this Worker", async () => {
+    const notFound =
+      "A request to the Cloudflare API (/accounts/abc/workers/scripts/clck/secrets) failed.\n  workers.api.error.script_not_found [code: 10007]";
+    expect(isScriptNotFound(notFound, "clck")).toBe(true);
+    expect(await secretNames({ spawn: child(1, "", notFound), worker: "clck" })).toEqual([]);
+    for (const text of [
+      "npm error could not determine executable to run: wrangler not found",
+      "ENOENT: wrangler.jsonc does not exist",
+      "Authentication error [code: 10000]",
+      "connect ETIMEDOUT",
+      // Code 10007 for another script, or without a script, is not this Worker.
+      "A request to the Cloudflare API (/accounts/abc/workers/scripts/other/secrets) failed. [code: 10007]",
+      "something failed [code: 10007]",
+      "[code: 100070]",
+    ]) {
+      expect(isScriptNotFound(text, "clck"), text).toBe(false);
+      await expect(secretNames({ spawn: child(1, "", text), worker: "clck" })).rejects.toThrow(
+        "wrangler secret list failed",
+      );
+    }
+    // Without the Worker name, nothing counts as "not found".
+    await expect(secretNames({ spawn: child(1, "", notFound) })).rejects.toThrow();
+    expect(
+      await secretNames({
+        spawn: child(0, '[{"name":"A","type":"secret_text"}]', ""),
+        worker: "clck",
+      }),
+    ).toEqual(["A"]);
+  });
+
+  it("refuses hidden input on a terminal when the echo cannot be turned off", async () => {
+    const tty = () => Object.assign(new PassThrough(), { isTTY: true });
+    const written: string[] = [];
+    const output = Object.assign(new PassThrough(), { isTTY: true });
+    output.on("data", (d) => written.push(String(d)));
+    // A readline without the private hook, as a later Node version could have.
+    const createInterface = () => {
+      const rl = new EventEmitter() as EventEmitter & { close(): void };
+      rl.close = () => rl.emit("close");
+      return rl;
+    };
+    const io = createIo({ input: tty(), output, errors: new PassThrough(), createInterface });
+    await expect(io.askHidden("Value:")).rejects.toThrow(/stdin/);
+    expect(written.join("")).toBe(""); // nothing was asked, nothing was echoed
+    // A hook that is not a function fails closed too.
+    const odd = createIo({
+      input: tty(),
+      output,
+      errors: new PassThrough(),
+      createInterface: () => Object.assign(createInterface(), { _writeToOutput: "x" }),
+    });
+    await expect(odd.askHidden("Value:")).rejects.toThrow(/stdin/);
+    io.close();
+    odd.close();
+
+    // Piped stdin (no terminal) is read: nothing is echoed there.
+    const input = Object.assign(new PassThrough(), { isTTY: false });
+    const out: string[] = [];
+    const pipeOut = new PassThrough();
+    pipeOut.on("data", (d) => out.push(String(d)));
+    const piped = createIo({ input, output: pipeOut, errors: new PassThrough() });
+    input.end("secret-value-from-a-pipe\n");
+    expect(await piped.askHidden("Value:")).toBe("secret-value-from-a-pipe");
+    expect(out.join("")).not.toContain("secret-value-from-a-pipe");
+    piped.close();
+  });
+
+  it("does not echo a hidden answer on a real terminal interface", async () => {
+    const input = Object.assign(new PassThrough(), { isTTY: true });
+    const output = Object.assign(new PassThrough(), { isTTY: true });
+    const out: string[] = [];
+    output.on("data", (d) => out.push(String(d)));
+    const io = createIo({ input, output, errors: new PassThrough() });
+    const answer = io.askHidden("Value:");
+    input.write("top-secret-typed\n");
+    expect(await answer).toBe("top-secret-typed");
+    expect(out.join("")).not.toContain("top-secret-typed");
+    io.close();
+  });
+
+  it("classifies only a JSON envelope with a known code as a permission error", async () => {
+    const kind = async (res: () => Response) => {
+      const cf = cfApi.createCf("t", { fetch: async () => res() });
+      return cf.get("/zones").then(
+        () => "ok",
+        (e: { kind: string }) => e.kind,
+      );
+    };
+    const env = (status: number, code: number) =>
+      Response.json({ success: false, errors: [{ code, message: "m" }] }, { status });
+    expect(await kind(() => env(403, 10000))).toBe("permission");
+    expect(await kind(() => env(403, 9109))).toBe("permission");
+    expect(await kind(() => env(404, 10007))).toBe("not_found");
+    expect(await kind(() => env(401, 1000))).toBe("invalid_token");
+    expect(await kind(() => new Response("<html>error 1020</html>", { status: 403 }))).toBe(
+      "unknown",
+    );
+    expect(await kind(() => new Response("{}", { status: 401 }))).toBe("unknown");
+    expect(await kind(() => new Response("not found", { status: 404 }))).toBe("unknown");
+    expect(await kind(() => env(429, 971))).toBe("unknown");
+    expect(await kind(() => env(500, 10013))).toBe("unknown");
+    expect(await kind(() => new Response("{}", { status: 200 }))).toBe("unknown");
+  });
+
+  it("adds the sign-in rule without a PUT when an entry point appears, and keeps it off on update", async () => {
+    let rules: Record<string, unknown>[] | null = null;
+    let reads = 0;
+    const { fetch, calls } = fakeFetch({
+      [`GET /zones/${ZONE}/rulesets/phases/http_ratelimit/entrypoint`]: () => {
+        reads++;
+        if (reads === 1) {
+          rules = [{ id: "theirs", description: "Their limit", expression: "x", action: "block" }];
+          return missing();
+        }
+        return ok({ id: "rs", rules });
+      },
+      [`POST /zones/${ZONE}/rulesets`]: () => ({
+        status: 400,
+        errors: [{ code: 20217, message: "a ruleset for this phase already exists" }],
+      }),
+      [`POST /zones/${ZONE}/rulesets/rs/rules`]: (c) => {
+        rules = [...(rules ?? []), { id: "ours", ...(c.body as object), enabled: false }];
+        return ok({ id: "rs" });
+      },
+      [`PATCH /zones/${ZONE}/rulesets/rs/rules/ours`]: () => ok({}),
+    });
+    const cf = cfApi.createCf(SETUP, { fetch });
+    expect(await cfApi.upsertSignInRule(cf, ZONE, "go.example.com")).toBe("added");
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    expect((rules as unknown as { description: string }[]).map((r) => r.description)).toEqual([
+      "Their limit",
+      "CLCK: sign-in rate limit",
+    ]);
+    // The owner turned the rule off (the fake stores it as off). An update keeps it off.
+    expect(await cfApi.upsertSignInRule(cf, ZONE, "go.example.com")).toBe("updated");
+    expect(calls.find((c) => c.method === "PATCH")?.body).toMatchObject({ enabled: false });
   });
 });

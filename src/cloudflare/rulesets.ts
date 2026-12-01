@@ -1,7 +1,9 @@
 import {
+  ADMIN_LOCKOUT_MESSAGE,
   type AdminPermissionId,
   CLCK_RULE_PREFIX,
   HTTP_METHODS,
+  matchesAdminPaths,
   pathPrefixProblem,
   type RuleKind,
   SIGN_IN_RULE_DESCRIPTION,
@@ -70,8 +72,12 @@ export async function getEntrypoint(
 }
 
 /**
- * Adds a rule. When the zone has no entry point yet, the PUT makes it with this one rule,
- * so no other rule can be dropped.
+ * Adds a rule with the per-rule endpoint, so the other rules stay.
+ *
+ * When the zone has no entry point for the phase, CLCK creates one with
+ * `POST /zones/{zone_id}/rulesets`. That call fails when an entry point exists, so it can
+ * never replace rules that someone added in the meantime (a PUT of the entry point
+ * would). On that failure, CLCK reads the entry point again and adds the rule to it.
  */
 export async function addRule(
   client: CfClient,
@@ -81,16 +87,26 @@ export async function addRule(
   existing: Entrypoint | null,
 ): Promise<void> {
   const { phase, permission } = PHASES[kind];
+  const addTo = (rulesetId: string) =>
+    client.post(`/zones/${zoneId}/rulesets/${rulesetId}/rules`, { body: rule, permission });
   if (existing) {
-    await client.post(`/zones/${zoneId}/rulesets/${existing.id}/rules`, {
-      body: rule,
+    await addTo(existing.id);
+    return;
+  }
+  try {
+    await client.post(`/zones/${zoneId}/rulesets`, {
+      body: { name: "default", kind: "zone", phase, rules: [rule] },
       permission,
     });
-  } else {
-    await client.put(`/zones/${zoneId}/rulesets/phases/${phase}/entrypoint`, {
-      body: { rules: [rule] },
-      permission,
-    });
+  } catch (error) {
+    if (!(error instanceof CfError)) throw error;
+    // A write that got no answer may have worked. Never send it a second time.
+    if (error.kind === "timeout" || error.kind === "network") throw error;
+    const now = await getEntrypoint(client, zoneId, kind);
+    if (!now) throw error;
+    // The create can fail after Cloudflare stored it. Then the rule is there already.
+    if (rule.description && now.rules.some((r) => r.description === rule.description)) return;
+    await addTo(now.id);
   }
 }
 
@@ -145,9 +161,12 @@ function hostExpression(hostname: string, pathPrefix: string): string {
   return expr;
 }
 
+/** The name of a CLCK rule. It is never empty: the owner types it to confirm a delete. */
 function cleanName(value: unknown, fallback: string): string {
   const text = typeof value === "string" ? value.replace(/[\r\n\t]/g, " ").trim() : "";
-  return (text || fallback).slice(0, 80);
+  const name = (text || fallback.trim()).slice(0, 80).trim();
+  if (!name) throw new RuleInputError("name", "Type a name for the rule.");
+  return name;
 }
 
 function common(body: Record<string, unknown>, hostnames: string[]) {
@@ -201,8 +220,16 @@ export function cacheRuleFromInput(body: Record<string, unknown>, hostnames: str
   };
 }
 
-/** A custom (WAF) rule from the guided form. */
-export function wafRuleFromInput(body: Record<string, unknown>, hostnames: string[]): Rule {
+/**
+ * A custom (WAF) rule from the guided form. A rule that blocks or challenges must not
+ * match the admin or the sign-in page on the primary domain: the owner would be locked
+ * out, and could then not remove the rule from the admin.
+ */
+export function wafRuleFromInput(
+  body: Record<string, unknown>,
+  hostnames: string[],
+  primaryHost: string,
+): Rule {
   const { hostname, pathPrefix } = common(body, hostnames);
   const method = typeof body.method === "string" ? body.method.toUpperCase() : "ANY";
   if (method !== "ANY" && !(HTTP_METHODS as readonly string[]).includes(method)) {
@@ -211,6 +238,13 @@ export function wafRuleFromInput(body: Record<string, unknown>, hostnames: strin
   const action = body.action as WafAction;
   if (!(WAF_ACTIONS as readonly string[]).includes(action)) {
     throw new RuleInputError("action", "Choose block, managed challenge, or skip.");
+  }
+  if (
+    action !== "skip" &&
+    hostname === primaryHost.trim().toLowerCase() &&
+    matchesAdminPaths(pathPrefix)
+  ) {
+    throw new RuleInputError("pathPrefix", ADMIN_LOCKOUT_MESSAGE);
   }
   let expression = hostExpression(hostname, pathPrefix);
   if (method !== "ANY") expression += ` and http.request.method eq "${method}"`;
@@ -246,7 +280,7 @@ export function signInRule(primaryHost: string): Rule {
   };
 }
 
-/** Adds the sign-in rule, or updates it when CLCK made it before. */
+/** Adds the sign-in rule, or updates it when CLCK made it before (it stays on or off). */
 export async function upsertSignInRule(
   client: CfClient,
   zoneId: string,
@@ -256,7 +290,10 @@ export async function upsertSignInRule(
   const rule = signInRule(primaryHost);
   const found = entry?.rules.find((r) => r.description === SIGN_IN_RULE_DESCRIPTION && r.id);
   if (entry && found?.id) {
-    await updateRule(client, zoneId, "ratelimit", entry.id, found.id, rule);
+    await updateRule(client, zoneId, "ratelimit", entry.id, found.id, {
+      ...rule,
+      enabled: found.enabled !== false,
+    });
     return "updated";
   }
   await addRule(client, zoneId, "ratelimit", rule, entry);

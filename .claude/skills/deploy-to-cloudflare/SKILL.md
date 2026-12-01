@@ -18,7 +18,7 @@ The full human guide is `docs/setup.md`. This skill follows it. If the two disag
 - Ask the user before each step that changes their Cloudflare account. These steps are: create the database, set a secret, deploy, attach a domain, delete a DNS record.
 - Do not guess the primary domain. Ask the user.
 
-- Never store, print, or commit a Cloudflare API token. Never store the setup token (`CLOUDFLARE_API_TOKEN`) in the Worker. The Worker's `CF_API_TOKEN` must be a separate admin token without Workers Scripts Edit.
+- Never store, print, or commit a Cloudflare API token. Never store the setup token (`CLOUDFLARE_API_TOKEN`) in the Worker. The Worker's `CF_API_TOKEN` must be a separate admin token with exactly the permissions in `docs/setup.md`, and no account-level write permission.
 
 ## With a Cloudflare API token (preferred)
 
@@ -32,7 +32,7 @@ If the user has a Cloudflare API token, or wants to make one, use the tools in t
 
 2. **Install:** ask for the primary domain. Then tell the user to run `npm run setup` in their terminal. It asks before each change that can break something (deleting DNS records, replacing secrets), shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time, and asks for an optional admin token. Do not run it with `--yes` unless the user approved each step in this conversation. Then continue at step 10 of "Install" below.
 3. **Add a domain:** `npm run cf -- domains add <domain>`. It asks before it deletes DNS records. Then step 5 of "Add a domain" below.
-4. **Secrets, variables, versions:** `npm run cf -- secrets set <NAME>`, `npm run cf -- vars set <NAME> <VALUE>`, `npm run cf -- rollback`. Ask the user before each one. Changing `ENCRYPTION_KEY`, `SESSION_SECRET`, `CF_API_TOKEN`, or `PRIMARY_DOMAIN` needs the user to type the name. Explain the warning it shows. Never pass `--confirm` for the user.
+4. **Secrets, variables, versions:** `npm run cf -- secrets set <NAME>`, `npm run cf -- vars set <NAME> <VALUE>`, `npm run cf -- rollback`. Ask the user before each one. Changing `ENCRYPTION_KEY`, `SESSION_SECRET`, `CF_API_TOKEN`, or `PRIMARY_DOMAIN`, and a rollback, need the user to type the name. `--yes` never confirms them. Explain the warning it shows. Never pass `--confirm` for the user.
 5. **Update:** `npm run deploy` with the token in the shell. It keeps attached custom domains in `routes` first.
 
 Without a token, use the steps below.
@@ -74,7 +74,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 
    For `SETUP_TOKEN`, make the value, set it, and show it to the user one time only. The user needs it in step 10.
 
-8. Ask the user if they want the optional integrations: Fathom (`FATHOM_API_TOKEN`), Safe Browsing (`SAFE_BROWSING_API_KEY`), the Cloudflare screen in the admin (`CF_API_TOKEN`, an admin token with the permissions in `docs/setup.md`, never Workers Scripts Edit). For each one they want, tell them to run `npx wrangler secret put <NAME>` and paste the value themselves.
+8. Ask the user if they want the optional integrations: Fathom (`FATHOM_API_TOKEN`), Safe Browsing (`SAFE_BROWSING_API_KEY`), the Cloudflare screen in the admin (`CF_API_TOKEN`, an admin token with exactly the permissions in `docs/setup.md`, never Workers Scripts Edit). For each one they want, tell them to run `npx wrangler secret put <NAME>` and paste the value themselves. For `CF_API_TOKEN`, tell them to run `npm run cf -- secrets set CF_API_TOKEN`, which checks the token's permissions before it stores the token.
 9. Run `npm run deploy`. If it fails, read the error. Use the troubleshooting table in `docs/setup.md`.
 10. Tell the user to open `https://<primary domain>/admin/setup`, type the setup token, and add a passkey. Wait for the user to say that this is done.
 11. Delete the setup token: `npx wrangler secret delete SETUP_TOKEN`.

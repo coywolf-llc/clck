@@ -1,4 +1,5 @@
 import type { Context } from "hono";
+import type { TokenInspection } from "../../../shared/cloudflare";
 import {
   ADMIN_TOKEN_PERMISSIONS,
   type AdminPermissionId,
@@ -11,11 +12,12 @@ import {
 import { type AuthEventType, logEvent } from "../../auth/events";
 import {
   type AccountInfo,
-  canEditWorkers,
   cfClient,
   resolveAccount,
+  tokenGate,
   verifyToken,
   workerName,
+  workerNameProblem,
 } from "../../cloudflare/account";
 import { type CfClient, CfError } from "../../cloudflare/client";
 import {
@@ -104,30 +106,62 @@ async function withCf(c: C, run: (cf: CfContext) => Promise<Response>): Promise<
 }
 
 /**
- * Every change to Cloudflare first checks that the admin token cannot edit Workers
- * scripts. A token that can (or a check that fails) turns all changes off.
+ * Every change to Cloudflare first checks the admin token, for this request: the admin
+ * reads the token's own policies (read-only) and compares them with the allow-list. A
+ * token with any other permission, or a check that fails, turns all changes off.
  */
-async function writeGate(cf: CfContext): Promise<Response | null> {
-  const broad = await canEditWorkers(cf.client, cf.account.id, cf.worker);
-  if (broad === true) {
-    return jsonError(
-      409,
-      "cf_token_too_broad",
-      "The Cloudflare token can edit Workers scripts. Changes from the admin are off until you replace CF_API_TOKEN with a narrower admin token.",
-    );
+async function writeGate(cf: CfContext, zones?: Zone[]): Promise<Response | null> {
+  let list = zones;
+  if (!list) {
+    try {
+      list = await listZones(cf.client, cf.account.id);
+    } catch (error) {
+      if (!(error instanceof CfError)) throw error;
+      list = [];
+    }
   }
-  if (broad === null) {
-    return jsonError(
-      503,
-      "cf_token_unchecked",
-      "Could not check the Cloudflare token, so changes stay off. Try again.",
-    );
-  }
-  return null;
+  const gate = await tokenGate(
+    cf.client,
+    cf.account.id,
+    list.map((z) => z.id),
+  );
+  return gate.ok ? null : writesOff(gate);
+}
+
+function writesOff(gate: TokenInspection): Response {
+  return json(
+    {
+      error: {
+        code: "cf_writes_off",
+        message: `Changes from the admin are off. ${gate.message}`,
+        extra: gate.extra,
+      },
+    },
+    409,
+  );
 }
 
 async function audit(c: C, type: AuthEventType, target: string): Promise<void> {
   await logEvent(c.env.DB, c.get("session").user_id, type, c.get("ua"), Date.now(), target);
+}
+
+/**
+ * Writes the audit row before the change, so a change is never without a row. When the
+ * change fails, a second row says so. Both hold the type and the target only.
+ */
+async function audited<T>(
+  c: C,
+  type: AuthEventType,
+  target: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  await audit(c, type, target);
+  try {
+    return await write();
+  } catch (error) {
+    await audit(c, "cf_change_failed", `${type}: ${target}`);
+    throw error;
+  }
 }
 
 const ZONE_ID = /^[a-f0-9]{32}$/;
@@ -138,7 +172,7 @@ async function clckZone(
   c: C,
   cf: CfContext,
   zoneId: string,
-): Promise<{ zone: Zone; hostnames: string[] } | Response> {
+): Promise<{ zone: Zone; hostnames: string[]; zones: Zone[] } | Response> {
   if (!ZONE_ID.test(zoneId)) return jsonError(404, "cf_zone_unknown", "There is no such zone.");
   const [zones, domains] = await Promise.all([
     listZones(cf.client, cf.account.id),
@@ -151,11 +185,16 @@ async function clckZone(
   if (!zone || hostnames.length === 0) {
     return jsonError(404, "cf_zone_unknown", "This zone does not hold a CLCK domain.");
   }
-  return { zone, hostnames };
+  return { zone, hostnames, zones };
 }
 
 function confirmText(body: Record<string, unknown>): string {
   return typeof body.confirm === "string" ? body.confirm.trim() : "";
+}
+
+/** The typed confirmation. An empty expected name can never be confirmed. */
+function confirmed(body: Record<string, unknown>, expected: string): boolean {
+  return expected.trim() !== "" && confirmText(body) === expected;
 }
 
 function confirmError(expected: string): Response {
@@ -210,21 +249,54 @@ export function cloudflareRoutes(app: AdminApp): void {
             "The token can see more than one account. Set vars.CF_ACCOUNT_ID in wrangler.jsonc and deploy.",
         });
       }
-      const canEdit = await canEditWorkers(client, account.id, worker);
       let zones: Zone[] = [];
-      const features = [
-        await featureCheck("zone_read", async () => {
-          zones = await listZones(client, account.id);
-        }),
-        await featureCheck("workers_read", () =>
-          client.get(
+      const zoneCheck = await featureCheck("zone_read", async () => {
+        zones = await listZones(client, account.id);
+      });
+      // The Worker name comes from the configuration (vars.WORKER_NAME), never from a
+      // request. A name that is not a script of this account is an error, not "OK".
+      let workerError = workerNameProblem(worker);
+      let workerCheck: Awaited<ReturnType<typeof featureCheck>> = {
+        id: "workers_read",
+        ok: null,
+        message: workerError,
+      };
+      if (!workerError) {
+        try {
+          await client.get(
             `/accounts/${account.id}/workers/scripts/${encodeURIComponent(worker)}/versions`,
-            {
-              query: { per_page: 1 },
-              permission: "workers_read",
-            },
-          ),
-        ),
+            { query: { per_page: 1 }, permission: "workers_read" },
+          );
+          workerCheck = { id: "workers_read", ok: true, message: null };
+        } catch (error) {
+          if (!(error instanceof CfError)) throw error;
+          if (error.kind === "not_found") {
+            workerError = `The token cannot read a Worker named ${worker} in this account. Set vars.WORKER_NAME to the "name" in wrangler.jsonc and deploy.`;
+            workerCheck = { id: "workers_read", ok: null, message: "Worker not found" };
+          } else if (error.kind === "permission") {
+            workerCheck = {
+              id: "workers_read",
+              ok: false,
+              message: `Missing: ${permissionLabel("workers_read")}`,
+            };
+          } else {
+            workerCheck = { id: "workers_read", ok: null, message: error.message };
+          }
+        }
+      }
+      const gate = await tokenGate(
+        client,
+        account.id,
+        zones.map((z) => z.id),
+      );
+      const features = [
+        {
+          id: "tokens_read" as const,
+          ok: gate.checked ? true : null,
+          message: gate.checked ? null : "Not readable",
+        },
+        zoneCheck,
+        workerCheck,
       ];
       const primary = primaryHostname(c.env);
       const zone = zoneForHost(zones, primary);
@@ -250,8 +322,15 @@ export function cloudflareRoutes(app: AdminApp): void {
         account,
         worker,
         primaryZone: zone ? { id: zone.id, name: zone.name } : null,
-        canEditWorkers: canEdit,
-        writesEnabled: canEdit === false,
+        workerError,
+        writesEnabled: gate.ok,
+        tokenCheck: {
+          ok: gate.ok,
+          checked: gate.checked,
+          extra: gate.extra,
+          problems: gate.problems,
+          message: gate.message,
+        },
         features: ADMIN_TOKEN_PERMISSIONS.map((p) => ({
           id: p.id,
           label: p.label,
@@ -270,9 +349,15 @@ export function cloudflareRoutes(app: AdminApp): void {
 
   // The Worker: secret names, variables, deployment, and versions. Read only.
   app.get("/cloudflare/worker", (c) =>
-    withCf(c, async (cf) =>
-      json({ worker: cf.worker, ...(await workerStatus(cf.client, cf.account.id, cf.worker)) }),
-    ),
+    withCf(c, async (cf) => {
+      // The name is from vars.WORKER_NAME only. It is never taken from the request.
+      const problem = workerNameProblem(cf.worker);
+      if (problem) return jsonError(409, "cf_worker_name", problem);
+      return json({
+        worker: cf.worker,
+        ...(await workerStatus(cf.client, cf.account.id, cf.worker)),
+      });
+    }),
   );
 
   // Zones of the account, for the "Add a custom domain" picker.
@@ -372,7 +457,8 @@ export function cloudflareRoutes(app: AdminApp): void {
         return jsonError(400, "nothing_selected", "Choose at least one setting.");
       const found = await clckZone(c, cf, c.req.param("zoneId"));
       if (found instanceof Response) return found;
-      const blocked = await writeGate(cf);
+      if (!confirmed(body, found.zone.name)) return confirmError(found.zone.name);
+      const blocked = await writeGate(cf, found.zones);
       if (blocked) return blocked;
       const current = await zoneSettings(cf.client, found.zone.id);
       const plan = new Map(baseline(current).map((b) => [b.id, b]));
@@ -380,8 +466,9 @@ export function cloudflareRoutes(app: AdminApp): void {
       for (const id of ids) {
         const item = plan.get(id);
         if (!item || item.ok || !item.editable) continue;
-        await applyBaseline(cf.client, found.zone.id, id, current);
-        await audit(c, "cf_baseline_applied", `${found.zone.name}: ${id}`);
+        await audited(c, "cf_baseline_applied", `${found.zone.name}: ${id}`, () =>
+          applyBaseline(cf.client, found.zone.id, id, current),
+        );
         applied.push(id);
       }
       return json({ applied });
@@ -397,11 +484,12 @@ export function cloudflareRoutes(app: AdminApp): void {
       }
       const found = await clckZone(c, cf, c.req.param("zoneId"));
       if (found instanceof Response) return found;
-      if (confirmText(body) !== found.zone.name) return confirmError(found.zone.name);
-      const blocked = await writeGate(cf);
+      if (!confirmed(body, found.zone.name)) return confirmError(found.zone.name);
+      const blocked = await writeGate(cf, found.zones);
       if (blocked) return blocked;
-      await setSecurityLevel(cf.client, found.zone.id, value);
-      await audit(c, "cf_security_level_changed", found.zone.name);
+      await audited(c, "cf_security_level_changed", found.zone.name, () =>
+        setSecurityLevel(cf.client, found.zone.id, value),
+      );
       return json({ securityLevel: value });
     }),
   );
@@ -414,10 +502,15 @@ export function cloudflareRoutes(app: AdminApp): void {
       }
       const found = await clckZone(c, cf, c.req.param("zoneId"));
       if (found instanceof Response) return found;
-      const blocked = await writeGate(cf);
+      // Turning the check off lowers the protection of every site in the zone.
+      if (body.value === "off" && !confirmed(body, found.zone.name)) {
+        return confirmError(found.zone.name);
+      }
+      const blocked = await writeGate(cf, found.zones);
       if (blocked) return blocked;
-      await patchSetting(cf.client, found.zone.id, "browser_check", body.value);
-      await audit(c, "cf_browser_check_changed", found.zone.name);
+      await audited(c, "cf_browser_check_changed", found.zone.name, () =>
+        patchSetting(cf.client, found.zone.id, "browser_check", body.value),
+      );
       return json({ browserCheck: body.value });
     }),
   );
@@ -441,12 +534,13 @@ export function cloudflareRoutes(app: AdminApp): void {
       const body = await jsonBody(c.req.raw);
       const found = await clckZone(c, cf, c.req.param("zoneId"));
       if (found instanceof Response) return found;
-      const rule = buildRule(kind, body, found.hostnames);
-      const blocked = await writeGate(cf);
+      const rule = buildRule(kind, body, found.hostnames, primaryHostname(c.env));
+      const blocked = await writeGate(cf, found.zones);
       if (blocked) return blocked;
       const entry = await getEntrypoint(cf.client, found.zone.id, kind);
-      await addRule(cf.client, found.zone.id, kind, rule, entry);
-      await audit(c, "cf_rule_added", `${found.zone.name}: ${rule.description}`);
+      await audited(c, "cf_rule_added", `${found.zone.name}: ${rule.description}`, () =>
+        addRule(cf.client, found.zone.id, kind, rule, entry),
+      );
       return json({ rule: ruleView(rule) }, 201);
     }),
   );
@@ -460,18 +554,16 @@ export function cloudflareRoutes(app: AdminApp): void {
       if (found instanceof Response) return found;
       const target = await clckRule(cf, found.zone.id, kind, c.req.param("ruleId"));
       if (target instanceof Response) return target;
-      const rule = buildRule(kind, body, found.hostnames);
-      const blocked = await writeGate(cf);
+      // An edit keeps the rule on or off, as it is now.
+      const rule = {
+        ...buildRule(kind, body, found.hostnames, primaryHostname(c.env)),
+        enabled: target.rule.enabled !== false,
+      };
+      const blocked = await writeGate(cf, found.zones);
       if (blocked) return blocked;
-      await updateRule(
-        cf.client,
-        found.zone.id,
-        kind,
-        target.rulesetId,
-        target.rule.id ?? "",
-        rule,
+      await audited(c, "cf_rule_changed", `${found.zone.name}: ${rule.description}`, () =>
+        updateRule(cf.client, found.zone.id, kind, target.rulesetId, target.rule.id ?? "", rule),
       );
-      await audit(c, "cf_rule_changed", `${found.zone.name}: ${rule.description}`);
       return json({ rule: ruleView({ ...rule, id: target.rule.id }) });
     }),
   );
@@ -485,12 +577,23 @@ export function cloudflareRoutes(app: AdminApp): void {
       if (found instanceof Response) return found;
       const target = await clckRule(cf, found.zone.id, kind, c.req.param("ruleId"));
       if (target instanceof Response) return target;
-      const name = ruleName(target.rule);
-      if (confirmText(body) !== name) return confirmError(name);
-      const blocked = await writeGate(cf);
+      const name = ruleName(target.rule).trim();
+      if (!name) {
+        return jsonError(
+          400,
+          "rule_without_name",
+          "This rule has no name, so the delete cannot be confirmed. Edit the rule and give it a name first, or delete it in the Cloudflare dashboard.",
+        );
+      }
+      if (!confirmed(body, name)) return confirmError(name);
+      const blocked = await writeGate(cf, found.zones);
       if (blocked) return blocked;
-      await deleteRule(cf.client, found.zone.id, kind, target.rulesetId, target.rule.id ?? "");
-      await audit(c, "cf_rule_deleted", `${found.zone.name}: ${target.rule.description ?? ""}`);
+      await audited(
+        c,
+        "cf_rule_deleted",
+        `${found.zone.name}: ${target.rule.description ?? ""}`,
+        () => deleteRule(cf.client, found.zone.id, kind, target.rulesetId, target.rule.id ?? ""),
+      );
       return new Response(null, { status: 204 });
     }),
   );
@@ -499,14 +602,16 @@ export function cloudflareRoutes(app: AdminApp): void {
   app.post("/cloudflare/rate-limit", requireFresh, (c) =>
     withCf(c, async (cf) => {
       const primary = primaryHostname(c.env);
-      const zone = zoneForHost(await listZones(cf.client, cf.account.id), primary);
+      const zones = await listZones(cf.client, cf.account.id);
+      const zone = zoneForHost(zones, primary);
       if (!zone) {
         return jsonError(404, "cf_zone_unknown", `The zone of ${primary} is not in this account.`);
       }
-      const blocked = await writeGate(cf);
+      const blocked = await writeGate(cf, zones);
       if (blocked) return blocked;
-      const result = await upsertSignInRule(cf.client, zone.id, primary);
-      await audit(c, "cf_rate_limit_set", zone.name);
+      const result = await audited(c, "cf_rate_limit_set", zone.name, () =>
+        upsertSignInRule(cf.client, zone.id, primary),
+      );
       return json({ result, zone: { id: zone.id, name: zone.name } });
     }),
   );
@@ -519,15 +624,15 @@ export function cloudflareRoutes(app: AdminApp): void {
       if (!hostname || !(await findDomainByHostname(c.env.DB, hostname))) {
         return jsonError(400, "invalid_hostname", "Choose one of your CLCK domains.");
       }
-      if (confirmText(body) !== hostname) return confirmError(hostname);
-      const zone = zoneForHost(await listZones(cf.client, cf.account.id), hostname);
+      if (!confirmed(body, hostname)) return confirmError(hostname);
+      const zones = await listZones(cf.client, cf.account.id);
+      const zone = zoneForHost(zones, hostname);
       if (!zone) {
         return jsonError(404, "cf_zone_unknown", `The zone of ${hostname} is not in this account.`);
       }
-      const blocked = await writeGate(cf);
+      const blocked = await writeGate(cf, zones);
       if (blocked) return blocked;
-      await purgeHost(cf.client, zone.id, hostname);
-      await audit(c, "cf_cache_purged", hostname);
+      await audited(c, "cf_cache_purged", hostname, () => purgeHost(cf.client, zone.id, hostname));
       return json({ purged: hostname });
     }),
   );
@@ -550,9 +655,10 @@ function buildRule(
   kind: RuleKind | "ratelimit",
   body: Record<string, unknown>,
   hostnames: string[],
+  primaryHost: string,
 ): Rule {
   if (kind === "cache") return cacheRuleFromInput(body, hostnames);
-  if (kind === "waf") return wafRuleFromInput(body, hostnames);
+  if (kind === "waf") return wafRuleFromInput(body, hostnames, primaryHost);
   throw new RuleInputError("kind", "This rule cannot be changed here.");
 }
 

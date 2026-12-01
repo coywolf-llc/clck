@@ -11,7 +11,13 @@ export interface FakeCall {
 
 export type FakeReply =
   | { status?: number; result?: unknown; resultInfo?: unknown; errors?: unknown[] }
+  | { raw: Response }
   | "timeout";
+
+/** A reply that is not a Cloudflare JSON envelope, for example a block page. */
+export const raw = (body: string, status: number): FakeReply => ({
+  raw: new Response(body, { status }),
+});
 
 export type FakeRoute = (call: FakeCall) => FakeReply;
 
@@ -64,6 +70,7 @@ export function fakeCloudflare(routes: Record<string, FakeRoute>) {
     }
     const reply = route(call);
     if (reply === "timeout") throw new DOMException("The operation timed out.", "TimeoutError");
+    if ("raw" in reply) return reply.raw;
     const status = reply.status ?? 200;
     const success = status < 400;
     return Response.json(

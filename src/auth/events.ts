@@ -29,7 +29,8 @@ export type AuthEventType =
   | "cf_rule_added"
   | "cf_rule_changed"
   | "cf_rule_deleted"
-  | "cf_rate_limit_set";
+  | "cf_rate_limit_set"
+  | "cf_change_failed";
 
 export async function logEvent(
   db: D1Database,

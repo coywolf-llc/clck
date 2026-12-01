@@ -9,21 +9,20 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { inspectAdminToken } from "../shared/token-policy.mjs";
 import { parseJsonc } from "./jsonc.mjs";
 import {
   attachWorkerDomain,
   CfError,
-  canEditWorkers,
   createCf,
-  deleteDnsRecord,
   detachWorkerDomain,
   dnsConflicts,
   listAccounts,
   listZones,
-  verifyToken,
   workerDomains,
   zoneForHost,
 } from "./lib/cf-api.mjs";
+import { backupAndDeleteRecords, restoreDnsRecords } from "./lib/dns-backup.mjs";
 import { normalizeHostname } from "./lib/hostname.mjs";
 import { createIo } from "./lib/io.mjs";
 import { ADMIN_TOKEN_PERMISSIONS, printPermissions } from "./lib/permissions.mjs";
@@ -55,7 +54,7 @@ Variables (edits wrangler.jsonc, then offers to deploy):
 
 Versions:
   versions list
-  rollback [<version-id>]
+  rollback [<version-id>] [--confirm rollback]
 
 Custom domains:
   domains list
@@ -67,6 +66,7 @@ Set CLOUDFLARE_API_TOKEN to your setup token first. See docs/setup.md.`;
 /** Secrets that need care. */
 export const SECRET_RULES = {
   ENCRYPTION_KEY: {
+    minLength: 32,
     noDelete: true,
     typed: true,
     showRandom: true,
@@ -74,6 +74,7 @@ export const SECRET_RULES = {
       "ENCRYPTION_KEY encrypts the authenticator-app secrets and is part of every password hash. A new value makes every authenticator app and every password stop working. Users then sign in with a passkey or a recovery code and set them up again. Keep a copy of the key in a password manager.",
   },
   SESSION_SECRET: {
+    minLength: 32,
     noDelete: true,
     typed: true,
     warning:
@@ -85,7 +86,8 @@ export const SECRET_RULES = {
     warning:
       "The Cloudflare screen in the admin uses this token. A token without the needed permissions turns parts of that screen off. Deleting it turns the screen off.",
   },
-  SETUP_TOKEN: { showRandom: true },
+  // The Worker refuses a SETUP_TOKEN with fewer than 16 characters.
+  SETUP_TOKEN: { minLength: 16, showRandom: true },
 };
 
 const SECRET_NAMES = [
@@ -98,6 +100,18 @@ const SECRET_NAMES = [
 ];
 
 const NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+export const ROLLBACK_WARNING =
+  "A rollback brings back the code of that version and also its secrets and variables. For example, an older SESSION_SECRET signs everyone out, an older ENCRYPTION_KEY stops authenticator apps and passwords that were set after it, and an older CF_API_TOKEN can be a token that you replaced. Check the secrets after the rollback.";
+
+/** Compares two hostnames without case. */
+export function sameHost(a, b) {
+  return (
+    typeof a === "string" &&
+    typeof b === "string" &&
+    a.trim().toLowerCase() === b.trim().toLowerCase()
+  );
+}
 
 export const PRIMARY_DOMAIN_WARNING =
   "Passkeys are bound to the primary domain. After this change, every passkey stops working and sign-in moves to the new domain. Users sign in with a password and an authenticator code, or a recovery code, and then add a new passkey. The new domain must already be attached to the Worker.";
@@ -112,6 +126,8 @@ export function parseArgs(argv) {
       const key = a.slice(2);
       if (key === "confirm" || key === "account" || key === "domain") {
         flags[key] = argv[i + 1];
+        // --confirm can be given more than once (setup can need several names).
+        if (key === "confirm") flags.confirmed = [...(flags.confirmed ?? []), argv[i + 1]];
         i++;
       } else {
         flags[key] = true;
@@ -142,7 +158,7 @@ export function varProblem(name, value, config) {
     const host = normalizeHostname(value);
     if (!host || host !== value)
       return "PRIMARY_DOMAIN is a hostname, for example links.example.com.";
-    if (!routePatterns(config).includes(host)) {
+    if (!routePatterns(config).some((p) => sameHost(p, host))) {
       return `${host} is not in routes. Attach it first: npm run cf -- domains add ${host}`;
     }
   }
@@ -156,12 +172,20 @@ export function varProblem(name, value, config) {
   return null;
 }
 
-/** Typed confirmation: the owner types the name, or passes --confirm <name>. */
-async function typedConfirm(io, flags, expected, warning) {
+/**
+ * Typed confirmation: the owner types the name, or passes --confirm <name>. `--yes`
+ * never counts. An empty name can never be confirmed. Setup uses the same helper.
+ */
+export async function typedConfirm(io, flags, expected, warning) {
   io.print("");
   io.print(`WARNING: ${warning}`);
-  if (flags.confirm !== undefined) {
-    if (flags.confirm === expected) return true;
+  if (typeof expected !== "string" || expected.trim() === "") {
+    io.warn("There is no name to confirm, so nothing changed.");
+    return false;
+  }
+  const given = flags.confirmed ?? (flags.confirm !== undefined ? [flags.confirm] : []);
+  if (given.length > 0) {
+    if (given.includes(expected)) return true;
     io.warn(`--confirm must be ${expected}.`);
     return false;
   }
@@ -205,23 +229,28 @@ async function context(deps) {
 }
 
 /**
- * Checks an admin token before it is stored in the Worker: it must work, it must not be
- * the setup token, and it must not be able to edit Workers scripts.
+ * Checks an admin token before it is stored in the Worker. It is the same read-only
+ * check that the admin runs before every change (shared/token-policy.mjs): the token
+ * must work, it must not be the setup token, and every one of its permissions must be on
+ * the admin allow-list, for this account and its zones only. Returns the problem, or
+ * null. A check that fails for any reason is a problem: the token is not stored.
  */
-export async function checkAdminToken(adminToken, { setupToken, accountId, worker, fetch }) {
+export async function checkAdminToken(adminToken, { setupToken, accountId, fetch }) {
   if (!adminToken) return "The token is empty.";
   if (adminToken === setupToken) {
     return "This is your setup token. The admin needs its own, narrower token.";
   }
   const cf = createCf(adminToken, { fetch });
-  const info = await verifyToken(cf, accountId);
-  if (!info.valid) return "Cloudflare does not accept this token.";
-  const broad = await canEditWorkers(cf, accountId, worker);
-  if (broad === true) {
-    return "This token can edit Workers scripts. The Worker must never keep such a token. Make an admin token with the permissions in docs/setup.md.";
+  let zoneIds;
+  try {
+    zoneIds = (await listZones(cf, accountId)).map((z) => z.id);
+  } catch (error) {
+    if (!(error instanceof CfError)) throw error;
+    if (error.kind === "invalid_token") return "Cloudflare does not accept this token.";
+    return `Could not list the zones with this token (${error.message}). It needs Zone > Zone > Read.`;
   }
-  if (broad === null) return "Could not check the token's permissions. Try again.";
-  return null;
+  const check = await inspectAdminToken(cf, { accountId, zoneIds });
+  return check.ok ? null : check.message;
 }
 
 async function readSecretValue(io, name) {
@@ -233,7 +262,7 @@ async function secretsCommand(sub, args, flags, deps) {
   const { io } = deps;
   const ctx = await context(deps);
   if (sub === "list") {
-    const names = await secretNames(ctx.wrangler);
+    const names = await secretNames({ ...ctx.wrangler, worker: ctx.worker });
     if (names.length === 0) io.print("No secrets.");
     for (const n of names) io.print(n);
     return 0;
@@ -279,15 +308,18 @@ async function secretsCommand(sub, args, flags, deps) {
     io.warn("No value. Nothing changed.");
     return 1;
   }
+  if (rule.minLength && value.length < rule.minLength) {
+    io.warn(`${name} needs at least ${rule.minLength} characters. Nothing changed.`);
+    return 1;
+  }
   if (name === "CF_API_TOKEN") {
     const problem = await checkAdminToken(value, {
       setupToken: ctx.token,
       accountId: ctx.accountId,
-      worker: ctx.worker,
       fetch: deps.fetch,
     });
     if (problem) {
-      io.warn(problem);
+      io.warn(`The token was not stored. ${problem}`);
       io.print("The admin token needs these permissions, and no others:");
       printPermissions(io, ADMIN_TOKEN_PERMISSIONS);
       return 1;
@@ -322,7 +354,7 @@ async function varsCommand(sub, args, flags, deps) {
     io.warn(problem);
     return 1;
   }
-  if (name === "PRIMARY_DOMAIN" && value !== config.vars?.PRIMARY_DOMAIN) {
+  if (name === "PRIMARY_DOMAIN" && !sameHost(value, config.vars?.PRIMARY_DOMAIN)) {
     if (!(await typedConfirm(io, flags, name, PRIMARY_DOMAIN_WARNING))) return 1;
   }
   writeFileSync(deps.configPath, setVar(text, name, value));
@@ -358,7 +390,8 @@ async function domainsCommand(sub, args, flags, deps) {
     const routes = routePatterns(ctx.config);
     if (attached.length === 0) io.print("No custom domains.");
     for (const d of attached) {
-      io.print(`${d.hostname}${routes.includes(d.hostname) ? "" : "  (not in routes)"}`);
+      const inRoutes = routes.some((p) => sameHost(p, d.hostname));
+      io.print(`${d.hostname}${inRoutes ? "" : "  (not in routes)"}`);
     }
     return 0;
   }
@@ -373,7 +406,7 @@ async function domainsCommand(sub, args, flags, deps) {
   const ours = domains.find((d) => d.service === ctx.worker);
 
   if (sub === "remove") {
-    if (hostname === ctx.config.vars?.PRIMARY_DOMAIN) {
+    if (sameHost(hostname, ctx.config.vars?.PRIMARY_DOMAIN)) {
       io.warn("The primary domain cannot be removed. Change PRIMARY_DOMAIN first.");
       return 1;
     }
@@ -417,6 +450,7 @@ async function domainsCommand(sub, args, flags, deps) {
   }
   if (!ours) {
     const conflicts = await dnsConflicts(ctx.cf, zone.id, hostname);
+    let backup = null;
     if (conflicts.length > 0) {
       io.print(`These DNS records on ${hostname} stop a custom domain:`);
       for (const r of conflicts) io.print(`  - ${r.type} ${r.name} -> ${r.content ?? ""}`);
@@ -425,14 +459,28 @@ async function domainsCommand(sub, args, flags, deps) {
         io.warn("Nothing changed. A custom domain needs these records gone.");
         return 1;
       }
-      for (const r of conflicts) await deleteDnsRecord(ctx.cf, zone.id, r.id);
-      io.print(`Deleted ${conflicts.length} DNS record(s).`);
+      backup = await backupAndDeleteRecords({
+        cf: ctx.cf,
+        zone,
+        hostname,
+        records: conflicts,
+        dir: dirname(deps.configPath),
+        io,
+        now: deps.now?.(),
+      });
     }
-    await attachWorkerDomain(ctx.cf, ctx.accountId, {
-      hostname,
-      service: ctx.worker,
-      zoneId: zone.id,
-    });
+    try {
+      await attachWorkerDomain(ctx.cf, ctx.accountId, {
+        hostname,
+        service: ctx.worker,
+        zoneId: zone.id,
+      });
+    } catch (error) {
+      // The domain is not attached, so put the DNS records back.
+      io.warn(`${hostname} was not attached.`);
+      await restoreDnsRecords({ cf: ctx.cf, backup, io });
+      throw error;
+    }
     io.print(
       `Attached ${hostname} to the ${ctx.worker} Worker. The certificate can take a few minutes.`,
     );
@@ -449,7 +497,7 @@ async function domainsCommand(sub, args, flags, deps) {
   return 0;
 }
 
-async function versionsCommand(sub, args, deps) {
+async function versionsCommand(sub, args, flags, deps) {
   const ctx = await context(deps);
   if (sub === "rollback") {
     const id = args[0];
@@ -457,6 +505,8 @@ async function versionsCommand(sub, args, deps) {
       deps.io.warn("A version ID has letters a to f, digits, and hyphens.");
       return 1;
     }
+    // `--yes` is not enough: the owner types "rollback" (or passes --confirm rollback).
+    if (!(await typedConfirm(deps.io, flags, "rollback", ROLLBACK_WARNING))) return 1;
     // wrangler shows the versions and asks before it rolls back.
     const res = await runWrangler(["rollback", ...(id ? [id] : [])], {
       ...ctx.wrangler,
@@ -482,8 +532,12 @@ export async function runCf(argv, deps) {
     if (group === "domains" && ["list", "add", "remove"].includes(sub)) {
       return await domainsCommand(sub, args, flags, deps);
     }
-    if (group === "versions" && sub === "list") return await versionsCommand("list", [], deps);
-    if (group === "rollback") return await versionsCommand("rollback", sub ? [sub] : [], deps);
+    if (group === "versions" && sub === "list") {
+      return await versionsCommand("list", [], flags, deps);
+    }
+    if (group === "rollback") {
+      return await versionsCommand("rollback", sub ? [sub] : [], flags, deps);
+    }
     io.print(USAGE);
     return group === undefined || group === "help" ? 0 : 1;
   } catch (error) {

@@ -41,16 +41,32 @@ export function childEnv(base, { token, accountId }) {
   return env;
 }
 
-/** Secret names of the Worker. An empty list when the Worker does not exist yet. */
-export async function secretNames(options) {
-  const res = await runWrangler(["secret", "list", "--format", "json"], options);
+/**
+ * True when wrangler's output says that this Worker does not exist: Cloudflare's code
+ * 10007 (script not found) for a request to this script. A message that only contains
+ * "not found" (a missing program, a missing file, another script) does not count.
+ */
+export function isScriptNotFound(output, worker) {
+  if (typeof worker !== "string" || worker === "") return false;
+  const code = /\bcode:\s*10007\b/.test(output) || /\bscript_not_found\b/.test(output);
+  return code && output.includes(`/workers/scripts/${worker}/`);
+}
+
+/**
+ * Secret names of the Worker (`options.worker`). An empty list only when Cloudflare says
+ * that this Worker does not exist yet. Every other failure is an error: a caller must
+ * never read "no secrets" from a failed command and then make new ones.
+ */
+export async function secretNames(options = {}) {
+  const { worker, ...runOptions } = options;
+  const res = await runWrangler(["secret", "list", "--format", "json"], runOptions);
   const text = res.stdout;
   const start = text.indexOf("[");
   const end = text.lastIndexOf("]");
   if (res.code === 0 && start !== -1 && end > start) {
     return JSON.parse(text.slice(start, end + 1)).map((s) => s.name);
   }
-  if (/not found|does not exist|10007/i.test(`${res.stdout}\n${res.stderr}`)) return [];
+  if (res.code !== 0 && isScriptNotFound(`${res.stdout}\n${res.stderr}`, worker)) return [];
   throw new Error(`wrangler secret list failed:\n${res.stderr || res.stdout}`.trim());
 }
 

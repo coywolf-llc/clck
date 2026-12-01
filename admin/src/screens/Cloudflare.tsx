@@ -1,8 +1,11 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import {
+  ACCOUNT_TOKENS_READ_LABEL,
+  ADMIN_LOCKOUT_MESSAGE,
   ADMIN_TOKEN_PERMISSIONS,
   HTTP_METHODS,
+  matchesAdminPaths,
   pathPrefixProblem,
   type RuleKind,
   SECURITY_LEVELS,
@@ -25,8 +28,17 @@ export interface CfStatus {
   account?: { id: string; name: string | null } | null;
   worker?: string;
   primaryZone?: { id: string; name: string } | null;
-  canEditWorkers?: boolean | null;
+  /** A problem with vars.WORKER_NAME, or null. */
+  workerError?: string | null;
   writesEnabled?: boolean;
+  /** The read-only check of the token's own permissions against the allow-list. */
+  tokenCheck?: {
+    ok: boolean;
+    checked: boolean;
+    extra: string[];
+    problems: string[];
+    message: string;
+  };
   features?: {
     id: string;
     label: string;
@@ -113,7 +125,10 @@ export function TokenHelp() {
         on your computer:
       </p>
       <Command text={secretCommand("CF_API_TOKEN")} />
-      <p>Give the token these permissions, for your account and the zones that CLCK uses:</p>
+      <p>
+        Give the token these permissions and no others. Limit it to your account and to the zones
+        that CLCK uses:
+      </p>
       <ul>
         {ADMIN_TOKEN_PERMISSIONS.map((p) => (
           <li key={p.id}>
@@ -121,10 +136,16 @@ export function TokenHelp() {
           </li>
         ))}
       </ul>
+      <p>
+        An account-owned token uses <strong>{ACCOUNT_TOKENS_READ_LABEL}</strong> in place of the
+        first permission. With it, CLCK reads the token's own permissions before every change. The
+        check is read only.
+      </p>
       <p class="note warn">
-        Never give this token <strong>Account &gt; Workers Scripts &gt; Edit</strong>. With it, a
-        stolen admin session could change the app's code or secrets. The command line uses a
-        separate setup token for those changes. See <code>docs/setup.md</code>.
+        Changes from this screen work only when the token has no other permission. Never give it{" "}
+        <strong>Account &gt; Workers Scripts &gt; Edit</strong> or any other account-level write
+        permission. With it, a stolen admin session could change the app's code or secrets. The
+        command line uses a separate setup token for those changes. See <code>docs/setup.md</code>.
       </p>
     </div>
   );
@@ -202,21 +223,35 @@ function Connection(props: { status: CfStatus }) {
           </div>
         </dl>
       )}
-      {s.canEditWorkers === true ? (
-        <div class="note danger" role="alert">
+      {s.workerError ? (
+        <p class="note danger" role="alert">
+          {s.workerError}
+        </p>
+      ) : null}
+      {s.tokenCheck && !s.tokenCheck.ok ? (
+        <div class="note danger stack-sm" role="alert">
           <p>
-            <strong>This token can edit Workers scripts.</strong> That is too much for a token that
-            the Worker keeps. Changes from the admin are off until you replace{" "}
-            <code>CF_API_TOKEN</code> with a narrower admin token.
+            <strong>Changes from the admin are off.</strong>{" "}
+            {s.tokenCheck.extra.length > 0
+              ? "This token has permissions that the admin token must not have:"
+              : "CLCK could not confirm that this token has only the permissions of the admin token."}
+          </p>
+          {s.tokenCheck.extra.length > 0 ? (
+            <ul>
+              {s.tokenCheck.extra.map((name) => (
+                <li key={name}>{name}</li>
+              ))}
+            </ul>
+          ) : null}
+          {s.tokenCheck.problems.map((text) => (
+            <p key={text}>{text}</p>
+          ))}
+          <p>
+            Make a token with only the permissions in the table, for this account and its zones.
+            Then replace <code>CF_API_TOKEN</code>:
           </p>
           <Command text={secretCommand("CF_API_TOKEN")} />
         </div>
-      ) : null}
-      {s.canEditWorkers === null && s.account ? (
-        <p class="note warn" role="status">
-          Could not check the token's permissions, so changes stay off. Reload the page to try
-          again.
-        </p>
       ) : null}
       {s.features ? (
         <div class="table-wrap">
@@ -601,21 +636,25 @@ function ZoneSecurity(props: { zone: CfZone; writable: boolean }) {
             </button>
           </div>
 
-          <ConfirmDialog
+          <TypedConfirmDialog
             open={confirmBaseline}
             title={`Change ${chosen.length} setting(s) on ${props.zone.name}?`}
+            expected={props.zone.name}
             confirmLabel="Apply settings"
-            onConfirm={() => {
+            onConfirm={(typed) => {
               setConfirmBaseline(false);
               void run(
-                () => apiFetch(`${base}/baseline`, { body: { items: chosen } }),
+                () => apiFetch(`${base}/baseline`, { body: { items: chosen, confirm: typed } }),
                 "Applied the settings.",
               );
             }}
             onClose={() => setConfirmBaseline(false)}
           >
-            <p>These settings apply to every site in the zone {props.zone.name}.</p>
-          </ConfirmDialog>
+            <p>
+              These settings apply to every site in the zone {props.zone.name}. A site in the zone
+              that does not work with HTTPS, TLS 1.2, or HSTS stops working for its visitors.
+            </p>
+          </TypedConfirmDialog>
           <TypedConfirmDialog
             open={confirmLevel}
             title={`Change the security level of ${props.zone.name}?`}
@@ -633,24 +672,44 @@ function ZoneSecurity(props: { zone: CfZone; writable: boolean }) {
           >
             <p>The new level is {level.replace("_", " ")}. It applies to every site in the zone.</p>
           </TypedConfirmDialog>
-          <ConfirmDialog
-            open={confirmBic}
-            title={`Turn Browser Integrity Check ${view.browserCheck === "on" ? "off" : "on"}?`}
-            confirmLabel="Change it"
-            onConfirm={() => {
-              setConfirmBic(false);
-              void run(
-                () =>
-                  apiFetch(`${base}/browser-check`, {
-                    body: { value: view.browserCheck === "on" ? "off" : "on" },
-                  }),
-                "Changed Browser Integrity Check.",
-              );
-            }}
-            onClose={() => setConfirmBic(false)}
-          >
-            <p>This applies to every site in the zone {props.zone.name}.</p>
-          </ConfirmDialog>
+          {view.browserCheck === "on" ? (
+            <TypedConfirmDialog
+              open={confirmBic}
+              title="Turn Browser Integrity Check off?"
+              expected={props.zone.name}
+              confirmLabel="Turn it off"
+              onConfirm={(typed) => {
+                setConfirmBic(false);
+                void run(
+                  () =>
+                    apiFetch(`${base}/browser-check`, { body: { value: "off", confirm: typed } }),
+                  "Changed Browser Integrity Check.",
+                );
+              }}
+              onClose={() => setConfirmBic(false)}
+            >
+              <p>
+                This lowers the protection of every site in the zone {props.zone.name}. Cloudflare
+                stops checking requests for the headers that bots and abusive clients often send.
+              </p>
+            </TypedConfirmDialog>
+          ) : (
+            <ConfirmDialog
+              open={confirmBic}
+              title="Turn Browser Integrity Check on?"
+              confirmLabel="Turn it on"
+              onConfirm={() => {
+                setConfirmBic(false);
+                void run(
+                  () => apiFetch(`${base}/browser-check`, { body: { value: "on" } }),
+                  "Changed Browser Integrity Check.",
+                );
+              }}
+              onClose={() => setConfirmBic(false)}
+            >
+              <p>This applies to every site in the zone {props.zone.name}.</p>
+            </ConfirmDialog>
+          )}
         </>
       ) : null}
     </div>
@@ -836,6 +895,7 @@ function RuleForm(props: {
   onCancel: () => void;
   onSaved: (name: string) => Promise<void>;
 }) {
+  const { me } = useApp();
   const [v, setV] = useState<RuleFormValues>(() => formValues(props.rule, props.zone));
   const [problems, setProblems] = useState<Problem[]>([]);
   const [confirm, setConfirm] = useState(false);
@@ -847,6 +907,15 @@ function RuleForm(props: {
     const out: Problem[] = [];
     const pathError = pathPrefixProblem(v.pathPrefix.trim());
     if (pathError) out.push({ field: id("path"), message: pathError });
+    // The server checks this too. A block or challenge on the admin would lock you out.
+    if (
+      props.kind === "waf" &&
+      v.action !== "skip" &&
+      v.hostname === me.primaryDomain &&
+      matchesAdminPaths(v.pathPrefix.trim())
+    ) {
+      out.push({ field: id("path"), message: ADMIN_LOCKOUT_MESSAGE });
+    }
     if (props.kind === "cache" && v.mode === "cache") {
       for (const [key, label] of [
         ["edgeTtl", "Edge TTL"],
@@ -971,6 +1040,11 @@ function RuleForm(props: {
                 </label>
               ))}
             </div>
+            <p class="hint">
+              On {me.primaryDomain}, a block or a challenge cannot cover <code>/admin</code>,{" "}
+              <code>/admin/api</code>, or <code>/login</code>. Such a rule could lock you out of
+              this admin.
+            </p>
           </fieldset>
         </>
       ) : (

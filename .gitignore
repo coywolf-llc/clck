@@ -10,3 +10,4 @@ coverage/
 !migrations/*.sql
 worker-configuration.d.ts
 !test/fixtures/dist/
+.clck-dns-backup-*.json

@@ -6,7 +6,8 @@
 // be detached by the next deploy. This script adds the Worker's attached custom domains
 // to `routes` first, with a text edit that keeps the comments, and says what it added.
 //
-// It needs CLOUDFLARE_API_TOKEN. Without it, it does nothing and says so.
+// It needs CLOUDFLARE_API_TOKEN. Without it, it prints a loud warning and the deploy
+// continues (so `wrangler login` still works).
 
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,9 +15,33 @@ import { parseJsonc } from "./jsonc.mjs";
 import { CfError, createCf, listAccounts, workerDomains } from "./lib/cf-api.mjs";
 import { addCustomDomainRoute, routePatterns } from "./lib/wrangler-config.mjs";
 
-export async function syncRoutes({ configPath, token, accountId, fetch, print = console.log }) {
+export const NO_TOKEN_WARNING = [
+  "",
+  "==================================== WARNING ====================================",
+  "CLOUDFLARE_API_TOKEN is not set, so the custom domain check did not run.",
+  "This deploy DETACHES every custom domain of the Worker that is not in `routes` in",
+  "wrangler.jsonc (for example a domain that was attached in the Cloudflare dashboard).",
+  "Its short links then stop working until you attach it again.",
+  "To avoid it: press Ctrl+C now, then either",
+  "  - set CLOUDFLARE_API_TOKEN to your setup token and run npm run deploy again, or",
+  "  - check that every custom domain of the Worker is in `routes` in wrangler.jsonc.",
+  "The deploy continues.",
+  "=================================================================================",
+  "",
+];
+
+export async function syncRoutes({
+  configPath,
+  token,
+  accountId,
+  fetch,
+  print = console.log,
+  warn = print,
+}) {
   if (!token) {
-    print("Custom domain check skipped: CLOUDFLARE_API_TOKEN is not set.");
+    // The deploy still works with `wrangler login`. But this check cannot run, so say
+    // clearly what can happen.
+    for (const line of NO_TOKEN_WARNING) warn(line);
     return { added: [], skipped: true };
   }
   const text = readFileSync(configPath, "utf8");
@@ -35,7 +60,7 @@ export async function syncRoutes({ configPath, token, accountId, fetch, print = 
   const attached = (await workerDomains(cf, account, { service: config.name })).filter(
     (d) => d.service === config.name,
   );
-  const known = new Set(routePatterns(config));
+  const known = new Set(routePatterns(config).map((p) => String(p).toLowerCase()));
   const missing = attached.map((d) => d.hostname).filter((h) => !known.has(h));
   if (missing.length === 0) return { added: [], skipped: false };
   let next = text;
@@ -66,6 +91,7 @@ if (isMain()) {
       configPath: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)),
       token: process.env.CLOUDFLARE_API_TOKEN,
       accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      warn: console.error,
     });
   } catch (error) {
     // Stop the deploy: without this check, the deploy could detach a live domain.

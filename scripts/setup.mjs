@@ -5,20 +5,30 @@
 // a file. Every step is safe to run again. Setup asks before each change to your account
 // that can break something (DNS records, secrets that exist). Flags for a run without
 // questions: --domain <host> --account <id> --yes. Others: --rotate, --skip-deploy.
+// `--yes` never confirms a change of PRIMARY_DOMAIN or a new ENCRYPTION_KEY,
+// SESSION_SECRET, or CF_API_TOKEN. Those need the name typed, or --confirm <NAME>.
 //
 // For the optional Cloudflare screen in the admin, setup asks for a separate admin token
-// (or reads CLCK_ADMIN_TOKEN). It stores only a token that cannot edit Workers scripts.
+// (or reads CLCK_ADMIN_TOKEN). It stores only a token whose permissions are all on the
+// admin allow-list.
 
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { checkAdminToken, parseArgs, randomSecret } from "./cf.mjs";
+import {
+  checkAdminToken,
+  PRIMARY_DOMAIN_WARNING,
+  parseArgs,
+  randomSecret,
+  SECRET_RULES,
+  sameHost,
+  typedConfirm,
+} from "./cf.mjs";
 import { parseJsonc } from "./jsonc.mjs";
 import {
   CfError,
   createCf,
   createD1,
-  deleteDnsRecord,
   dnsConflicts,
   findD1,
   listAccounts,
@@ -26,8 +36,10 @@ import {
   upsertSignInRule,
   verifyToken,
   workerDomains,
+  workerSecretNames,
   zoneForHost,
 } from "./lib/cf-api.mjs";
+import { backupAndDeleteRecords, restoreDnsRecords } from "./lib/dns-backup.mjs";
 import { normalizeHostname } from "./lib/hostname.mjs";
 import { createIo } from "./lib/io.mjs";
 import {
@@ -35,7 +47,7 @@ import {
   printPermissions,
   SETUP_TOKEN_PERMISSIONS,
 } from "./lib/permissions.mjs";
-import { childEnv, putSecret, run, secretNames } from "./lib/wrangler.mjs";
+import { childEnv, putSecret, run } from "./lib/wrangler.mjs";
 import {
   routePatterns,
   setDatabaseId,
@@ -115,6 +127,16 @@ export async function stepDomain(ctx) {
   if (!hostname || hostname === PLACEHOLDER_DOMAIN) {
     throw new SetupStop("Type your own domain name, for example links.example.com.");
   }
+  // A change of the primary domain breaks every passkey. `--yes` does not confirm it.
+  const current = String(config(ctx).vars?.PRIMARY_DOMAIN ?? "").trim();
+  if (current && !sameHost(current, PLACEHOLDER_DOMAIN) && !sameHost(current, hostname)) {
+    io.print(`The primary domain is ${current} now. You chose ${hostname}.`);
+    if (!(await typedConfirm(io, ctx.flags, "PRIMARY_DOMAIN", PRIMARY_DOMAIN_WARNING))) {
+      throw new SetupStop(
+        `PRIMARY_DOMAIN stays ${current}. To change it, type the name when setup asks, or add --confirm PRIMARY_DOMAIN.`,
+      );
+    }
+  }
   const zone = zoneForHost(await listZones(ctx.cf, ctx.accountId), hostname);
   if (!zone) {
     throw new SetupStop(
@@ -153,8 +175,36 @@ export async function stepDns(ctx) {
   if (!yes) {
     throw new SetupStop("The records were not deleted. Delete them, or choose another domain.");
   }
-  for (const r of conflicts) await deleteDnsRecord(ctx.cf, ctx.zone.id, r.id);
-  io.print(`Deleted ${conflicts.length} DNS record(s).`);
+  // The backup stays in ctx: if setup stops before the domain is attached, the records
+  // are made again (see `setup`).
+  ctx.dnsBackup = await backupAndDeleteRecords({
+    cf: ctx.cf,
+    zone: ctx.zone,
+    hostname: ctx.hostname,
+    records: conflicts,
+    dir: dirname(ctx.configPath),
+    io,
+    now: ctx.now?.(),
+  });
+}
+
+/** After a failure: if the domain is not attached, put the deleted DNS records back. */
+async function restoreDnsIfNotAttached(ctx) {
+  const backup = ctx.dnsBackup;
+  if (!backup || backup.deleted.length === 0) return;
+  const { io } = ctx;
+  try {
+    const attached = (await workerDomains(ctx.cf, ctx.accountId, { hostname: ctx.hostname })).some(
+      (d) => d.hostname === ctx.hostname,
+    );
+    if (attached) return;
+  } catch {
+    io.warn(
+      `Could not check if ${ctx.hostname} is attached, so the DNS records were not restored. The backup is at ${backup.path}`,
+    );
+    return;
+  }
+  await restoreDnsRecords({ cf: ctx.cf, backup, io });
 }
 
 /** Step 4: the D1 database, PRIMARY_DOMAIN, WORKER_NAME, and routes. */
@@ -169,7 +219,7 @@ export async function stepDatabase(ctx) {
   const c = config(ctx);
   const others = (c.routes ?? []).filter((r) => {
     const p = typeof r === "string" ? r : r?.pattern;
-    return p !== ctx.hostname && p !== PLACEHOLDER_DOMAIN;
+    return !sameHost(p, ctx.hostname) && !sameHost(p, PLACEHOLDER_DOMAIN);
   });
   edit(ctx, (t) => {
     let next = setDatabaseId(t, db.uuid);
@@ -184,10 +234,17 @@ export async function stepDatabase(ctx) {
   io.print("Updated wrangler.jsonc: database_id, PRIMARY_DOMAIN, WORKER_NAME, and routes.");
 }
 
-/** Step 5: the required secrets. A secret that exists stays, unless --rotate. */
+/**
+ * Step 5: the required secrets. A secret that exists stays, unless --rotate. A new
+ * ENCRYPTION_KEY or SESSION_SECRET also needs the name typed (or --confirm <NAME>).
+ */
 export async function stepSecrets(ctx) {
   const { io } = ctx;
-  const existing = await secretNames(wranglerOptions(ctx));
+  // The names come from the API. Only Cloudflare's "script not found" (code 10007) means
+  // "no secrets yet". Any other failure stops setup, so a failed read never makes setup
+  // replace ENCRYPTION_KEY.
+  const names = await workerSecretNames(ctx.cf, ctx.accountId, config(ctx).name);
+  const existing = names ?? [];
   ctx.existingSecrets = existing;
   const shown = [];
   for (const name of ["SESSION_SECRET", "ENCRYPTION_KEY", "SETUP_TOKEN"]) {
@@ -195,15 +252,10 @@ export async function stepSecrets(ctx) {
       io.print(`${name} exists. It stays as it is.`);
       continue;
     }
-    if (existing.includes(name) && name === "ENCRYPTION_KEY") {
-      io.print(
-        "WARNING: a new ENCRYPTION_KEY makes every authenticator app and every password stop working.",
-      );
-      const ok =
-        ctx.flags.confirm === "ENCRYPTION_KEY" ||
-        (io.interactive && (await io.typed("ENCRYPTION_KEY")));
-      if (!ok) {
-        io.print("ENCRYPTION_KEY stays as it is.");
+    const rule = SECRET_RULES[name] ?? {};
+    if (existing.includes(name) && rule.typed) {
+      if (!(await typedConfirm(io, ctx.flags, name, rule.warning))) {
+        io.print(`${name} stays as it is.`);
         continue;
       }
     }
@@ -230,8 +282,16 @@ export async function stepSecrets(ctx) {
 /** Step 6: the optional admin token for the Cloudflare screen. Never the setup token. */
 export async function stepAdminToken(ctx) {
   const { io } = ctx;
-  if ((ctx.existingSecrets ?? []).includes("CF_API_TOKEN") && !ctx.flags.rotate) {
+  const exists = (ctx.existingSecrets ?? []).includes("CF_API_TOKEN");
+  if (exists && !ctx.flags.rotate) {
     io.print("CF_API_TOKEN exists. It stays as it is.");
+    return;
+  }
+  if (
+    exists &&
+    !(await typedConfirm(io, ctx.flags, "CF_API_TOKEN", SECRET_RULES.CF_API_TOKEN.warning))
+  ) {
+    io.print("CF_API_TOKEN stays as it is.");
     return;
   }
   io.print("");
@@ -249,7 +309,6 @@ export async function stepAdminToken(ctx) {
   const problem = await checkAdminToken(adminToken, {
     setupToken: ctx.token,
     accountId: ctx.accountId,
-    worker: config(ctx).name,
     fetch: ctx.fetch,
   });
   if (problem) {
@@ -282,17 +341,26 @@ export async function stepRateLimit(ctx) {
 /** Step 8: deploy, check /_health, and say what to do next. */
 export async function stepDeploy(ctx) {
   const { io } = ctx;
+  const notDeployed = (text) => {
+    io.print(text);
+    if (ctx.dnsBackup?.deleted.length) {
+      io.print(
+        `The DNS records on ${ctx.hostname} are deleted, and the domain is attached by the deploy. Until then the domain does not resolve. The backup of the records is at ${ctx.dnsBackup.path}`,
+      );
+    }
+  };
   if (ctx.flags["skip-deploy"]) {
-    io.print("Not deployed (--skip-deploy). Run npm run deploy when you are ready.");
+    notDeployed("Not deployed (--skip-deploy). Run npm run deploy when you are ready.");
     return;
   }
   const yes = ctx.flags.yes || (await io.confirm("Deploy now with npm run deploy?", true));
   if (!yes) {
-    io.print("Not deployed. Run npm run deploy when you are ready.");
+    notDeployed("Not deployed. Run npm run deploy when you are ready.");
     return;
   }
   const res = await run("npm", ["run", "deploy"], { ...wranglerOptions(ctx), inherit: true });
   if (res.code !== 0) throw new SetupStop("npm run deploy failed. Read the error above.");
+  ctx.deployed = true;
   const url = `https://${ctx.hostname}/_health`;
   let healthy = false;
   for (let attempt = 0; attempt < (ctx.healthTries ?? 20) && !healthy; attempt++) {
@@ -351,6 +419,9 @@ export async function setup(argv, deps) {
     for (const step of STEPS) await step(ctx);
     return 0;
   } catch (error) {
+    // Setup deleted DNS records and then stopped: if the domain was not attached, make
+    // the records again from the backup.
+    await restoreDnsIfNotAttached(ctx);
     if (error instanceof SetupStop) io.warn(`Setup stopped: ${error.message}`);
     else if (error instanceof CfError) {
       io.warn(`Setup stopped. Cloudflare refused: ${error.message}`);

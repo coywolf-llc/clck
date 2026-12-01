@@ -138,14 +138,23 @@ export async function domainHasLinks(db: D1Database, domainId: number): Promise<
 }
 
 /**
- * Deletes a domain that has no links (deleted links count too): its API tokens, its
- * settings, and the domain row. Returns false when the domain has links.
+ * The statements that delete a domain. Every statement has the same guard: the domain is
+ * not the primary domain and it has no links (deleted links count). So when a link
+ * arrives between the check and the batch, nothing is deleted: not the tokens, not the
+ * settings, and not the domain. The domain row goes last, so the guards before it hold.
  */
-export async function deleteDomainWithoutLinks(db: D1Database, domainId: number): Promise<boolean> {
-  if (await domainHasLinks(db, domainId)) return false;
-  await db.batch([
-    stmt(db, "DELETE FROM api_tokens WHERE domain_id = ?", domainId),
-    stmt(db, "DELETE FROM settings WHERE domain_id = ?", domainId),
+export function deleteDomainStatements(db: D1Database, domainId: number): D1PreparedStatement[] {
+  const guard = `EXISTS (SELECT 1 FROM domains WHERE id = ? AND is_primary = 0)
+       AND NOT EXISTS (SELECT 1 FROM links WHERE domain_id = ?)`;
+  return [
+    stmt(
+      db,
+      `DELETE FROM api_tokens WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(db, `DELETE FROM settings WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
     stmt(
       db,
       `DELETE FROM domains WHERE id = ? AND is_primary = 0
@@ -153,6 +162,15 @@ export async function deleteDomainWithoutLinks(db: D1Database, domainId: number)
       domainId,
       domainId,
     ),
-  ]);
+  ];
+}
+
+/**
+ * Deletes a domain that has no links (deleted links count too): its API tokens, its
+ * settings, and the domain row. Returns false when the domain has links or is primary.
+ */
+export async function deleteDomainWithoutLinks(db: D1Database, domainId: number): Promise<boolean> {
+  if (await domainHasLinks(db, domainId)) return false;
+  await db.batch(deleteDomainStatements(db, domainId));
   return (await findDomainById(db, domainId)) === null;
 }

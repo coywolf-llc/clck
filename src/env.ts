@@ -11,7 +11,8 @@ export interface Secrets {
   SAFE_BROWSING_API_KEY?: string;
   /**
    * Optional. The admin token for Cloudflare management (zone settings, rules, purge, and
-   * read-only Worker status). It must not have Workers Scripts: Edit. See shared/cloudflare.ts.
+   * read-only Worker status). It must have only the permissions of the allow-list in
+   * shared/token-policy.mjs, never Workers Scripts: Edit.
    */
   CF_API_TOKEN?: string;
 }

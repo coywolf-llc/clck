@@ -1,28 +1,39 @@
 // Questions and answers on the terminal. Hidden input for secrets and tokens.
 // Tests pass their own `io` object with the same methods instead.
 
-import { createInterface } from "node:readline";
+import { createInterface as nodeCreateInterface } from "node:readline";
+
+export const NO_HIDDEN_INPUT =
+  "This terminal cannot hide what you type, so the value is not read here. Pipe it through stdin instead, for example: npm run cf -- secrets set <NAME> --confirm <NAME> < file-with-the-value";
 
 export function createIo({
   input = process.stdin,
   output = process.stdout,
   errors = process.stderr,
+  createInterface = nodeCreateInterface,
 } = {}) {
   let rl = null;
   let closed = false;
   let muted = false;
+  // True when typed characters can be shown: the input and the output are a terminal.
+  const terminal = Boolean(input.isTTY && output.isTTY);
+  // True only when the echo can be turned off. It fails closed: see `line`.
+  let canMute = false;
   const queue = [];
   const waiters = [];
 
   function ensure() {
     if (rl) return;
-    rl = createInterface({ input, output, terminal: Boolean(input.isTTY && output.isTTY) });
-    // While muted, the typed characters are not echoed (hidden input).
-    const write = rl._writeToOutput?.bind(rl);
-    if (write) {
+    rl = createInterface({ input, output, terminal });
+    // While muted, the typed characters are not echoed (hidden input). readline has no
+    // public way to do this, so it uses a private hook. If a later Node version drops
+    // the hook, hidden input is refused on a terminal: a secret is never echoed.
+    if (typeof rl._writeToOutput === "function") {
+      const write = rl._writeToOutput.bind(rl);
       rl._writeToOutput = (s) => {
         if (!muted) write(s);
       };
+      canMute = true;
     }
     rl.on("line", (line) => {
       const w = waiters.shift();
@@ -37,6 +48,8 @@ export function createIo({
 
   async function line(prompt, hidden = false) {
     ensure();
+    // Without a terminal (piped stdin), nothing is echoed, so reading is safe.
+    if (hidden && terminal && !canMute) throw new Error(NO_HIDDEN_INPUT);
     output.write(prompt);
     muted = hidden;
     const value = queue.length
@@ -72,6 +85,8 @@ export function createIo({
     },
     /** The owner types `expected` to confirm. */
     async typed(expected) {
+      // An empty name can never be confirmed.
+      if (typeof expected !== "string" || expected.trim() === "") return false;
       const answer = await line(`To confirm, type ${expected}: `);
       return answer !== null && answer.trim() === expected;
     },
