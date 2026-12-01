@@ -41,11 +41,28 @@ export async function createSession(
   uaSummary: string | null,
   now = Date.now(),
 ): Promise<{ setCookie: string; idHash: string }> {
+  const { idHash, expiresAt, setCookie } = await prepareSession(env, now);
+  await insertSession(env.DB, idHash, userId, now, expiresAt, uaSummary);
+  return { setCookie, idHash };
+}
+
+/**
+ * A new session ID, its hash, and its cookie, without the database write. The caller writes
+ * the row in its own batch (for example the accept step of an invite) and sends the cookie
+ * only after the batch worked.
+ */
+export async function prepareSession(
+  env: AppEnv,
+  now = Date.now(),
+): Promise<{ idHash: string; expiresAt: number; setCookie: string }> {
   const id = randomId();
   const idHash = await sha256Hex(id);
-  await insertSession(env.DB, idHash, userId, now, now + SESSION_MS, uaSummary);
   const value = await signValue(env, id);
-  return { setCookie: cookieHeader(SESSION_COOKIE, value, SESSION_MS / 1000), idHash };
+  return {
+    idHash,
+    expiresAt: now + SESSION_MS,
+    setCookie: cookieHeader(SESSION_COOKIE, value, SESSION_MS / 1000),
+  };
 }
 
 /** The session and user of a request, or null. */

@@ -838,6 +838,55 @@ describe("daily job: salts, housekeeping, status, errors", () => {
     expect(domainId).toBeGreaterThan(0);
   });
 
+  it("deletes invites 30 days after they expired, open or not, and keeps the audit events", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const now = at(T);
+    const DAY = 86_400_000;
+    const invites: [string, number, string | null][] = [
+      ["gone-open", now - 30 * DAY, null],
+      ["gone-accepted", now - 31 * DAY, "accepted_at"],
+      ["kept-expired", now - 30 * DAY + 60_000, null],
+      ["kept-open", now + 6 * DAY, null],
+    ];
+    await env.DB.batch([
+      ...invites.flatMap(([name, expires, mark], i) => [
+        env.DB.prepare(
+          `INSERT INTO invites (id, token_hash, email, webauthn_user_id, created_at, expires_at,
+             accepted_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          i + 1,
+          `hash-${name}`,
+          `${name}@example.com`,
+          `handle-${name}`,
+          expires - 7 * DAY,
+          expires,
+          mark ? expires - DAY : null,
+        ),
+        env.DB.prepare(
+          "INSERT INTO invite_domains (invite_id, domain_id, role) VALUES (?, ?, 'viewer')",
+        ).bind(i + 1, domainId),
+      ]),
+      env.DB.prepare(
+        "INSERT INTO auth_events (type, created_at, target) VALUES ('invite_created', 0, 'gone-open@example.com')",
+      ),
+    ]);
+
+    await runJob(T);
+
+    expect(await rows("SELECT email FROM invites ORDER BY id")).toEqual([
+      { email: "kept-expired@example.com" },
+      { email: "kept-open@example.com" },
+    ]);
+    expect(await rows("SELECT invite_id FROM invite_domains ORDER BY invite_id")).toEqual([
+      { invite_id: 3 },
+      { invite_id: 4 },
+    ]);
+    expect(await rows("SELECT target FROM auth_events")).toEqual([
+      { target: "gone-open@example.com" },
+    ]);
+    expect((await cronStatus())?.steps.housekeeping).toBe("ok");
+  });
+
   it("stores d1_error and no message when the rollup fails, and still runs the housekeeping", async () => {
     const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
     const linkId = await seedLink(domainId, "one", "https://e.org/");

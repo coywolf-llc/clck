@@ -401,6 +401,47 @@ const SEED: Record<string, Row[]> = {
   ],
   link_totals: [{ domain_id: 1, link_id: 10, clicks: 5, bots: 1, imported: 3, imported_bots: 2 }],
   write_usage: [{ day: DAY, click_rows: 32, import_rows: 100, cron_rows: 20, clicks_stopped: 1 }],
+
+  // migrations/0005_users_invites.sql
+  user_domains: [
+    { user_id: 2, domain_id: 1, role: "editor", created_at: T + 3 },
+    { user_id: 2, domain_id: 2, role: "viewer", created_at: T + 4 },
+  ],
+  invites: [
+    {
+      id: 1,
+      token_hash: "invite-hash-one",
+      email: "new@example.com",
+      webauthn_user_id: "aW52aXRlLW9uZQ",
+      challenge: "aW52aXRlLWNoYWxsZW5nZQ",
+      challenge_expires_at: T + 300_000,
+      created_by: 1,
+      created_at: T,
+      expires_at: T + 7 * 86_400_000,
+      accepted_at: null,
+      revoked_at: null,
+      user_id: null,
+    },
+    {
+      id: 2,
+      token_hash: "invite-hash-two",
+      email: "editor@example.com",
+      webauthn_user_id: "dXNlci1oYW5kbGUtdHdv",
+      challenge: null,
+      challenge_expires_at: null,
+      created_by: null,
+      created_at: T - 10,
+      expires_at: T - 10 + 7 * 86_400_000,
+      accepted_at: T + 2,
+      revoked_at: null,
+      user_id: 2,
+    },
+  ],
+  invite_domains: [
+    { invite_id: 1, domain_id: 2, role: "viewer" },
+    { invite_id: 2, domain_id: 1, role: "editor" },
+    { invite_id: 2, domain_id: 2, role: "viewer" },
+  ],
 };
 
 /**

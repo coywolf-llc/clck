@@ -399,10 +399,12 @@ export async function utmValues(
 
 export type LinkWithHost = LinkRow & { hostname: string };
 
-/** The read-only "All domains" list: links of every domain, newest first. */
+/** The read-only "All domains" list: links of the user's domains, newest first. */
 export function listAllDomainLinks(
   db: D1Database,
   f: {
+    /** A user who is not the owner: only the domains with a membership (Q44). Null: all. */
+    memberOf: number | null;
     q?: string | undefined;
     before?: { createdAt: number; id: number } | undefined;
     limit: number;
@@ -410,6 +412,10 @@ export function listAllDomainLinks(
 ): Promise<LinkWithHost[]> {
   const where: string[] = [];
   const params: Param[] = [];
+  if (f.memberOf !== null) {
+    where.push("l.domain_id IN (SELECT ud.domain_id FROM user_domains ud WHERE ud.user_id = ?)");
+    params.push(f.memberOf);
+  }
   if (f.q) {
     const p = likePattern(f.q);
     where.push(

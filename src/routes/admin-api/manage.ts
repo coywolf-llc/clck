@@ -1,5 +1,6 @@
 import { dayOf } from "../../../shared/day";
 import { UTM_FIELDS, type UtmField } from "../../../shared/utm";
+import { visibleDomains } from "../../auth/access";
 import { createApiToken, parseScopes } from "../../auth/api-tokens";
 import { logEvent } from "../../auth/events";
 import { deleteApiToken, listApiTokens } from "../../db/api-tokens";
@@ -9,11 +10,11 @@ import {
   domainHasLinks,
   findDomainByHostname,
   insertDomain,
-  listDomains,
   updateDomain,
 } from "../../db/domains";
 import { listAllDomainLinks, utmValues } from "../../db/links";
 import type { DomainRow } from "../../db/types";
+import { memberCounts } from "../../db/user-domains";
 import type { AppEnv } from "../../env";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
@@ -34,7 +35,15 @@ import {
 } from "../../links/service";
 import { listStatsPart, runParts } from "../../reports/service";
 import type { AdminApp } from "./index";
-import { jsonBody, requireDomainAccess, requireFresh, requireSession } from "./index";
+import {
+  isOwner,
+  jsonBody,
+  requireDomainAccess,
+  requireDomainRole,
+  requireFresh,
+  requireOwner,
+  requireSession,
+} from "./index";
 
 /** The largest page of the links list with `stats=1`: one range read for each link. */
 const LIST_STATS_MAX = 50;
@@ -176,12 +185,25 @@ export function manageRoutes(app: AdminApp): void {
   const base = (c: { env: AppEnv; req: { url: string } }, d: Pick<DomainRow, "hostname">) =>
     domainBaseUrl(c.env, new URL(c.req.url), d);
 
-  // Domains
-  app.get("/domains", async (c) =>
-    json({ domains: (await listDomains(c.env.DB)).map(domainView) }),
-  );
+  // Domains: only the domains of the user, each with the user's role (Q44). The owner also
+  // gets `members`: the number of users with access, the owner included.
+  app.get("/domains", async (c) => {
+    const session = c.get("session");
+    const list = await visibleDomains(c.env.DB, session.user);
+    if (!isOwner(session)) {
+      return json({ domains: list.map((d) => ({ ...domainView(d.domain), role: d.role })) });
+    }
+    const counts = await memberCounts(c.env.DB);
+    return json({
+      domains: list.map((d) => ({
+        ...domainView(d.domain),
+        role: d.role,
+        members: 1 + (counts.get(d.domain.id) ?? 0),
+      })),
+    });
+  });
 
-  app.post("/domains", requireSession("owner"), async (c) => {
+  app.post("/domains", requireOwner, async (c) => {
     const body = await jsonBody(c.req.raw);
     const hostname = normalizeHostname(c.env, body.hostname);
     if (!hostname)
@@ -192,7 +214,7 @@ export function manageRoutes(app: AdminApp): void {
     return json({ domain: domainView(await insertDomain(c.env.DB, hostname)) }, 201);
   });
 
-  app.patch("/domains/:domainId", requireSession("owner"), async (c) => {
+  app.patch("/domains/:domainId", requireOwner, async (c) => {
     const domain = c.get("domain");
     const settings = parseSettings(await jsonBody(c.req.raw), domain);
     if (
@@ -213,7 +235,7 @@ export function manageRoutes(app: AdminApp): void {
   // Removes a domain from CLCK (the D1 row, its API tokens, and its settings). Only a
   // domain without links, and never the primary domain. The owner types the hostname.
   // This does not detach the Workers custom domain: `npm run cf -- domains remove` does.
-  app.delete("/domains/:domainId", requireSession("owner"), requireFresh, async (c) => {
+  app.delete("/domains/:domainId", requireOwner, requireFresh, async (c) => {
     const domain = c.get("domain");
     const body = await jsonBody(c.req.raw);
     if (domain.is_primary === 1 || domain.hostname === primaryHostname(c.env)) {
@@ -278,7 +300,7 @@ export function manageRoutes(app: AdminApp): void {
     });
   });
 
-  app.post("/domains/:domainId/links", requireSession("editor"), async (c) => {
+  app.post("/domains/:domainId/links", requireDomainRole("editor"), async (c) => {
     const domain = c.get("domain");
     const result = await createLink(c.env.DB, domain, await jsonBody(c.req.raw), {
       userId: c.get("session").user_id,
@@ -294,7 +316,7 @@ export function manageRoutes(app: AdminApp): void {
     return json({ link: toView(found.link, found.tags, base(c, domain)) });
   });
 
-  app.patch("/domains/:domainId/links/:id", requireSession("editor"), async (c) => {
+  app.patch("/domains/:domainId/links/:id", requireDomainRole("editor"), async (c) => {
     const domain = c.get("domain");
     const changed = await changeLink(
       c.env.DB,
@@ -309,7 +331,7 @@ export function manageRoutes(app: AdminApp): void {
     return json({ link: toView(changed.link, changed.tags, base(c, domain)) });
   });
 
-  app.delete("/domains/:domainId/links/:id", requireSession("editor"), async (c) => {
+  app.delete("/domains/:domainId/links/:id", requireDomainRole("editor"), async (c) => {
     const domain = c.get("domain");
     await removeLink(c.env.DB, domain.id, Number(c.req.param("id")));
     return new Response(null, { status: 204 });
@@ -327,13 +349,16 @@ export function manageRoutes(app: AdminApp): void {
     return json({ values: await utmValues(c.env.DB, domain.id, field) });
   });
 
-  // "All domains": read only.
+  // "All domains": read only. The links of the user's domains only (Q44): every domain for
+  // the owner, the domains with a membership for any other user.
   app.get("/links", async (c) => {
+    const session = c.get("session");
     if (c.req.query("scope") !== "all") return jsonError(404, "not_found", "Not found.");
     const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50) || 50, 1), 100);
     const cursor = c.req.query("cursor");
     const before = cursor ? decodeCursor(cursor) : undefined;
     const rows = await listAllDomainLinks(c.env.DB, {
+      memberOf: isOwner(session) ? null : session.user_id,
       q: c.req.query("q")?.trim() || undefined,
       before,
       limit,
@@ -347,7 +372,7 @@ export function manageRoutes(app: AdminApp): void {
   });
 
   // API tokens of one domain
-  app.get("/domains/:domainId/tokens", requireSession("owner"), async (c) => {
+  app.get("/domains/:domainId/tokens", requireOwner, async (c) => {
     const domain = c.get("domain");
     const rows = await listApiTokens(c.env.DB, domain.id);
     return json({
@@ -363,7 +388,7 @@ export function manageRoutes(app: AdminApp): void {
     });
   });
 
-  app.post("/domains/:domainId/tokens", requireSession("owner"), async (c) => {
+  app.post("/domains/:domainId/tokens", requireOwner, async (c) => {
     const domain = c.get("domain");
     const body = await jsonBody(c.req.raw);
     const name = typeof body.name === "string" ? body.name.trim().slice(0, 60) : "";
@@ -387,7 +412,7 @@ export function manageRoutes(app: AdminApp): void {
     return json({ token, id: row.id, prefix: row.prefix }, 201);
   });
 
-  app.delete("/domains/:domainId/tokens/:id", requireSession("owner"), async (c) => {
+  app.delete("/domains/:domainId/tokens/:id", requireOwner, async (c) => {
     const domain = c.get("domain");
     if (!(await deleteApiToken(c.env.DB, domain.id, Number(c.req.param("id"))))) {
       return jsonError(404, "not_found", "There is no such token.");

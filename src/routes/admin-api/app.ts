@@ -1,5 +1,6 @@
 import { accountRoutes } from "./account";
 import { authRoutes } from "./auth";
+import { inviteRoutes } from "./auth-invite";
 import { passwordRoutes } from "./auth-password";
 import { recoveryRoutes } from "./auth-recovery";
 import { cloudflareRoutes } from "./cloudflare";
@@ -7,6 +8,7 @@ import { createAdminApi } from "./index";
 import { manageRoutes } from "./manage";
 import { reportRoutes } from "./reports";
 import { setupRoutes } from "./setup";
+import { userRoutes } from "./users";
 
 /** The admin API with all of its routes. */
 export const adminApi = createAdminApi();
@@ -14,9 +16,11 @@ setupRoutes(adminApi);
 authRoutes(adminApi);
 passwordRoutes(adminApi);
 recoveryRoutes(adminApi);
+inviteRoutes(adminApi);
 accountRoutes(adminApi);
 manageRoutes(adminApi);
 // After manageRoutes(): its middleware checks the session and the domain of every
 // /domains/:domainId route, the report routes too.
 reportRoutes(adminApi);
 cloudflareRoutes(adminApi);
+userRoutes(adminApi);

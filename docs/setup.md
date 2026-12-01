@@ -280,7 +280,7 @@ To add the rule automatically, use `npm run setup`, or **Cloudflare** > **Sign-i
 
 If your plan does not offer a field of the expression, remove that part. The two paths are the important part.
 
-The rule matches `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` only. These are the calls that check a passkey, a password, a code, a recovery code, or the setup token. The `/login` page itself only loads the sign-in screen. Cloudflare counts the requests. The app still stores no IP address.
+The rule matches `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` only. These are the calls that check a passkey, a password, a code, a recovery code, an invite link, or the setup token. The `/login` page itself only loads the sign-in screen. Cloudflare counts the requests. The app still stores no IP address.
 
 ## 8. Remove the setup token
 
@@ -384,6 +384,31 @@ The admin does not attach domains itself. Attaching a custom domain needs **Work
 `wrangler deploy` detaches every custom domain that is not in `routes`. `npm run deploy` adds the Worker's attached custom domains to `routes` first, when `CLOUDFLARE_API_TOKEN` is set. So deploy with `npm run deploy`, not `npx wrangler deploy`.
 
 Without `CLOUDFLARE_API_TOKEN` (for example after `npx wrangler login`), `npm run deploy` cannot do this check. It prints a WARNING and continues. Before such a deploy, make sure that every custom domain of the Worker is in `routes`.
+
+## Invite users
+
+The owner can give other people access to the admin. Each user has a role on each domain:
+
+| Role | What the user can do on the domain |
+|---|---|
+| Viewer | See the links, the reports, and the CSV exports. |
+| Editor | Also make, change, and delete links. |
+| No access | Nothing. The domain does not show for the user. A new domain has no members. |
+
+Only the owner manages domains, API tokens, domain settings, users and invites, imports, and the **Cloudflare** screen. Every user manages their own passkeys, password, recovery codes, and sessions in **Account**. There is one owner. An invite cannot make another owner.
+
+An invite is a link for one email address:
+
+- It works one time and ends after 7 days.
+- It works only for an email address that has no account. Your own address does not work.
+- A new invite for the same address ends the old link.
+- CLCK sends no email. You send the link yourself, for example in a chat message.
+- The link has the form `https://<primary-domain>/admin/invite#<token>`. Browsers never send the part after `#` to a server. CLCK stores only a hash of the token, so it cannot show the link again. If you lose the link, make a new invite.
+- The invited person opens the link on the primary domain, adds a passkey, and saves 10 recovery codes. Then they are signed in.
+
+To make an invite, change roles, or remove a user, you must have signed in in the last 15 minutes. A role change applies to the user's next request. When you remove a user, their sessions end at once, and their passkeys and roles are deleted. Their links stay.
+
+The daily job deletes an invite 30 days after it ended. The audit log keeps a row for each invite and each change, with the email address. It never stores the link.
 
 ## Manage Cloudflare from the admin (optional)
 

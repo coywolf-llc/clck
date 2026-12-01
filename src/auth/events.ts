@@ -2,7 +2,8 @@ import { run } from "../db/query";
 
 /**
  * Audit log types. No IP address is stored. `target` holds only the name of what changed
- * (a hostname, a zone, a rule, or a setting), never a value or a token.
+ * (a hostname, a zone, a rule, a setting, or the email address of an invited or changed
+ * user), never a value or a token.
  */
 export type AuthEventType =
   | "setup"
@@ -22,6 +23,11 @@ export type AuthEventType =
   | "session_revoked"
   | "locked"
   | "domain_removed"
+  | "invite_created"
+  | "invite_revoked"
+  | "invite_accepted"
+  | "user_roles_changed"
+  | "user_removed"
   | "cf_baseline_applied"
   | "cf_security_level_changed"
   | "cf_browser_check_changed"

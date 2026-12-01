@@ -202,3 +202,40 @@ export interface WriteUsageRow {
   cron_rows: number;
   clicks_stopped: 0 | 1;
 }
+
+/* Row types for roles and invites (migrations/0005_users_invites.sql). */
+
+/** The role of a user who is not the owner, on one domain (Q44). */
+export type MemberRole = "editor" | "viewer";
+
+/** What a user may do on one domain: the owner has every domain. */
+export type DomainRole = "owner" | MemberRole;
+
+export interface UserDomainRow {
+  user_id: number;
+  domain_id: number;
+  role: MemberRole;
+  created_at: number;
+}
+
+export interface InviteRow {
+  id: number;
+  /** SHA-256 of the token. The token itself is never stored. */
+  token_hash: string;
+  email: string;
+  webauthn_user_id: string;
+  challenge: string | null;
+  challenge_expires_at: number | null;
+  created_by: number | null;
+  created_at: number;
+  expires_at: number;
+  accepted_at: number | null;
+  revoked_at: number | null;
+  user_id: number | null;
+}
+
+export interface InviteDomainRow {
+  invite_id: number;
+  domain_id: number;
+  role: MemberRole;
+}

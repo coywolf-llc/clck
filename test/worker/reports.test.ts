@@ -3,7 +3,6 @@ import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { DAY_MS, dayOf, dayStart, formatDay } from "../../shared/day";
 import { createApiToken, type Scope } from "../../src/auth/api-tokens";
-import { createSession } from "../../src/auth/sessions";
 import { runDailyJob } from "../../src/cron/index";
 import type { AppEnv } from "../../src/env";
 import {
@@ -15,7 +14,7 @@ import {
   sortClicksErrors,
 } from "./helpers/db";
 import { addClicks, hashOf, setRollupDay } from "./helpers/reports";
-import { api, type Owner, PRIMARY, setupOwner } from "./helpers/request";
+import { api, memberSession, type Owner, PRIMARY, setupOwner } from "./helpers/request";
 
 /**
  * The reports service, the admin report routes, and the REST stats routes
@@ -72,16 +71,6 @@ function rest(base: string, path: string, tok: string | null): Promise<Response>
   const headers = new Headers();
   if (tok) headers.set("Authorization", `Bearer ${tok}`);
   return exports.default.fetch(`${base}/api/v1${path}`, { headers });
-}
-
-async function viewerCookie(): Promise<string> {
-  const row = await env.DB.prepare(
-    "INSERT INTO users (email, webauthn_user_id, role, created_at) VALUES ('viewer@example.com', 'v-handle', 'viewer', ?) RETURNING id",
-  )
-    .bind(Date.now())
-    .first<{ id: number }>();
-  const { setCookie } = await createSession(env as AppEnv, (row as { id: number }).id, null);
-  return setCookie.split(";")[0] as string;
 }
 
 function numbersById(list: unknown): Record<number, unknown> {
@@ -562,7 +551,7 @@ describe("reports", () => {
     const fresh = await get<Report & { usage: unknown }>(`/domains/${otherId}/stats`);
     expect(fresh.usage).toMatchObject({ clicks_stopped: true, rollup_day: null });
 
-    const viewer = await viewerCookie();
+    const viewer = (await memberSession("viewer@example.com", { [primaryId]: "viewer" })).cookie;
     const seen = await get<Report & { usage?: unknown }>(`/domains/${primaryId}/stats`, viewer);
     expect(seen.usage).toBeUndefined();
     expect(seen.totals).toEqual(r.totals);

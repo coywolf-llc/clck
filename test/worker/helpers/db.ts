@@ -10,6 +10,10 @@ export const TABLES = [
   "daily_domain_stats",
   "link_totals",
   "write_usage",
+  // Phase 2 roles and invites. They refer to users and domains.
+  "invite_domains",
+  "invites",
+  "user_domains",
   // Phase 1 tables.
   "link_tags",
   "destination_history",

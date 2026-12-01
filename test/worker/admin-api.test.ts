@@ -1,10 +1,8 @@
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
-import { createSession } from "../../src/auth/sessions";
-import type { AppEnv } from "../../src/env";
 import { resetDb } from "./helpers/db";
-import { api, type Owner, setupOwner } from "./helpers/request";
+import { api, memberSession, type Owner, setupOwner } from "./helpers/request";
 
 let owner: Owner;
 let primaryId: number;
@@ -14,16 +12,6 @@ async function addDomain(hostname: string): Promise<number> {
   const res = await api("/domains", { body: { hostname }, cookie: owner.cookie });
   expect(res.status).toBe(201);
   return ((await res.json()) as { domain: { id: number } }).domain.id;
-}
-
-async function viewerCookie(): Promise<string> {
-  const row = await env.DB.prepare(
-    "INSERT INTO users (email, webauthn_user_id, role, created_at) VALUES ('viewer@example.com', 'v-handle', 'viewer', ?) RETURNING id",
-  )
-    .bind(Date.now())
-    .first<{ id: number }>();
-  const { setCookie } = await createSession(env as AppEnv, (row as { id: number }).id, null);
-  return setCookie.split(";")[0] as string;
 }
 
 describe("admin API", () => {
@@ -219,7 +207,7 @@ describe("admin API", () => {
   });
 
   it("does not let a viewer change data", async () => {
-    const viewer = await viewerCookie();
+    const viewer = (await memberSession("viewer@example.com", { [primaryId]: "viewer" })).cookie;
     expect((await api(`/domains/${primaryId}/links`, { cookie: viewer })).status).toBe(200);
     expect(
       (
