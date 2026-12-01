@@ -34,6 +34,12 @@ export function configWarnings(config) {
       `vars.PRIMARY_DOMAIN (${primary}) is not one of the routes patterns. Add it to routes, or the admin cannot be reached.`,
     );
   }
+  const workerName = config.vars?.WORKER_NAME;
+  if (workerName !== undefined && workerName !== config.name) {
+    warnings.push(
+      `vars.WORKER_NAME (${workerName}) is not the Worker name (${config.name}). The Cloudflare screen in the admin uses WORKER_NAME. Set it to ${config.name}.`,
+    );
+  }
   return warnings;
 }
 

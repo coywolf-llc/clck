@@ -1,0 +1,713 @@
+import { EventEmitter } from "node:events";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough, Writable } from "node:stream";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+// @ts-expect-error plain JavaScript module without types
+import { runCf, varProblem } from "../../scripts/cf.mjs";
+// @ts-expect-error plain JavaScript module without types
+import { configWarnings } from "../../scripts/check-config.mjs";
+// @ts-expect-error plain JavaScript module without types
+import { parseJsonc } from "../../scripts/jsonc.mjs";
+// @ts-expect-error plain JavaScript module without types
+import * as perms from "../../scripts/lib/permissions.mjs";
+// @ts-expect-error plain JavaScript module without types
+import * as wc from "../../scripts/lib/wrangler-config.mjs";
+// @ts-expect-error plain JavaScript module without types
+import { setup } from "../../scripts/setup.mjs";
+// @ts-expect-error plain JavaScript module without types
+import { syncRoutes } from "../../scripts/sync-routes.mjs";
+import { ADMIN_TOKEN_PERMISSIONS as SHARED_ADMIN } from "../../shared/cloudflare";
+
+const { ADMIN_TOKEN_PERMISSIONS, SETUP_TOKEN_PERMISSIONS } = perms;
+const SETUP = "setup-token-0123456789-secret";
+const ADMIN = "admin-token-9876543210-secret";
+const ACCOUNT = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6";
+const ZONE = "0123456789abcdef0123456789abcdef";
+const PROBE = `DELETE /accounts/${ACCOUNT}/workers/scripts/clck/secrets/CLCK_PERMISSION_CHECK_NOT_A_SECRET`;
+
+type Reply = { status?: number; result?: unknown; errors?: unknown[]; resultInfo?: unknown };
+type Route = (call: FetchCall) => Reply;
+interface FetchCall {
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  body: unknown;
+  auth: string | null;
+}
+
+const ok = (result: unknown): Reply => ({ result, resultInfo: { total_pages: 1 } });
+const denied = (): Reply => ({
+  status: 403,
+  errors: [{ code: 10000, message: "Authentication error" }],
+});
+const missing = (): Reply => ({ status: 404, errors: [{ code: 10007, message: "Not found" }] });
+
+/** A fake Cloudflare API (and /_health) as an injectable fetch. */
+function fakeFetch(routes: Record<string, Route>) {
+  const calls: FetchCall[] = [];
+  const fetch = async (input: string, init: RequestInit = {}) => {
+    const url = new URL(input);
+    if (url.pathname === "/_health") return new Response("ok", { status: 200 });
+    const path = url.pathname.replace("/client/v4", "");
+    const call: FetchCall = {
+      method: (init.method ?? "GET").toUpperCase(),
+      path,
+      query: url.searchParams,
+      body: init.body ? JSON.parse(String(init.body)) : undefined,
+      auth: new Headers(init.headers).get("Authorization"),
+    };
+    calls.push(call);
+    const route = routes[`${call.method} ${path}`];
+    const reply = route
+      ? route(call)
+      : { status: 400, errors: [{ code: 1, message: `No fake ${call.method} ${path}` }] };
+    const status = reply.status ?? 200;
+    return Response.json(
+      {
+        success: status < 400,
+        errors: reply.errors ?? [],
+        result: reply.result ?? null,
+        result_info: reply.resultInfo,
+      },
+      { status },
+    );
+  };
+  return { fetch, calls };
+}
+
+interface SpawnCall {
+  command: string;
+  args: string[];
+  input: string;
+  env: Record<string, string>;
+  inherit: boolean;
+}
+
+/** A fake child_process.spawn. `reply` decides the exit code and stdout of each command. */
+function fakeSpawn(reply: (c: SpawnCall) => { code?: number; stdout?: string } = () => ({})) {
+  const calls: SpawnCall[] = [];
+  const spawn = (
+    command: string,
+    args: string[],
+    opts: { env: Record<string, string>; stdio: unknown },
+  ) => {
+    const child = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    const inherit = opts.stdio === "inherit";
+    let input = "";
+    const finish = () => {
+      const call = { command, args, input, env: opts.env, inherit };
+      calls.push(call);
+      const r = reply(call);
+      if (inherit) {
+        setImmediate(() => child.emit("close", r.code ?? 0));
+        return;
+      }
+      const stdout = child.stdout as PassThrough;
+      stdout.on("end", () => child.emit("close", r.code ?? 0));
+      stdout.end(r.stdout ?? "");
+      (child.stderr as PassThrough).end("");
+    };
+    if (inherit) setImmediate(finish);
+    else {
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.stdin = new Writable({
+        write(chunk, _enc, cb) {
+          input += chunk;
+          cb();
+        },
+        final(cb) {
+          cb();
+          setImmediate(finish);
+        },
+      });
+    }
+    return child;
+  };
+  return { spawn, calls };
+}
+
+function fakeIo(answers: string[] = [], interactive = false) {
+  const out: string[] = [];
+  const next = () => (answers.length ? (answers.shift() as string) : null);
+  return {
+    out,
+    io: {
+      interactive,
+      print: (t = "") => out.push(String(t)),
+      warn: (t: string) => out.push(String(t)),
+      ask: async () => next(),
+      askHidden: async () => next(),
+      confirm: async () => next() === "y",
+      typed: async (expected: string) => next() === expected,
+      close() {},
+    },
+  };
+}
+
+let dir: string;
+let configPath: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "clck-scripts-"));
+  configPath = join(dir, "wrangler.jsonc");
+  copyFileSync("wrangler.jsonc", configPath);
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const read = () => readFileSync(configPath, "utf8");
+const comments = (text: string) => text.split("\n").filter((l) => l.trim().startsWith("//"));
+
+describe("wrangler.jsonc text edits", () => {
+  it("sets known keys and keeps every comment", () => {
+    const before = read();
+    let t = wc.setTopLevelString(before, "account_id", ACCOUNT);
+    t = wc.setDatabaseId(t, "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b");
+    t = wc.setVar(t, "PRIMARY_DOMAIN", "go.example.org");
+    t = wc.setVar(t, "NEW_VAR", "x");
+    t = wc.addCustomDomainRoute(t, "two.example.net");
+    expect(comments(t)).toEqual(comments(before));
+    const c = parseJsonc(t);
+    expect(c.account_id).toBe(ACCOUNT);
+    expect(c.d1_databases[0].database_id).toBe("4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b");
+    expect(c.vars.PRIMARY_DOMAIN).toBe("go.example.org");
+    expect(c.vars.NEW_VAR).toBe("x");
+    expect(c.vars.UNIQUE_VISITORS).toBe("on");
+    expect(c.routes).toEqual([
+      { pattern: "links.example.com", custom_domain: true },
+      { pattern: "two.example.net", custom_domain: true },
+    ]);
+    // A second edit changes the value in place.
+    const again = wc.setTopLevelString(t, "account_id", "f".repeat(32));
+    expect(parseJsonc(again).account_id).toBe("f".repeat(32));
+    expect(again.match(/"account_id"/g)).toHaveLength(1);
+    // Removing a route leaves the rest.
+    expect(parseJsonc(wc.removeRoute(t, "links.example.com")).routes).toEqual([
+      { pattern: "two.example.net", custom_domain: true },
+    ]);
+    // Adding a route that is there changes nothing.
+    expect(wc.addCustomDomainRoute(t, "two.example.net")).toBe(t);
+  });
+
+  it("does not take a commented-out key or a key inside a string", () => {
+    const text = `{
+  // "account_id": "old",
+  "name": "clck", // "vars": {}
+  "vars": { "A": "has \\"quotes\\" and // slashes" }
+}`;
+    const t = wc.setVar(wc.setTopLevelString(text, "account_id", "new"), "B", "2");
+    expect(t).toContain('// "account_id": "old",');
+    const c = parseJsonc(t);
+    expect(c).toEqual({
+      name: "clck",
+      vars: { A: 'has "quotes" and // slashes', B: "2" },
+      account_id: "new",
+    });
+  });
+});
+
+describe("token permission lists", () => {
+  it("match between the Worker and the scripts", () => {
+    expect(ADMIN_TOKEN_PERMISSIONS.map((p: { label: string }) => p.label)).toEqual(
+      SHARED_ADMIN.map((p) => p.label),
+    );
+    expect(SETUP_TOKEN_PERMISSIONS.length).toBeGreaterThan(0);
+  });
+
+  it("never give the admin token Workers Scripts Edit", () => {
+    expect(SHARED_ADMIN.some((p) => /Workers Scripts > Edit/.test(p.label))).toBe(false);
+  });
+});
+
+describe("check-config", () => {
+  it("warns when WORKER_NAME is not the Worker name", () => {
+    const c = parseJsonc(read());
+    c.vars.PRIMARY_DOMAIN = "go.example.org";
+    c.routes = [{ pattern: "go.example.org", custom_domain: true }];
+    expect(configWarnings(c)).toEqual([]);
+    c.vars.WORKER_NAME = "other";
+    expect(configWarnings(c)).toEqual([expect.stringContaining("WORKER_NAME")]);
+  });
+});
+
+describe("sync-routes", () => {
+  it("adds attached custom domains that are missing from routes", async () => {
+    const { fetch, calls } = fakeFetch({
+      [`GET /accounts/${ACCOUNT}/workers/domains`]: () =>
+        ok([
+          { id: "1", hostname: "links.example.com", service: "clck" },
+          { id: "2", hostname: "New.Example.org", service: "clck" },
+          { id: "3", hostname: "other.example.org", service: "someone-else" },
+        ]),
+    });
+    const printed: string[] = [];
+    const res = await syncRoutes({
+      configPath,
+      token: SETUP,
+      accountId: ACCOUNT,
+      fetch,
+      print: (t: string) => printed.push(t),
+    });
+    expect(res.added).toEqual(["new.example.org"]);
+    expect(calls[0]?.query.get("service")).toBe("clck");
+    expect(parseJsonc(read()).routes).toEqual([
+      { pattern: "links.example.com", custom_domain: true },
+      { pattern: "new.example.org", custom_domain: true },
+    ]);
+    expect(printed.join("\n")).toContain("new.example.org");
+    expect(printed.join("\n")).not.toContain(SETUP);
+  });
+
+  it("does nothing without a token, and fails (stopping the deploy) when the API fails", async () => {
+    const before = read();
+    expect((await syncRoutes({ configPath, token: "", print: () => {} })).skipped).toBe(true);
+    expect(read()).toBe(before);
+    const { fetch } = fakeFetch({ [`GET /accounts/${ACCOUNT}/workers/domains`]: () => denied() });
+    await expect(
+      syncRoutes({ configPath, token: SETUP, accountId: ACCOUNT, fetch, print: () => {} }),
+    ).rejects.toThrow();
+    expect(read()).toBe(before);
+  });
+});
+
+describe("npm run cf", () => {
+  const base = (extra: Record<string, Route> = {}) =>
+    fakeFetch({
+      "GET /accounts": () => ok([{ id: ACCOUNT, name: "Owner" }]),
+      ...extra,
+    });
+  const deps = (o: {
+    fetch?: unknown;
+    spawn?: unknown;
+    io: unknown;
+    env?: Record<string, string>;
+  }) => ({
+    env: { PATH: "/usr/bin", CLOUDFLARE_API_TOKEN: SETUP, ...(o.env ?? {}) },
+    configPath,
+    ...o,
+  });
+
+  it("refuses to delete ENCRYPTION_KEY and SESSION_SECRET", async () => {
+    const { spawn, calls } = fakeSpawn();
+    for (const name of ["ENCRYPTION_KEY", "SESSION_SECRET"]) {
+      const { io, out } = fakeIo(["y", name]);
+      const code = await runCf(
+        ["secrets", "delete", name, "--confirm", name],
+        deps({ fetch: base().fetch, spawn, io }),
+      );
+      expect(code).toBe(1);
+      expect(out.join("\n")).toContain("cannot be deleted");
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("needs the name typed before ENCRYPTION_KEY changes, and shows a random key one time", async () => {
+    const { spawn, calls } = fakeSpawn();
+    const bytes = () => Buffer.alloc(32, 7);
+    const refused = fakeIo([], false);
+    expect(
+      await runCf(["secrets", "set", "ENCRYPTION_KEY", "--random"], {
+        ...deps({ fetch: base().fetch, spawn, io: refused.io }),
+        randomBytes: bytes,
+      }),
+    ).toBe(1);
+    expect(refused.out.join("\n")).toContain("--confirm ENCRYPTION_KEY");
+    expect(calls).toEqual([]);
+
+    const { io, out } = fakeIo(["ENCRYPTION_KEY"], true);
+    const code = await runCf(["secrets", "set", "ENCRYPTION_KEY", "--random"], {
+      ...deps({ fetch: base().fetch, spawn, io }),
+      randomBytes: bytes,
+    });
+    expect(code).toBe(0);
+    const value = Buffer.alloc(32, 7).toString("base64");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      command: "npx",
+      args: ["wrangler", "secret", "put", "ENCRYPTION_KEY"],
+      input: value,
+    });
+    expect(calls[0]?.args.join(" ")).not.toContain(value); // never in the arguments
+    expect(calls[0]?.env.CLOUDFLARE_API_TOKEN).toBe(SETUP);
+    expect(calls[0]?.env.CLOUDFLARE_ACCOUNT_ID).toBe(ACCOUNT);
+    expect(out.filter((l) => l === value)).toHaveLength(1);
+    expect(out.join("\n")).toContain("password manager");
+    expect(out.join("\n")).not.toContain(SETUP);
+  });
+
+  it("never prints a random SESSION_SECRET", async () => {
+    const { spawn, calls } = fakeSpawn();
+    const { io, out } = fakeIo([], false);
+    const code = await runCf(
+      ["secrets", "set", "SESSION_SECRET", "--random", "--confirm", "SESSION_SECRET"],
+      {
+        ...deps({ fetch: base().fetch, spawn, io }),
+        randomBytes: () => Buffer.alloc(32, 9),
+      },
+    );
+    expect(code).toBe(0);
+    const value = Buffer.alloc(32, 9).toString("base64");
+    expect(calls[0]?.input).toBe(value);
+    expect(out.join("\n")).not.toContain(value);
+  });
+
+  it("stores CF_API_TOKEN only when it is a narrow admin token", async () => {
+    const { spawn, calls } = fakeSpawn();
+    const routes = (probe: () => Reply) =>
+      base({ "GET /user/tokens/verify": () => ok({ status: "active" }), [PROBE]: probe });
+
+    const same = fakeIo([SETUP], false);
+    expect(
+      await runCf(
+        ["secrets", "set", "CF_API_TOKEN", "--confirm", "CF_API_TOKEN"],
+        deps({ fetch: routes(denied).fetch, spawn, io: same.io }),
+      ),
+    ).toBe(1);
+    expect(same.out.join("\n")).toContain("This is your setup token");
+
+    const broad = fakeIo([ADMIN], false);
+    const broadFetch = routes(missing);
+    expect(
+      await runCf(
+        ["secrets", "set", "CF_API_TOKEN", "--confirm", "CF_API_TOKEN"],
+        deps({ fetch: broadFetch.fetch, spawn, io: broad.io }),
+      ),
+    ).toBe(1);
+    expect(broad.out.join("\n")).toContain("can edit Workers scripts");
+    expect(broadFetch.calls.find((c) => c.method === "DELETE")?.auth).toBe(`Bearer ${ADMIN}`);
+    expect(calls).toEqual([]);
+
+    const narrow = fakeIo([ADMIN], false);
+    expect(
+      await runCf(
+        ["secrets", "set", "CF_API_TOKEN", "--confirm", "CF_API_TOKEN"],
+        deps({ fetch: routes(denied).fetch, spawn, io: narrow.io }),
+      ),
+    ).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      args: ["wrangler", "secret", "put", "CF_API_TOKEN"],
+      input: ADMIN,
+    });
+    expect(narrow.out.join("\n")).not.toContain(ADMIN);
+  });
+
+  it("lists secret names from wrangler", async () => {
+    const { spawn } = fakeSpawn(() => ({
+      stdout: 'warning text\n[\n  { "name": "SESSION_SECRET", "type": "secret_text" }\n]\n',
+    }));
+    const { io, out } = fakeIo();
+    expect(await runCf(["secrets", "list"], deps({ fetch: base().fetch, spawn, io }))).toBe(0);
+    expect(out).toEqual(["SESSION_SECRET"]);
+  });
+
+  it("checks variable values", () => {
+    const c = parseJsonc(read());
+    expect(varProblem("UNIQUE_VISITORS", "maybe", c)).toMatch(/on or off/);
+    expect(varProblem("UNIQUE_VISITORS", "off", c)).toBeNull();
+    expect(varProblem("RAW_CLICK_RETENTION_DAYS", "0", c)).toMatch(/whole number/);
+    expect(varProblem("RAW_CLICK_RETENTION_DAYS", "1.5", c)).toMatch(/whole number/);
+    expect(varProblem("RAW_CLICK_RETENTION_DAYS", "30", c)).toBeNull();
+    expect(varProblem("SESSION_SECRET", "x", c)).toMatch(/is a secret/);
+    expect(varProblem("lower", "x", c)).toMatch(/capital/);
+    expect(varProblem("PRIMARY_DOMAIN", "go.example.org", c)).toMatch(/not in routes/);
+    expect(varProblem("WORKER_NAME", "other", c)).toMatch(/must match/);
+  });
+
+  it("changes a variable in wrangler.jsonc, keeps the other vars, and deploys when asked", async () => {
+    const { spawn, calls } = fakeSpawn();
+    const { io } = fakeIo();
+    expect(
+      await runCf(["vars", "set", "UNIQUE_VISITORS", "off", "--deploy"], deps({ spawn, io })),
+    ).toBe(0);
+    const c = parseJsonc(read());
+    expect(c.vars).toMatchObject({
+      UNIQUE_VISITORS: "off",
+      RAW_CLICK_RETENTION_DAYS: "90",
+      PRIMARY_DOMAIN: "links.example.com",
+    });
+    expect(calls).toEqual([
+      expect.objectContaining({ command: "npm", args: ["run", "deploy"], inherit: true }),
+    ]);
+  });
+
+  it("needs the name typed to change PRIMARY_DOMAIN", async () => {
+    writeFileSync(configPath, wc.addCustomDomainRoute(read(), "go.example.org"));
+    const { spawn } = fakeSpawn();
+    const no = fakeIo(["nope"], true);
+    expect(
+      await runCf(
+        ["vars", "set", "PRIMARY_DOMAIN", "go.example.org", "--no-deploy"],
+        deps({ spawn, io: no.io }),
+      ),
+    ).toBe(1);
+    expect(no.out.join("\n")).toContain("every passkey stops working");
+    expect(parseJsonc(read()).vars.PRIMARY_DOMAIN).toBe("links.example.com");
+    const yes = fakeIo(["PRIMARY_DOMAIN"], true);
+    expect(
+      await runCf(
+        ["vars", "set", "PRIMARY_DOMAIN", "go.example.org", "--no-deploy"],
+        deps({ spawn, io: yes.io }),
+      ),
+    ).toBe(0);
+    expect(parseJsonc(read()).vars.PRIMARY_DOMAIN).toBe("go.example.org");
+  });
+
+  it("adds a domain: asks before it deletes DNS records, attaches it, and adds the route", async () => {
+    const records = [
+      { id: "r1", type: "CNAME", name: "go.example.com", content: "old.example.net" },
+    ];
+    const { fetch, calls } = base({
+      [`GET /accounts/${ACCOUNT}/workers/domains`]: () => ok([]),
+      "GET /zones": () => ok([{ id: ZONE, name: "example.com" }]),
+      [`GET /zones/${ZONE}/dns_records`]: () => ok(records),
+      [`DELETE /zones/${ZONE}/dns_records/r1`]: () => ok({ id: "r1" }),
+      [`PUT /accounts/${ACCOUNT}/workers/domains`]: (c) => ok({ id: "d1", ...(c.body as object) }),
+    });
+    const declined = fakeIo(["n"], true);
+    expect(
+      await runCf(["domains", "add", "go.example.com"], deps({ fetch, io: declined.io })),
+    ).toBe(1);
+    expect(calls.some((c) => c.method !== "GET")).toBe(false);
+
+    const { io } = fakeIo(["y"], true);
+    expect(await runCf(["domains", "add", "Go.Example.com"], deps({ fetch, io }))).toBe(0);
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.path)).toEqual([
+      `/zones/${ZONE}/dns_records/r1`,
+    ]);
+    expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
+      hostname: "go.example.com",
+      service: "clck",
+      zone_id: ZONE,
+    });
+    expect(wc.routePatterns(parseJsonc(read()))).toContain("go.example.com");
+  });
+
+  it("removes a domain after the hostname is typed, never the primary domain", async () => {
+    writeFileSync(configPath, wc.addCustomDomainRoute(read(), "go.example.com"));
+    const { fetch, calls } = base({
+      [`GET /accounts/${ACCOUNT}/workers/domains`]: () =>
+        ok([{ id: "d1", hostname: "go.example.com", service: "clck" }]),
+      [`DELETE /accounts/${ACCOUNT}/workers/domains/d1`]: () => ok(null),
+    });
+    const primary = fakeIo(["links.example.com"], true);
+    expect(
+      await runCf(["domains", "remove", "links.example.com"], deps({ fetch, io: primary.io })),
+    ).toBe(1);
+    const wrong = fakeIo(["go.example"], true);
+    expect(
+      await runCf(["domains", "remove", "go.example.com"], deps({ fetch, io: wrong.io })),
+    ).toBe(1);
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+    const { io } = fakeIo(["go.example.com"], true);
+    expect(await runCf(["domains", "remove", "go.example.com"], deps({ fetch, io }))).toBe(0);
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+    expect(wc.routePatterns(parseJsonc(read()))).not.toContain("go.example.com");
+  });
+
+  it("runs wrangler for versions and rollback, with the token in the env only", async () => {
+    const { spawn, calls } = fakeSpawn();
+    const { io } = fakeIo();
+    expect(await runCf(["versions", "list"], deps({ fetch: base().fetch, spawn, io }))).toBe(0);
+    expect(
+      await runCf(
+        ["rollback", "0f1e2d3c-aaaa-bbbb-cccc-0123456789ab"],
+        deps({ fetch: base().fetch, spawn, io }),
+      ),
+    ).toBe(0);
+    expect(await runCf(["rollback", "x; rm -rf /"], deps({ fetch: base().fetch, spawn, io }))).toBe(
+      1,
+    );
+    expect(calls.map((c) => c.args)).toEqual([
+      ["wrangler", "versions", "list"],
+      ["wrangler", "rollback", "0f1e2d3c-aaaa-bbbb-cccc-0123456789ab"],
+    ]);
+    for (const c of calls) expect(c.args.join(" ")).not.toContain(SETUP);
+  });
+
+  it("needs CLOUDFLARE_API_TOKEN", async () => {
+    const { io, out } = fakeIo();
+    expect(await runCf(["secrets", "list"], { env: {}, configPath, io })).toBe(1);
+    expect(out.join("\n")).toContain("CLOUDFLARE_API_TOKEN");
+  });
+});
+
+describe("npm run setup", () => {
+  function setupFetch(
+    state: { d1: boolean; conflicts?: boolean },
+    extra: Record<string, Route> = {},
+  ) {
+    return fakeFetch({
+      "GET /user/tokens/verify": () => ok({ status: "active" }),
+      "GET /accounts": () => ok([{ id: ACCOUNT, name: "Owner" }]),
+      "GET /zones": () => ok([{ id: ZONE, name: "example.com" }]),
+      [`GET /accounts/${ACCOUNT}/workers/domains`]: () => ok([]),
+      [`GET /zones/${ZONE}/dns_records`]: () =>
+        ok(
+          state.conflicts
+            ? [{ id: "r1", type: "A", name: "go.example.com", content: "192.0.2.1" }]
+            : [],
+        ),
+      [`GET /accounts/${ACCOUNT}/d1/database`]: () =>
+        ok(state.d1 ? [{ uuid: "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b", name: "clck" }] : []),
+      [`POST /accounts/${ACCOUNT}/d1/database`]: () => {
+        state.d1 = true;
+        return ok({ uuid: "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b", name: "clck" });
+      },
+      [PROBE]: () => denied(),
+      [`GET /zones/${ZONE}/rulesets/phases/http_ratelimit/entrypoint`]: () => missing(),
+      [`PUT /zones/${ZONE}/rulesets/phases/http_ratelimit/entrypoint`]: () => ok({ id: "rs" }),
+      ...extra,
+    });
+  }
+
+  it("sets everything up, shows two secrets one time, and never prints a token", async () => {
+    const state = { d1: false };
+    const { fetch, calls } = setupFetch(state);
+    let secrets: string[] = [];
+    const { spawn, calls: runs } = fakeSpawn((c) => {
+      if (c.args[1] === "secret" && c.args[2] === "list") {
+        return { stdout: JSON.stringify(secrets.map((name) => ({ name, type: "secret_text" }))) };
+      }
+      if (c.args[1] === "secret" && c.args[2] === "put") secrets.push(c.args[3] as string);
+      return {};
+    });
+    const { io, out } = fakeIo();
+    const code = await setup(["--domain", "go.example.com", "--yes"], {
+      env: { CLOUDFLARE_API_TOKEN: SETUP, CLCK_ADMIN_TOKEN: ADMIN },
+      configPath,
+      io,
+      fetch,
+      spawn,
+      sleep: async () => {},
+      randomBytes: (() => {
+        let n = 0;
+        return () => Buffer.alloc(32, ++n);
+      })(),
+    });
+    expect(code).toBe(0);
+    const c = parseJsonc(read());
+    expect(c.account_id).toBe(ACCOUNT);
+    expect(c.d1_databases[0].database_id).toBe("4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b");
+    expect(c.vars).toMatchObject({
+      PRIMARY_DOMAIN: "go.example.com",
+      WORKER_NAME: "clck",
+      CF_ACCOUNT_ID: ACCOUNT,
+    });
+    expect(c.routes).toEqual([{ pattern: "go.example.com", custom_domain: true }]);
+    expect(comments(read()).length).toBeGreaterThanOrEqual(
+      comments(readFileSync("wrangler.jsonc", "utf8")).length,
+    );
+
+    const puts = runs.filter((r) => r.args[2] === "put");
+    expect(puts.map((r) => r.args[3])).toEqual([
+      "SESSION_SECRET",
+      "ENCRYPTION_KEY",
+      "SETUP_TOKEN",
+      "CF_API_TOKEN",
+    ]);
+    const value = (name: string) => puts.find((r) => r.args[3] === name)?.input as string;
+    const printed = out.join("\n");
+    expect(printed).not.toContain(value("SESSION_SECRET"));
+    expect(out.filter((l) => l === value("ENCRYPTION_KEY"))).toHaveLength(1);
+    expect(out.filter((l) => l === value("SETUP_TOKEN"))).toHaveLength(1);
+    expect(value("CF_API_TOKEN")).toBe(ADMIN);
+    expect(printed).not.toContain(SETUP);
+    expect(printed).not.toContain(ADMIN);
+    for (const r of runs) expect(r.args.join(" ")).not.toMatch(/token-/);
+
+    const rule = calls.find((x) => x.method === "PUT" && x.path.includes("http_ratelimit"))
+      ?.body as {
+      rules: { ratelimit: { period: number }; expression: string }[];
+    };
+    expect(rule.rules[0]?.ratelimit.period).toBe(10);
+    expect(rule.rules[0]?.expression).toContain('http.host eq "go.example.com"');
+    expect(runs.at(-1)).toMatchObject({ command: "npm", args: ["run", "deploy"], inherit: true });
+    expect(printed).toContain("https://go.example.com/admin/setup");
+    expect(printed).toContain("npm run cf -- secrets delete SETUP_TOKEN");
+
+    // A second run changes nothing that exists: no new database, no new secrets.
+    const before = calls.length;
+    const runsBefore = runs.length;
+    const again = fakeIo();
+    const code2 = await setup(["--domain", "go.example.com", "--yes", "--skip-deploy"], {
+      env: { CLOUDFLARE_API_TOKEN: SETUP },
+      configPath,
+      io: again.io,
+      fetch,
+      spawn,
+      sleep: async () => {},
+    });
+    expect(code2).toBe(0);
+    expect(
+      calls.slice(before).some((x) => x.method === "POST" && x.path.endsWith("/d1/database")),
+    ).toBe(false);
+    expect(runs.slice(runsBefore).filter((r) => r.args[2] === "put")).toEqual([]);
+    expect(again.out.join("\n")).toContain("ENCRYPTION_KEY exists");
+    secrets = [];
+  });
+
+  it("asks before it deletes DNS records, and stops without a yes", async () => {
+    const { fetch, calls } = setupFetch({ d1: true, conflicts: true });
+    const { spawn, calls: runs } = fakeSpawn();
+    const { io, out } = fakeIo(["n"], true);
+    const code = await setup(["--domain", "go.example.com"], {
+      env: { CLOUDFLARE_API_TOKEN: SETUP },
+      configPath,
+      io,
+      fetch,
+      spawn,
+    });
+    expect(code).toBe(1);
+    expect(out.join("\n")).toContain("A go.example.com -> 192.0.2.1");
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(runs).toEqual([]);
+  });
+
+  it("stops when the zone is not in the account", async () => {
+    const { fetch } = setupFetch({ d1: true });
+    const { io, out } = fakeIo();
+    expect(
+      await setup(["--domain", "go.nowhere.test", "--yes"], {
+        env: { CLOUDFLARE_API_TOKEN: SETUP },
+        configPath,
+        io,
+        fetch,
+      }),
+    ).toBe(1);
+    expect(out.join("\n")).toContain("No zone in this account holds go.nowhere.test");
+  });
+
+  it("never stores the setup token, or a token that can edit Workers, as CF_API_TOKEN", async () => {
+    for (const [admin, probe, message] of [
+      [SETUP, denied, "This is your setup token"],
+      [ADMIN, missing, "can edit Workers scripts"],
+    ] as const) {
+      const { fetch } = setupFetch({ d1: true }, { [PROBE]: probe });
+      const { spawn, calls: runs } = fakeSpawn((c) =>
+        c.args[2] === "list" ? { stdout: "[]" } : {},
+      );
+      const { io, out } = fakeIo();
+      const code = await setup(["--domain", "go.example.com", "--yes", "--skip-deploy"], {
+        env: { CLOUDFLARE_API_TOKEN: SETUP, CLCK_ADMIN_TOKEN: admin },
+        configPath,
+        io,
+        fetch,
+        spawn,
+      });
+      expect(code).toBe(0);
+      expect(out.join("\n")).toContain(message);
+      expect(runs.some((r) => r.args[3] === "CF_API_TOKEN")).toBe(false);
+    }
+  });
+
+  it("explains the setup token's permissions when it is missing", async () => {
+    const { io, out } = fakeIo();
+    expect(await setup([], { env: {}, configPath, io })).toBe(1);
+    expect(out.join("\n")).toContain("Account > Workers Scripts > Edit");
+  });
+});
