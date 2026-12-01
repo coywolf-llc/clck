@@ -1,0 +1,148 @@
+import type { ComponentChildren } from "preact";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
+
+export interface ConfirmProps {
+  open: boolean;
+  title: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+  children?: ComponentChildren;
+}
+
+/**
+ * A modal confirm dialog with <dialog> and showModal(). The safe action (Cancel) has
+ * focus first. Esc and Cancel close it. No light dismiss for destructive actions.
+ */
+export function ConfirmDialog(props: ConfirmProps) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useEffect(() => {
+    const d = ref.current;
+    if (!d) return;
+    if (props.open && !d.open) {
+      if (typeof d.showModal === "function") d.showModal();
+      else d.setAttribute("open", "");
+    } else if (!props.open && d.open) {
+      d.close();
+    }
+  }, [props.open]);
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={titleId}
+      onClose={() => props.onClose()}
+      onCancel={() => props.onClose()}
+    >
+      <div class="stack">
+        <h2 id={titleId}>{props.title}</h2>
+        {props.children}
+        <div class="cluster">
+          <button type="button" class="button" autofocus onClick={() => props.onClose()}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            class={props.danger ? "button danger" : "button primary"}
+            onClick={() => props.onConfirm()}
+          >
+            {props.confirmLabel}
+          </button>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
+export interface TypedConfirmProps {
+  open: boolean;
+  title: string;
+  /** The text that the owner must type, for example a hostname or a rule name. */
+  expected: string;
+  confirmLabel: string;
+  onConfirm: (typed: string) => void;
+  onClose: () => void;
+  children?: ComponentChildren;
+}
+
+/**
+ * A confirm dialog for destructive changes: the owner types a name before the change.
+ * The server checks the typed text too. Cancel has focus first; no light dismiss.
+ */
+export function TypedConfirmDialog(props: TypedConfirmProps) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const inputId = useId();
+  const [typed, setTyped] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const d = ref.current;
+    if (!d) return;
+    if (props.open && !d.open) {
+      setTyped("");
+      setError(null);
+      if (typeof d.showModal === "function") d.showModal();
+      else d.setAttribute("open", "");
+    } else if (!props.open && d.open) {
+      d.close();
+    }
+  }, [props.open]);
+  const submit = (e: Event) => {
+    e.preventDefault();
+    if (typed.trim() !== props.expected) {
+      setError(`Type ${props.expected} exactly.`);
+      return;
+    }
+    props.onConfirm(typed.trim());
+  };
+  const errorId = `${inputId}-error`;
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={titleId}
+      onClose={() => props.onClose()}
+      onCancel={() => props.onClose()}
+    >
+      <form class="stack" onSubmit={submit} noValidate>
+        <h2 id={titleId}>{props.title}</h2>
+        {props.children}
+        <div class="field">
+          <label for={inputId}>
+            To confirm, type <strong>{props.expected}</strong>
+          </label>
+          <input
+            id={inputId}
+            class="input"
+            type="text"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck={false}
+            value={typed}
+            aria-invalid={error ? "true" : "false"}
+            {...(error ? { "aria-describedby": errorId } : {})}
+            onInput={(e) => {
+              setTyped((e.currentTarget as HTMLInputElement).value);
+              setError(null);
+            }}
+          />
+          {error ? (
+            <p id={errorId} class="error-text">
+              <span class="visually-hidden">Error: </span>
+              {error}
+            </p>
+          ) : null}
+        </div>
+        <div class="cluster">
+          <button type="button" class="button" autofocus onClick={() => props.onClose()}>
+            Cancel
+          </button>
+          <button type="submit" class="button danger">
+            {props.confirmLabel}
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}

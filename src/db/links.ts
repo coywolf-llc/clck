@@ -1,0 +1,369 @@
+import { all, first, type Param, stmt } from "./query";
+import type { LinkRow, LinkSource, QueryMode, StatusCode } from "./types";
+
+export interface NewLink {
+  slug: string;
+  destination: string;
+  title: string | null;
+  status_code: StatusCode;
+  query_mode: QueryMode;
+  utm_source: string | null;
+  utm_medium: string | null;
+  utm_campaign: string | null;
+  utm_term: string | null;
+  utm_content: string | null;
+  utm_extra: string | null;
+  note: string | null;
+  source: LinkSource;
+  external_key: string | null;
+  created_by: number | null;
+}
+
+export function findLinkById(
+  db: D1Database,
+  domainId: number,
+  id: number,
+): Promise<LinkRow | null> {
+  return first<LinkRow>(
+    db,
+    "SELECT * FROM links WHERE domain_id = ? AND id = ? AND deleted_at IS NULL",
+    domainId,
+    id,
+  );
+}
+
+/** Any link with this slug on the domain, deleted or not. */
+export function findLinkBySlug(
+  db: D1Database,
+  domainId: number,
+  slug: string,
+): Promise<LinkRow | null> {
+  return first<LinkRow>(db, "SELECT * FROM links WHERE domain_id = ? AND slug = ?", domainId, slug);
+}
+
+/** Any link with this external key on the domain, deleted or not. */
+export function findLinkByExternalKey(
+  db: D1Database,
+  domainId: number,
+  key: string,
+): Promise<LinkRow | null> {
+  return first<LinkRow>(
+    db,
+    "SELECT * FROM links WHERE domain_id = ? AND external_key = ?",
+    domainId,
+    key,
+  );
+}
+
+/**
+ * Inserts a link and its tags in one batch (one transaction).
+ * Throws a UNIQUE error when the slug or the external key is taken.
+ */
+export async function insertLink(
+  db: D1Database,
+  domainId: number,
+  link: NewLink,
+  tags: string[],
+  now: number,
+): Promise<LinkRow> {
+  const insert = stmt(
+    db,
+    `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
+       utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
+       external_key, created_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+    domainId,
+    link.slug,
+    link.destination,
+    link.title,
+    link.status_code,
+    link.query_mode,
+    link.utm_source,
+    link.utm_medium,
+    link.utm_campaign,
+    link.utm_term,
+    link.utm_content,
+    link.utm_extra,
+    link.note,
+    link.source,
+    link.external_key,
+    link.created_by,
+    now,
+    now,
+  );
+  const tagInserts = tags.map((tag) =>
+    stmt(
+      db,
+      `INSERT INTO link_tags (domain_id, link_id, tag)
+       SELECT domain_id, id, ? FROM links WHERE domain_id = ? AND slug = ?`,
+      tag,
+      domainId,
+      link.slug,
+    ),
+  );
+  const [result] = await db.batch<LinkRow>([insert, ...tagInserts]);
+  const row = result?.results[0];
+  if (!row) throw new Error("The link was not saved.");
+  return row;
+}
+
+export interface LinkChanges {
+  destination?: string;
+  title?: string | null;
+  status_code?: StatusCode;
+  query_mode?: QueryMode;
+  utm_source?: string | null;
+  utm_medium?: string | null;
+  utm_campaign?: string | null;
+  utm_term?: string | null;
+  utm_content?: string | null;
+  utm_extra?: string | null;
+  note?: string | null;
+}
+
+const CHANGE_COLUMNS = [
+  "destination",
+  "title",
+  "status_code",
+  "query_mode",
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "utm_extra",
+  "note",
+] as const;
+
+/**
+ * Updates a link, its tags (when `tags` is given), and the destination history
+ * (when the destination changes), in one batch. Every statement checks that the link
+ * is not deleted, so nothing is written for a link that was deleted after it was read.
+ */
+export async function updateLink(
+  db: D1Database,
+  domainId: number,
+  before: LinkRow,
+  changes: LinkChanges,
+  tags: string[] | undefined,
+  changedBy: number | null,
+  source: LinkSource,
+  now: number,
+): Promise<LinkRow | null> {
+  const sets: string[] = [];
+  const params: Param[] = [];
+  for (const col of CHANGE_COLUMNS) {
+    if (changes[col] !== undefined) {
+      sets.push(`${col} = ?`);
+      params.push(changes[col] ?? null);
+    }
+  }
+  sets.push("updated_at = ?");
+  params.push(now);
+  const statements: D1PreparedStatement[] = [];
+  if (changes.destination !== undefined) {
+    // Runs before the UPDATE and records the destination that the row has now, so two
+    // changes at the same time do not both record the same old destination.
+    statements.push(
+      stmt(
+        db,
+        `INSERT INTO destination_history (domain_id, link_id, destination, changed_by, source, changed_at)
+         SELECT domain_id, id, destination, ?, ?, ? FROM links
+         WHERE domain_id = ? AND id = ? AND deleted_at IS NULL AND destination <> ?`,
+        changedBy,
+        source,
+        now,
+        domainId,
+        before.id,
+        changes.destination,
+      ),
+    );
+  }
+  const updateIndex = statements.length;
+  statements.push(
+    stmt(
+      db,
+      `UPDATE links SET ${sets.join(", ")}
+       WHERE domain_id = ? AND id = ? AND deleted_at IS NULL RETURNING *`,
+      ...params,
+      domainId,
+      before.id,
+    ),
+  );
+  if (tags !== undefined) {
+    statements.push(
+      stmt(
+        db,
+        `DELETE FROM link_tags WHERE domain_id = ? AND link_id = ?
+           AND EXISTS (SELECT 1 FROM links WHERE domain_id = ? AND id = ? AND deleted_at IS NULL)`,
+        domainId,
+        before.id,
+        domainId,
+        before.id,
+      ),
+    );
+    for (const tag of tags) {
+      statements.push(
+        stmt(
+          db,
+          `INSERT INTO link_tags (domain_id, link_id, tag)
+           SELECT domain_id, id, ? FROM links
+           WHERE domain_id = ? AND id = ? AND deleted_at IS NULL`,
+          tag,
+          domainId,
+          before.id,
+        ),
+      );
+    }
+  }
+  const results = await db.batch<LinkRow>(statements);
+  return results[updateIndex]?.results[0] ?? null;
+}
+
+/** Soft delete. Returns false when there is no such link on the domain. */
+export async function softDeleteLink(
+  db: D1Database,
+  domainId: number,
+  id: number,
+  now: number,
+): Promise<boolean> {
+  const result = await stmt(
+    db,
+    "UPDATE links SET deleted_at = ?, updated_at = ? WHERE domain_id = ? AND id = ? AND deleted_at IS NULL",
+    now,
+    now,
+    domainId,
+    id,
+  ).run();
+  return result.meta.changes === 1;
+}
+
+export async function tagsForLinks(
+  db: D1Database,
+  domainId: number,
+  linkIds: number[],
+): Promise<Map<number, string[]>> {
+  const map = new Map<number, string[]>();
+  if (linkIds.length === 0) return map;
+  const rows = await all<{ link_id: number; tag: string }>(
+    db,
+    `SELECT link_id, tag FROM link_tags
+     WHERE domain_id = ? AND link_id IN (${linkIds.map(() => "?").join(", ")})
+     ORDER BY tag`,
+    domainId,
+    ...linkIds,
+  );
+  for (const r of rows) {
+    const list = map.get(r.link_id) ?? [];
+    list.push(r.tag);
+    map.set(r.link_id, list);
+  }
+  return map;
+}
+
+export interface ListFilter {
+  q?: string | undefined;
+  tag?: string | undefined;
+  source?: string | undefined;
+  campaign?: string | undefined;
+  /** Rows older than this position (created_at, id). */
+  before?: { createdAt: number; id: number } | undefined;
+  limit: number;
+}
+
+/** Escapes LIKE wildcards. Used with ESCAPE '\'. */
+function likePattern(q: string): string {
+  return `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+/** Links of one domain, newest first. Returns `limit + 1` rows so the caller can tell if more exist. */
+export function listLinks(db: D1Database, domainId: number, f: ListFilter): Promise<LinkRow[]> {
+  const where: string[] = [];
+  const params: Param[] = [domainId];
+  if (f.q) {
+    const p = likePattern(f.q);
+    where.push(
+      `(slug LIKE ? ESCAPE '\\' OR destination LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\'
+        OR utm_campaign LIKE ? ESCAPE '\\' OR utm_source LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')`,
+    );
+    params.push(p, p, p, p, p, p);
+  }
+  if (f.source) {
+    where.push("source = ?");
+    params.push(f.source);
+  }
+  if (f.campaign) {
+    where.push("utm_campaign = ?");
+    params.push(f.campaign);
+  }
+  if (f.tag) {
+    where.push(
+      "id IN (SELECT link_id FROM link_tags WHERE domain_id = links.domain_id AND tag = ?)",
+    );
+    params.push(f.tag);
+  }
+  if (f.before) {
+    where.push("(created_at < ? OR (created_at = ? AND id < ?))");
+    params.push(f.before.createdAt, f.before.createdAt, f.before.id);
+  }
+  params.push(f.limit + 1);
+  return all<LinkRow>(
+    db,
+    `SELECT * FROM links WHERE domain_id = ? AND deleted_at IS NULL
+     ${where.map((w) => `AND ${w}`).join("\n")}
+     ORDER BY created_at DESC, id DESC LIMIT ?`,
+    ...params,
+  );
+}
+
+/** Values used before for one UTM field on a domain, most used first (for suggestions). */
+export async function utmValues(
+  db: D1Database,
+  domainId: number,
+  field: "source" | "medium" | "campaign" | "term" | "content",
+): Promise<string[]> {
+  const column = `utm_${field}`;
+  const rows = await all<{ v: string }>(
+    db,
+    `SELECT ${column} AS v FROM links
+     WHERE domain_id = ? AND deleted_at IS NULL AND ${column} IS NOT NULL
+     GROUP BY ${column} ORDER BY COUNT(*) DESC, ${column} LIMIT 50`,
+    domainId,
+  );
+  return rows.map((r) => r.v);
+}
+
+export type LinkWithHost = LinkRow & { hostname: string };
+
+/** The read-only "All domains" list: links of every domain, newest first. */
+export function listAllDomainLinks(
+  db: D1Database,
+  f: {
+    q?: string | undefined;
+    before?: { createdAt: number; id: number } | undefined;
+    limit: number;
+  },
+): Promise<LinkWithHost[]> {
+  const where: string[] = [];
+  const params: Param[] = [];
+  if (f.q) {
+    const p = likePattern(f.q);
+    where.push(
+      "(l.slug LIKE ? ESCAPE '\\' OR l.destination LIKE ? ESCAPE '\\' OR l.title LIKE ? ESCAPE '\\')",
+    );
+    params.push(p, p, p);
+  }
+  if (f.before) {
+    where.push("(l.created_at < ? OR (l.created_at = ? AND l.id < ?))");
+    params.push(f.before.createdAt, f.before.createdAt, f.before.id);
+  }
+  params.push(f.limit + 1);
+  return all<LinkWithHost>(
+    db,
+    `SELECT l.*, d.hostname FROM links l JOIN domains d ON d.id = l.domain_id
+     WHERE l.deleted_at IS NULL
+     ${where.map((w) => `AND ${w}`).join("\n")}
+     ORDER BY l.created_at DESC, l.id DESC LIMIT ?`,
+    ...params,
+  );
+}

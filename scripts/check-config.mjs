@@ -1,0 +1,69 @@
+// Runs at the start of `npm run deploy`. Stops with a clear message when
+// wrangler.jsonc still has a placeholder value that would make the deploy fail.
+import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseJsonc } from "./jsonc.mjs";
+
+export function checkConfig(config) {
+  const problems = [];
+  const db = config.d1_databases?.find((d) => d.binding === "DB");
+  if (!db) {
+    problems.push("wrangler.jsonc has no D1 database with the binding DB.");
+  } else if (!db.database_id || /^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(db.database_id)) {
+    problems.push(
+      "d1_databases[0].database_id is still the placeholder. Run `npx wrangler d1 create clck` and copy the database_id into wrangler.jsonc. See docs/setup.md, steps 3 and 4.",
+    );
+  }
+  if (config.observability?.enabled !== false) {
+    problems.push("observability.enabled must be false. Request logs can contain IP addresses.");
+  }
+  return problems;
+}
+
+/** Things that do not stop the deploy, but that the owner should check. */
+export function configWarnings(config) {
+  const warnings = [];
+  const primary = config.vars?.PRIMARY_DOMAIN;
+  const patterns = (config.routes ?? []).map((r) => (typeof r === "string" ? r : r?.pattern));
+  if (!primary || primary === "links.example.com") {
+    warnings.push(
+      "vars.PRIMARY_DOMAIN is still the example value (links.example.com). Set it to your own domain, or the admin and passkeys do not work. See docs/setup.md.",
+    );
+  } else if (!patterns.includes(primary)) {
+    warnings.push(
+      `vars.PRIMARY_DOMAIN (${primary}) is not one of the routes patterns. Add it to routes, or the admin cannot be reached.`,
+    );
+  }
+  const workerName = config.vars?.WORKER_NAME;
+  if (workerName !== undefined && workerName !== config.name) {
+    warnings.push(
+      `vars.WORKER_NAME (${workerName}) is not the Worker name (${config.name}). The Cloudflare screen in the admin uses WORKER_NAME. Set it to ${config.name}.`,
+    );
+  }
+  return warnings;
+}
+
+/** True when this file is the script that Node.js runs (not an import). */
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    // Real paths, so that spaces, symlinks, and Windows paths compare equal.
+    return (
+      pathToFileURL(realpathSync(process.argv[1])).href ===
+      pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
+  const config = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+  for (const w of configWarnings(config)) console.warn(`WARNING: ${w}\n`);
+  const problems = checkConfig(config);
+  if (problems.length > 0) {
+    console.error("The deploy stopped. Fix wrangler.jsonc first:\n");
+    for (const p of problems) console.error(`- ${p}`);
+    process.exit(1);
+  }
+}

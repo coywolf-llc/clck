@@ -1,0 +1,176 @@
+import { all, first, stmt } from "./query";
+import type { DomainRow } from "./types";
+
+export function findDomainByHostname(db: D1Database, hostname: string): Promise<DomainRow | null> {
+  return first<DomainRow>(db, "SELECT * FROM domains WHERE hostname = ?", hostname);
+}
+
+export function findDomainById(db: D1Database, id: number): Promise<DomainRow | null> {
+  return first<DomainRow>(db, "SELECT * FROM domains WHERE id = ?", id);
+}
+
+export function listDomains(db: D1Database): Promise<DomainRow[]> {
+  return all<DomainRow>(db, "SELECT * FROM domains ORDER BY is_primary DESC, hostname");
+}
+
+/**
+ * Up to `limit` slugs on the domain that start with `prefix`. These are the candidates
+ * for the 404 page, which shows only the near matches. Never show this list as it is:
+ * it would let anyone list slugs by prefix.
+ */
+export async function slugsWithPrefix(
+  db: D1Database,
+  domainId: number,
+  prefix: string,
+  limit: number,
+): Promise<string[]> {
+  // Slugs are ASCII letters, digits, "-", "_", and ".". "~" sorts after all of them,
+  // so this is a range read on the (domain_id, slug) index.
+  const rows = await all<{ slug: string }>(
+    db,
+    `SELECT slug FROM links
+     WHERE domain_id = ? AND slug >= ? AND slug < ? AND deleted_at IS NULL
+     ORDER BY slug LIMIT ?`,
+    domainId,
+    prefix,
+    `${prefix}~`,
+    limit,
+  );
+  return rows.map((r) => r.slug);
+}
+
+/**
+ * Statements that make `hostname` the primary domain (spec section 10, plan Q6): the
+ * row is made when it does not exist, and any other primary row stops being primary.
+ */
+export function ensurePrimaryStatements(
+  db: D1Database,
+  hostname: string,
+  now: number,
+): D1PreparedStatement[] {
+  return [
+    stmt(db, "UPDATE domains SET is_primary = 0 WHERE is_primary = 1 AND hostname <> ?", hostname),
+    stmt(
+      db,
+      `INSERT INTO domains (hostname, is_primary, created_at) VALUES (?, 1, ?)
+       ON CONFLICT (hostname) DO UPDATE SET is_primary = 1`,
+      hostname,
+      now,
+    ),
+  ];
+}
+
+export async function ensurePrimaryDomain(
+  db: D1Database,
+  hostname: string,
+  now = Date.now(),
+): Promise<void> {
+  if (!hostname) return;
+  const row = await findDomainByHostname(db, hostname);
+  if (row?.is_primary === 1) return;
+  await db.batch(ensurePrimaryStatements(db, hostname, now));
+}
+
+export async function insertDomain(
+  db: D1Database,
+  hostname: string,
+  now = Date.now(),
+): Promise<DomainRow> {
+  const row = await first<DomainRow>(
+    db,
+    "INSERT INTO domains (hostname, is_primary, created_at) VALUES (?, 0, ?) RETURNING *",
+    hostname,
+    now,
+  );
+  if (!row) throw new Error("The domain was not saved.");
+  return row;
+}
+
+export interface DomainSettings {
+  case_sensitive?: 0 | 1;
+  root_mode?: DomainRow["root_mode"];
+  root_url?: string | null;
+  root_status?: 301 | 302;
+  not_found_mode?: DomainRow["not_found_mode"];
+  default_status?: DomainRow["default_status"];
+}
+
+const SETTING_COLUMNS = [
+  "case_sensitive",
+  "root_mode",
+  "root_url",
+  "root_status",
+  "not_found_mode",
+  "default_status",
+] as const;
+
+export async function updateDomain(
+  db: D1Database,
+  id: number,
+  settings: DomainSettings,
+): Promise<DomainRow | null> {
+  const sets: string[] = [];
+  const params: (string | number | null)[] = [];
+  for (const col of SETTING_COLUMNS) {
+    if (settings[col] !== undefined) {
+      sets.push(`${col} = ?`);
+      params.push(settings[col] ?? null);
+    }
+  }
+  if (sets.length === 0) return findDomainById(db, id);
+  return first<DomainRow>(
+    db,
+    `UPDATE domains SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
+    ...params,
+    id,
+  );
+}
+
+/** True when the domain has links, deleted or not. */
+export async function domainHasLinks(db: D1Database, domainId: number): Promise<boolean> {
+  return (
+    (await first<{ one: number }>(
+      db,
+      "SELECT 1 AS one FROM links WHERE domain_id = ? LIMIT 1",
+      domainId,
+    )) !== null
+  );
+}
+
+/**
+ * The statements that delete a domain. Every statement has the same guard: the domain is
+ * not the primary domain and it has no links (deleted links count). So when a link
+ * arrives between the check and the batch, nothing is deleted: not the tokens, not the
+ * settings, and not the domain. The domain row goes last, so the guards before it hold.
+ */
+export function deleteDomainStatements(db: D1Database, domainId: number): D1PreparedStatement[] {
+  const guard = `EXISTS (SELECT 1 FROM domains WHERE id = ? AND is_primary = 0)
+       AND NOT EXISTS (SELECT 1 FROM links WHERE domain_id = ?)`;
+  return [
+    stmt(
+      db,
+      `DELETE FROM api_tokens WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(db, `DELETE FROM settings WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
+    stmt(
+      db,
+      `DELETE FROM domains WHERE id = ? AND is_primary = 0
+       AND NOT EXISTS (SELECT 1 FROM links WHERE domain_id = ?)`,
+      domainId,
+      domainId,
+    ),
+  ];
+}
+
+/**
+ * Deletes a domain that has no links (deleted links count too): its API tokens, its
+ * settings, and the domain row. Returns false when the domain has links or is primary.
+ */
+export async function deleteDomainWithoutLinks(db: D1Database, domainId: number): Promise<boolean> {
+  if (await domainHasLinks(db, domainId)) return false;
+  await db.batch(deleteDomainStatements(db, domainId));
+  return (await findDomainById(db, domainId)) === null;
+}

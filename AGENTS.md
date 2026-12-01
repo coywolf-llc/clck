@@ -14,8 +14,14 @@ If the user asks to install, deploy, update, or add a domain, follow `.claude/sk
 - Every table that holds links, clicks, tokens, or settings has a `domain_id` column. Every query must filter by `domain_id`.
 - An API token works on one domain only. Check the token's domain against the request `Host`.
 - Do not add telemetry, update checks that send data, or calls to services that the user did not configure.
+- Calls to the Cloudflare API from the Worker happen only with the owner's token (`CF_API_TOKEN`) and only for owner actions. Never log the token, return it, or put it in an error message.
+- The Worker never writes its own secrets, variables, code, versions, DNS records, or custom domains. Those changes happen on the command line (`npm run setup`, `npm run cf`) with the setup token in `CLOUDFLARE_API_TOKEN`, which is never stored. The admin token must have only the permissions in `ADMIN_TOKEN_PERMISSIONS` (`shared/token-policy.mjs`). Never add an account-level write permission to that list, and never suggest one in docs or in the UI.
+- Before every change to Cloudflare, the admin checks the token for that request: it verifies the token, reads the token's own policies, and compares every permission group and resource with the allow-list (`inspectAdminToken`). The check only reads. Never check a permission with a write request, and never change state on a `GET`. An extra permission, an unknown permission name, or a check that fails for any reason means no change. Do not store the result of the check. `npm run cf` and `npm run setup` use the same function before they store `CF_API_TOKEN`.
+- A Cloudflare API answer is a permission error only when it is a JSON envelope with a known permission code. Every other failure is `unknown`, and callers treat it as unsafe.
+- Never replace a whole ruleset entry point (no `PUT` of an entry point). Add, change, and delete one rule at a time. Create a missing entry point with `POST /zones/{zone_id}/rulesets`.
+- A destructive change needs a typed name that the server (or the command) checks. `--yes` never satisfies it, and an empty name can never be confirmed. Write the `auth_events` row before the Cloudflare write.
 - Schema changes go in a new file in `migrations/`. Never edit a migration that is already released.
-- Reserved paths on every domain: `/`, `/login`, `/admin/*`, `/api/*`, `/yourls-api.php`, `/_health`. Compare them without case. Refuse them as slugs, in the UI, the API, and the importers.
+- Reserved paths on every domain: `/`, `/login`, `/admin/*`, `/api/*`, `/yourls-api.php`, `/_health`, `/robots.txt`, `/favicon.ico`. Compare them without case. Refuse them as slugs, in the UI, the API, and the importers. The list is in `shared/reserved.ts`.
 - The root (`/`) of each domain follows that domain's root setting: redirect (301 or 302), link-in-bio page, or 404.
 - `/login` and `/admin/*` work only on `PRIMARY_DOMAIN`. On other domains, redirect them to the same path on `PRIMARY_DOMAIN`.
 - Keep the redirect path fast. It must not wait for the click write. Use `ctx.waitUntil()`.

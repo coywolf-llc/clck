@@ -10,7 +10,7 @@ This file is the source of truth for what to build. `AGENTS.md` has the rules fo
 - Better reports than YOURLS, with no plugins.
 - Privacy by design. IP addresses are never stored.
 - Runs on the Cloudflare Workers Free plan for personal use.
-- Installs with the Deploy to Cloudflare button, the command line, or an AI coding tool.
+- Installs with the Deploy to Cloudflare button, the command line (step by step, or `npm run setup` with a Cloudflare API token), or an AI coding tool.
 - Imports from YOURLS and stays compatible with the YOURLS API.
 
 ## 2. Non-goals
@@ -29,12 +29,12 @@ This file is the source of truth for what to build. `AGENTS.md` has the rules fo
 | Router | Hono |
 | Database | D1. SQL migrations in `migrations/`. Typed queries (Drizzle or hand-written). |
 | Scheduled jobs | One Cron Trigger, daily |
-| Passkeys | `@simplewebauthn/server`, `@simplewebauthn/browser` |
+| Passkeys | `@simplewebauthn/server` on the server. Native WebAuthn JSON methods in the browser, no client package. |
 | TOTP | `otpauth` |
 | Admin interface | Preact or React, built with Vite to `dist/admin`, served as static assets at `/admin/*` |
 | QR codes | Made in the browser as SVG and PNG |
 | YOURLS import CLI | Node.js script in `scripts/` |
-| Tests | Vitest with `@cloudflare/vitest-pool-workers` and a local D1 database |
+| Tests | Vitest with `@cloudflare/vitest-plugin` and a local D1 database |
 
 Do not use KV, Queues, Durable Objects, R2, or external databases. One Worker and one D1 database keep the install simple and inside the Free plan.
 
@@ -47,6 +47,8 @@ Do not use KV, Queues, Durable Objects, R2, or external databases. One Worker an
 | `PRIMARY_DOMAIN` | Domain for the admin, sign-in, and passkeys (WebAuthn RP ID) |
 | `UNIQUE_VISITORS` | `on` or `off` |
 | `RAW_CLICK_RETENTION_DAYS` | Default `90` |
+| `WORKER_NAME` | The Worker name, default `clck`. Must match `name`. The Cloudflare screen reads the Worker with it. |
+| `CF_ACCOUNT_ID` | The Cloudflare account ID for the Cloudflare screen. `npm run setup` writes it. When empty, the account is the only one that the token can see. |
 
 Secrets:
 
@@ -57,17 +59,24 @@ Secrets:
 | `ENCRYPTION_KEY` | Yes | Encrypts TOTP secrets and stored third-party tokens (AES-GCM) |
 | `FATHOM_API_TOKEN` | No | Fathom reports |
 | `SAFE_BROWSING_API_KEY` | No | Destination checks |
-| `CF_DOMAINS_API_TOKEN` | No | Add Workers custom domains from the admin |
+| `CF_API_TOKEN` | No | The one optional token for Cloudflare management in the admin (the admin token) |
 
 `observability.enabled` is `false`. Do not change it.
 
+Cloudflare tokens:
+
+- **Admin token** (`CF_API_TOKEN`, stored in the Worker): zone permissions for zone settings, cache rules, WAF custom and rate-limiting rules, and cache purge, plus read-only access to the Worker, DNS, certificates, and its own token details. It must never have Workers Scripts Edit or any other permission outside the allow-list. The Worker never writes its own code, secrets, variables, versions, DNS records, or custom domains. Before each change, the admin reads the token's own policies (a read-only check, for each request) and compares them with the allow-list. If the token has another permission, is not limited to the account and its zones, is not active, or the check fails, the admin makes no change.
+- **Setup token** (`CLOUDFLARE_API_TOKEN` in the owner's shell, never stored): used by `npm run setup`, `npm run cf`, and `npm run deploy` for everything that changes the Worker, D1, DNS records, and custom domains.
+
+`docs/setup.md` lists the exact permissions of both tokens.
+
 ## 5. Request routing
 
-The Worker finds the domain from the `Host` header. An unknown host returns `404`.
+The Worker finds the domain from the `Host` header. An unknown host returns `404`, except for `/_health` and the admin files in `/admin/assets/*`.
 
 Order of checks for each request:
 
-1. `/_health` → `200` with body `ok`.
+1. `/_health` → `200` with body `ok`, on every host, before the host check. No database read.
 2. `/admin/assets/*` → static assets.
 3. `/login`, `/admin`, `/admin/*`:
    - On `PRIMARY_DOMAIN`: the admin interface and the admin API (`/admin/api/*`).
@@ -80,6 +89,10 @@ Order of checks for each request:
 
 **Reserved paths** (compare without case): `/`, `/login`, `/admin`, `/api`, `/yourls-api.php`, `/_health`. Also reserve `/robots.txt` and `/favicon.ico`. These are never slugs. Check this in the UI, the API, and the importers.
 
+- A request for a reserved path in another case (for example `/Admin`) gets a `302` to the lowercase path.
+- `/robots.txt` allows all, but disallows `/admin`, `/login`, `/api`, and `/yourls-api.php`.
+- `/favicon.ico` returns `404`.
+
 ## 6. Data model
 
 All tables that hold domain data have `domain_id`. Every query filters by `domain_id`. Times are UTC, stored as integer milliseconds.
@@ -88,35 +101,43 @@ No table has a column for an IP address. A test checks this.
 
 | Table | Main columns |
 |---|---|
-| `domains` | `id`, `hostname` (unique), `is_primary`, `case_sensitive`, `root_mode` (`redirect`, `bio`, `not_found`), `root_url`, `root_status` (301/302), `not_found_mode` (`page`, `redirect_root`), `default_status`, `fathom_site_id`, `created_at` |
-| `users` | `id`, `email`, `password_hash` (nullable), `role` (`owner`, `editor`, `viewer`), `locked_until`, `failed_attempts`, `created_at` |
+| `domains` | `id`, `hostname` (unique, lowercase), `is_primary`, `case_sensitive` (default off), `root_mode` (`redirect`, `bio`, `not_found`), `root_url`, `root_status` (301/302), `not_found_mode` (`page`, `redirect_root`), `default_status` (default 301), `fathom_site_id`, `created_at` |
+| `users` | `id`, `email`, `webauthn_user_id` (random user handle), `password_hash` (nullable), `role` (`owner`, `editor`, `viewer`), `locked_until`, `failed_attempts`, `created_at` |
 | `user_domains` | `user_id`, `domain_id`, `role` |
-| `passkeys` | `id`, `user_id`, `credential_id`, `public_key`, `counter`, `transports`, `name`, `created_at`, `last_used_at` |
-| `totp` | `user_id`, `secret_encrypted`, `confirmed_at` |
-| `recovery_codes` | `user_id`, `code_hash`, `used_at` |
-| `sessions` | `id_hash`, `user_id`, `created_at`, `expires_at`, `trusted_until`, `ua_summary` |
+| `passkeys` | `id`, `user_id`, `credential_id`, `public_key`, `counter`, `transports`, `device_type`, `backed_up`, `aaguid`, `name`, `created_at`, `last_used_at` |
+| `totp` | `user_id`, `secret_encrypted`, `confirmed_at`, `last_used_step` (a code works one time) |
+| `recovery_codes` | `id`, `user_id`, `code_hash`, `used_at` |
+| `sessions` | `id_hash`, `user_id`, `created_at`, `expires_at`, `ua_summary` |
+| `trusted_browsers` | `id_hash`, `user_id`, `created_at`, `expires_at`, `ua_summary` ("Trust this browser", section 10) |
+| `auth_challenges` | `id_hash`, `kind`, `user_id`, `challenge`, `data`, `created_at`, `expires_at` (one-time WebAuthn challenges and the step between password and second factor) |
 | `auth_events` | `id`, `user_id`, `type`, `created_at`, `ua_summary` (audit log) |
 | `links` | `id`, `domain_id`, `slug`, `destination`, `title`, `status_code`, `query_mode`, `path_passthrough`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_extra` (JSON), `group_id`, `password_hash`, `preview`, `expires_at`, `max_clicks`, `note`, `source` (`admin`, `api`, `emdash`, `yourls-import`, `csv-import`), `external_key`, `imported_click_offset`, `health_status`, `health_checked_at`, `created_by`, `created_at`, `updated_at`, `deleted_at` |
-| `link_tags` | `link_id`, `tag` |
+| `link_tags` | `domain_id`, `link_id`, `tag` |
 | `destination_groups` | `id`, `domain_id`, `name`, `destination` (shared destination for channel links) |
-| `destination_history` | `id`, `link_id`, `destination`, `changed_by`, `source`, `changed_at` |
+| `destination_history` | `id`, `domain_id`, `link_id`, `destination`, `changed_by`, `source`, `changed_at` |
 | `utm_templates` | `id`, `domain_id`, `name`, `source`, `medium`, `campaign`, `term`, `content`, `extra`, `channels` (JSON) |
 | `clicks` | `id`, `domain_id`, `link_id`, `ts`, `referrer`, `referrer_host`, `country`, `device`, `browser`, `os`, `is_bot`, `visitor_hash`, `source` (`live`, `import`) |
 | `daily_link_stats` | `domain_id`, `link_id`, `day`, `clicks`, `uniques`, `bots` |
 | `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks` |
 | `salts` | `day`, `salt` (only the current day is kept) |
-| `api_tokens` | `id`, `domain_id`, `name`, `prefix`, `token_hash`, `scopes`, `expires_at`, `last_used_at`, `created_by` |
+| `api_tokens` | `id`, `domain_id`, `name`, `prefix`, `token_hash`, `scopes`, `expires_at`, `last_used_at`, `created_by`, `created_at` |
 | `fathom_daily` | `domain_id`, `campaign`, `source`, `day`, `visits`, `conversions` |
 | `bio_pages`, `bio_items` | Link-in-bio page for a domain |
 | `webhooks` | `id`, `domain_id`, `url`, `events`, `secret_encrypted` |
 | `import_runs` | `id`, `kind`, `status`, `report` (JSON), `created_at` |
-| `settings` | `key`, `value` |
+| `settings` | `domain_id` (`0` = the whole install), `key`, `value` |
 
 Indexes:
 - `links (domain_id, slug)` unique. On a case-insensitive domain, store `slug` in lowercase.
 - `links (domain_id, external_key)` unique where `external_key` is not null.
 - `clicks (domain_id, link_id, ts)`.
 - Keep indexes on `clicks` to the minimum. Each index adds a written row for each click.
+
+Slugs:
+- Allowed characters: `A-Z a-z 0-9 - _ .`. Length 1 to 100. Not `.` or `..`. No `~` at the end (the preview suffix). No `/`.
+- When no slug is given, make a random one: 6 characters from lowercase letters and digits, without look-alikes (`0 o 1 l i`). Try again when it is taken.
+- A deleted link keeps its slug. The slug cannot be used again.
+- `case_sensitive` can change only while the domain has no links.
 
 ## 7. Domain root and not found
 
@@ -126,7 +147,7 @@ Root (`/`) follows `root_mode`:
 - `not_found`: the not-found behavior. This is the default.
 
 Not found:
-- `page`: a `404` page. It shows up to 5 slugs on this domain that are similar to the requested slug.
+- `page`: a `404` page. It shows up to 5 slugs on this domain that are similar to the requested slug. A slug is similar when it has the same first 3 characters and is at most 2 edits (Levenshtein distance, compared in lowercase) from the requested slug. The best match comes first. The page reads at most 50 slugs with that prefix to compare. A shared prefix alone is not a match, so the page cannot be used to list slugs.
 - `redirect_root`: `302` to the root.
 
 ## 8. Redirect path
@@ -162,22 +183,26 @@ If the click write fails (for example the D1 daily write limit), the redirect st
 - `UNIQUE_VISITORS=off` removes all IP use, also in memory.
 - Keep the full referrer.
 - `sessions` and `auth_events` do not store IP addresses.
-- Login protection does not use IP addresses. Lock an account for 15 minutes after 5 failed password or second-factor attempts. `docs/setup.md` tells the owner to add a Cloudflare rate-limiting rule for `/login` if they want one.
+- Login protection does not use IP addresses. Lock an account for 15 minutes after 5 failed password or second-factor attempts. `docs/setup.md` tells the owner how to add a Cloudflare rate-limiting rule for `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` on the primary domain, if they want one.
 - The YOURLS importer does not read IP columns.
 - Fathom integration only reads reports. It never sends click data to Fathom.
 
 ## 10. Authentication
 
-- First run: if no user exists and `SETUP_TOKEN` is set, `/admin/setup` asks for the token, an email address, and a passkey. Then it shows 10 recovery codes. After that, `/admin/setup` returns "Not available".
-- Sign-in (`/login`) has two methods:
+- First run: if no user exists and `SETUP_TOKEN` is set, `/admin/setup` asks for the token, an email address, and a passkey. It also makes the `domains` row for `PRIMARY_DOMAIN`. Then it shows 10 recovery codes. After that, `/admin/setup` returns "Not available". Other domains are added by hostname in the admin.
+- Sign-in (`/login`) has three methods:
   - Passkey. This is the main method (conditional UI with `autocomplete="username webauthn"`). A passkey is enough by itself.
   - Email and password, then a second factor. The second factor is a TOTP code or a recovery code. A user can only set a password after TOTP is set up.
-- Hash passwords with PBKDF2-SHA256 in Web Crypto (at least 600,000 iterations) or another algorithm that runs in Workers within the CPU limit. Store the algorithm and parameters with the hash.
-- Users can add more passkeys, set up TOTP, set or remove a password, and make new recovery codes.
-- The owner invites users by link. The invite link expires after 7 days. Invited users add a passkey.
-- Session cookie: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only on `PRIMARY_DOMAIN`, 30 days. "Trust this browser" skips the second factor for 30 days.
+  - Email and a recovery code. This is account recovery for a user who lost every passkey. It needs no password. Each code works one time. It uses the same lock as password sign-in, and it never sets "Trust this browser". After it, the admin asks the user to add a new passkey.
+- Hash passwords with PBKDF2-SHA256 in Web Crypto at 100,000 iterations, the most that Workers allow. The input is an HMAC of the password with a key derived from `ENCRYPTION_KEY`, so a copy of the database alone is not enough to test passwords. Store the algorithm and parameters with the hash. Minimum length: 12 characters.
+- Users can add more passkeys, set up TOTP, set or remove a password, and make new recovery codes. A user always keeps at least one passkey.
+- The owner invites users by link. The invite link expires after 7 days. Invited users add a passkey. (Phase 2.)
+- Passkeys use discoverable credentials and `userVerification: "required"`.
+- Adding or removing a passkey, setting a password, removing TOTP, and making new recovery codes need a session that is less than 15 minutes old.
+- Session cookie: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only on `PRIMARY_DOMAIN`, 30 days. "Trust this browser" skips the second factor for 30 days. It sets a separate `__Host-clck_trust` cookie, stored as a hash in `trusted_browsers`, so it stays after sign-out.
 - Admin API (`/admin/api/*`) uses the session cookie. Check the `Origin` header on every request that changes data.
 - WebAuthn RP ID is `PRIMARY_DOMAIN`.
+
 ## 11. APIs
 
 ### REST API
@@ -189,7 +214,7 @@ Scopes: `links:read`, `links:write`, `stats:read`.
 | Method and path | Use |
 |---|---|
 | `GET /links` | List and search. Filters: `q`, `tag`, `source`, `campaign`, `health`. Cursor pagination. |
-| `POST /links` | Make a link. Optional `external_key` makes the call idempotent. |
+| `POST /links` | Make a link. Optional `external_key` makes the call idempotent: the same key returns the existing link with `200` and changes nothing. The key of a deleted link returns `409`. |
 | `POST /links/bulk` | Make up to 100 links |
 | `GET /links/{id}` | One link |
 | `PATCH /links/{id}` | Change a link. A destination change writes `destination_history`. |
@@ -203,7 +228,7 @@ Scopes: `links:read`, `links:write`, `stats:read`.
 
 ### YOURLS-compatible API
 
-`/yourls-api.php` supports the actions `shorturl`, `expand`, `url-stats`, `stats`, and `db-stats`, with `format=json|xml|simple`. Auth: `signature=<api token>`. Behavior matches YOURLS 1.9 for these actions.
+`/yourls-api.php` supports the actions `shorturl`, `expand`, `url-stats`, `stats`, and `db-stats`, with `format=json|xml|simple`. Auth: `signature=<api token>` (the plain form only, not the time-limited form). Behavior matches YOURLS 1.9 for these actions, with these differences: responses have no `ip` key, `format=jsonp` is not supported, and the title is not fetched from the destination. `shorturl` needs the `links:write` scope. The other actions need `links:read` or `stats:read`.
 
 ### EmDash / Coywolf Pack contract
 
@@ -223,6 +248,7 @@ Screens (see `docs/design/`):
 | Sign in | `Login.dc.html` |
 | YOURLS import | `Import.dc.html` |
 | Domains and API | `Domains.dc.html` |
+| Cloudflare (owner only, needs `CF_API_TOKEN`) | No mockup. Cards in the style of `Domains.dc.html`. |
 | EmDash panel (built in the Coywolf Pack repo, not here) | `EmDashPanel.dc.html` |
 
 Rules:
@@ -233,6 +259,19 @@ Rules:
 - The slug field shows "Available" or the reason it is not (taken, reserved).
 - All screens work at phone width.
 - Accessible: real buttons, links, and labels; keyboard use; 4.5:1 text contrast.
+
+Domains and API with `CF_API_TOKEN`: "Add a custom domain" picks a zone from the Cloudflare account (the hostname is the zone apex or a subdomain the owner types) and shows four checks: zone found, no CNAME, A, or AAAA record on the hostname, attached to the CLCK Worker as a custom domain, and TLS certificate issued. The admin does not attach domains or change DNS records. It shows the command that does (`npm run cf -- domains add <host>`). Without the token, the manual "Add a domain" form stays. The owner can remove a domain that never had links (deleted links count) and that is not the primary domain, after typing its hostname.
+
+Cloudflare screen (owner only):
+- Connection: account, Worker, and the token permissions that are missing (from failed calls). A red warning, and no changes, when the token has a permission outside the allow-list or the token check fails. The warning lists the extra permissions or the error. An error when `WORKER_NAME` is not a Worker that the token can read.
+- Worker, read only: deployed version, recent versions, secret names (never values), missing required secrets (`SESSION_SECRET`, `ENCRYPTION_KEY`), `SETUP_TOKEN` still present, and the variables with values. Each item shows the `npm run cf` command that changes it. No rollback button.
+- For each zone that holds a CLCK domain: the edge security baseline (Always Use HTTPS, minimum TLS 1.2, HSTS with a 30-day max-age, without includeSubDomains and preload), security level, Browser Integrity Check, custom (WAF) rules, cache rules, and purge by hostname. Settings that the plan does not allow show as unavailable.
+- The sign-in rate-limiting rule on the primary domain's zone (section 9).
+- Only rules whose description starts with `CLCK:` can change. Other rules in the zone are read-only. Rules change one at a time, so other rules stay.
+- Every change needs a session younger than 15 minutes and a confirm. Applying the edge security baseline, changing the security level, turning Browser Integrity Check off, deleting a rule, and purging also need the name typed, checked on the server. An empty name can never be confirmed.
+- On the primary domain, a custom rule that blocks or challenges must not match `/admin`, `/admin/*`, `/admin/api/*`, or `/login`. The server refuses it, so the owner cannot lock themselves out.
+- An edit keeps a rule on or off. A missing entry point is created with `POST /zones/{zone_id}/rulesets`, never with a `PUT` of the entry point.
+- Each change writes an `auth_events` row before the Cloudflare write, with the type and the name of the target, never a value or a token. A failed write adds a `cf_change_failed` row.
 
 ## 13. Scheduled job (daily cron)
 
@@ -295,11 +334,12 @@ Each phase ends with tests that pass, updated docs, and a working `wrangler dev`
 - Project layout, `wrangler.jsonc`, `package.json` scripts, TypeScript config, lint, tests.
 - D1 schema and migrations for: domains, users, passkeys, totp, recovery codes, sessions, auth events, links, tags, destination history, api tokens, settings.
 - Routing (section 5), reserved paths, domain root and not found (section 7).
-- Redirect path (section 8) without click recording.
+- Redirect path (section 8) without click recording: lookup, deleted links, query modes `pass` and `drop`, UTM merge, and status codes 301, 302, 307, and 308 in the server. The admin offers 301 and 302.
 - Setup, sign-in, passkeys, TOTP, recovery codes, sessions (section 10).
 - Admin: links list with search above the table, new link (manual UTM fields), edit, delete; domains and root settings; API tokens.
-- REST API for links (section 11). YOURLS-compatible `shorturl` and `expand`.
+- REST API for links (section 11), with idempotent `external_key` and `GET /openapi.json`. YOURLS-compatible `shorturl` and `expand`.
 - `/_health`.
+- Added after the Phase 1 review, on the owner's request (moved from Phase 5): `npm run setup` (install with a Cloudflare API token), `npm run cf` (secrets, variables, versions, rollback, custom domains), the custom-domain sync in `npm run deploy`, and Cloudflare management in the admin with the optional `CF_API_TOKEN` (section 12).
 
 ### Phase 2: Clicks, reports, import
 
@@ -307,6 +347,7 @@ Each phase ends with tests that pass, updated docs, and a working `wrangler dev`
 - Daily cron: salts, rollups, pruning.
 - Link analytics screen, dashboard totals, sparklines, CSV export.
 - Remaining YOURLS-compatible actions.
+- Invites and roles for each domain (`user_domains`).
 - YOURLS importer: CLI and admin upload, with dry run. Click-log import.
 
 After Phase 2, `clck.io` can move from YOURLS to CLCK.
@@ -315,14 +356,14 @@ After Phase 2, `clck.io` can move from YOURLS to CLCK.
 
 - UTM templates, channel links, destination groups.
 - QR codes.
-- EmDash contract (idempotent `external_key`), bulk create, webhooks.
+- EmDash contract (uses the Phase 1 `external_key`), bulk create, webhooks.
 - Command palette.
 
 ### Phase 4: Link rules and integrations
 
 - Fathom pull and funnel report.
 - Safe Browsing check on create. Daily link health check and the "broken destinations" filter.
-- Expiry, click limits, password, preview page, path passthrough, query modes, 301/302/307/308.
+- Expiry, click limits, password, preview page, path passthrough, and 307 and 308 in the admin.
 - Country, device, and weighted A/B targeting.
 - Link-in-bio pages.
 
@@ -330,7 +371,6 @@ After Phase 2, `clck.io` can move from YOURLS to CLCK.
 
 - Bitly and CSV importers.
 - PDF report export.
-- Add domains from the admin with `CF_DOMAINS_API_TOKEN`.
 - MCP server for the domain API.
 
 ## 17. Tests that must exist

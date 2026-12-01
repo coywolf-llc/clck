@@ -1,0 +1,44 @@
+/* Design tokens from docs/design/README.md. Light only in Phase 1 (plan Q31). */
+@layer tokens {
+  :root {
+    color-scheme: light;
+    --bg: #f6f6f3;
+    --surface: #ffffff;
+    --surface-sunk: #f1f1ec;
+    --border: #e4e4df;
+    --border-strong: #d6d6d0;
+    --text: #17181c;
+    --text-muted: #5a5f6b;
+    --text-nav: #3a3e47;
+    --accent: #2450c4;
+    --accent-strong: #1a3c96;
+    --accent-soft: #eaf0fd;
+    --warn: #8a3a10;
+    --warn-soft: #fbf1ea;
+    --ok: #1f6b3a;
+    --ok-soft: #e9f5ee;
+    --danger: #a3261b;
+    --danger-soft: #fcecea;
+
+    --font-body: "Inter Variable", Inter, system-ui, sans-serif;
+    --font-heading: "Space Grotesk Variable", "Space Grotesk", system-ui, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+    --radius-control: 10px;
+    --radius-card: 14px;
+    --control-height: 2.75rem;
+    --space-1: 0.25rem;
+    --space-2: 0.5rem;
+    --space-3: 0.75rem;
+    --space-4: 1rem;
+    --space-5: 1.5rem;
+    --space-6: 2rem;
+
+    --step--1: 0.8125rem;
+    --step-0: 0.9375rem;
+    --step-1: clamp(1.25rem, 1.1rem + 0.5vw, 1.5rem);
+    --step-2: clamp(1.5rem, 1.3rem + 0.8vw, 1.75rem);
+
+    accent-color: var(--accent);
+  }
+}

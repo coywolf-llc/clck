@@ -13,5 +13,7 @@ FATHOM_API_TOKEN=
 # Optional. Google Safe Browsing API key. Checks destinations when a link is made.
 SAFE_BROWSING_API_KEY=
 
-# Optional. Cloudflare API token that can edit Workers custom domains. Lets you add domains from the admin.
-CF_DOMAINS_API_TOKEN=
+# Optional. A Cloudflare admin token for the Cloudflare screen in the admin. It needs zone
+# permissions, Workers Scripts Read, and API Tokens Read only. Never give it Workers Scripts Edit
+# or another permission: the admin then makes no changes. See docs/setup.md.
+CF_API_TOKEN=
