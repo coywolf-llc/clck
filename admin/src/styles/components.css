@@ -316,9 +316,25 @@
     border-block-start: 1px solid var(--border);
     padding-block-start: var(--space-4);
   }
+  /* The "Menu" button exists only at phone width (Q61). It is in this layer, after
+     .button, so that it can hide a button. */
+  .menu-button {
+    display: none;
+  }
+  @media (width < 48rem) {
+    .menu-button {
+      display: inline-flex;
+    }
+  }
+  .menu-button[aria-expanded="true"] {
+    background: var(--surface-sunk);
+  }
 
   /* Tables */
   .table-wrap {
+    /* The containing block of the visually hidden text in the cells, so that the scroller
+       clips it and it cannot widen the page at phone width. */
+    position: relative;
     overflow-x: auto;
     overscroll-behavior-x: contain;
     border: 1px solid var(--border);
@@ -362,6 +378,85 @@
     gap: var(--space-1);
     padding: 0;
     list-style: none;
+  }
+
+  /* Numbers in tables line up. */
+  th.num,
+  td.num {
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* Totals cards */
+  .stat-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+    gap: var(--space-3);
+  }
+  .stat-cards[aria-busy="true"] {
+    opacity: 0.6;
+  }
+  .stat-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-3) var(--space-4);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+  }
+  .stat-card dt {
+    font-size: var(--step--1);
+    color: var(--text-muted);
+  }
+  .stat-value {
+    font-family: var(--font-heading);
+    font-size: 1.75rem;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+  .stat-sub {
+    font-size: var(--step--1);
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  /* The links list with click columns scrolls inside .table-wrap instead of squeezing. */
+  .links-table {
+    min-inline-size: 56rem;
+  }
+
+  /* Sparkline (links list) */
+  .sparkline {
+    max-inline-size: none;
+    overflow: visible;
+  }
+  .spark-bar {
+    fill: var(--chart-soft);
+  }
+  .spark-bar.today {
+    fill: var(--chart-current);
+  }
+  .spark-bar.zero {
+    fill: var(--chart-zero);
+  }
+
+  .note-list {
+    padding-inline-start: 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  @media (forced-colors: active) {
+    .spark-bar,
+    .spark-bar.today {
+      fill: CanvasText;
+    }
+    .spark-bar.zero {
+      fill: GrayText;
+    }
   }
 
   /* Dialog */

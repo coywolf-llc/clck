@@ -15,6 +15,18 @@
     flex-direction: column;
     gap: var(--space-5);
   }
+  .sidebar-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+  .sidebar-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+  }
+
   .main {
     flex: 999 1 35rem;
     min-inline-size: 0;
@@ -26,9 +38,18 @@
   @media (width < 48rem) {
     .sidebar {
       max-inline-size: none;
+      padding-block: var(--space-3);
       border-inline-end: 0;
       border-block-end: 1px solid var(--border);
       gap: var(--space-4);
+    }
+    .sidebar-panel {
+      gap: var(--space-4);
+      padding-block-end: var(--space-2);
+    }
+    /* Closed: out of the tab order and the accessibility tree. */
+    .sidebar-panel:not([data-open]) {
+      display: none;
     }
     .main {
       padding: var(--space-4);
