@@ -812,3 +812,25 @@ Notes for later phases, found while reading:
 - The exact option names of `cloudflareTest()` for a different assets folder in tests. Task 1 reads the package types.
 - That a request for a missing file under `/admin/assets/` reaches the Worker. The Worker returns `404` for that path in any case.
 - The YOURLS error response for an unknown action. Task 11 reads the YOURLS source.
+
+## Added after Phase 1 review: Cloudflare token
+
+The owner asked for Cloudflare API tokens that set up and manage everything. It is optional: without a token, the manual steps in `docs/setup.md` still work. The owner also asked for the most secure option at each choice, so the work is split between two tokens.
+
+What was built:
+
+- `src/cloudflare/`: one small client for the Cloudflare API with an injectable `fetch`, a timeout on every call, no retries, and errors that name the missing token permission.
+- Admin API under `/admin/api/cloudflare` (owner only, Origin check): status and missing permissions, the Worker read-only (secret names, variables, deployment, versions), zone list, the four-step domain check, edge security baseline, security level, Browser Integrity Check, cache rules, custom (WAF) rules, the sign-in rate-limiting rule, and purge by hostname. Every change needs a session younger than 15 minutes, a confirm in the UI, and a check that the admin token cannot edit Workers scripts. Destructive changes need the name typed, checked on the server. Only rules whose description starts with `CLCK:` can change.
+- `DELETE /admin/api/domains/:id`: removes a domain without links (not the primary domain) after the hostname is typed.
+- `auth_events.target` (migration `0002`): the name of what a Cloudflare change or a domain removal changed. Never a value or a token.
+- Admin UI: a **Cloudflare** screen, and "Add a custom domain" with the four checks on **Domains and API**.
+- `npm run setup` (`scripts/setup.mjs`): install with the setup token. `npm run cf` (`scripts/cf.mjs`): secrets, variables, versions, rollback, and custom domains. `scripts/sync-routes.mjs` in `npm run deploy`: adds attached custom domains to `routes` before `wrangler deploy`, which would detach them.
+- Secret `CF_DOMAINS_API_TOKEN` renamed to `CF_API_TOKEN`. New vars `WORKER_NAME` and `CF_ACCOUNT_ID`.
+
+Decisions:
+
+- The Worker never writes its own secrets, variables, code, versions, DNS records, or custom domains. To do that, its token would need Workers Scripts Edit, and then a stolen admin session could take over the app. Those changes happen on the command line with the setup token, which is never stored.
+- The admin attaches no domains. The Workers custom domains API needs Workers Scripts Edit. A route plus a proxied DNS record would need DNS Edit and Workers Routes Edit in the Worker's token, and routes do not get their own certificate for deeper subdomains. So the admin checks the domain and shows `npm run cf -- domains add <host>`.
+- The admin token has DNS Read, not DNS Edit. Deleting records that block a custom domain happens in `npm run cf -- domains add`, after a question.
+- Variables change in `wrangler.jsonc` (`npm run cf -- vars set`), then deploy. A deploy writes the vars from the file, so the file is the source of truth and a later deploy does not undo the change. Secrets are not in the file and stay on deploy (wrangler sends `keep_bindings` for secrets).
+- Bot Fight Mode is not in the admin. Its API (`PUT /zones/{zone_id}/bot_management`) replaces the whole bot configuration, and the mode can block API clients such as EmDash and YOURLS tools.

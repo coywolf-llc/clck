@@ -1,6 +1,9 @@
 # Set up CLCK on Cloudflare
 
-This guide installs the app in your own Cloudflare account from the command line.
+This guide installs the app in your own Cloudflare account. There are two ways:
+
+- **With a Cloudflare API token.** One command does the setup. See [Set up with a Cloudflare API token](#set-up-with-a-cloudflare-api-token).
+- **Step by step** with `wrangler login`. Do steps 1 to 10 below.
 
 If you used the Deploy button, go to [After the deploy](#after-the-deploy).
 
@@ -14,6 +17,86 @@ If you used the Deploy button, go to [After the deploy](#after-the-deploy).
 The primary domain can be a root domain (`example.com`) or a subdomain (`links.example.com`). The hostname must not have a CNAME record. Delete the record first if one exists.
 
 > **Important:** Passkeys are bound to the primary domain. If you change the primary domain later, each user must add a new passkey.
+
+## Set up with a Cloudflare API token
+
+You make API tokens in the Cloudflare dashboard: **My Profile** > **API Tokens** > **Create Token** > **Create Custom Token**. An account token (**Manage Account** > **API Tokens**) also works. Limit each token to your account and to the zones that CLCK uses.
+
+### The setup token (stays on your computer)
+
+`npm run setup`, `npm run cf`, and `npm run deploy` use this token. Keep it in a password manager. The tools read it from your shell and never store it.
+
+| Permission | Use |
+|---|---|
+| Account > Workers Scripts > Edit | Deploy, secrets, versions, rollback, and custom domains |
+| Account > D1 > Edit | Make the database and apply migrations |
+| Account > Account Settings > Read | Find the account |
+| Zone > Zone > Read | Find the zone of a domain |
+| Zone > DNS > Edit | Delete DNS records that block a custom domain |
+| Zone > Workers Routes > Edit | Attach and detach custom domains |
+| Zone > Zone WAF > Edit | The sign-in rate-limiting rule (optional) |
+
+### The admin token (stored in the Worker as `CF_API_TOKEN`)
+
+This token is optional. The **Cloudflare** screen in the admin uses it.
+
+| Permission | Use |
+|---|---|
+| Account > Workers Scripts > Read | Worker status |
+| Zone > Zone > Read | List the zones |
+| Zone > DNS > Read | Check a domain's DNS records |
+| Zone > SSL and Certificates > Read | Check the TLS certificate |
+| Zone > Zone Settings > Edit | Edge security and security level |
+| Zone > Cache Purge > Purge | Purge the cache |
+| Zone > Cache Rules > Edit | Cache rules |
+| Zone > Zone WAF > Edit | Custom rules and the sign-in rate limit |
+
+Never give the admin token **Account > Workers Scripts > Edit**, or the Workers Editor or Admin role. The Worker keeps this token. With that permission, a stolen admin session or a bug in the Worker could upload new code or change the secrets, for example `ENCRYPTION_KEY`. So the admin checks the token: when it can edit Workers scripts, the Cloudflare screen shows a red warning and makes no changes.
+
+Both tokens can change the zones that you give them. Keep them secret, and limit them to your account and the zones that CLCK uses.
+
+If Cloudflare refuses a cache rule change, also add **Account > Account Rulesets > Edit** to the admin token. The Cloudflare docs list it for cache rules.
+
+### Run setup
+
+1. Get the code. See [1. Get the code](#1-get-the-code).
+2. Put the setup token in your shell. `read -rs` keeps it out of your shell history:
+
+   ```sh
+   read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN
+   ```
+
+   Paste the token and press Enter.
+
+3. Run setup:
+
+   ```sh
+   npm run setup
+   ```
+
+Setup does these steps. Each step is safe to run again. It skips what is done.
+
+1. Checks the token and picks the account. If the token sees several accounts, it asks. It writes `account_id` in `wrangler.jsonc`.
+2. Asks for the primary domain and finds its zone in the account. It stops if the zone is not in the account.
+3. Lists the DNS records (CNAME, A, AAAA) on the hostname that block a custom domain. It asks before it deletes them.
+4. Finds or makes the D1 database `clck`. It writes `database_id`, `vars.PRIMARY_DOMAIN`, `vars.WORKER_NAME`, `vars.CF_ACCOUNT_ID`, and `routes`. The comments in the file stay.
+5. Sets the secrets `SESSION_SECRET`, `ENCRYPTION_KEY`, and `SETUP_TOKEN` to random values. A secret that exists stays as it is. It shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time. Save `ENCRYPTION_KEY` in a password manager. If you lose it, every authenticator app and every password stop working.
+6. Asks for the admin token, for the Cloudflare screen. You can skip it. It never stores the setup token, or a token that can edit Workers scripts.
+7. Offers the sign-in rate-limiting rule. See [Limit sign-in requests](#limit-sign-in-requests-optional).
+8. Runs `npm run deploy` and checks `https://<primary-domain>/_health`. The certificate can take a few minutes.
+
+Then do [7. Make the owner account](#7-make-the-owner-account) and [8. Remove the setup token](#8-remove-the-setup-token). Commit `wrangler.jsonc` to keep the changes.
+
+Options for a run without questions:
+
+| Option | Effect |
+|---|---|
+| `--domain <host>` | The primary domain |
+| `--account <id>` | The account, when the token sees several. `CLOUDFLARE_ACCOUNT_ID` also works. |
+| `--yes` | Answers yes to every question, also to deleting DNS records |
+| `--rotate` | Sets new values for secrets that exist. A new `ENCRYPTION_KEY` also needs `--confirm ENCRYPTION_KEY`. |
+| `--skip-deploy` | Does not deploy |
+| `CLCK_ADMIN_TOKEN` (variable) | The admin token, without the question |
 
 ## 1. Get the code
 
@@ -54,6 +137,7 @@ Open `wrangler.jsonc` and change these values:
 | `d1_databases[0].database_id` | The `database_id` from step 3 |
 | `vars.PRIMARY_DOMAIN` | Your primary domain, for example `links.example.com` |
 | `routes[0].pattern` | Your primary domain |
+| `vars.CF_ACCOUNT_ID` | Optional. Your account ID, for the **Cloudflare** screen in the admin. `npx wrangler whoami` shows it. |
 
 Do not change `observability.enabled`. It is `false` so that Cloudflare does not keep request logs. Request logs can contain IP addresses.
 
@@ -74,7 +158,7 @@ npx wrangler secret put ENCRYPTION_KEY
 | `ENCRYPTION_KEY` | Yes | A long random string. It encrypts authenticator secrets and stored tokens. If you lose it, each user must set up their authenticator app again. |
 | `FATHOM_API_TOKEN` | No | A Fathom API token with read access. It enables the Fathom funnel reports. |
 | `SAFE_BROWSING_API_KEY` | No | A Google Safe Browsing API key. It checks destinations when you make a link. |
-| `CF_DOMAINS_API_TOKEN` | No | A Cloudflare API token. It lets you add domains from the admin. See [Add more domains](#add-more-domains). |
+| `CF_API_TOKEN` | No | The admin token for the **Cloudflare** screen. See [The admin token](#the-admin-token-stored-in-the-worker-as-cf_api_token). Never the setup token. |
 
 To make a random string:
 
@@ -93,10 +177,11 @@ npm run deploy
 This command:
 
 1. Checks `wrangler.jsonc`. It stops with a message if `database_id` is still the placeholder.
-2. Builds the admin interface.
-3. Applies the database migrations to the remote D1 database.
-4. Deploys the Worker.
-5. Attaches the primary domain to the Worker. Cloudflare issues the TLS certificate automatically.
+2. Keeps your custom domains. `wrangler deploy` detaches every custom domain of the Worker that is not in `routes`. So when `CLOUDFLARE_API_TOKEN` is set, the deploy first adds the Worker's attached custom domains to `routes` and says what it added. Without the token, it skips this check.
+3. Builds the admin interface.
+4. Applies the database migrations to the remote D1 database.
+5. Deploys the Worker.
+6. Attaches the domains in `routes` to the Worker. Cloudflare issues the TLS certificate automatically.
 
 The certificate can take a few minutes.
 
@@ -148,6 +233,8 @@ When you set or remove a password, or remove the authenticator app, no browser s
 
 The app locks an account after 5 failed attempts. It does not limit requests by IP address, because it never stores IP addresses. Cloudflare can do that before a request reaches the app. One rate-limiting rule covers the sign-in and setup calls. The Free plan allows one rate-limiting rule for each domain.
 
+To add the rule automatically, use `npm run setup`, or **Cloudflare** > **Sign-in rate limit** in the admin. The rule is named `CLCK: sign-in rate limit`. It uses values that every plan allows: 10 requests in 10 seconds for each address, then a block for 10 seconds. To add the rule by hand:
+
 1. In the Cloudflare dashboard, select the zone of your primary domain.
 2. Go to **Security** > **Security rules** and select **Create rule** > **Rate limiting rules**. In the older dashboard, this is **Security** > **WAF** > **Rate limiting rules**.
 3. Type a name, for example `CLCK sign-in`.
@@ -170,6 +257,12 @@ The rule matches `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*`
 
 ```sh
 npx wrangler secret delete SETUP_TOKEN
+```
+
+With the setup token in your shell, this also works:
+
+```sh
+npm run cf -- secrets delete SETUP_TOKEN
 ```
 
 ## 9. Test
@@ -222,7 +315,22 @@ Reserved paths are not case-sensitive. `/Admin` is also reserved. A request for 
 
 Each domain must use Cloudflare DNS in the same account.
 
-**Method A: in `wrangler.jsonc`**
+**Method A: with the setup token (recommended)**
+
+1. Put the setup token in your shell. See [Run setup](#run-setup).
+2. Attach the domain:
+
+   ```sh
+   npm run cf -- domains add example.net
+   ```
+
+   The command finds the zone, lists DNS records that block a custom domain and asks before it deletes them, attaches the domain to the Worker, and adds it to `routes` in `wrangler.jsonc`. Commit the file.
+3. In the admin, go to **Domains and API**. Add the domain. With the admin token, **Add a custom domain** shows the four checks first: zone found, no blocking DNS record, attached to the CLCK Worker, and TLS certificate issued.
+4. Set the root of the domain. See [Set the root of each domain](#10-set-the-root-of-each-domain).
+
+To detach a domain: `npm run cf -- domains remove example.net`. To remove a domain from CLCK, go to **Domains and API**, select **Settings** for the domain, and select **Remove domain**. You can remove a domain only if it never had links. You type the domain name to confirm.
+
+**Method B: in `wrangler.jsonc`**
 
 1. Add a route for each domain:
 
@@ -237,15 +345,49 @@ Each domain must use Cloudflare DNS in the same account.
 3. In the admin, go to **Domains and API**. In **Add a domain**, type the domain and select **Add domain**.
 4. Set the root of the domain. See [Set the root of each domain](#10-set-the-root-of-each-domain).
 
-**Method B: from the admin**
+The admin does not attach domains itself. Attaching a custom domain needs **Workers Scripts > Edit**, and the admin token must never have it. See [The admin token](#the-admin-token-stored-in-the-worker-as-cf_api_token).
 
-This method arrives in a later version. Until then, use method A.
+`wrangler deploy` detaches every custom domain that is not in `routes`. `npm run deploy` adds the Worker's attached custom domains to `routes` first, when `CLOUDFLARE_API_TOKEN` is set. So deploy with `npm run deploy`, not `npx wrangler deploy`.
 
-1. Make a Cloudflare API token that can edit Workers custom domains for your account and zones.
-2. Set it as the `CF_DOMAINS_API_TOKEN` secret.
-3. In the admin, go to **Domains and API** > **Add domain**.
+## Manage Cloudflare from the admin (optional)
 
-With method B, also add the route to `wrangler.jsonc`. If you do not, the next deploy can remove the domain.
+With the admin token in `CF_API_TOKEN`, the owner sees a **Cloudflare** screen in the admin:
+
+| Part | What it does |
+|---|---|
+| Connection | The account, the Worker, and the token's missing permissions. A red warning when the token can edit Workers scripts. Then the screen makes no changes. |
+| Worker | Read only: the deployed version, recent versions, secret names (never values), missing secrets, and the variables. Next to each item is the command that changes it. |
+| Edge security | For each zone that holds a CLCK domain: Always Use HTTPS, minimum TLS 1.2, and HSTS for 30 days without subdomains and without preload. You choose which to change. |
+| Security level and Browser Integrity Check | Zone settings. A higher security level can block API clients. |
+| Custom rules (WAF) and cache rules | Lists every rule of the zone. Only rules that CLCK made (their name starts with `CLCK:`) can change. Rules of other sites in the zone are read only. |
+| Sign-in rate limit | Adds or updates the rule from [Limit sign-in requests](#limit-sign-in-requests-optional). |
+| Purge the cache | For one CLCK domain. Link redirects are not cached at the edge, so you rarely need it. |
+
+Every change needs a confirm. Deleting a rule, purging, and changing the security level also need you to type the name. A change needs a sign-in in the last 15 minutes. The audit log records each change with the name of what changed, never a value or a token.
+
+## Change secrets, variables, and versions
+
+The admin never changes the Worker's code, secrets, or variables. Run these commands on your computer, with the setup token in `CLOUDFLARE_API_TOKEN`:
+
+| Command | Result |
+|---|---|
+| `npm run cf -- secrets list` | The secret names |
+| `npm run cf -- secrets set <NAME>` | Asks for the value (hidden) and sets it. `--random` makes a random value. A random `ENCRYPTION_KEY` or `SETUP_TOKEN` shows one time. |
+| `npm run cf -- secrets delete <NAME>` | Deletes a secret. `ENCRYPTION_KEY` and `SESSION_SECRET` cannot be deleted. |
+| `npm run cf -- vars list` | The variables in `wrangler.jsonc` |
+| `npm run cf -- vars set <NAME> <VALUE>` | Changes `wrangler.jsonc`, then offers to deploy |
+| `npm run cf -- versions list` | The Worker's versions |
+| `npm run cf -- rollback [<version-id>]` | Rolls back to an earlier version. Wrangler asks first. |
+| `npm run cf -- domains list`, `add`, `remove` | Custom domains. See [Add more domains](#add-more-domains). |
+
+These changes need you to type the name first (or `--confirm <NAME>` without a terminal):
+
+- `ENCRYPTION_KEY`: a new value makes every authenticator app and every password stop working.
+- `SESSION_SECRET`: a new value signs everyone out and ends every "Trust this browser".
+- `CF_API_TOKEN`: the Cloudflare screen uses it. The command stores only a token that cannot edit Workers scripts and that is not your setup token.
+- `PRIMARY_DOMAIN`: every passkey stops working, and sign-in moves to the new domain. The new domain must be attached first.
+
+`vars set` checks the value: `UNIQUE_VISITORS` is `on` or `off`, and `RAW_CLICK_RETENTION_DAYS` is a whole number of days. A deploy writes the variables from `wrangler.jsonc`, so change them there (or with `vars set`), not in the dashboard. Secrets are not in `wrangler.jsonc`. A deploy keeps them.
 
 Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 
@@ -387,3 +529,10 @@ For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](ht
 | The admin shows "The SETUP_TOKEN secret is too short" | `SETUP_TOKEN` has fewer than 16 characters | Set a longer token: `npx wrangler secret put SETUP_TOKEN`. |
 | `npm run deploy` prints a WARNING about `PRIMARY_DOMAIN` | `vars.PRIMARY_DOMAIN` is still `links.example.com`, or it is not in `routes` | Set your own domain in `wrangler.jsonc`, in both places. |
 | `/admin/setup` shows "Not available" | An owner account exists | Sign in at `/login`. |
+| `npm run setup` says that Cloudflare does not accept the token | The token is wrong, expired, or for another account | Make a setup token with the [permissions](#the-setup-token-stays-on-your-computer). |
+| `npm run setup` or `npm run cf` says that Cloudflare refused a step | The setup token is missing a permission | Add the permission from the [list](#the-setup-token-stays-on-your-computer). Run the command again. |
+| `npm run deploy` stops: "The custom domain check failed" | The setup token cannot read the Worker's custom domains, or the account is not known | Fix the token, or set `account_id` in `wrangler.jsonc`. |
+| A custom domain is gone after a deploy | `npx wrangler deploy` ran without the domain in `routes` | Run `npm run cf -- domains add <domain>`. Deploy with `npm run deploy`. |
+| The Cloudflare screen shows "This token can edit Workers scripts" | `CF_API_TOKEN` has Workers Scripts Edit | Make an [admin token](#the-admin-token-stored-in-the-worker-as-cf_api_token). Run `npm run cf -- secrets set CF_API_TOKEN`. |
+| The Cloudflare screen says "Missing" for a feature | The admin token does not have that permission | Add the permission that the screen names to the admin token. |
+| A Cloudflare change says "sign in again" | Changes need a sign-in in the last 15 minutes | Sign out, sign in, and try again. |

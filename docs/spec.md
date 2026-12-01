@@ -10,7 +10,7 @@ This file is the source of truth for what to build. `AGENTS.md` has the rules fo
 - Better reports than YOURLS, with no plugins.
 - Privacy by design. IP addresses are never stored.
 - Runs on the Cloudflare Workers Free plan for personal use.
-- Installs with the Deploy to Cloudflare button, the command line, or an AI coding tool.
+- Installs with the Deploy to Cloudflare button, the command line (step by step, or `npm run setup` with a Cloudflare API token), or an AI coding tool.
 - Imports from YOURLS and stays compatible with the YOURLS API.
 
 ## 2. Non-goals
@@ -47,6 +47,8 @@ Do not use KV, Queues, Durable Objects, R2, or external databases. One Worker an
 | `PRIMARY_DOMAIN` | Domain for the admin, sign-in, and passkeys (WebAuthn RP ID) |
 | `UNIQUE_VISITORS` | `on` or `off` |
 | `RAW_CLICK_RETENTION_DAYS` | Default `90` |
+| `WORKER_NAME` | The Worker name, default `clck`. Must match `name`. The Cloudflare screen reads the Worker with it. |
+| `CF_ACCOUNT_ID` | The Cloudflare account ID for the Cloudflare screen. `npm run setup` writes it. When empty, the account is the only one that the token can see. |
 
 Secrets:
 
@@ -57,9 +59,16 @@ Secrets:
 | `ENCRYPTION_KEY` | Yes | Encrypts TOTP secrets and stored third-party tokens (AES-GCM) |
 | `FATHOM_API_TOKEN` | No | Fathom reports |
 | `SAFE_BROWSING_API_KEY` | No | Destination checks |
-| `CF_DOMAINS_API_TOKEN` | No | Add Workers custom domains from the admin |
+| `CF_API_TOKEN` | No | The one optional token for Cloudflare management in the admin (the admin token) |
 
 `observability.enabled` is `false`. Do not change it.
+
+Cloudflare tokens:
+
+- **Admin token** (`CF_API_TOKEN`, stored in the Worker): zone permissions for zone settings, cache rules, WAF custom and rate-limiting rules, and cache purge, plus read-only access to the Worker, DNS, and certificates. It must never have Workers Scripts Edit. The Worker never writes its own code, secrets, variables, versions, DNS records, or custom domains. Before each change, the admin checks that the token cannot edit Workers scripts. If it can, the admin makes no change.
+- **Setup token** (`CLOUDFLARE_API_TOKEN` in the owner's shell, never stored): used by `npm run setup`, `npm run cf`, and `npm run deploy` for everything that changes the Worker, D1, DNS records, and custom domains.
+
+`docs/setup.md` lists the exact permissions of both tokens.
 
 ## 5. Request routing
 
@@ -239,6 +248,7 @@ Screens (see `docs/design/`):
 | Sign in | `Login.dc.html` |
 | YOURLS import | `Import.dc.html` |
 | Domains and API | `Domains.dc.html` |
+| Cloudflare (owner only, needs `CF_API_TOKEN`) | No mockup. Cards in the style of `Domains.dc.html`. |
 | EmDash panel (built in the Coywolf Pack repo, not here) | `EmDashPanel.dc.html` |
 
 Rules:
@@ -249,6 +259,16 @@ Rules:
 - The slug field shows "Available" or the reason it is not (taken, reserved).
 - All screens work at phone width.
 - Accessible: real buttons, links, and labels; keyboard use; 4.5:1 text contrast.
+
+Domains and API with `CF_API_TOKEN`: "Add a custom domain" picks a zone from the Cloudflare account (the hostname is the zone apex or a subdomain the owner types) and shows four checks: zone found, no CNAME, A, or AAAA record on the hostname, attached to the CLCK Worker as a custom domain, and TLS certificate issued. The admin does not attach domains or change DNS records. It shows the command that does (`npm run cf -- domains add <host>`). Without the token, the manual "Add a domain" form stays. The owner can remove a domain that never had links (deleted links count) and that is not the primary domain, after typing its hostname.
+
+Cloudflare screen (owner only):
+- Connection: account, Worker, and the token permissions that are missing (from failed calls). A red warning, and no changes, when the token can edit Workers scripts.
+- Worker, read only: deployed version, recent versions, secret names (never values), missing required secrets (`SESSION_SECRET`, `ENCRYPTION_KEY`), `SETUP_TOKEN` still present, and the variables with values. Each item shows the `npm run cf` command that changes it. No rollback button.
+- For each zone that holds a CLCK domain: the edge security baseline (Always Use HTTPS, minimum TLS 1.2, HSTS with a 30-day max-age, without includeSubDomains and preload), security level, Browser Integrity Check, custom (WAF) rules, cache rules, and purge by hostname. Settings that the plan does not allow show as unavailable.
+- The sign-in rate-limiting rule on the primary domain's zone (section 9).
+- Only rules whose description starts with `CLCK:` can change. Other rules in the zone are read-only. Rules change one at a time, so other rules stay.
+- Every change needs a session younger than 15 minutes and a confirm. Deleting a rule, purging, and changing the security level also need the name typed, checked on the server. Each change writes an `auth_events` row with the type and the name of the target, never a value or a token.
 
 ## 13. Scheduled job (daily cron)
 
@@ -316,6 +336,7 @@ Each phase ends with tests that pass, updated docs, and a working `wrangler dev`
 - Admin: links list with search above the table, new link (manual UTM fields), edit, delete; domains and root settings; API tokens.
 - REST API for links (section 11), with idempotent `external_key` and `GET /openapi.json`. YOURLS-compatible `shorturl` and `expand`.
 - `/_health`.
+- Added after the Phase 1 review, on the owner's request (moved from Phase 5): `npm run setup` (install with a Cloudflare API token), `npm run cf` (secrets, variables, versions, rollback, custom domains), the custom-domain sync in `npm run deploy`, and Cloudflare management in the admin with the optional `CF_API_TOKEN` (section 12).
 
 ### Phase 2: Clicks, reports, import
 
@@ -347,7 +368,6 @@ After Phase 2, `clck.io` can move from YOURLS to CLCK.
 
 - Bitly and CSV importers.
 - PDF report export.
-- Add domains from the admin with `CF_DOMAINS_API_TOKEN`.
 - MCP server for the domain API.
 
 ## 17. Tests that must exist

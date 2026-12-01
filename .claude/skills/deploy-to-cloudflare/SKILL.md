@@ -18,6 +18,25 @@ The full human guide is `docs/setup.md`. This skill follows it. If the two disag
 - Ask the user before each step that changes their Cloudflare account. These steps are: create the database, set a secret, deploy, attach a domain, delete a DNS record.
 - Do not guess the primary domain. Ask the user.
 
+- Never store, print, or commit a Cloudflare API token. Never store the setup token (`CLOUDFLARE_API_TOKEN`) in the Worker. The Worker's `CF_API_TOKEN` must be a separate admin token without Workers Scripts Edit.
+
+## With a Cloudflare API token (preferred)
+
+If the user has a Cloudflare API token, or wants to make one, use the tools in this repository. They do the same steps as below and keep the same rules.
+
+1. Tell the user to make a setup token with the permissions in `docs/setup.md` ("The setup token"). The user puts it in their own shell. Do not ask them to paste it in the chat:
+
+   ```sh
+   read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN
+   ```
+
+2. **Install:** ask for the primary domain. Then tell the user to run `npm run setup` in their terminal. It asks before each change that can break something (deleting DNS records, replacing secrets), shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time, and asks for an optional admin token. Do not run it with `--yes` unless the user approved each step in this conversation. Then continue at step 10 of "Install" below.
+3. **Add a domain:** `npm run cf -- domains add <domain>`. It asks before it deletes DNS records. Then step 5 of "Add a domain" below.
+4. **Secrets, variables, versions:** `npm run cf -- secrets set <NAME>`, `npm run cf -- vars set <NAME> <VALUE>`, `npm run cf -- rollback`. Ask the user before each one. Changing `ENCRYPTION_KEY`, `SESSION_SECRET`, `CF_API_TOKEN`, or `PRIMARY_DOMAIN` needs the user to type the name. Explain the warning it shows. Never pass `--confirm` for the user.
+5. **Update:** `npm run deploy` with the token in the shell. It keeps attached custom domains in `routes` first.
+
+Without a token, use the steps below.
+
 ## Before you start
 
 Find out which task the user wants:
@@ -55,7 +74,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 
    For `SETUP_TOKEN`, make the value, set it, and show it to the user one time only. The user needs it in step 10.
 
-8. Ask the user if they want the optional integrations: Fathom (`FATHOM_API_TOKEN`), Safe Browsing (`SAFE_BROWSING_API_KEY`), adding domains from the admin (`CF_DOMAINS_API_TOKEN`). For each one they want, tell them to run `npx wrangler secret put <NAME>` and paste the value themselves.
+8. Ask the user if they want the optional integrations: Fathom (`FATHOM_API_TOKEN`), Safe Browsing (`SAFE_BROWSING_API_KEY`), the Cloudflare screen in the admin (`CF_API_TOKEN`, an admin token with the permissions in `docs/setup.md`, never Workers Scripts Edit). For each one they want, tell them to run `npx wrangler secret put <NAME>` and paste the value themselves.
 9. Run `npm run deploy`. If it fails, read the error. Use the troubleshooting table in `docs/setup.md`.
 10. Tell the user to open `https://<primary domain>/admin/setup`, type the setup token, and add a passkey. Wait for the user to say that this is done.
 11. Delete the setup token: `npx wrangler secret delete SETUP_TOKEN`.
@@ -77,7 +96,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 1. Ask the user for the domain. It must use Cloudflare DNS in the same account.
 2. Check for a CNAME record on the hostname. If one exists, get approval before you delete it.
 3. Add `{ "pattern": "<domain>", "custom_domain": true }` to `routes` in `wrangler.jsonc`.
-4. Run `npm run deploy`.
+4. Run `npm run deploy`. Never run `npx wrangler deploy` directly: it detaches every custom domain that is not in `routes`.
 5. Tell the user to open **Domains and API** in the admin. In **Add a domain**, they type the domain and select **Add domain**. That makes the domain's settings and API.
 6. Ask the user where the root of the new domain must go. Tell them to set it in **Root of the domain**.
 
