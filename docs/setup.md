@@ -228,6 +228,25 @@ Each domain has its own API at `https://<domain>/api/v1`. A token works on one d
 5. Paste the token.
 6. Add the domain as an allowed network host for the plugin.
 
+## Use the YOURLS-compatible API
+
+Tools that work with the YOURLS API can use `https://<domain>/yourls-api.php`. Make an API token for the domain in **Domains and API**. Send it as the `signature` parameter.
+
+| Action | Token scope | Result |
+|---|---|---|
+| `shorturl` | `links:write` | Makes a short link. Parameters: `url`, optional `keyword` and `title`. |
+| `expand` | `links:read` | Returns the destination of a short link. Parameter: `shorturl` (the slug or the full short URL). |
+
+Formats: `format=xml` (the default), `format=json`, and `format=simple`.
+
+Differences from YOURLS:
+
+- Only the plain `signature` is accepted. The time-limited form (`timestamp` with an MD5 signature) and user name and password are not.
+- Responses have no `ip` key. The app does not store IP addresses.
+- When no `title` is given, the title stays empty. The app does not fetch the destination page.
+- `format=jsonp` is not supported.
+- The other actions (`url-stats`, `stats`, `db-stats`) arrive with click reports.
+
 ## Import from YOURLS
 
 For a small database, use **Import** in the admin. Upload a `mysqldump` file.

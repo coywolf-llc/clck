@@ -3,7 +3,7 @@ import { slugProblem } from "../shared/slug";
 import { findDomainByHostname } from "./db/domains";
 import type { AppEnv } from "./env";
 import { requestDomain } from "./http/context";
-import { jsonError, methodNotAllowed, plainNotFound, redirect } from "./http/errors";
+import { methodNotAllowed, plainNotFound, redirect } from "./http/errors";
 import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
 import { adminApi } from "./routes/admin-api/app";
 import { adminShell } from "./routes/admin-shell";
@@ -13,6 +13,7 @@ import { notFound } from "./routes/not-found";
 import { lookupRedirect } from "./routes/redirect";
 import { favicon, robotsTxt } from "./routes/reserved-files";
 import { root } from "./routes/root";
+import { yourlsApi } from "./routes/yourls";
 
 export interface RequestInfo {
   request: Request;
@@ -102,7 +103,11 @@ export async function handleRequest(
   }
 
   // 5. YOURLS-compatible API for this domain.
-  if (reserved === "yourls-api.php") return jsonError(404, "not_found", "Not found.");
+  if (reserved === "yourls-api.php") {
+    if (rest !== "") return notFound(env.DB, domain, null);
+    if (method !== "GET" && method !== "POST") return methodNotAllowed("GET, POST");
+    return yourlsApi(request, env, ctx, domain);
+  }
 
   if (!isRead(method)) return methodNotAllowed("GET, HEAD");
 

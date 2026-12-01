@@ -1,0 +1,248 @@
+import { normalizeSlug } from "../../shared/slug";
+import { checkToken, type Scope } from "../auth/api-tokens";
+import { first } from "../db/query";
+import type { DomainRow, LinkRow } from "../db/types";
+import type { AppEnv } from "../env";
+import { domainBaseUrl } from "../http/context";
+import { checkDestination, createLink, ServiceError } from "../links/service";
+
+/**
+ * YOURLS-compatible API (spec section 11): `shorturl` and `expand` in Phase 1, with
+ * `format=json|xml|simple` (default xml, as in YOURLS). Auth: `signature=<api token>`,
+ * the plain form only. Differences from YOURLS 1.9: no `ip` key, no `jsonp`, and the
+ * title is not fetched from the destination.
+ */
+
+type Output = Record<string, unknown> & { simple?: string };
+
+const UNKNOWN_ACTION: Output = {
+  errorCode: 400,
+  message: 'Unknown or missing "action" parameter',
+  simple: 'Unknown or missing "action" parameter',
+};
+
+/** YOURLS dates: `Y-m-d H:i:s`, UTC here. */
+function yourlsDate(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+}
+
+function xmlEscape(text: string): string {
+  return text.replace(/[<>&'"]/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+function xmlValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "object") {
+    return Object.entries(value as Record<string, unknown>)
+      .map(([k, v]) => {
+        const tag = /^[A-Za-z_][\w.-]*$/.test(k) ? k : "item";
+        return `<${tag}>${xmlValue(v)}</${tag}>`;
+      })
+      .join("");
+  }
+  return xmlEscape(String(value));
+}
+
+/** Like yourls_api_output(): the status code comes from statusCode or errorCode. */
+function output(format: string, out: Output): Response {
+  const { simple, ...rest } = out;
+  const code = Number(rest.statusCode || rest.errorCode || 200) || 200;
+  const headers = new Headers({ "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+  if (format === "json") {
+    headers.set("Content-Type", "application/json; charset=utf-8");
+    return new Response(JSON.stringify(rest), { status: code, headers });
+  }
+  if (format === "xml") {
+    headers.set("Content-Type", "application/xml; charset=utf-8");
+    const body = `<?xml version="1.0" encoding="UTF-8"?>\n<result>${xmlValue(rest)}</result>`;
+    return new Response(body, { status: code, headers });
+  }
+  headers.set("Content-Type", "text/plain; charset=utf-8");
+  return new Response(simple ?? "", { status: code, headers });
+}
+
+async function params(request: Request): Promise<URLSearchParams> {
+  const all = new URLSearchParams(new URL(request.url).search);
+  if (request.method === "POST") {
+    const type = (request.headers.get("Content-Type") ?? "").toLowerCase();
+    if (
+      type.startsWith("application/x-www-form-urlencoded") ||
+      type.startsWith("multipart/form-data")
+    ) {
+      try {
+        const form = await request.formData();
+        for (const [k, v] of form) if (typeof v === "string") all.set(k, v);
+      } catch {
+        // an unreadable body has no parameters
+      }
+    }
+  }
+  return all;
+}
+
+/** A link of the domain with this destination and no UTM values (YOURLS "unique URLs"). */
+function existingForDestination(
+  db: D1Database,
+  domainId: number,
+  destination: string,
+): Promise<LinkRow | null> {
+  return first<LinkRow>(
+    db,
+    `SELECT * FROM links
+     WHERE domain_id = ? AND destination = ? AND deleted_at IS NULL
+       AND utm_source IS NULL AND utm_medium IS NULL AND utm_campaign IS NULL
+       AND utm_term IS NULL AND utm_content IS NULL AND utm_extra IS NULL
+     ORDER BY id LIMIT 1`,
+    domainId,
+    destination,
+  );
+}
+
+const fail = (code: string, message: string, extra: Output = {}): Output => ({
+  status: "fail",
+  code,
+  message,
+  errorCode: "400",
+  statusCode: "400",
+  ...extra,
+});
+
+async function shorturl(
+  env: AppEnv,
+  domain: DomainRow,
+  p: URLSearchParams,
+  base: string,
+): Promise<Output> {
+  const url = (p.get("url") ?? "").trim();
+  const keyword = (p.get("keyword") ?? "").trim();
+  const title = (p.get("title") ?? "").trim();
+  let destination: string;
+  try {
+    destination = checkDestination(url);
+  } catch {
+    return fail("error:nourl", "Missing or malformed URL");
+  }
+  if (new URL(destination).hostname === domain.hostname) {
+    return fail("error:noloop", "URL is a short URL");
+  }
+  const existing = await existingForDestination(env.DB, domain.id, destination);
+  if (existing) {
+    return {
+      ...fail(
+        "error:url",
+        `${destination} already exists in database (short URL: ${domain.hostname}/${existing.slug})`,
+      ),
+      url: {
+        keyword: existing.slug,
+        url: destination,
+        title: existing.title ?? "",
+        date: yourlsDate(existing.created_at),
+        clicks: existing.imported_click_offset,
+      },
+      title: existing.title ?? "",
+      shorturl: `${base}/${existing.slug}`,
+      simple: `${base}/${existing.slug}`,
+    };
+  }
+  try {
+    const { link } = await createLink(
+      env.DB,
+      domain,
+      { destination, slug: keyword || null, title: title || null },
+      { userId: null, source: "api" },
+    );
+    return {
+      url: {
+        keyword: link.slug,
+        url: link.destination,
+        title: link.title ?? "",
+        date: yourlsDate(link.created_at),
+      },
+      status: "success",
+      message: `${link.destination} added to database`,
+      title: link.title ?? "",
+      shorturl: `${base}/${link.slug}`,
+      statusCode: 200,
+      simple: `${base}/${link.slug}`,
+    };
+  } catch (e) {
+    if (e instanceof ServiceError && e.field === "slug") {
+      const shown = normalizeSlug(keyword, domain.case_sensitive === 1);
+      return fail("error:keyword", `Short URL ${shown} already exists in database or is reserved`);
+    }
+    if (e instanceof ServiceError && e.status < 500) return fail("error:nourl", e.message);
+    throw e;
+  }
+}
+
+async function expand(
+  env: AppEnv,
+  domain: DomainRow,
+  p: URLSearchParams,
+  base: string,
+): Promise<Output> {
+  let keyword = (p.get("shorturl") ?? "").trim();
+  // Accept either https://<domain>/abc or abc.
+  for (const prefix of [`${base}/`, `https://${domain.hostname}/`, `http://${domain.hostname}/`]) {
+    if (keyword.startsWith(prefix)) keyword = keyword.slice(prefix.length);
+  }
+  const slug = normalizeSlug(keyword, domain.case_sensitive === 1);
+  const link = slug
+    ? await first<LinkRow>(
+        env.DB,
+        "SELECT * FROM links WHERE domain_id = ? AND slug = ? AND deleted_at IS NULL",
+        domain.id,
+        slug,
+      )
+    : null;
+  if (!link) {
+    return {
+      keyword: slug,
+      simple: "not found",
+      message: "Error: short URL not found",
+      errorCode: 404,
+    };
+  }
+  return {
+    keyword: link.slug,
+    shorturl: `${base}/${link.slug}`,
+    longurl: link.destination,
+    title: link.title ?? "",
+    simple: link.destination,
+    message: "success",
+    statusCode: 200,
+  };
+}
+
+const ACTIONS: Record<string, { scope: Scope; run: typeof shorturl }> = {
+  shorturl: { scope: "links:write", run: shorturl },
+  expand: { scope: "links:read", run: expand },
+};
+
+export async function yourlsApi(
+  request: Request,
+  env: AppEnv,
+  ctx: ExecutionContext,
+  domain: DomainRow,
+): Promise<Response> {
+  const p = await params(request);
+  const format = (p.get("format") ?? "xml").toLowerCase();
+  if (format === "jsonp" || p.has("callback") || p.has("jsonp")) {
+    return output("json", {
+      errorCode: 400,
+      message: "JSONP is not supported. Use format=json.",
+      simple: "JSONP is not supported. Use format=json.",
+    });
+  }
+  const action = ACTIONS[p.get("action") ?? ""];
+  if (!action) return output(format, UNKNOWN_ACTION);
+
+  const signature = p.get("signature");
+  const check = await checkToken(env.DB, signature, domain, action.scope, ctx);
+  if (!check.ok) {
+    const message = signature ? "Invalid username or password" : "Please log in";
+    return output(format, { simple: message, message, errorCode: 403 });
+  }
+  const base = domainBaseUrl(env, new URL(request.url), domain);
+  return output(format, await action.run(env, domain, p, base));
+}
