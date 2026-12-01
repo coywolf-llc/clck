@@ -126,6 +126,16 @@ Rules for the layout:
 - Every function in `src/db/` that reads or writes a domain table takes `domainId` as its first argument. A test reads the SQL strings in `src/db/` and fails if a statement on a domain table has no `domain_id` condition.
 - No file logs a request, a header, or an error object that can hold a request. Biome's `noConsole` rule is on for `src/` and `shared/`.
 
+### Built layout (Task 16)
+
+The build follows the layout above with these differences:
+
+- Tests are in `test/worker/` (Workers runtime), `test/node/` (config, build, and SQL checks in Node.js), and `admin/test/` (happy-dom). `tsconfig.node.json` type checks the Node.js parts.
+- `scripts/check-build.mjs` runs after `vite build`. `scripts/jsonc.mjs` reads `wrangler.jsonc`.
+- `shared/` also has `build-url.ts` (the final URL, used by the redirect and the link form preview), `email.ts`, and `domain-tables.ts`.
+- `src/http/context.ts` passes the domain to the REST and YOURLS APIs. The admin API routes are in `setup.ts`, `auth.ts`, `auth-password.ts`, `account.ts`, and `manage.ts` (domains, links, tokens).
+- The admin keeps its state in `admin/src/state.tsx` and link types in `admin/src/links.ts`. Its components are `page.tsx`, `forms.tsx`, `dialog.tsx`, `copy.tsx`, and `recovery-codes.tsx`.
+
 ## 2. D1 schema for Phase 1
 
 One migration: `migrations/0001_init.sql`. Times are UTC in integer milliseconds. No table has a column for an IP address.

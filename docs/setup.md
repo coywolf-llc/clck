@@ -92,10 +92,11 @@ npm run deploy
 
 This command:
 
-1. Builds the admin interface.
-2. Applies the database migrations to the remote D1 database.
-3. Deploys the Worker.
-4. Attaches the primary domain to the Worker. Cloudflare issues the TLS certificate automatically.
+1. Checks `wrangler.jsonc`. It stops with a message if `database_id` is still the placeholder.
+2. Builds the admin interface.
+3. Applies the database migrations to the remote D1 database.
+4. Deploys the Worker.
+5. Attaches the primary domain to the Worker. Cloudflare issues the TLS certificate automatically.
 
 The certificate can take a few minutes.
 
@@ -337,8 +338,9 @@ These are the Workers Free plan limits that apply to this app:
 |---|---|---|
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
 | CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. |
+| D1 rows read | 5 million each day | A redirect reads 1 or 2 rows. A search in the admin reads every link of the domain. |
 | D1 rows written | 100,000 each day | Each click writes about 3 rows. That is about 30,000 clicks each day. |
-| D1 storage | 5 GB | Raw clicks are kept for 90 days. Daily totals are kept permanently. |
+| D1 storage | 500 MB for one database (5 GB for the account) | Raw clicks are kept for 90 days. Daily totals are kept permanently. |
 
 For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/).
 

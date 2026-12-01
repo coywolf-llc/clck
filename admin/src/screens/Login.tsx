@@ -75,6 +75,7 @@ export function Login() {
     conditional.current?.abort();
     const controller = new AbortController();
     conditional.current = controller;
+    let picked = false;
     try {
       const { challengeId, options } = await apiFetch<OptionsResponse>("/auth/passkey/options", {
         body: {},
@@ -83,9 +84,12 @@ export function Login() {
       if (controller.signal.aborted) return;
       const response = await getPasskey(options, true, controller.signal);
       if (!response || controller.signal.aborted) return;
+      picked = true;
       await finishPasskey(challengeId, response, options.rpId);
     } catch (error) {
-      if (controller.signal.aborted || isAbort(error)) return;
+      // The autofill request is a background helper: its own failures stay silent.
+      // An error is shown only after the user picked a passkey from the autofill.
+      if (!picked || controller.signal.aborted || isAbort(error)) return;
       showError(error);
     }
   }, [finishPasskey]);
@@ -212,7 +216,7 @@ export function Login() {
             <p class="muted small" aria-hidden="true">
               or
             </p>
-            <form class="stack" onSubmit={submitPassword} noValidate>
+            <form key="password-step" class="stack" onSubmit={submitPassword} noValidate>
               <Field id="email" label="Email" error={fieldErrors.email}>
                 {(aria) => (
                   <input
@@ -254,7 +258,7 @@ export function Login() {
                 ? "Open your authenticator app and type the 6-digit code."
                 : "Type one of the recovery codes that you saved. Each code works one time."}
             </p>
-            <form class="stack" onSubmit={submitCode} noValidate>
+            <form key="code-step" class="stack" onSubmit={submitCode} noValidate>
               <Field
                 id="code"
                 label={method === "totp" ? "Authentication code" : "Recovery code"}
@@ -269,6 +273,7 @@ export function Login() {
                       name="code"
                       type="text"
                       inputmode="numeric"
+                      key="totp"
                       autocomplete="one-time-code"
                       maxLength={6}
                     />
@@ -279,6 +284,7 @@ export function Login() {
                       class="input"
                       name="code"
                       type="text"
+                      key="recovery"
                       autocomplete="off"
                     />
                   )

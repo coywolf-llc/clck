@@ -19,6 +19,17 @@ You install it in your own Cloudflare account. Your links and click data stay in
 - Optional: Fathom Analytics reports, Google Safe Browsing checks, EmDash integration through Coywolf Pack.
 - YOURLS import, plus a YOURLS-compatible API (`/yourls-api.php`).
 
+## Status
+
+CLCK is built in phases. Phase 1 of 5 is done:
+
+- Short links on one or more domains, with each domain's root and not-found settings.
+- Passkey sign-in, authenticator-app codes, recovery codes, and a password as a fallback.
+- The admin interface: links, new link with UTM fields, domains, API tokens, and account.
+- The REST API (`/api/v1`) and the YOURLS-compatible `shorturl` and `expand` actions.
+
+Not built yet: click recording and reports, YOURLS import, UTM templates and channel links, QR codes, Fathom, Safe Browsing, link rules (expiry, password, preview), link-in-bio pages, and adding domains from the admin. See [docs/spec.md](docs/spec.md#16-phases).
+
 ## Cost
 
 The app runs on the Cloudflare Workers Free plan. It uses one Worker, one D1 database, and one Cron Trigger.

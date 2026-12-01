@@ -73,8 +73,9 @@ export function Setup() {
       <>
         <PageHeading title="Save your recovery codes" />
         <p>
-          Your account is ready. If you lose your passkey, a recovery code lets you sign in with a
-          password and code.
+          Your account is ready. When you sign in with a password, a recovery code can take the
+          place of the authenticator-app code. To use them, set up an authenticator app and a
+          password in Account. Also add a second passkey there.
         </p>
         <RecoveryCodesView codes={codes} host={location.hostname} />
         <button type="button" class="button primary" onClick={() => route("/admin/links")}>

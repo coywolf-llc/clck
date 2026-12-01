@@ -132,7 +132,7 @@ function AddDomain(props: { onAdded: () => Promise<void> }) {
       </p>
       <Field
         id="new-hostname"
-        label="Domain"
+        label="New domain"
         hint="For example: example.com or go.example.com"
         error={error}
       >

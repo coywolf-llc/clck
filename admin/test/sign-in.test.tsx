@@ -53,6 +53,8 @@ describe("sign-in", () => {
     expect(code.getAttribute("type")).toBe("text");
     expect(code.getAttribute("inputmode")).toBe("numeric");
     expect(code.getAttribute("autocomplete")).toBe("one-time-code");
+    // The code field is a new input: it must not keep the email address.
+    expect((code as HTMLInputElement).value).toBe("");
     expect(document.querySelectorAll("input[name=code]")).toHaveLength(1);
   });
 
@@ -83,6 +85,19 @@ describe("sign-in", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
     await screen.findByText("There is a problem");
     expect(screen.getByLabelText("Email").getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("shows no error when the background autofill request fails", async () => {
+    let called = false;
+    stubWebAuthn(true, async () => {
+      called = true;
+      throw new DOMException("not allowed", "NotAllowedError");
+    });
+    mockApi({ "POST /auth/passkey/options": () => ({ body: OPTIONS }) });
+    render(<App />);
+    await waitFor(() => expect(called).toBe(true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText("There is a problem")).toBeNull();
   });
 
   it("cancels the autofill passkey request before the button starts a new one", async () => {
