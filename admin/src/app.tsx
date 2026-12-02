@@ -4,16 +4,14 @@ import { LocationProvider, useLocation } from "preact-iso";
 import { ApiError, errorMessage } from "./api/client";
 import { Palette, usePaletteShortcut } from "./components/palette";
 import { Sidebar } from "./components/sidebar";
+import { lazyScreen } from "./lazy";
 import { Account } from "./screens/Account";
 import { Bio } from "./screens/Bio";
 import { Cloudflare } from "./screens/Cloudflare";
-import { DomainReport } from "./screens/DomainReport";
 import { Domains } from "./screens/Domains";
-import { Import } from "./screens/Import";
 import { Invite } from "./screens/Invite";
 import { LinkDetail } from "./screens/LinkDetail";
 import { LinkForm } from "./screens/LinkForm";
-import { LinkReport } from "./screens/LinkReport";
 import { Links } from "./screens/Links";
 import { Login } from "./screens/Login";
 import { NotFound } from "./screens/NotFound";
@@ -21,6 +19,12 @@ import { Setup } from "./screens/Setup";
 import { Templates } from "./screens/Templates";
 import { Users } from "./screens/Users";
 import { AppProvider, loadMe, type Me, useApp } from "./state";
+
+// Screens that few visits open, in chunks of their own (docs/plan-phase-5.md, Task 12): the
+// import screen (owner only) with its settings of three kinds, and the two report views.
+const Import = lazyScreen(() => import("./screens/Import").then((m) => m.Import));
+const LinkReport = lazyScreen(() => import("./screens/LinkReport").then((m) => m.LinkReport));
+const DomainReport = lazyScreen(() => import("./screens/DomainReport").then((m) => m.DomainReport));
 
 export function App() {
   return (
