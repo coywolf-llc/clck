@@ -1623,17 +1623,17 @@ The import reads the file of Bitly's **Export all links** (in Bitly: **Links**, 
 
 Bitly's help pages list the fields of the export, but not its header row. The CLCK project made its test files from those fields, without a real export. So before your first Bitly import, check that CLCK knows the columns of your file. Send the CLCK project the header line only. Never send the file: it has your links.
 
-1. Export the links of your Bitly account, and save the file as `bitly.csv`.
+1. Export the links of your Bitly account, and save the file outside the folder of this repository, for example as `~/Downloads/bitly.csv`. The file has every link of your account. Outside the repository, no `git add` can put it in a commit.
 2. Show the first bytes of the file. They show the encoding, a byte order mark, and the line ends:
 
    ```sh
-   head -c 600 bitly.csv | xxd | head -20
+   head -c 600 ~/Downloads/bitly.csv | xxd | head -20
    ```
 
 3. Show the first three lines:
 
    ```sh
-   head -3 bitly.csv
+   head -3 ~/Downloads/bitly.csv
    ```
 
 4. Send the CLCK project two things: the header line of step 3 (the line with the column names), and the `xxd` lines of step 2 up to the end of that header line (the first `0a`, or `0d 0a`). Do not send the lines after the header: they have your links. If the file has lines before the header, send those lines only when they have no link or name in them.
@@ -1680,7 +1680,7 @@ The report has the counts, and lists with the line of the file: the rows that ar
 The same import as in the admin: see [Import a Bitly or CSV file on the command line](#import-a-bitly-or-csv-file-on-the-command-line). Use `--format bitly`. `--bitly-host` is the short domain of your links. Without it, the command imports the links on the domain of `--domain`:
 
 ```sh
-npm run import:csv -- --file bitly.csv --domain go.example.com --format bitly \
+npm run import:csv -- --file ~/Downloads/bitly.csv --domain go.example.com --format bitly \
   --bitly-host go.example.com --dry-run
 ```
 
@@ -1739,22 +1739,24 @@ The command line does the same as the admin import, with the same settings, and 
 
 You need Node.js 22.12 or later, this repository with `npm install` done, and the `wrangler.jsonc` of your install (`npm run setup` writes the account ID and the database ID into it). On Node.js 22.12 to 22.17, Node.js prints a warning that type stripping is experimental. You can ignore it.
 
+Keep the export outside the folder of this repository, for example in `~/Downloads`. It has every link, title, and note of yours, and a file in the repository folder can get into a commit by mistake. The repository ignores `bitly*.csv`, `links*.csv`, `*-dry-run.csv`, and every `.csv` file in its top folder, but do not rely on that: a file with another name in another folder of it is not ignored.
+
 1. Run the dry run. It writes nothing. Without a token, it makes no call to Cloudflare. Use your own file and domain:
 
    ```sh
-   npm run import:csv -- --file links.csv --domain clck.io --format csv --dry-run
+   npm run import:csv -- --file ~/Downloads/links.csv --domain clck.io --format csv --dry-run
    ```
 
    For a Bitly export, use `--format bitly`, and the short domain of your links:
 
    ```sh
-   npm run import:csv -- --file bitly.csv --domain go.example.com --format bitly \
+   npm run import:csv -- --file ~/Downloads/bitly.csv --domain go.example.com --format bitly \
      --bitly-host go.example.com --dry-run
    ```
 
    Read the report as in the admin. Without a token, the dry run cannot see the links that the domain already has in CLCK. It assumes that the domain has no links and is not case-sensitive. The import reads the links that exist before it asks for the domain name, and the database checks each link again when it writes.
 
-   To save the report with one line for each link, add `--report links-dry-run.csv`. The command never overwrites a file, and only you can read the report (mode 600). It holds your link data. Do not commit it.
+   To save the report with one line for each link, add `--report ~/Downloads/links-dry-run.csv`. The command never overwrites a file, and only you can read the report (mode 600). It holds your link data. Keep it outside the repository folder too, and do not commit it.
 
    Every setting of the admin is an option. Without an option, the command uses the default of the admin:
 
@@ -1790,7 +1792,7 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
 3. Run the same command without `--dry-run`:
 
    ```sh
-   npm run import:csv -- --file links.csv --domain clck.io --format csv
+   npm run import:csv -- --file ~/Downloads/links.csv --domain clck.io --format csv
    ```
 
    The command runs the dry run again and shows the links to create, the rows to write and the days that they take, the limits that it uses, and the rows that the write budget allows today. Type the domain name to go on. There is no `--yes`. With `--clicks reset`, it then lists the links whose click count goes to 0, and you type the domain name a second time. The audit log gets an entry for it before anything changes.
@@ -1804,7 +1806,7 @@ The admin and the command line use the same import runs. An import that you star
 To try an import on your computer first, use the local database of `npm run dev` (see [Run it on your computer](#run-it-on-your-computer)). Stop `npm run dev`. Then run the command with `--local`, and start `npm run dev` again when it is done:
 
 ```sh
-npm run import:csv -- --file links.csv --domain localhost --format csv --local
+npm run import:csv -- --file ~/Downloads/links.csv --domain localhost --format csv --local
 ```
 
 `--local` writes only to the local database on your computer. It needs no token.

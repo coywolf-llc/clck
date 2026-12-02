@@ -631,6 +631,32 @@ describe("command line options", () => {
     expect(lib.safe(`a${ESC}[31mb${RLO}c${ZWSP}d${LRI}e${LSEP}f${ALM}g\th`)).toBe(
       "a?[31mb?c?d?e?f?g?h",
     );
+    // Characters that are drawn as nothing, and that are not format characters (Phase 5
+    // review, S3): each one becomes a visible `?`, so no text of a file hides in the output.
+    const hidden: [string, number][] = [
+      ["Hangul filler", 0x3164],
+      ["Hangul choseong filler", 0x115f],
+      ["Hangul jungseong filler", 0x1160],
+      ["halfwidth Hangul filler", 0xffa0],
+      ["combining grapheme joiner", 0x034f],
+      ["Khmer vowel inherent aq", 0x17b4],
+      ["Khmer vowel inherent aa", 0x17b5],
+      ["Braille blank", 0x2800],
+      ["variation selector 16", 0xfe0f],
+      ["variation selector 17", 0xe0100],
+      ["tag letter", 0xe0041],
+      ["Mongolian vowel separator", 0x180e],
+      ["soft hyphen", 0x00ad],
+      ["zero width space", 0x200b],
+      ["word joiner", 0x2060],
+    ];
+    for (const [name, code] of hidden) {
+      expect(lib.safe(`a${String.fromCodePoint(code)}b`), name).toBe("a?b");
+    }
+    // Text that is drawn stays: letters of every script, Hangul, Braille with dots, and marks.
+    for (const shown of ["abc", "é", "한글", "ខ្មែរ", "⠁⠃", "日本語", "e\u0301", "👍"]) {
+      expect(lib.safe(shown), shown).toBe(shown);
+    }
     expect(
       cli.commandAgain(["--file", "my links.csv", "--report", "r.csv", "--domain", HOST]),
     ).toBe(`npm run import:csv -- --file 'my links.csv' --domain ${HOST}`);

@@ -62,12 +62,18 @@ export class Stop extends Error {
 
 /**
  * A text from an import file (or from the database), safe to print: control characters,
- * format characters (bidirectional marks and overrides, zero-width characters), and the line
- * and paragraph separators become `?`. So a hostile file cannot move the cursor, change the
- * order of a line, or hide text in the terminal.
+ * format characters (bidirectional marks and overrides, zero-width characters), every other
+ * character that Unicode says to draw as nothing (`Default_Ignorable_Code_Point`: the Hangul
+ * fillers U+115F, U+1160, U+3164, and U+FFA0, the combining grapheme joiner U+034F, the Khmer
+ * inherent vowels U+17B4 and U+17B5, variation selectors, and tag characters), the Braille
+ * blank U+2800, and the line and paragraph separators become `?`. So a hostile file cannot
+ * move the cursor, change the order of a line, or hide text in the terminal.
  */
 export function safe(text) {
-  return String(text ?? "").replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "?");
+  return String(text ?? "").replace(
+    /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800]/gu,
+    "?",
+  );
 }
 
 export const n = (value) => Number(value).toLocaleString("en-US");
