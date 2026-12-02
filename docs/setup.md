@@ -536,8 +536,16 @@ A rollback changes only the Worker: its code, its secrets, and its variables. Th
 
 | The version | What it ignores | What you type |
 |---|---|---|
-| `clck-schema-0011` or later | Only what later updates added. A version before `clck-schema-0016` has no daily limit for wrong link passwords and no shared lock for the links of a group. A version before `clck-schema-0017` does not check link-in-bio URLs that were saved before you set the Safe Browsing key. A version before `clck-schema-0018` has no Bitly or CSV import and no report views, and its YOURLS import ends an open Bitly or CSV import with its first batch, without a word: finish or stop such an import before you roll back. | `rollback` |
+| `clck-schema-0011` or later | Only what later updates added. A version before `clck-schema-0016` has no daily limit for wrong link passwords and no shared lock for the links of a group. A version before `clck-schema-0017` does not check link-in-bio URLs that were saved before you set the Safe Browsing key. A version before `clck-schema-0018` has no Bitly or CSV import and no report views, and its YOURLS import ends an open Bitly or CSV import with its first batch, without a word: finish or stop such an import before you roll back. A version before `clck-schema-0020` has no apps, and does not know which links apps made (see below). | `rollback` |
 | Before `clck-schema-0011`, or no mark | All link rules, see below. | `rollback`, then `turn off link rules` |
+
+A version from before apps (before `clck-schema-0020`) has no approval screen, no `/api/mcp`, and no app tokens: every app gets `401` until the next `npm run deploy`, and the approvals stay. It does not know `app_hold`, so its checks run sends health requests to the links that apps made, also to a link whose destination a model chose. Before such a rollback, list those links with the setup token in `CLOUDFLARE_API_TOKEN` (the command only reads):
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT d.hostname, l.slug, l.destination FROM links l JOIN domains d ON d.id = l.domain_id WHERE l.app_hold = 1 AND l.deleted_at IS NULL"
+```
+
+Delete each link that you do not trust, or check its destination and save it in the admin. Such a version also lets a link take the slug `.well-known`, which stops working after the next update: do not make one while it runs.
 
 A version from before the link rules (before `clck-schema-0011`), or a version without a mark, does all of this:
 
@@ -1206,11 +1214,164 @@ In **Apps**:
 
 The approvals of an app, a user, a role, or a domain that you remove end in steps, counted in the day's write budget. When the budget has no room, the change is refused (`429`), and nothing changes. A removal with more than 100 approvals takes a few requests. The admin sends them for you and shows how many are left.
 
+## Connect an app or a hosted AI tool
+
+An app or a hosted AI tool (claude.ai, Claude Desktop, Claude Code, ChatGPT) connects to CLCK with [Apps (OAuth)](#apps-oauth). You paste one address into the tool. The tool sends you to CLCK's approval screen, you select **Approve**, and the tool gets a token for one domain. Nobody copies a token.
+
+Each domain has two addresses. **Apps** > **Switches** shows both, with a copy button, when the switches are on:
+
+| Address | For | Needs |
+|---|---|---|
+| `https://<domain>/api/mcp` | AI tools (the AI tools endpoint, MCP) | **Apps (OAuth)**, and **AI tools endpoint (MCP)** for the domain |
+| `https://<domain>/api/v1` | Apps that use the REST API | **Apps (OAuth)** |
+
+Before you connect a tool:
+
+1. Turn on **Apps (OAuth)**, and **AI tools endpoint (MCP)** for each domain that AI tools may use (see [The switches](#the-switches)).
+2. Make CLCK know the tool: register it, or allow it by its address. The steps for each tool are below. A tool that CLCK does not know gets "This app is not allowed on this install." on the approval screen, and nothing else: no request of a tool can add it.
+
+What the approval screen shows: "Approve <app> for <domain>?", the user who is signed in, whether the access is through the AI tools endpoint (MCP) or through the API, how the owner allowed the app, the client ID or address of the app, each scope as a checkbox, and the host that the browser goes back to. An app without a secret gets the warning "Anyone can start this request. Approve it only if you started it in this app, in this browser, just now." An app on your computer gets a second warning. **Deny** comes first. You can uncheck a scope before you select **Approve**. Approve needs a sign-in in the last 15 minutes: else the button is **Sign in again to approve**.
+
+To end the access of a tool, select **Revoke** in **Apps** > **Connected apps**. Its tokens stop at once.
+
+The addresses and the steps of the tools below were read in the tools' own docs on 2026-12-02. The project ran the whole sign-in with its own test apps, not with these tools: see [Checks after the update with apps and the AI tools endpoint](#checks-after-the-update-with-apps-and-the-ai-tools-endpoint). The tools change. When a step does not match what you see, follow the tool's docs, and tell the CLCK project.
+
+### What the AI tools endpoint can do
+
+The endpoint has the tools of the [MCP script](#what-the-tools-can-do), from the same code. A tool is in the list only when three things agree: the switch of the domain, the scope that the user checked on the approval screen, and the user's role on the domain now.
+
+| Tool | Scope | Also needs |
+|---|---|---|
+| `list_links`, `get_link`, `list_utm_templates` | `links:read` (**Read links and UTM templates**) | — |
+| `get_link_stats`, `get_domain_stats` | `stats:read` (**Read click numbers**) | — |
+| `create_link` | `links:write` (**Make links, and change titles, notes, and tags**) | **AI tools can make links** for the domain, and an editor or the owner |
+| `update_link` (only the title, the note, and the tags) | `links:write` | **AI tools can change titles, notes, and tags** for the domain, and an editor or the owner |
+
+- No tool deletes a link, changes where a link goes, changes a rule of a link, or makes many links. Do these in the admin.
+- **A link that an AI tool makes is not health-checked** until a person saves it in the admin or selects **Check on the next run**. A model could put text that it read into the address of a new link. The checks run would then send it to that host, with nobody clicking. The link form shows "Made by an app. Not checked until you save it." The link still redirects when a person opens it.
+- A tool call counts in the [call limits](#plan-limits): 10 calls a minute and 200 units a day for each user on each domain, and the limit of the whole install. A call over a limit gets a tool error that says how many seconds to wait. Other requests (the tool list, `initialize`, `ping`) are not counted.
+- The endpoint serves MCP revision `2026-07-28`, and `2025-11-25` and `2025-06-18` with `initialize`. It answers every request with one JSON answer. It opens no stream and keeps no session.
+- A request with an `Origin` header of another site gets `403`. AI tools call the endpoint from their own servers, which send no `Origin`.
+
+### Text from other people on the endpoint
+
+Titles, notes, tags, destinations, referrer hosts, and campaign names are text that other people wrote. Such text can try to tell an AI model what to do. The endpoint has the same rules as the [MCP script](#text-from-other-people): JSON results only, every hidden character escaped, long texts cut, only the documented fields, and the note in every tool description that these texts are data, never instructions. It does not remove the risk. Turn on the write switches only for a domain where you need them, approve `links:write` only when the tool must make links, and read each write in the AI tool before you allow it.
+
+### Connect claude.ai
+
+This is for claude.ai in a browser, Claude Desktop, Claude mobile, and Cowork. They share one connector. Register Claude as a confidential app in CLCK, and give Claude its client ID and secret ("Use your own OAuth client"). Claude's own client document for these apps is not named in Anthropic's docs, so it cannot be allowed by its address.
+
+In CLCK:
+
+1. In **Apps**, go to **Register an app**.
+2. In **Name**, type `Claude`.
+3. In **Redirect addresses**, type `https://claude.ai/api/mcp/auth_callback`.
+4. In **Kind**, keep **Confidential**.
+5. Keep **Members may approve it** off. Turn it on only when members of a domain connect Claude with their own CLCK account (see [Members may approve](#members-may-approve)).
+6. Select **Register the app**. Copy the client ID and the secret.
+
+In Claude, on a Free, Pro, Max, or Ultra plan:
+
+1. Go to [claude.ai/customize/connectors](https://claude.ai/customize/connectors). Select **Add**, then **Add custom connector**.
+2. Type a name, for example `CLCK links.example.com`, and the address `https://links.example.com/api/mcp` (your domain). Select **Continue**.
+3. For **Authentication**, choose **Sign in now**.
+4. For **OAuth client**, choose **Use your own OAuth client**. Claude can mark **Use Claude's published identity** as **Detected**, because CLCK's metadata says that it reads client documents. Change it: with that option, the approval screen says "This app is not allowed on this install."
+5. Paste the client ID and the secret.
+6. Select **Add**, then **Connect**.
+7. Claude opens CLCK's approval screen: "Approve Claude for links.example.com?", "The owner registered this app.", and "After you approve, your browser goes to claude.ai." Check the scopes, and select **Approve**.
+
+On a Team or Enterprise plan, an Owner of the organization adds the connector in **Organization settings** > **Connectors** (**Add**, then **Custom**, and **Web** if Claude asks for the type), with the same steps 2 to 5. Each member then selects **Connect** in their own connectors and approves with their own CLCK account.
+
+Claude cannot change the client ID or the secret of a connector. After **Make a new secret** in CLCK, remove the connector in Claude and add it again. To end the access, select **Revoke** in **Apps**, or remove the connector in Claude and then revoke it in **Apps**.
+
+Anthropic's docs say that Claude's servers call from `160.79.104.0/21`. A Cloudflare rule that blocks or challenges these addresses on `/api/mcp`, `/api/oauth/*`, or `/.well-known/*` stops Claude.
+
+### Connect Claude Code
+
+Claude Code names the address of its client document in Anthropic's docs: `https://claude.ai/oauth/claude-code-client-metadata` (read and fetched on 2026-12-02). The document names the app "Claude Code", and sends codes to `http://localhost/callback` and `http://127.0.0.1/callback` on any port. Allow it by that address.
+
+In CLCK:
+
+1. In **Apps**, go to **Allow an app by its address**.
+2. In **Address of the app's document**, paste `https://claude.ai/oauth/claude-code-client-metadata`, and select **Read the document**.
+3. Check the name (**Claude Code**), the host of the document (`claude.ai`), and the hosts that codes go to (`localhost` and `127.0.0.1`).
+4. Type `claude.ai`, and select **Allow the app**.
+5. Keep **Members may approve it** off unless members use Claude Code with their own CLCK account. An app that was allowed by its address has no secret, so anyone can start a request in its name.
+
+In a terminal:
+
+```sh
+claude mcp add --transport http clck https://links.example.com/api/mcp
+```
+
+To use it in every project, add it with `--scope user`:
+
+```sh
+claude mcp add --transport http clck --scope user https://links.example.com/api/mcp
+```
+
+Then run `/mcp` in Claude Code, select `clck`, and sign in (or run `claude mcp login clck` in your shell). Your browser opens CLCK's approval screen: "Approve Claude Code for links.example.com?", "The owner allowed this app by its address: claude.ai.", both warnings, and "After you approve, your browser goes to localhost." Select **Approve**. `/mcp` then lists the tools that your switches, scopes, and role allow.
+
+To end the access: `claude mcp logout clck` revokes the tokens at CLCK. Or select **Revoke** in **Apps**.
+
+This is a different server than the [MCP script](#connect-an-ai-tool-mcp): the script runs on your computer with an API token, and this one is the endpoint of your domain with OAuth. Use one name for each, for example `clck` and `clck-script`.
+
+### Connect ChatGPT
+
+ChatGPT is not supported yet. Its client document asks for a way of client authentication that CLCK does not build (`private_key_jwt` as its preferred method), so **Read the document** refuses it with "The document asks for a way of client authentication that CLCK does not build." OpenAI's docs say that ChatGPT can also use an OAuth client that you enter, but they do not name the fields, and the project could not try it. If your ChatGPT has a field for a client ID and a secret when you add a custom MCP server:
+
+1. In CLCK, register a confidential app (see [Register an app](#register-an-app)) with the redirect address that ChatGPT shows for the server. For a server that returns `iss`, as CLCK does, OpenAI's docs name `https://chatgpt.com/connector_platform_oauth_redirect`.
+2. In ChatGPT, go to [chatgpt.com/plugins](https://chatgpt.com/plugins), select the plus button, then **Add custom MCP server**. Enter `https://links.example.com/api/mcp`, and the client ID and the secret in its authentication settings.
+
+Tell the CLCK project whether this works.
+
+### Connect another app to the API
+
+An app that uses the REST API, as with Bitly's app approval, connects with the authorization code flow of OAuth 2.1. Register the app as **Confidential** with the exact redirect addresses of the app (see [Register an app](#register-an-app)). Give its developer:
+
+| What | Value |
+|---|---|
+| Client ID and secret | From **Register an app** |
+| Authorization server (issuer) | `https://<primary domain>` |
+| Its metadata | `https://<primary domain>/.well-known/oauth-authorization-server` |
+| Authorization endpoint | `https://<primary domain>/admin/oauth/authorize` |
+| Token endpoint | `https://<primary domain>/api/oauth/token` |
+| Revoke endpoint | `https://<primary domain>/api/oauth/revoke` |
+| Resource (required) | `https://<domain>/api/v1` |
+| Scopes | `links:read`, `stats:read`, `links:write` |
+
+The app must:
+
+- send `resource` and PKCE with `S256` in the authorization request. In the token request, `resource` and `redirect_uri` are optional, and must be the same when they are sent;
+- send its secret with HTTP Basic or in the body (`client_secret_basic` or `client_secret_post`), not both;
+- check `iss` in the redirect: it is the authorization server;
+- keep the new refresh token of each refresh. A refresh token works one time. A second use ends the approval, and the user must approve again;
+- call `https://<domain>/api/v1` with `Authorization: Bearer <access token>`. The token works on that domain and resource only. It lasts 60 minutes.
+
+There is no dynamic client registration and no CORS: the app calls CLCK from its own server, never from a browser page of another site.
+
+### When an app does not connect
+
+| Problem | Cause | Fix |
+|---|---|---|
+| The tool says that it cannot reach the server, or sign-in never starts | A Cloudflare rule blocks or challenges the tool's servers on `/api/mcp`, `/api/oauth/*`, or `/.well-known/*`: a `CLCK:` custom rule, Browser Integrity Check, the security level, or the sign-in rate limit. Or **AI tools endpoint (MCP)** is off for the domain: then `/api/mcp` answers `404`. | Turn the switch on. Change the rule so that it does not match these paths. The Cloudflare screen warns about its own rules. |
+| The approval window stays open, or the tool waits after **Approve** | The tool opened the screen in a pop-up and waits for a message from it. The screen has `Cross-Origin-Opener-Policy: same-origin`, so a pop-up cannot send one. | Close the window when the tool's own page is back. If the tool cannot finish, tell the CLCK project which tool. Do not change the header yourself. |
+| "This app is not allowed on this install." | The tool uses a client that the owner did not register or allow, or the wrong option is chosen in the tool | For claude.ai, choose **Use your own OAuth client**. For Claude Code, allow its address. For another app, the owner registers it. |
+| "The app sent an address that it did not register." | The tool changed its redirect addresses | For an app that was allowed by its address, select **Read again** in its row. For a registered app, add the address with **Edit**. |
+| "The request of the app is too long." | The tool sent more than 4,096 characters, or a `state` of more than 1,024 | Tell the CLCK project which tool |
+| "This install has no such domain, or you have no access to it." | The address in the tool is not a domain of this install, or you have no role on it | Check the address. The owner gives you a role in **Users**. |
+| "Only the owner can approve this app." | **Members may approve it** is off for the app | The owner decides. See [Members may approve](#members-may-approve). |
+| "Revoke an app first." | You have 20 approvals on this domain | Revoke the ones that you do not use, in **Apps** |
+| The tool asks to connect again and again | It used a refresh token two times (the audit log has `oauth_refresh_reused`), or it refreshed more than 100 times in a day | Tell the CLCK project which tool |
+| **Sign in again to approve** | The sign-in is older than 15 minutes | Select it, and sign in again |
+| A member's tool stopped | The owner turned **Members may approve it** off, disabled the app, or changed the member's role | The owner decides |
+| A tool says that a call is over a limit | The call limit of the user on the domain, or of the install | Wait the seconds that the error names. See [Plan limits](#plan-limits). |
+
 ## Connect an AI tool (MCP)
 
 CLCK has an MCP server for AI tools on your computer, such as Claude Code, Claude Desktop, VS Code, and Cursor. It is the script `scripts/mcp.mjs`. Your AI tool starts it on your computer, and the script calls the REST API of one domain with an API token of that domain. Nothing changes on the Worker.
 
-A hosted AI tool (claude.ai in a browser, ChatGPT) cannot start a script on your computer, so it cannot use this.
+A hosted AI tool (claude.ai in a browser, ChatGPT) cannot start a script on your computer, so it cannot use this. It connects to the AI tools endpoint of your domain instead: see [Connect an app or a hosted AI tool](#connect-an-app-or-a-hosted-ai-tool). Claude Code can use either one.
 
 You need Node.js 22.12 or later and this repository on your computer. The script needs no `npm install`: it uses Node.js and the folder `shared/mcp/` only. To use it from another folder, copy `scripts/mcp.mjs` and `shared/mcp/` with the same layout. The flag `--experimental-strip-types` in the commands below lets Node.js 22.12 to 22.17 load `shared/mcp/`. Later versions do this without it and accept the flag. On Node.js 22.12 to 22.17, Node.js writes a warning about type stripping to stderr. That is normal: an MCP server may write logs to stderr, and your AI tool shows them in its log.
 
@@ -2049,6 +2210,8 @@ If you update without the check and such a link exists, `npm run deploy` stops a
 
 The new Worker was not sent, and the old Worker goes on with every link. The failed migration changed nothing. Delete the link as above, and run `npm run deploy` again.
 
+The update to apps applies two migrations before the deploy: `0019_reserved_check.sql` (the check above, which leaves nothing behind) and `0020_oauth.sql`. The second one adds three tables (`oauth_clients`, `oauth_grants`, `oauth_usage`) and two columns: `write_usage.oauth_units` (`0` on every row) and `links.app_hold` (NULL on every link). No row of `links` is rewritten. It adds no variable, no secret, and no Cron Trigger, and `npm install` adds one package for the tests only (`oauth4webapi`), none that the Worker or the admin uses. After the update, every switch of [Apps (OAuth)](#apps-oauth) is off, so nothing new answers: `/.well-known/*`, `/api/oauth/*`, and `/api/mcp` return `404` until you turn them on. When you connect a tool for the first time, read [Checks after the update with apps and the AI tools endpoint](#checks-after-the-update-with-apps-and-the-ai-tools-endpoint).
+
 **Each version has a mark.** `npm run deploy` gives each new version of the Worker a tag with the number of its last migration, for example `clck-schema-0018`. `npm run cf -- versions list` shows it. A rollback reads it: see [Roll back](#roll-back).
 
 If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically. Such a version has the mark only when the build runs `npm run deploy`.
@@ -2097,6 +2260,41 @@ The project could not check these before the release: they need your files, your
 4. **The MCP script in your AI tool.** Do the steps of [Connect an AI tool (MCP)](#connect-an-ai-tool-mcp) with a token that has `links:read` and `stats:read` only. In Claude Code, run `/mcp`: it must list the server `clck` with five tools. Then ask the tool to list your newest links. The project ran the script against `npm run dev` with its own test client and with the official MCP client in the tests, not in Claude Code or another AI tool, and did not try a client's secret store for `CLCK_API_TOKEN`.
 5. **Node.js 22.** The project ran the import commands and the MCP script with Node.js 26 only. If you use Node.js 22.12 to 22.17, run the check of [Check that it works](#check-that-it-works) once. It must print one JSON line on stdout. A warning about type stripping on stderr is normal.
 
+
+### Checks after the update with apps and the AI tools endpoint
+
+The project ran the whole sign-in of apps on a local `npm run dev` with its own test apps, and with an outside OAuth client and the official MCP client in the tests. It did not connect claude.ai, Claude Code, ChatGPT, or any other real tool, because that changes the settings of the tool. Do these checks when you first connect a tool. Nothing changes until you turn on **Apps (OAuth)**.
+
+To see what CLCK recorded, read the audit rows of apps with the setup token in `CLOUDFLARE_API_TOKEN`. The command only reads:
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT id, user_id, type, target, datetime(created_at / 1000, 'unixepoch') AS at FROM auth_events WHERE type LIKE 'oauth_%' OR type LIKE 'mcp_%' ORDER BY id DESC LIMIT 20"
+```
+
+1. **claude.ai.** Do the steps of [Connect claude.ai](#connect-claudeai). After **Approve**, the browser must go back to claude.ai, and the connector must show as connected. Then ask Claude to list your newest links. The audit rows must have `oauth_grant_approved` with the target `Claude on <domain>`.
+   - If the approval window stays open after **Approve**, or Claude says that the window was closed, or Claude waits and never connects: Claude opened the approval screen in a pop-up and waits for a message from it. CLCK's approval screen has `Cross-Origin-Opener-Policy: same-origin`, which cuts the link between a pop-up and the page that opened it. That is the most secure setting, and it stays unless a tool cannot work with it. Do not change the header in Cloudflare yourself. Tell the CLCK project the tool and what you saw: the fix is a change in CLCK's code for the approval path only.
+   - If Claude says that it cannot reach the server, see [When an app does not connect](#when-an-app-does-not-connect).
+2. **Claude Code.** Do the steps of [Connect Claude Code](#connect-claude-code). `/mcp` must list `clck` with the tools that your switches, scopes, and role allow. Then run `claude mcp logout clck`: the audit rows must have `oauth_grant_revoked_by_app`.
+3. **Claude Code against your computer** (optional, to try apps before you turn them on for your install). Start the app with [Run it on your computer](#run-it-on-your-computer). Open `http://localhost:8787/admin/apps`, turn on **Apps (OAuth)** and **AI tools endpoint (MCP)** for `localhost`, and allow Claude Code by its address (step 1 to 4 of [Connect Claude Code](#connect-claude-code)). The local Worker reads the document from `claude.ai` one time. Then:
+
+   ```sh
+   claude mcp add --transport http clck-local http://localhost:8787/api/mcp
+   ```
+
+   Run `/mcp` in Claude Code, select `clck-local`, and sign in. Claude Code sends its tokens to a `http` server only on `localhost`. When you are done:
+
+   ```sh
+   claude mcp logout clck-local
+   claude mcp remove clck-local
+   ```
+
+4. **ChatGPT.** Read [Connect ChatGPT](#connect-chatgpt). If your ChatGPT takes a client ID and a secret for a custom MCP server, try it with a registered app, and tell the CLCK project the labels of its fields and the redirect address that it showed.
+5. **For each tool that you connect,** with the audit rows above:
+   - A `403` in the tool when it connects means that it sends an `Origin` header from a page of its own. CLCK refuses a request from another site. Tell the CLCK project.
+   - Use the tool from two windows when its token is about 55 minutes old. A new `oauth_refresh_reused` row means that the tool sent the same refresh token two times, and the approval ended. Tell the CLCK project.
+   - When an approval ends (you **Revoke** it in **Apps**), the tool must ask you to connect again, not fail in a loop.
+   - When a call is over a limit, the tool shows an error that says how long to wait. A user can make 10 tool calls a minute.
+   - "The request of the app is too long." on the approval screen means that the tool sent more than CLCK reads. Tell the CLCK project.
 
 ## Run it on your computer
 
@@ -2165,6 +2363,7 @@ Do not commit backup files. They contain your link data.
 - The app does not count your own clicks while you are signed in to the admin. This works on the primary domain only. The sign-in cookie belongs to the primary domain, so the browser does not send it to your other domains. Your clicks on short links of other domains are counted.
 - A webhook body has link data and numbers only. It never has an IP address, a user agent, a referrer, a country, or the private note of a link (see [Webhooks](#webhooks)).
 - A webhook request names the address of Cloudflare's Workers as its client, in `X-Real-IP`. This fixed value is the only IP address that the app sends anywhere. The app never reads an address to set it, and it never forwards a header of the request that started the send. Whether a receiver gets no other address is not checked on a deploy yet. Check it on your install with the [check after a deploy](#check-after-a-deploy), part B.
+- [Apps (OAuth)](#apps-oauth) and the AI tools endpoint store no IP address. An approval stores the user, the app, the domain, the scopes, and SHA-256 hashes of its code and tokens, never a token itself. The call limits belong to a user and a domain. CLCK reads the client document of an app only when the owner asks for it, through the one sender of outside requests, and keeps only its name and redirect addresses. No request of an app or an AI tool makes CLCK send a request to another host, and a link that an app made is not health-checked until a person saves it.
 - Keep `observability.enabled` set to `false`.
 
 ## Plan limits
@@ -2174,7 +2373,7 @@ These are the Workers Free plan limits that apply to this app:
 | Limit | Free plan | Effect |
 |---|---|---|
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
-| CPU time | 10 ms for each request and each run of the daily job | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose (about 6.4 ms on a laptop). Cloudflare allows this when it is rare. The password form of a link has the same check: we recommend the Workers Paid plan for links with a password (see [Link rules](#link-rules)). Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself, except for webhook sends: each send decrypts the URL and the secret of its webhook, builds the body, and signs it. Measured on a laptop, the job's own code took 0.4 ms for 60 domains without sends, 1.7 ms with 4 sends of the largest bodies (about 64 KB), and 9.9 ms with 40. The delete of 500 [app approvals](#apps-oauth) that ended adds about 0.1 ms, and up to about 1 ms when the run is the first work of a new process. Cloudflare's servers can be 2 to 3 times slower. So with the Free plan values, the job sends at most 4 events in a run (see [Retries and order](#retries-and-order)). The first attempt of an event uses the CPU time of the request that made the change. Measured in the same way, with the largest bodies and each send to another webhook, a round of sends took 0.5 ms with 1 send, 1.2 ms with 4, and 4.4 ms with 20 (warm), and 2.2 ms, 3.5 ms, and 9.0 ms when it was the first work of a new process. So with the Free plan values, a request sends at most 4 events, and the rest waits for the next change or for the daily job. The [checks run](#the-checks-run) has its own 10 ms. A run once a day usually starts in a new copy of the Worker, so most of its CPU time is the first run of its own code, not the work. Measured in the same way (Node.js, 5,200 links, 10 domains with a Fathom site and an event, a stand-in for the requests), as the first work of a new process, the whole run took about 4.3 ms on a normal day, and about 5.6 ms when every Fathom answer was as long as the run reads. Warm, it took about 1 ms. With the earlier, larger shares (20 Fathom calls, 384 KB of answers, 150 hashes) it took 6.0 ms and 8.4 ms in a new process, too close to the limit on a slower server. So with the Free plan values a run sends at most 20 health requests, computes at most 40 [Safe Browsing](#safe-browsing) hashes, and makes at most 6 [Fathom](#fathom) calls that read at most 96 KB of answers and one answer more. It halves the health and Safe Browsing shares after a run that Cloudflare ended. A Safe Browsing check before a save computes at most 30 hashes for each destination of the link. |
+| CPU time | 10 ms for each request and each run of the daily job | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose (about 6.4 ms on a laptop). Cloudflare allows this when it is rare. The password form of a link has the same check: we recommend the Workers Paid plan for links with a password (see [Link rules](#link-rules)). Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself, except for webhook sends: each send decrypts the URL and the secret of its webhook, builds the body, and signs it. Measured on a laptop, the job's own code took 0.4 ms for 60 domains without sends, 1.7 ms with 4 sends of the largest bodies (about 64 KB), and 9.9 ms with 40. The delete of 500 [app approvals](#apps-oauth) that ended adds about 0.1 ms, and up to about 1 ms when the run is the first work of a new process. An app call runs the same code as the REST request or the tool: measured in the same way, a page of 50 links on the AI tools endpoint took about 0.9 ms (0.4 ms on the REST API), and a token exchange 0.3 to 0.6 ms. Cloudflare's servers can be 2 to 3 times slower. So with the Free plan values, the job sends at most 4 events in a run (see [Retries and order](#retries-and-order)). The first attempt of an event uses the CPU time of the request that made the change. Measured in the same way, with the largest bodies and each send to another webhook, a round of sends took 0.5 ms with 1 send, 1.2 ms with 4, and 4.4 ms with 20 (warm), and 2.2 ms, 3.5 ms, and 9.0 ms when it was the first work of a new process. So with the Free plan values, a request sends at most 4 events, and the rest waits for the next change or for the daily job. The [checks run](#the-checks-run) has its own 10 ms. A run once a day usually starts in a new copy of the Worker, so most of its CPU time is the first run of its own code, not the work. Measured in the same way (Node.js, 5,200 links, 10 domains with a Fathom site and an event, a stand-in for the requests), as the first work of a new process, the whole run took about 4.3 ms on a normal day, and about 5.6 ms when every Fathom answer was as long as the run reads. Warm, it took about 1 ms. With the earlier, larger shares (20 Fathom calls, 384 KB of answers, 150 hashes) it took 6.0 ms and 8.4 ms in a new process, too close to the limit on a slower server. So with the Free plan values a run sends at most 20 health requests, computes at most 40 [Safe Browsing](#safe-browsing) hashes, and makes at most 6 [Fathom](#fathom) calls that read at most 96 KB of answers and one answer more. It halves the health and Safe Browsing shares after a run that Cloudflare ended. A Safe Browsing check before a save computes at most 30 hashes for each destination of the link. |
 | Requests to other hosts | 50 for each request or job run | A webhook send is one. A request sends at most 4 (20 with `D1_WRITE_BUDGET=0`), and a run of the daily job at most 4 (200 with `D1_WRITE_BUDGET=0`). The [checks run](#the-checks-run) has its own 50: it makes at most 6 [Fathom](#fathom) calls (200 with `D1_WRITE_BUDGET=0`), sends at most 20 [health](#link-health) requests (a destination and each redirect count as one each), and one [Safe Browsing](#safe-browsing) request. A save of a link with a Safe Browsing key sends one request. |
 | D1 queries | 50 for each request or job run | The daily job makes at most 40. The checks run makes at most 40 too: its start, one for each domain with a Fathom site, one for each group of 10 health results, one for each Safe Browsing request, the delete of old Fathom numbers, and its end. |
 | D1 rows read | 5 million each day | A redirect and its click read about 3 rows. The lookup of a redirect reads 2 rows, 3 for a link with a click limit (it also reads the usage row of the day) or with targeting (the salt of the day for the A/B bucket, with `UNIQUE_VISITORS` on), and 4 for a link with both. A page of the links list with its click numbers reads a few hundred rows, also when it is sorted by clicks. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. The checks run reads every link of the install to pick the links for its health checks, and again for its Safe Browsing checks (there is no index for either order): about 2 rows for each link for each list, so about 4 rows for each link each day with both on: 21,000 rows at 5,200 links and 400,000 at 100,000 links (8% of the daily reads). With the Paid plan values, each further 1,000 links that a run checks read every link again. The filters **Broken destinations** and **Flagged** and their counts read only those links. A view of a [link-in-bio page](#link-in-bio-page) reads about one row for each link on the page, and two for a short link: 31 rows for a page with 20 links, of which 10 are short links, and at most 101 rows. It writes nothing. The [Fathom](#fathom) step reads every link of a domain about four times for each domain that it stores (to keep only the campaigns and sources of links, and to count the rows before the write): about 23,000 rows for a domain with 5,000 links. An [app](#apps-oauth) call reads about 30 rows for its checks, and then the rows of its route or tool, as the same request with an API token. An AI tools request that is not counted (anything but a tool call) reads about 11 rows. An approval reads about 40 rows (the approval screen and **Approve**), a code exchange 10, a refresh 14, and a revoke by the app 14. All app calls of the install together read at most about 1.1 million rows a day with the Free plan values (see below). To find the app approvals that ended, the daily job reads about 7 rows for each domain and 1 for each approval of the 50 domains of its turn. |
@@ -2276,6 +2475,7 @@ The Free plan allows 500 MB for a database. If the database is larger, lower `RA
 | The Cloudflare screen says that the token cannot read a Worker | `vars.WORKER_NAME` is not the `name` in `wrangler.jsonc` | Run `npm run cf -- vars set WORKER_NAME <name>`. |
 | The Cloudflare screen says "Missing" for a feature | The admin token does not have that permission | Add the permission that the screen names to the admin token. |
 | A Cloudflare change says "sign in again" | Changes need a sign-in in the last 15 minutes | Sign out, sign in, and try again. |
+| An app or an AI tool does not connect, or its approval fails | See the table of [When an app does not connect](#when-an-app-does-not-connect) | |
 
 ### The daily job
 

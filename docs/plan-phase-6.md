@@ -1400,3 +1400,160 @@ Choices that the plan left open, and one change to it (each the most secure, or 
 - **The version list** of the endpoint stays `2026-07-28`, `2025-11-25`, `2025-06-18` (`SERVED_VERSIONS` of `shared/mcp/protocol.ts`, shared with the script): each one runs with the official client, and the test fails when the list has a version that it does not run.
 - **What the clients found.** No change to the server was needed. Two facts for the docs and the review: at the token endpoint, a wrong secret sent with HTTP Basic gets `401` with `WWW-Authenticate: Basic` (RFC 6749 section 5.2), which `oauth4webapi` reports as a challenge before it reads `invalid_client` in the body; and the official client warns unless its OAuth provider keeps the discovery state (SEP-2352), so the test's provider keeps it.
 - `AGENTS.md` still says that the official client is "used only by `test/node/mcp-sdk-client.test.ts`". Task 16 names the new test files there, as A3 to A6 are read again.
+
+### Task 16
+
+- **The follow-ups of the lead** (items 1 to 9), each done or checked:
+  1. The MCP shaping is one pass (`cd0285a`). The tool host projects an answer one time and passes the projected value to `shapeProjected()` (new in `shared/mcp/text.ts`; `shapeResult()` is `project()` and then `shapeProjected()`). The result is stringified and escaped one time, and its size is checked on that text. The lists are measured (`measure()`) only when that text does not fit; the cut and the page rule are as before. `encodeMessage()` puts the JSON of a shaped result and its text block into the line as they are (`preEncoded()`, a `WeakMap` from the structured content to its two texts), stringifies and escapes only the rest of the message, and then takes the secrets out of the whole line. The places of a cut and of a value of the wrong type are made only when there is one (`cutStrings()` and `typeProblem()` keep a walk of keys and item numbers). A field is a plain assignment unless its name is one of `Object.prototype`. `redact()` splits a text only when the secret is in it. A message whose result was not shaped, or whose text block was changed, is encoded as before. Test (`test/node/mcp.test.ts`, "puts the one JSON text of a shaped result into its line"): the line parses to the same message as the plain encoding, with the same byte length, no hidden character, and no token, also for a secret that only the transport knows.
+  2. `npm run lint` has no warning (`0759014`): `refusalOf()` refuses a missing grant on its own line.
+  3. The "Connected apps" routes are in `src/routes/admin-api/oauth.ts` (`GET /domains/:domainId/oauth/grants` with and without `mine=1`, and `DELETE /domains/:domainId/oauth/grants/:grantId`). `test/worker/oauth-connected.test.ts` tests each role (the own grants for every member, all grants for the owner only, `404` for the grant of another user), the `Origin` and JSON checks, and no fresh session for a revoke, as the plan says. The manual check ran them too.
+  4. COOP stays `same-origin` (Q181). `docs/setup.md`, "Checks after the update with apps and the AI tools endpoint", step 1, has the owner check with claude.ai, what a failure looks like, and that the fix is a code change for the approval path, not a header that the owner edits.
+  5. The admin bundle is accepted: `scripts/check-build.mjs` passes. The sizes are in the report.
+  6. The manual check ran in `npm run dev` (the report). It found two small bugs of the Apps screen, fixed in `7f80832`.
+  7. `AGENTS.md` names both client test files and `oauth4webapi`, and says that the script and the endpoint serve only the versions that the official client runs against them. Every planned spec and `AGENTS.md` edit is in (below).
+  8. `npm audit`: 4 high findings, all `ws` 8.21.0 inside `miniflare` 5.20261129.0-beta, which pins that exact version. `wrangler` 4.170.0 and `@cloudflare/vitest-plugin` 1.10.2 are the latest versions on npm on 2026-12-02, and both use that `miniflare`. So no patch or minor update fixes it. They are dev packages: `npx wrangler deploy --dry-run --outdir … --metafile …` (no token in the environment, nothing sent) made a Worker bundle of 1,837,118 bytes from 525 inputs, none of them in `ws`, `miniflare`, or `wrangler`. Its packages are only `hono`, `isbot`, `otpauth`, `valibot`, and `@simplewebauthn/server` with its own dependencies (`@peculiar/*`, `asn1js`, `@hexagon/base64`, `@levischuck/tiny-cbor`, `pvtsutils`, `pvutils`, `reflect-metadata`, `tslib`, `tsyringe`). `npm audit fix --force` was not run: it would install `wrangler` 3.
+  9. The conformance suite and Claude Code: see "Outside checks" below.
+- **Edits to `docs/spec.md` and `AGENTS.md`.** S4, A1, A2, A3, and A4 were in from Tasks 1, 4, 8, and 11. Task 16 made: S1 (goals); S2 (stack: an "OAuth server" row, and the "MCP" row for the script and the endpoint); S3 (no var and no secret, the four switches); S5 (`oauth_clients` as a table of the install, the three tables, `write_usage.oauth_units` and the rows of app calls in `api_rows`, `links.app_hold`, `created_by` of a link of an app, the switch keys of `settings`, the indexes of `oauth_grants`, and no foreign key that deletes a grant); S6 (three privacy items); S7 (three items in section 10, and apps in the owner's part of the roles); S8 (the REST auth line, the YOURLS sentence, the script's line that named "a later hosted endpoint", and the new parts "OAuth" and "Hosted MCP endpoint", with Q183 as changed: "a valid code with a wrong or missing verifier is refused, writes nothing, and ends nothing"); S9 (the two screens); S10 (the housekeeping step as built: one day after their end, at most 100 a domain and 500 a run, 50 domains a run in turns, within the budget; the health step skips `app_hold`); S11 (Phases 1 to 6 built, and "Phase 6: Apps"); S12 (eight tests); S13 (the two non-goals); S14 (as built: the server answers `409 app_paths_confirm` until the confirm flag). `AGENTS.md`: A5 (the OAuth rule, as changed by Q183) and A6 (the `domain_id` rule). A1 to A6 were read again as one text.
+- **The document URLs of section 3**, read and fetched on 2026-12-02 with a plain `GET` (no cookie, no token, no data of the owner). Each document was checked with CLCK's own `clientIdUrlProblem()` and `checkClientDocument()`:
+
+  | Client | The vendor's docs | The document | Result |
+  |---|---|---|---|
+  | Claude Code | `claude.com/docs/connectors/building/authentication.md` names `https://claude.ai/oauth/claude-code-client-metadata`, and the redirect URIs `http://localhost/callback` and `http://127.0.0.1/callback` on any port | `200`, 317 bytes, JSON: `client_id` is the URL, `client_name` "Claude Code", those two redirect URIs, `token_endpoint_auth_method` `none`, `authorization_code` in `grant_types`, `code` in `response_types` | Passes both checks. In `docs/setup.md`, "Connect Claude Code", with the date. |
+  | claude.ai, Claude Desktop, mobile, Cowork | The same page and `claude.com/docs/connectors/custom/add-unlisted.md`: the redirect URI `https://claude.ai/api/mcp/auth_callback`; **Use your own OAuth client** (a client ID, and a secret that the dialog leaves optional); **Use Claude's published identity** reads "a Client ID Metadata Document that Anthropic hosts", whose URL is not named; authentication settings cannot change after the connector is added; Anthropic's servers call from `160.79.104.0/21` | None: no URL is named | `docs/setup.md`, "Connect claude.ai": a confidential registered app and **Use your own OAuth client**, as planned. |
+  | ChatGPT | `developers.openai.com/apps-sdk/build/auth.md` (it redirects to `/plugins/build/auth.md`): `https://chatgpt.com/oauth/client.json` for a server that returns `iss`, the redirect URI `https://chatgpt.com/connector_platform_oauth_redirect`, and the SEP-3149 transition: the document lists `none` and `private_key_jwt` in `token_endpoint_auth_methods_supported`, and keeps `private_key_jwt` in the legacy `token_endpoint_auth_method` | `200`, 590 bytes: `client_id` is the URL, the one redirect URI, `token_endpoint_auth_method` `private_key_jwt`, `token_endpoint_auth_methods_supported` `["none", "private_key_jwt"]`, a `jwks_uri` | The URL passes; the document is refused (`auth_method`): CLCK takes only a missing method or `none` (Task 3). Not in `docs/setup.md` as an address to allow. "Connect ChatGPT" says that it is not supported yet, and how a registered app might work (not tried). Open question 1 of the report. |
+- **Outside checks.** `@modelcontextprotocol/conformance` 0.1.16 (the latest, published 2026-10-01) was unpacked in a scratch folder and read, not run. Its scenarios are for `2025-03-26`, `2025-06-18`, and `2025-11-25` only, none for `2026-07-28` (the brief's condition). Its server mode also has no option to send a bearer token, so every scenario would stop at the `401` of `/api/mcp`, and most of its server scenarios test SSE streams, which the endpoint never opens. Claude Code was not run against `npm run dev`: that changes the owner's MCP settings. Claude Code's docs say that it sends tokens to a token endpoint over `http` only on `localhost`, so the local check can work: `docs/setup.md` has it as an owner check with the exact commands (step 3).
+- **Docs choices.** The plan's troubleshooting table is in `docs/setup.md` ("When an app does not connect"), with four more rows (the domain text, "Only the owner can approve this app.", "Revoke an app first.", and a call limit) and the endpoint switch as one more cause in the first row, and one row of the main table points to it. "Roll back" now says what a version before `clck-schema-0020` does (no apps, its checks run checks the links of apps, and it lets a link take `.well-known`), with a read-only command that lists the held links (open question 2 of the report). "Privacy" and "Plan limits" have a line each for apps.
+
+## Phase 6 report
+
+Written at the end of Task 16, on 2026-12-02. Branch `phase-6`: 15 task commits, the Q183 commit (`5e930fd`), three fix commits of Task 16, and the commit of Task 16, on top of `8040c5a` (the approved plan, cut from `phase-5` at `14ba56f`).
+
+What was built:
+
+- The reserved path `/.well-known`, and the check migration `0019_reserved_check.sql` that stops `npm run deploy` while a live link has that slug (Task 1, Q151, Q152).
+- The schema `0020_oauth.sql` (three tables, `write_usage.oauth_units`, `links.app_hold`) and its database layer, with the three hash lookups as the only statements without `domain_id` (Task 2).
+- The OAuth rules as pure functions (Task 3), the app registry with document apps and the switches (Task 4), the metadata documents (Task 5), the authorization request with the approve and deny routes (Task 6), and the token and revoke endpoints (Task 7).
+- OAuth tokens on the REST API with the roles of now, the call limits in one batch that writes nothing when it refuses, the counted deletes of grants, and `app_hold` (Task 8).
+- The hosted MCP endpoint `/api/mcp` on the Phase 5 core: what the core lacked (Task 9), the transport and the protocol (Task 10), and the tools (Task 11).
+- The approval screen (Task 12), and the Apps screen with the "Connected apps" routes and the warning of the Cloudflare screen (Task 13, Q184).
+- The deletes of ended grants in the daily job (Task 14), and the tests with two outside clients, `oauth4webapi` and the official MCP client (Task 15).
+- Task 16: the three fix commits below, the manual check, the docs (`docs/spec.md` S1 to S14, `AGENTS.md` A5, A6, and the client test files, `docs/setup.md`, `README.md`, and the deploy skill), and this report.
+
+Fix commits of Task 16:
+
+| Commit | What it does |
+|---|---|
+| `0759014` | Follow-up 2. `refusalOf()` refuses a missing grant on its own line, so `npm run lint` has no warning. |
+| `cd0285a` | Follow-up 1. One pass for the shape of a tool result: one projection, one `JSON.stringify` and one escape, the size checks on that text, the lists measured only when it does not fit, and the line made from that text (build notes of Task 16). |
+| `7f80832` | Found in the manual check. A revoke in "Connected apps" left the same grant in "All connected apps" until a reload, and the focus went to the page body when the row was removed. Both cards reload now, and the focus goes to the heading of the card after the confirm dialog has closed. Test in `admin/test/apps.test.tsx`. |
+
+Not built in Phase 6:
+
+- Dynamic client registration, `private_key_jwt`, CORS, an app directory, a delete tool, a bulk tool, and events for each click (the plan).
+- ChatGPT: its client document is refused (open question 1).
+- The document URL of the hosted Claude apps: Anthropic's docs do not name it, so claude.ai uses a registered app.
+
+Test results:
+
+- 2,726 tests in 113 files (Phase 5 ended with 2,303 in 95; Task 15 had 2,724 in 113). `npm run typecheck`, `npm run lint` (no warning), `npm run build`, and `scripts/check-build.mjs` pass.
+- `0759014` alone was checked in a copy of its tree: typecheck and lint pass, and 2,723 of 2,724 tests. The one that fails there runs `git check-ignore`, which needs a Git repository; the copy is not one.
+
+Measurements:
+
+| CPU of the request's own JavaScript (Node.js 26, the `node:sqlite` shim, 200 links with a title, a note, two tags, and UTM values; warm median: `list_links` of 50 from 20 requests in each of 5 processes, the others from 10 requests in one process) | Before (`150879e`) | After (`cd0285a`) |
+|---|---|---|
+| `list_links`, a page of 50 (an answer of 91 KB) | 1.90 to 1.99 ms | 0.86 to 0.92 ms |
+| `list_links` with `q` (20 links) | 0.79 ms | 0.38 ms |
+| `get_link_stats` | 0.47 ms | 0.28 ms |
+| `get_link` | 0.20 ms | 0.15 ms |
+| `tools/list` | 0.13 ms | 0.15 ms |
+| REST `GET /links?limit=50` with an API token (42 KB) | 0.36 to 0.47 ms | the same |
+| `list_links` of 50 as the first request of a new process | 13.0 to 13.4 ms | 11.5 to 12.5 ms |
+| `list_links` of 50 as the second request of a process, after one REST request | 4.35 ms | 2.81 ms |
+
+- The target of follow-up 1 (under 1.5 ms warm for 50 links) is met. The first request of a new Node.js process takes about 10 ms for any request: a REST list 9.8 to 10.2 ms, `get_link` 10.2 to 10.5 ms, `tools/list` 8.7 to 9.1 ms. Most of that is Node.js loading its own `Request`, `Response`, and Web Crypto on first use. `list_links` adds 1.5 to 2 ms to that floor (before: about 3 ms). Not measured on Cloudflare's servers.
+- The admin build (raw, gzip):
+
+  | | Before Phase 6 (`8040c5a`) | After Task 16 |
+  |---|---|---|
+  | Main script, loaded by every screen | 309.35 KB, 92.35 KB | 318.82 KB, 95.22 KB |
+  | Apps chunk (on demand, `/admin/apps`) | none | 28.41 KB, 8.98 KB |
+  | Styles | 30.67 KB, 6.37 KB | 31.77 KB, 6.57 KB |
+  | Import chunk, link report, domain report | 71.48 KB, 6.76 KB, 3.63 KB | the same |
+  | Import Web Worker | 94.33 KB | 94.35 KB |
+
+  The main script grew 9.5 KB raw (the approval screen and the sign-in path of an app). With the Apps chunk, Phase 6 added 37.9 KB of JavaScript, raw, over the plan's target of 20 KB. The chunk loads only on the Apps screen. Accepted by the lead (follow-up 5).
+- Rows read and written of the OAuth and MCP requests: the build notes of Tasks 2, 7, 11, and 14. Task 16 changes no statement.
+
+Manual check in `npm run dev` with `localhost` and `two.localhost` (Task 16). A new local D1 in a scratch folder (`--persist-to`), migrations `0001` to `0020`, three local test users (the owner, an editor and a viewer of `localhost` with no role on `two.localhost`) with sessions signed by a random local `SESSION_SECRET`, 61 test links with `.example` destinations, `LINK_HEALTH=off`, and no Safe Browsing key, Fathom token, or Cloudflare token. The test apps had loopback redirect URIs, and a local listener on `127.0.0.1` took the redirect of the browser. No request went to another host: the endpoints send none, the one document read was refused before any request (an `http` URL), and the checks run reported 0 requests. After the check, the dev server was stopped, the session cookie was expired in the browser pane and the tab was closed, and the local database, the `.dev.vars` of the check, the cookie files, and the session SQL were deleted.
+
+| Checked | Result |
+|---|---|
+| Everything off | The issuer metadata, `/api/mcp`, and `/api/oauth/token`: `404`. |
+| Switches | `oauth`, `mcp` on both domains, and `mcp_create` and `mcp_update` on `localhost`: `200`, one audit row each. A session of 20 minutes: `403 reauth_required`. The editor: `403`. |
+| Apps | A public app with `http://127.0.0.1/callback` and **Members may approve it**, and a confidential app with `http://localhost/cb`: `201`, the secret one time; the list has no secret and no hash. **Read the document** with an `http` URL: `400 invalid_url`, and no request. |
+| Discovery | `/api/mcp` without a token: `401` with `resource_metadata` and `scope="links:read stats:read links:write"`. The resource document of `two.localhost` names its own resource, the same issuer, and no `links:write` (its write switches are off). Its issuer document: `404`. |
+| The browser flow (the owner, the public app, MCP) | The approval screen at 1,066 px and at 375 px: the app, "The owner registered this app.", the client ID, both warnings, three checkboxes, "After you approve, your browser goes to 127.0.0.1.", then **Deny** and **Approve**. Keyboard only: the three checkboxes, **Deny**, and **Approve**, each with a 3 px outline. Space unchecked `links:write`, and Enter on **Approve** sent the browser to `127.0.0.1:53120/callback` with `code`, `state` (`browser-check&x=#1`, whole), and `iss=http://localhost:8787`. The exchange: `200`, `links:read stats:read`. `get_domain_stats` worked, and `tools/list` had no write tool. An unknown document client ID: "This app is not allowed on this install." and only **Close**. |
+| Codes | A code used two times: `invalid_grant`, the grant ended (`oauth_code_reused`), and its token got `401 invalid_token`. A wrong verifier: `invalid_grant`; then the right verifier: `200`. |
+| MCP calls | `initialize` (2025-11-25): `200`, `application/json`, no `Mcp-Session-Id`. `tools/list` in the modern form and in 2025-06-18: 7 tools each. `list_links` of 50 with a cursor. `create_link` made `app-made` with `app_hold = 1` and the owner as `created_by`. `update_link` with `destination`: refused by the checker. The token on `two.localhost`: `401 invalid_token`; on `/api/v1`: `403 wrong_resource`. |
+| The REST app (confidential, Basic) | A wrong secret: `401 invalid_client` with `WWW-Authenticate: Basic`. The right one: `200`. `GET /api/v1/links`: `200`. A `POST` without `links:write`: `403` with `error="insufficient_scope", scope="links:write"`. On `two.localhost`: `403 wrong_domain`. On `/api/mcp`: `401`. As a YOURLS `signature`: `403` "Invalid username or password". A revoke by the app, then `401`. An `Origin` of another site at the token endpoint: `403`. The token endpoint on `two.localhost`: `404`. |
+| The editor and the viewer | The editor approved `links:write` (members on). The viewer's screen showed `links:write` as not allowed, and its approve with it got `403 scope_not_allowed`; with the two read scopes: `200` and five tools. The viewer on `two.localhost`: `403 no_access`, with `access_denied` back to the app. The owner with a session of 20 minutes: `fresh: false`, and the approve got `403 reauth_required`. |
+| A role change | The editor's `create_link` worked (`app_hold`, `created_by` 2). As a viewer: five tools, and `create_link` got the tool error `forbidden`. As an editor again: seven tools. Two `user_roles_changed` rows. |
+| **Members may approve it** off, then on | The editor's token: `401`; the owner's: `200`. Then the editor's: `200`. |
+| A refresh token used two times | The refresh: `200`, and the access token of before still worked. The old refresh token again: `invalid_grant`. Then the new access token got `401` and the new refresh token `invalid_grant` (`oauth_refresh_reused`). |
+| Revoke | The editor: own grants 1, all grants `403`, the viewer's grant `404`, without `Origin` `403`, the own grant `204`. The owner: the viewer's grant `204`. (A `DELETE` without a JSON body gets `415`, as every change of the admin API; the admin sends `{}`.) |
+| The checks run and the daily job | `checks_status`: every step `off`, 0 requests. Both links of apps kept `app_hold = 1` and had no health result. `cron_status`: every step `ok`. |
+| The Apps screen at 375 px, keyboard only | No page wider than the screen (the tables scroll in their own region). 37 Tab stops in the order of the screen, each with an outline. **Register an app** by keyboard: the secret was in a read-only field labeled "Client secret of Keyboard app", in no live region, and the live region said only "The client secret is shown below. Copy it now." **Revoke** by keyboard: the dialog had the focus on **Cancel** first, then **Revoke**. Found: the other card kept the row, and the focus went to the body. Fixed in `7f80832` and checked again: both cards empty, and the focus on the heading "Connected apps" with its outline. |
+| Contrast (computed from the rendered colors) | No text under 4.5:1. Lowest: 6.39:1 on the approval screen, 5.64:1 on the Apps screen. The admin has one light theme, also with a dark system setting. |
+| The audit log | In order: the five switches, the two apps, the approvals, `oauth_code_reused`, `oauth_grant_revoked_by_app`, the approvals of the members, two role changes, two app changes, `oauth_refresh_reused`, and two `oauth_grant_revoked` (the editor, then the owner). |
+
+Not checked by hand: Safari and Firefox (the `switch` attribute shows a switch in Safari only), a screen reader, a real client (claude.ai, Claude Desktop, Claude Code, ChatGPT), Claude Code against `npm run dev`, the conformance suite (build notes of Task 16), and anything on Cloudflare's servers. They are owner checks in `docs/setup.md`, or open questions.
+
+`npm run deploy` for an install with Phase 5 in production, read step by step:
+
+1. `check-config.mjs`: no change in Phase 6.
+2. `sync-routes.mjs`: no change.
+3. `npm run build`: the main script, the chunks of `/admin/assets/` (with the new Apps chunk), and the worker file of `/admin/workers/`. `check-build.mjs` passes.
+4. `db:migrate:remote`: `0019_reserved_check.sql`, then `0020_oauth.sql`. `0019` makes a table, copies at most one row into it (a live link `.well-known`), and drops it. With such a link it fails with `CHECK constraint failed: a_link_uses_the_reserved_path_well_known_see_docs_setup_md`, the `&&` of `npm run deploy` stops before the Worker is sent, and the Phase 5 Worker goes on with every link (Task 1 checked this on the local D1). `0020` makes three tables and six indexes, and adds `write_usage.oauth_units` (`0`) and `links.app_hold` (NULL), with no row of `links` rewritten.
+5. `deploy-worker.mjs`: `wrangler deploy --tag clck-schema-0020`, with both Cron Triggers as before.
+
+No new var, no new secret, no new Cron Trigger, no new binding, and `wrangler.jsonc` does not change. `npm install` adds one dev package (`oauth4webapi`, used by one test file). Every switch is off after the deploy: `/.well-known/*`, `/api/oauth/*`, and `/api/mcp` answer `404`, and nothing new writes a row. Between steps 4 and 5 the Phase 5 Worker runs on the new schema. Its statements name their columns, so a link that it makes has `app_hold` NULL, and a new `write_usage` row has `oauth_units` `0`. It does not know `/.well-known`, so a link with that slug made in those seconds would stop working with the new Worker (no migration checks again). `docs/setup.md` ("Update" and "Roll back") and the deploy skill (steps 4 and 10 of "Update") say what the owner does. A rollback to a Phase 5 version needs `rollback` (`clck-schema-0018` is after `0011`). `docs/setup.md` now says what such a version does with apps (open question 2).
+
+Decisions made during the build (lead, under the owner's standing instruction):
+
+1. Q154 A, Q159 A, Q160 D, Q167 A/D/F/H, Q177 A, Q179 A, Q182 A: the lead's choices of the plan.
+2. Q183 changed to B (`5e930fd`, after OAuth 2.1 draft 17 section 7.5.3): a valid code with a wrong or missing verifier gets `invalid_grant`, writes nothing, and stays usable by the real app. There is no `oauth_code_failed`.
+3. Task 2: the indexes `oauth_grants_client_domain (client_id, domain_id)` and `oauth_grants_user (user_id)`, so that the foreign-key check of a removed app or user reads through an index.
+4. Task 6: for a member, an unknown hostname in `resource` gets the same `no_access` as a domain without a role, and the `mcp` switch is read after the role.
+5. Task 7: a reuse ends a grant only for a request that is valid otherwise; a revoke answers `200` for a token of another app and ends nothing; a disabled app gets `invalid_grant` at the exchange; the access handle is a one-way function of the refresh handle; the refresh limit is `429 invalid_request` with `Retry-After`.
+6. Task 8: a removed user loses sessions, trusted browsers, passkeys, TOTP, recovery codes, and memberships in the first step, so nobody signs in during the steps.
+7. Task 10: a `tools/call` of a tool that exists is counted before its arguments are checked (the plan's one batch); a request without `MCP-Protocol-Version` gets `-32020` with `data.supported` (the rule of the MCP page).
+8. Task 14: the domains of the deletes come from one more statement in the run's first D1 call (no new call), and the grant deletes are planned before the `link_totals` fill.
+9. Task 16: the one-pass shape of follow-up 1, the two fixes of the Apps screen, and ChatGPT left out of the docs as an address to allow.
+
+Deviations from the plan:
+
+- The spec's step numbers: `/.well-known/*` is step 3 of spec section 5, and the old steps 3 to 8 are 4 to 9 (Task 1).
+- Task 10 built the 19 differences that the read of the MCP pages found (build notes of Task 10).
+- Tests in other files than the plan named: the MCP parity, limit, budget, and row tests in `test/worker/mcp-tools.test.ts` (Task 11); both outside clients in the Worker test pool, `test/worker/mcp-sdk-http.test.ts` and `test/worker/oauth-client-flow.test.ts` (Task 15). Section 17's `external_key` test is the REST API's idempotent key with an OAuth token, because `create_link` has no `external_key` (Phase 5 S4).
+- The admin bundle: 37.9 KB more JavaScript in all, over the target of 20 KB (the main script +9.5 KB). Accepted.
+- Task 16: the conformance suite was not run (no `2026-07-28` scenarios, and no way to send a token). Claude Code was not run (the owner's settings). "Connect ChatGPT" says that it is not supported yet, because its document does not pass. The checks with a real client are owner checks. The approvals of the owner, an editor, and a viewer ran through the admin API with test sessions, and through the browser for the owner.
+
+What needs the owner after a deploy (`docs/setup.md`, "Checks after the update with apps and the AI tools endpoint", with exact steps; none of them was done in this phase):
+
+1. **Before the update**: the read-only check for a live link `.well-known` ("Update").
+2. **claude.ai**: connect it with a registered confidential app and **Use your own OAuth client**. The approval window must come back after **Approve** (COOP `same-origin`, Q181); what a failure looks like, and that a fix is a code change.
+3. **Claude Code**: allow its document by its address, `claude mcp add --transport http clck https://<domain>/api/mcp`, `/mcp`, then `claude mcp logout clck`. Optionally the same against `npm run dev`.
+4. **ChatGPT**: whether it takes a client ID and a secret for a custom MCP server.
+5. **For each client**: an `Origin` header (`403`), two refreshes at the same time (`oauth_refresh_reused`), what it does after a revoke and a limit, and the length of its request.
+6. **Safari and Firefox**: the approval screen and the Apps screen with the keyboard.
+7. The checks of Phase 5 and Phase 4 ("Update"), if they are not done yet.
+
+Open questions:
+
+1. **ChatGPT's client document.** It keeps `token_endpoint_auth_method: "private_key_jwt"` as a legacy preference, and lists `["none", "private_key_jwt"]` in `token_endpoint_auth_methods_supported` (SEP-3149). CLCK refuses any method but `none`. Options: A. Accept a document whose plural list has `none`, as a public app with PKCE like every document app. CLCK's metadata lists no `private_key_jwt`, so by OpenAI's own rule ChatGPT uses `none`. It is a small change in `checkClientDocument()` with tests, and the docs then get the address. B. Keep it refused, and wait for the owner's check of a registered app in ChatGPT. Recommendation: A, in the review round, if ChatGPT matters to the owner.
+2. **A rollback to a version before `clck-schema-0020`.** Its checks run does not know `app_hold`, so it sends health requests to the links that apps made. `docs/setup.md` says to look at those links first, with a read-only command. Option: `npm run cf -- rollback` asks for a second typed text for such a target while a live link has `app_hold`, as it does with `turn off link rules`. Recommendation: add it in the review round.
+3. **`ws` in `miniflare`** (4 high findings, dev only, not in the Worker bundle). Option: an `overrides` entry that lifts `ws` to 8.23.1 under `miniflare`, with every check run again; it goes against the exact pin of `miniflare`. Recommendation: wait for a `miniflare` release.
+4. **The conformance suite**: run it when a release has `2026-07-28` scenarios and a way to send a bearer token.
+5. **Small things of the Apps screen**, not changed: after **Register the app** the focus stays on the button (the live region names the secret field), and the switch of each app row has the same label, **Members may approve it**, inside the row of its app.
+6. **Still not verified** (section 6, "Not verified"): every real client, CPU time and row counts on Cloudflare's servers, Cloudflare's own handling of `/.well-known/*` on a Worker custom domain, and OAuth 2.1 draft 17 after its first 100,000 characters.
