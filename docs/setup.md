@@ -347,7 +347,13 @@ The root is the domain without a path, for example `https://example.com/`. Each 
 
 Each domain can have one link-in-bio page: a title, a short text, and up to 50 links. A link is a short link of the same domain or a URL that starts with `http://` or `https://`. The page is text only: no images, no colors, and no HTML.
 
-Editors can change the page. Only the owner sets the root of the domain, and only to a published page.
+1. In the admin, select the domain in the sidebar, then go to **Link-in-bio page**.
+2. Type a title and, if you want, a short text.
+3. Add the links: **Add a short link** finds a short link of the domain by the start of its slug, and **Add a URL** adds a link to another site. Give each link a label. **Move up** and **Move down** set the order.
+4. Check the **Preview**, select **Published**, then select **Save page**.
+5. The owner sets the root of the domain to **Link-in-bio page** (see the steps above).
+
+Editors can change the page. Viewers can see it. Only the owner sets the root of the domain, and only to a published page.
 
 What the page does:
 

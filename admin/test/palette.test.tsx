@@ -257,6 +257,7 @@ describe("command palette: the dialog and the list", () => {
       "All domains",
       "Links",
       "UTM templates",
+      "Link-in-bio page",
       "Domains and API",
       "Users",
       "Import",
@@ -265,7 +266,7 @@ describe("command palette: the dialog and the list", () => {
     ]);
     // One polite live region inside the dialog says the count.
     const status = within(dialog).getByRole("status");
-    await waitFor(() => expect(status.textContent).toBe("11 results"));
+    await waitFor(() => expect(status.textContent).toBe("12 results"));
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(palette().open).toBe(false));
@@ -456,6 +457,7 @@ describe("command palette: the dialog and the list", () => {
       "All domains",
       "Links",
       "UTM templates",
+      "Link-in-bio page",
       "Account",
     ]);
   });

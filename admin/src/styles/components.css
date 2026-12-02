@@ -1352,4 +1352,99 @@
   .qr-options[open] > summary {
     margin-block-end: var(--space-3);
   }
+  /* The link-in-bio page (Phase 4, Task 14): the editor and the preview side by side, one
+     above the other at phone width. */
+  .bio-layout {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+    gap: var(--space-4);
+    align-items: start;
+  }
+  .bio-picker {
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-control);
+    background: var(--surface-sunk);
+  }
+  .bio-picker-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .bio-pick {
+    justify-content: flex-start;
+    inline-size: 100%;
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+  /* The preview has the styles of the public page (src/bio/page.ts): the same card, heading,
+     text, and links, with the colors of the tokens. */
+  .bio-preview {
+    padding: var(--space-4) var(--space-3);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+  }
+  .bio-preview-page {
+    font-family: system-ui, sans-serif;
+    max-inline-size: 36rem;
+    margin-inline: auto;
+    padding: clamp(1.25rem, 5vw, 2rem);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+  }
+  .bio-preview-page h3 {
+    margin-block: 0 var(--space-3);
+    font-family: inherit;
+    font-size: 1.5rem;
+    line-height: 1.25;
+    text-align: center;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+  }
+  .bio-preview-page .intro {
+    margin-block: 0 1.25rem;
+    line-height: 1.5;
+    color: var(--text-muted);
+    text-align: center;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+    text-wrap: pretty;
+  }
+  .bio-preview-page .links {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .bio-preview-page .links a {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: var(--control-height);
+    padding: 0.625rem 1rem;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid #767b87;
+    border-radius: var(--radius-control);
+    font-weight: 600;
+    line-height: 1.35;
+    text-align: center;
+    text-decoration: none;
+    overflow-wrap: anywhere;
+  }
+  .bio-preview-page .links a:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+  }
+  @media (forced-colors: active) {
+    .bio-preview-page .links a {
+      border-color: LinkText;
+    }
+  }
 }

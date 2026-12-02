@@ -348,6 +348,7 @@ export function Palette(props: { open: boolean; onClose: () => void }) {
   const screens: [string, string][] = [
     ["Links", "/admin/links"],
     ["UTM templates", "/admin/templates"],
+    ["Link-in-bio page", "/admin/bio"],
   ];
   if (isOwner) {
     screens.push(

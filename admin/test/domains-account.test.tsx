@@ -41,6 +41,79 @@ describe("Domains and API", () => {
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
   });
 
+  it("offers the link-in-bio page as the root only when the domain has a published page", async () => {
+    let published = false;
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /domains/1/bio": () => ({
+        body: {
+          page: { title: "Links", intro: null, published, updated_at: "x", items: [] },
+          is_root: false,
+        },
+      }),
+      "PATCH /domains/1": (body) => ({
+        body: { domain: { ...ME.domains[0], ...(body as object) } },
+      }),
+    });
+    render(<App />);
+    const bio = (await screen.findByLabelText("Link-in-bio page")) as HTMLInputElement;
+    // Off, with its note, until the page is published (Q122).
+    await waitFor(() => expect(bio.disabled).toBe(true));
+    const note = document.getElementById(bio.getAttribute("aria-describedby") ?? "");
+    await waitFor(() =>
+      expect(note?.textContent).toMatch(
+        /Link-in-bio page is off until links\.example\.com has a published page/,
+      ),
+    );
+    expect(
+      within(note as HTMLElement)
+        .getByRole("link")
+        .getAttribute("href"),
+    ).toBe("/admin/bio");
+    cleanup();
+
+    published = true;
+    render(<App />);
+    const on = (await screen.findByLabelText("Link-in-bio page")) as HTMLInputElement;
+    await waitFor(() => expect(on.disabled).toBe(false));
+    fireEvent.click(on);
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+    expect(calls.find((c) => c.method === "PATCH")?.body).toMatchObject({ rootMode: "bio" });
+  });
+
+  it("shows the answer of the server when the page is no longer published", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /domains/1/bio": () => ({
+        body: {
+          page: { title: "Links", intro: null, published: true, updated_at: "x", items: [] },
+          is_root: false,
+        },
+      }),
+      "PATCH /domains/1": () => ({
+        status: 409,
+        body: {
+          error: {
+            code: "bio_not_published",
+            message: "Publish the link-in-bio page of this domain first. Then it can be the root.",
+            field: "rootMode",
+          },
+        },
+      }),
+    });
+    render(<App />);
+    const bio = (await screen.findByLabelText("Link-in-bio page")) as HTMLInputElement;
+    await waitFor(() => expect(bio.disabled).toBe(false));
+    fireEvent.click(bio);
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    expect(await screen.findByText("There is a problem")).toBeTruthy();
+    const link = screen.getByRole("link", { name: /Publish the link-in-bio page/ });
+    expect(link.getAttribute("href")).toBe("#root-bio");
+  });
+
   it("follows the domain switcher in the sidebar", async () => {
     mockApi({
       "GET /me": () => ({ body: ME }),

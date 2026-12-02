@@ -35,6 +35,7 @@ function date(value: string | null): string {
 
 function rootText(d: DomainInfo): string {
   if (d.rootMode === "redirect" && d.rootUrl) return `${d.rootStatus} to ${d.rootUrl}`;
+  if (d.rootMode === "bio") return "Link-in-bio page";
   return "Not found (404)";
 }
 
@@ -249,11 +250,18 @@ function DomainSettings(props: {
   editable: boolean;
   onSaved: () => Promise<void>;
 }) {
-  const { me } = useApp();
+  const { me, setActive } = useApp();
   const d = props.domain;
-  const [rootMode, setRootMode] = useState<"redirect" | "not_found">(
-    d.rootMode === "redirect" ? "redirect" : "not_found",
-  );
+  const [rootMode, setRootMode] = useState<DomainInfo["rootMode"]>(d.rootMode);
+  // The link-in-bio page can be the root only when it is published (Q122). Null while it is
+  // read.
+  const [bioPublished, setBioPublished] = useState<boolean | null>(null);
+  useEffect(() => {
+    apiFetch<{ page: { published: boolean } | null }>(`/domains/${d.id}/bio`)
+      .then((a) => setBioPublished(a.page?.published === true))
+      .catch(() => setBioPublished(false));
+  }, [d.id]);
+  const bioOff = bioPublished !== true && d.rootMode !== "bio";
   const [rootUrl, setRootUrl] = useState(d.rootUrl ?? "");
   const [rootStatus, setRootStatus] = useState<301 | 302>(d.rootStatus);
   const [notFoundMode, setNotFoundMode] = useState(d.notFoundMode);
@@ -296,12 +304,14 @@ function DomainSettings(props: {
       });
       await props.onSaved();
     } catch (err) {
-      setProblems([
-        {
-          field: err instanceof ApiError && err.code === "invalid_root_url" ? "root-url" : null,
-          message: errorMessage(err),
-        },
-      ]);
+      const field =
+        err instanceof ApiError && err.code === "invalid_root_url"
+          ? "root-url"
+          : err instanceof ApiError && err.code === "bio_not_published"
+            ? "root-bio"
+            : null;
+      if (field === "root-bio") setBioPublished(false);
+      setProblems([{ field, message: errorMessage(err) }]);
     }
   };
 
@@ -326,12 +336,46 @@ function DomainSettings(props: {
             <input
               type="radio"
               name="root"
+              id="root-bio"
+              checked={rootMode === "bio"}
+              disabled={bioOff}
+              aria-describedby="root-bio-note"
+              onChange={() => setRootMode("bio")}
+            />
+            Link-in-bio page
+          </label>
+          <label class="choice">
+            <input
+              type="radio"
+              name="root"
               checked={rootMode === "not_found"}
               onChange={() => setRootMode("not_found")}
             />
             Not found (404)
           </label>
         </div>
+        <p id="root-bio-note" class="hint">
+          {bioPublished === null ? (
+            "Link-in-bio page: checking whether the domain has a published page…"
+          ) : bioOff ? (
+            <>
+              Link-in-bio page is off until {d.hostname} has a published page. Make and publish it
+              in{" "}
+              <a href="/admin/bio" onClick={() => setActive(d.id)}>
+                Link-in-bio page
+              </a>
+              .
+            </>
+          ) : (
+            <>
+              Link-in-bio page shows the published page of {d.hostname}. Change it in{" "}
+              <a href="/admin/bio" onClick={() => setActive(d.id)}>
+                Link-in-bio page
+              </a>
+              .
+            </>
+          )}
+        </p>
         {rootMode === "redirect" ? (
           <>
             <Field id="root-url" label="Redirect URL" error={urlError}>

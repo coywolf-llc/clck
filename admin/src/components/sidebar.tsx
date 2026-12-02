@@ -116,6 +116,7 @@ export function Sidebar() {
             match={(p) => p === "/admin" || p === "/admin/" || p.startsWith("/admin/links")}
           />
           <NavLink href="/admin/templates" label="UTM templates" />
+          <NavLink href="/admin/bio" label="Link-in-bio page" />
         </ul>
         <ul class="nav-list nav-group">
           {isOwner ? <NavLink href="/admin/domains" label="Domains and API" /> : null}

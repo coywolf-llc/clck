@@ -18,6 +18,7 @@ You install it in your own Cloudflare account. Your links and click data stay in
 - QR codes (SVG and PNG).
 - Link rules: an expiry, a click limit, a password, a preview page, path passthrough, and 301, 302, 307, or 308 redirects.
 - Targeting by country and device, and A/B splits, with the clicks of each rule and variant.
+- A link-in-bio page for the root of each domain: a title, a short text, and up to 50 links. Text only, no tracking.
 - Optional: Fathom Analytics reports, Google Safe Browsing checks, EmDash integration through Coywolf Pack.
 - YOURLS import, plus a YOURLS-compatible API (`/yourls-api.php`).
 
@@ -47,7 +48,9 @@ CLCK is built in phases. Phases 1, 2, and 3 of 5 are done, and Phase 4 is in pro
 - Fathom Analytics (optional): with a token that can only read, the checks run reads the visits and conversions of your links' campaigns from Fathom each day, and the reports show them next to the clicks: a funnel from clicks to visits to conversions in link analytics, conversions for each channel link, a Fathom card for the domain, and `fathom` in the stats of the REST API. Nothing is sent to Fathom but the site, the event, and the dates. See [docs/setup.md](docs/setup.md#fathom).
 - Google Safe Browsing (optional, for non-commercial installs only): with a key, the destinations of a link and of its targeting rules are checked before a save, with 4-byte hash prefixes only (never a URL), and again over time by the checks run. A match refuses the save. A flagged link shows a warning page, and a link that waits for its check for more than 24 hours shows a page before the destination. See [docs/setup.md](docs/setup.md#safe-browsing).
 
-Not built yet: link-in-bio pages, the Bitly and CSV importers, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
+- A link-in-bio page for each domain, with its own admin screen (**Link-in-bio page**): a title, a short text, and up to 50 short links of the domain or URLs, in the order you set, with a preview. The owner makes it the root of the domain. The public page is made by the Worker: no script, no cookie, no view counter, and every value escaped. A short link on it counts its clicks like every click. See [docs/setup.md](docs/setup.md#link-in-bio-page).
+
+Not built yet: the Bitly and CSV importers, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 
