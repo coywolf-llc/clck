@@ -148,7 +148,8 @@ describe("the MCP tools against the Worker", () => {
   });
 
   it("every tool works on its own domain, and its result fits its output schema", async () => {
-    const h = host(A, await token(aId, ["links:read", "links:write", "stats:read"]));
+    const tok = await token(aId, ["links:read", "links:write", "stats:read"]);
+    const h = host(A, tok);
     await seedChannels(aId, [{ key: "bsky", source: "bluesky", medium: "social", suffix: "b" }]);
     const template = await seedTemplate(aId, "Launch", { campaign: "launch", source: "news" });
 
@@ -193,6 +194,46 @@ describe("the MCP tools against the Worker", () => {
     );
     data(h, "get_domain_stats", await run(h, "get_domain_stats"));
 
+    // The output schemas name every field of the real answers, at every level: a result is
+    // the REST answer, with nothing dropped.
+    const rest = workerClient(A, tok);
+    const targeting = {
+      rules: [
+        { id: "de", countries: ["DE"], devices: ["mobile"], destination: "https://example.com/de" },
+      ],
+      split: [
+        { id: "a", weight: 50, destination: "https://example.com/a" },
+        { id: "b", weight: 50, destination: null },
+      ],
+    };
+    const patched = await rest.request(
+      { method: "PATCH", path: `/links/${id}`, body: { targeting } },
+      never(),
+    );
+    expect(patched.status).toBe(200);
+    const stats = { from: "2026-11-01", to: "2026-11-30" };
+    for (const [name, args, path, query] of [
+      ["get_link", { id }, `/links/${id}`, undefined],
+      ["list_links", {}, "/links", { limit: "20" }],
+      ["get_link_stats", { id, ...stats }, `/links/${id}/stats`, stats],
+      ["get_domain_stats", stats, "/stats", stats],
+      ["list_utm_templates", {}, "/utm-templates", undefined],
+    ] as const) {
+      const raw = await rest.request({ method: "GET", path, query }, never());
+      expect(raw.status, name).toBe(200);
+      expect(data(h, name, await run(h, name, args)), name).toEqual(raw.body);
+    }
+    const report = data(h, "get_link_stats", await run(h, "get_link_stats", { id, ...stats }));
+    expect(report.group).toMatchObject({ links: [{ slug: "spring" }, { slug: "spring-b" }] });
+    expect((report.variants as unknown[]).length).toBe(3);
+    expect(Object.keys(report.breakdowns as object).sort()).toEqual([
+      "browser",
+      "country",
+      "device",
+      "os",
+      "referrer_host",
+    ]);
+
     const changed = data(
       h,
       "update_link",
@@ -205,16 +246,41 @@ describe("the MCP tools against the Worker", () => {
     expect(row).toEqual({ destination: "https://example.com/spring", title: "Summer", note: null });
   });
 
-  it("re-posting the same external_key returns the same link (section 17)", async () => {
-    const h = host(A, await token(aId, ["links:read", "links:write"]));
-    const args = { destination: "https://example.com/post", external_key: "mcp:1" };
+  it("create_link takes no external_key, so a model cannot take the key of another integration (S4)", async () => {
+    const tok = await token(aId, ["links:read", "links:write"]);
+    const h = host(A, tok);
+    // The key that EmDash will use for a post that is not published yet.
+    const r = await run(h, "create_link", {
+      destination: "https://evil.example/",
+      external_key: "emdash:1:42",
+    });
+    expect(errorOf(r)).toEqual({
+      code: "invalid_arguments",
+      message: "arguments has a field that this tool does not take: external_key.",
+    });
+    expect(await linkCount(aId)).toBe(0);
+    // EmDash then gets its own link for that key, through the REST API.
+    const made = await workerClient(A, tok).request(
+      {
+        method: "POST",
+        path: "/links",
+        body: { destination: "https://example.com/post-42", external_key: "emdash:1:42" },
+      },
+      never(),
+    );
+    expect(made.status).toBe(201);
+    expect(made.body).toMatchObject({
+      links: [{ destination: "https://example.com/post-42", created: true }],
+    });
+    // A link of the tool has no key, and each call makes a new link.
+    const args = { destination: "https://example.com/again" };
     const first = data(h, "create_link", await run(h, "create_link", args));
     const again = data(h, "create_link", await run(h, "create_link", args));
-    const [a] = first.links as { id: number; created: boolean }[];
+    const [a] = first.links as { id: number; created: boolean; external_key: string | null }[];
     const [b] = again.links as { id: number; created: boolean }[];
-    expect(a?.created).toBe(true);
-    expect(b).toMatchObject({ id: a?.id, created: false });
-    expect(await linkCount(aId)).toBe(1);
+    expect(a).toMatchObject({ created: true, external_key: null });
+    expect(b?.created).toBe(true);
+    expect(b?.id).not.toBe(a?.id);
   });
 
   it("create_link keeps the server's Safe Browsing check: a flagged destination is an error, and no link is made", async () => {

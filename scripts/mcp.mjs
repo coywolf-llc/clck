@@ -394,7 +394,13 @@ export function createStateLimiter({
         await lock();
         locked = true;
         const answer = takeCall(read(), now(), limits);
-        if (!answer.ok) return answer;
+        if (!answer.ok) {
+          // The clock went back: the stored times are now those of this refusal, so the
+          // calls count for one minute from here, not until the old time is reached.
+          const { store, ...refusal } = answer;
+          if (store) write(store);
+          return refusal;
+        }
         write(answer.count);
         return { ok: true };
       } catch (err) {

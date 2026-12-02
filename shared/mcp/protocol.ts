@@ -23,6 +23,9 @@ export const MODERN_VERSIONS: readonly string[] = ["2026-07-28"];
 export const LEGACY_VERSIONS: readonly string[] = ["2025-11-25", "2025-06-18"];
 export const SERVED_VERSIONS: readonly string[] = [...MODERN_VERSIONS, ...LEGACY_VERSIONS];
 
+/** The message of -32022. The legacy versions are in `supported`, and need `initialize`. */
+export const UNSUPPORTED_MESSAGE = `Unsupported protocol version. A request with _meta can use ${MODERN_VERSIONS.join(" or ")}. ${LEGACY_VERSIONS.join(" and ")} are served after initialize.`;
+
 export const PARSE_ERROR = -32700;
 export const INVALID_REQUEST = -32600;
 export const METHOD_NOT_FOUND = -32601;
@@ -204,7 +207,9 @@ export function createSession(options: SessionOptions): Session {
       );
     }
     if (!MODERN_VERSIONS.includes(version)) {
-      return errorMessage(id, UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version", {
+      // `supported` names the legacy versions too, as the versioning page shows. A request in
+      // this form can use only a modern one, so the message says how the others are served.
+      return errorMessage(id, UNSUPPORTED_PROTOCOL_VERSION, UNSUPPORTED_MESSAGE, {
         supported: [...SERVED_VERSIONS],
         requested: version.slice(0, 64),
       });
