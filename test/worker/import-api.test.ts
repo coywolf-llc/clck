@@ -2,7 +2,7 @@ import { createExecutionContext, env } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { dayOf, dayStart } from "../../shared/day";
 import { fingerprint } from "../../shared/importers/fingerprint";
-import { CRON_ROWS_PER_CLICK } from "../../shared/importers/sql";
+import { CRON_ROWS_PER_CLICK, type NewRun } from "../../shared/importers/sql";
 import type {
   ExistingLink,
   ImportContext,
@@ -28,6 +28,7 @@ import { runDailyJob } from "../../src/cron/index";
 import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
 import { ADMIN_CSP } from "../../src/http/security-headers";
+import { startRun, stopRun } from "../../src/importers/write";
 import { addChannels } from "../../src/links/create-many";
 import { outboundRuntime } from "../../src/outbound/fetch";
 import { LINK_RULE_CASES } from "../fixtures/link-rules";
@@ -888,20 +889,23 @@ describe("YOURLS import through the admin API", () => {
     const again = await client.start(dry, fp, s);
     expect(again.status).toBe(200);
     expect(await again.json()).toMatchObject({ resumed: true, run: { id: run.id } });
-    // A run with another file does not stop the open run when it starts. The run that
-    // writes first stops the other: one import at a time.
+    // One open run that writes for a domain (Q131, docs/plan-phase-5.md): a run with another
+    // file is refused while this one is open. Nothing is written, and the open run is not
+    // changed. (Before Phase 5, the run that wrote first stopped the other one silently.)
     const other = await client.call("POST", "/runs", minimalStart("e".repeat(64)));
-    expect(other.status).toBe(201);
-    const otherRun = ((await other.json()) as { run: RunView }).run;
-    expect(await one("SELECT status FROM import_runs WHERE id = ?", run.id)).toEqual({
-      status: "running",
+    expect(other.status).toBe(409);
+    expect(await other.json()).toMatchObject({
+      error: { code: "import_open" },
+      run: { id: run.id, kind: "yourls", status: "running" },
     });
-    const wrote = await client.call("POST", `/runs/${otherRun.id}/links`, {
+    const runsBefore = await rows("SELECT * FROM import_runs ORDER BY id");
+    expect(runsBefore).toHaveLength(1);
+    const link = (slug: string) => ({
       start: 0,
       links: [
         {
-          slug: "first",
-          destination: "https://example.com/first",
+          slug,
+          destination: `https://example.com/${slug}`,
           title: null,
           utm: null,
           created_at: Date.UTC(2026, 0, 1),
@@ -909,31 +913,42 @@ describe("YOURLS import through the admin API", () => {
         },
       ],
     });
-    expect(wrote.status).toBe(200);
-    expect(await one("SELECT status FROM import_runs WHERE id = ?", run.id)).toEqual({
-      status: "stopped",
+    // A run row that exists anyway (the command line, or a race): its first batch is refused
+    // by the gate. It writes nothing, and it does not stop the open run.
+    const raced = await startRun(env.DB, {
+      ...newRunOf(primaryId, "e".repeat(64)),
+      now: Date.now(),
     });
-    const stopped = await client.call("POST", `/runs/${run.id}/links`, {
-      start: 0,
-      links: [
+    const before = await snapshot(primaryId);
+    const usageBefore = await rows("SELECT * FROM write_usage");
+    const wrote = await client.call("POST", `/runs/${raced.id}/links`, link("first"));
+    expect(wrote.status).toBe(409);
+    expect(await wrote.json()).toMatchObject({ error: { code: "import_open" } });
+    expect(await snapshot(primaryId)).toBe(before);
+    expect(await rows("SELECT * FROM write_usage")).toEqual(usageBefore);
+    expect(await rows("SELECT * FROM import_runs WHERE id = ?", run.id)).toEqual(runsBefore);
+    // While both are open, neither writes. The owner stops one: the other goes on.
+    const blocked = await client.call("POST", `/runs/${run.id}/links`, link("late"));
+    expect(blocked.status).toBe(409);
+    expect(
+      await stopRun(
+        env.DB,
+        { domainId: primaryId, runId: raced.id, now: Date.now() },
         {
-          slug: "late",
-          destination: "https://example.com/late",
-          title: null,
-          utm: null,
-          created_at: Date.UTC(2026, 0, 1),
-          imported_click_offset: 0,
+          userId: owner.userId,
+          ua: null,
         },
-      ],
-    });
-    expect(stopped.status).toBe(409);
-    expect(await stopped.json()).toMatchObject({ error: { code: "run_closed" } });
+      ),
+    ).toBe(true);
+    const late = await client.call("POST", `/runs/${run.id}/links`, link("late"));
+    expect(late.status).toBe(200);
+    expect(await late.json()).toMatchObject({ results: [{ slug: "late", status: "created" }] });
     expect(
       (await rows("SELECT target FROM auth_events WHERE type = 'import_started'")).length,
-    ).toBe(2);
+    ).toBe(1);
   });
 
-  it("keeps a paused import when another import starts and its removal is not confirmed", async () => {
+  it("refuses another import while an import is open, and the open import goes on", async () => {
     const client = new Client(owner.cookie, primaryId);
     const s = settings();
     // Import A stops after its links: the domain holds it, and it is open.
@@ -948,19 +963,20 @@ describe("YOURLS import through the admin API", () => {
     await expect(writeImport(a.dry, stopAtTotals)).rejects.toThrow("stop");
     const before = await snapshot(primaryId);
 
-    // Import B (other settings) starts. It needs a removal first. The owner cancels.
+    // Import B (other settings) is refused while A is open (Q131): no run row, no audit
+    // event, no change. Before Phase 5, B started and needed a removal first.
     const other = settings({ phpTimeZone: "America/Chicago" });
     const b = await client.dryRun(BASIC, other);
     const startedB = await client.start(b.dry, b.fp, other);
-    expect(startedB.status).toBe(201);
-    const bodyB = (await startedB.json()) as { run: RunView; needsClear: boolean };
-    expect(bodyB.needsClear).toBe(true);
+    expect(startedB.status).toBe(409);
+    expect(await startedB.json()).toMatchObject({
+      error: { code: "import_open" },
+      run: { id: startedA.run.id },
+    });
     const statuses = () =>
       rows<{ id: number; status: string }>("SELECT id, status FROM import_runs ORDER BY id");
-    expect(await statuses()).toEqual([
-      { id: startedA.run.id, status: "running" },
-      { id: bodyB.run.id, status: "running" },
-    ]);
+    expect(await statuses()).toEqual([{ id: startedA.run.id, status: "running" }]);
+    expect((await rows("SELECT id FROM auth_events WHERE type = 'import_started'")).length).toBe(1);
     expect(await snapshot(primaryId)).toBe(before);
 
     // The same file as A again: run A goes on, with no removal and no second charge.
@@ -976,11 +992,11 @@ describe("YOURLS import through the admin API", () => {
       skipTotalsRows: resumed.run.totalsDone,
     });
     expect((await client.finish(resumed.run.id)).status).toBe(200);
-    // Run A wrote, so run B is stopped.
-    expect(await statuses()).toEqual([
-      { id: startedA.run.id, status: "done" },
-      { id: bodyB.run.id, status: "stopped" },
-    ]);
+    expect(await statuses()).toEqual([{ id: startedA.run.id, status: "done" }]);
+    // Now B can start. It needs the removal of A's numbers first.
+    const startedB2 = await client.start(b.dry, b.fp, other);
+    expect(startedB2.status).toBe(201);
+    expect(await startedB2.json()).toMatchObject({ needsClear: true });
     expect((await sums(primaryId)).days).toBe(a.dry.report.counts.logRowsImported);
     expect(await sortClicksErrors()).toEqual([]);
   });
@@ -1782,6 +1798,23 @@ function writeMeter(db: D1Database) {
     },
   });
   return meter;
+}
+
+/** A YOURLS run row for `startRun()`, as the command line starts one. */
+function newRunOf(domainId: number, fingerprintHex: string): Omit<NewRun, "now"> {
+  return {
+    domainId,
+    kind: "yourls",
+    source: "cli",
+    fingerprint: fingerprintHex,
+    settingsJson: JSON.stringify({ ...settings(), maxRowsPerDay: 0 }),
+    reportJson: null,
+    linksTotal: 100,
+    totalsTotal: 0,
+    createdBy: null,
+    nextId: null,
+    convert: 36,
+  };
 }
 
 /** A start body with a fixed fingerprint and an empty report. */

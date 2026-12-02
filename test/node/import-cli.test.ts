@@ -602,6 +602,30 @@ describe("import through the D1 query API", () => {
     expect(await rows(d1.db, "SELECT * FROM links")).toEqual([]);
   });
 
+  it("writes nothing while another import of the domain is open (Q131, Phase 5)", async () => {
+    // A CSV import that is not finished, of another file.
+    await d1.db
+      .prepare(
+        `INSERT INTO import_runs (domain_id, kind, source, status, fingerprint, settings,
+           links_total, links_done, created_at, updated_at)
+         VALUES (?1, 'csv', 'admin', 'paused', ?2, '{}', 40, 12, 0, 0)`,
+      )
+      .bind(domainId, "c".repeat(64))
+      .run();
+    const before = await rows(d1.db, "SELECT * FROM import_runs");
+    const api = fakeD1Api(d1.db);
+    const res = await runCli(ARGS, { token: TOKEN, fetch: api.fetch, answers: [HOST] });
+    expect(res.code, res.text()).toBe(1);
+    expect(res.text()).toContain(`Another import of ${HOST} is open (run`);
+    expect(res.text()).toContain("csv, 12 of 40 links");
+    expect(res.text()).toContain("Nothing was written.");
+    expect(res.text()).not.toContain("[asked to type");
+    expect(writes(api.calls)).toEqual([]);
+    expect(await rows(d1.db, "SELECT * FROM import_runs")).toEqual(before);
+    expect(await rows(d1.db, "SELECT * FROM auth_events")).toEqual([]);
+    expect(await rows(d1.db, "SELECT * FROM links")).toEqual([]);
+  });
+
   it("stops at the write budget, prints the command for tomorrow, and goes on the next day", async () => {
     // 5,050 - 5,000 for the admin = 50 rows a day, with no click limit.
     const configPath = configWith({ D1_WRITE_BUDGET: "5050", MAX_CLICKS_PER_DAY: "0" });

@@ -16,6 +16,10 @@ import { normalizeUtm, type Utm, UtmError, type UtmInput } from "./utm.ts";
 export const DESTINATION_MAX = 2048;
 export const TITLE_MAX = 200;
 export const NOTE_MAX = 1000;
+/** The characters of a tag. */
+export const TAG_MAX = 40;
+/** The tags of a link. */
+export const TAGS_MAX = 20;
 
 /** A link that breaks a rule. `code` and `field` are the same as in the API errors. */
 export class LinkRuleError extends Error {
@@ -141,6 +145,39 @@ export function checkTitle(title: string | null | undefined): string | null {
 
 export function checkNote(note: string | null | undefined): string | null {
   return checkText(note, NOTE_MAX, "invalid_note", "note", "note");
+}
+
+/**
+ * The tags of a link as they are stored: trimmed, lowercase, with no empty tag and no tag two
+ * times, in the order given. Throws LinkRuleError (`invalid_tag`) for a tag over 40
+ * characters or with other characters than letters, digits, spaces, `-`, `_`, and `.`. The
+ * links service and the importers use this one rule. The count (at most 20) is checked by the
+ * caller, before (the request schemas) or after (`checkTagList`).
+ */
+export function normalizeTagList(tags: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const t of tags) {
+    const tag = t.trim().toLowerCase();
+    if (tag === "") continue;
+    if (tag.length > TAG_MAX || !/^[a-z0-9][a-z0-9 _.-]*$/.test(tag)) {
+      throw new LinkRuleError(
+        "invalid_tag",
+        `"${t}" is not a valid tag. Use letters, digits, spaces, "-", "_", and ".".`,
+        "tags",
+      );
+    }
+    out.add(tag);
+  }
+  return [...out];
+}
+
+/** `normalizeTagList`, and at most 20 tags after it. For the importers. */
+export function checkTagList(tags: readonly string[]): string[] {
+  const out = normalizeTagList(tags);
+  if (out.length > TAGS_MAX) {
+    throw new LinkRuleError("invalid_tag", `A link can have at most ${TAGS_MAX} tags.`, "tags");
+  }
+  return out;
 }
 
 /* The redirect rules of a link (docs/plan-phase-4.md, section 2 and 3). */

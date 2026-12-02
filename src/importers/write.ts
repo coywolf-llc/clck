@@ -10,6 +10,7 @@ import {
   clearRunsPlanStatement,
   clearStartStatements,
   clearStepStatements,
+  clickCountsOf,
   type DayNumbers,
   doneStatement,
   eventStatement,
@@ -26,6 +27,8 @@ import {
   gateProblem,
   gateStatement,
   holderStatement,
+  type KindTarget,
+  kindTarget,
   type LinkPlan,
   type LinkRowJson,
   type LinkStateRow,
@@ -35,6 +38,7 @@ import {
   linkStatus,
   linkWriteStatements,
   type NewRun,
+  offsetFor,
   pauseStatement,
   progressStatement,
   ROWS,
@@ -45,12 +49,20 @@ import {
   type SqlStatement,
   startRunStatements,
   stopOtherRunsStatement,
+  stopRunStatement,
+  tagEntries,
+  tagWriteStatement,
   totalsBatchRows,
   totalsPlanStatement,
   totalsWriteStatements,
   usageStatement,
 } from "../../shared/importers/sql.ts";
-import type { DayTotal, DimTotal, LinkWriteResult } from "../../shared/importers/types.ts";
+import type {
+  DayTotal,
+  DimTotal,
+  ImportKind,
+  LinkWriteResult,
+} from "../../shared/importers/types.ts";
 import { clickLimits } from "../budget.ts";
 import type { Config } from "../config.ts";
 import type { ImportRunRow } from "../db/types.ts";
@@ -93,6 +105,12 @@ export interface StepContext {
   now: number;
   domainId: number;
   runId: number;
+  /**
+   * The kind of the run, when the caller knows it (the CLI started the run). It saves one read
+   * of the run for each links batch. It decides nothing alone: the run's stored kind must be
+   * the same (else `wrong_kind`), and the gate of the batch checks it again in SQL.
+   */
+  kind?: ImportKind;
 }
 
 function prep(db: D1Database, s: SqlStatement): D1PreparedStatement {
@@ -130,16 +148,22 @@ function stopFor(problem: GateProblem, now: number): ImportStop {
 /**
  * Sends one write batch: the gate, the rows for `write_usage`, then `statements`. When the
  * batch fails, the run is read again: if the gate refused it, the reason is thrown as an
- * ImportStop. Any other error goes up as it is.
+ * ImportStop. Any other error goes up as it is. `kind` is the kind that the batch is for (a
+ * link-only kind for `links`).
  */
 async function guardedBatch(
   ctx: StepContext,
   rows: number,
   mode: GateMode,
   statements: SqlStatement[],
+  kind: ImportKind = "yourls",
 ): Promise<D1Result[]> {
   const scope = scopeOf(ctx);
-  const all = [gateStatement(scope, rows, mode), usageStatement(scope.today, rows), ...statements];
+  const all = [
+    gateStatement(scope, rows, mode, kind),
+    usageStatement(scope.today, rows),
+    ...statements,
+  ];
   try {
     return await ctx.db.batch(all.map((s) => prep(ctx.db, s)));
   } catch (error) {
@@ -160,6 +184,49 @@ export async function pauseRun(ctx: StepContext): Promise<void> {
   await prep(ctx.db, pauseStatement(ctx.domainId, ctx.runId, ctx.now)).run();
 }
 
+/**
+ * Stops an open run of the domain (the owner's "Stop this import", or `npm run import:stop`).
+ * The caller has checked the owner (a fresh session, or the typed domain name). The
+ * `import_stopped` audit row is written first, then the status (AGENTS.md). Returns false, and
+ * writes nothing, when the run is not open. A stopped run takes no batch (the gate).
+ */
+export async function stopRun(
+  db: D1Database,
+  run: { domainId: number; runId: number; now: number },
+  event: { userId: number | null; ua: string | null },
+): Promise<boolean> {
+  const state = await prep(
+    db,
+    runStateStatement({
+      domainId: run.domainId,
+      runId: run.runId,
+      today: dayOf(run.now),
+      limits: { budget: 0, reserve: 0, maxClicks: 0 },
+    }),
+  ).first<RunStateRow>();
+  if (!state || state.id === null || !(state.status === "running" || state.status === "paused")) {
+    return false;
+  }
+  await prep(
+    db,
+    eventStatement(run.domainId, "import_stopped", event.userId, event.ua, run.now),
+  ).run();
+  const result = await prep(db, stopRunStatement(run.domainId, run.runId, run.now)).run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
+const KIND_YOURLS = kindTarget("yourls") as Readonly<KindTarget>;
+
+/** The target of the run's stored kind, or an ImportStop (no run, or a kind that is not known). */
+function targetOf(state: RunStateRow, wanted?: ImportKind): Readonly<KindTarget> {
+  if (state.id === null) throw new ImportStop("no_run");
+  const target = kindTarget(state.kind);
+  if (!target || (wanted !== undefined && target.kind !== wanted)) {
+    throw new ImportStop("wrong_kind");
+  }
+  return target;
+}
+
 // ---------------------------------------------------------------------------------------
 // Start
 
@@ -171,12 +238,53 @@ export async function startRun(db: D1Database, run: NewRun): Promise<ImportRunRo
   return row;
 }
 
+/** The owner did not type the domain name exactly. Nothing was written. */
+export class ConfirmMismatch extends Error {}
+
+/**
+ * Starts a run the way the admin and the CLI must: the audit rows first, then the run row
+ * (AGENTS.md). A link-only run never stores YOURLS keyword numbers (`nextId` is null, whatever
+ * the caller sent). The click-count setting `reset` (Q132) needs the domain name, typed by the
+ * owner and compared here: an empty or other text never passes, and nothing is written. Its
+ * `import_offsets_reset` row comes before `import_started` and before the run row.
+ */
+export async function beginRun(
+  db: D1Database,
+  run: NewRun,
+  owner: { hostname: string; userId: number | null; ua: string | null; confirm?: string | null },
+): Promise<ImportRunRow> {
+  const target = kindTarget(run.kind);
+  if (!target) throw new RangeError("The kind of an import is yourls, bitly, or csv.");
+  if (clickCountsOf(run.settingsJson) === "reset") {
+    if (!target.linkOnly)
+      throw new RangeError("Only a CSV or Bitly import sets click counts to 0.");
+    const typed = (owner.confirm ?? "").trim();
+    if (typed === "" || typed !== owner.hostname) {
+      throw new ConfirmMismatch(`To confirm, type ${owner.hostname} exactly.`);
+    }
+    await prep(
+      db,
+      eventStatement(run.domainId, "import_offsets_reset", owner.userId, owner.ua, run.now),
+    ).run();
+  }
+  await prep(
+    db,
+    eventStatement(run.domainId, "import_started", owner.userId, owner.ua, run.now),
+  ).run();
+  return startRun(db, { ...run, nextId: target.linkOnly ? null : run.nextId });
+}
+
 // ---------------------------------------------------------------------------------------
 // Links
 
 /**
  * Writes one batch of links that passed the link rules. Returns one result for each link,
  * in order. `linksEnd` is the position after the batch among all links of the run.
+ *
+ * The kind of the run decides the batch: a YOURLS run writes links with the source
+ * `yourls-import` and sets the holder (gate `write`); a link-only run writes links with the
+ * source `csv-import` and its import kind, their tags, and tombstones, and never touches the
+ * holder (gate `links`). The kind is read from the run (or given by the caller and checked).
  */
 export async function writeLinkBatch(
   ctx: StepContext,
@@ -184,18 +292,48 @@ export async function writeLinkBatch(
   linksEnd: number,
   createdBy: number | null,
 ): Promise<LinkWriteResult[]> {
-  const linksJson = JSON.stringify(links);
   const slugsJson = JSON.stringify(links.map((l) => l.slug));
-  const [stateResult, planResult] = await ctx.db.batch([
-    prep(ctx.db, runStateStatement(scopeOf(ctx))),
-    prep(ctx.db, linkPlanStatement(ctx.domainId, ctx.runId, linksJson)),
-  ]);
-  const state = stateResult?.results[0] as RunStateRow | undefined;
-  const plan = planResult?.results[0] as LinkPlan | undefined;
-  if (!state || !plan) throw new Error("The import state was not read.");
-  const rows = linkBatchRows(plan, state.holder !== null);
-  check(ctx, state, rows, "write");
+  let sent: readonly LinkRowJson[] = links;
+  let linksJson = JSON.stringify(sent);
+  let state: RunStateRow | undefined;
+  let plan: LinkPlan | undefined;
+  let target: Readonly<KindTarget>;
+  if (ctx.kind === "yourls") {
+    // The caller knows the kind: the run and the plan in one call, as before Phase 5.
+    const wanted = KIND_YOURLS;
+    const [stateResult, planResult] = await ctx.db.batch([
+      prep(ctx.db, runStateStatement(scopeOf(ctx))),
+      prep(ctx.db, linkPlanStatement(ctx.domainId, ctx.runId, linksJson, wanted)),
+    ]);
+    state = stateResult?.results[0] as RunStateRow | undefined;
+    plan = planResult?.results[0] as LinkPlan | undefined;
+    if (!state || !plan) throw new Error("The import state was not read.");
+    target = targetOf(state, ctx.kind);
+  } else {
+    state = await readRunState(ctx);
+    target = targetOf(state, ctx.kind);
+    if (target.linkOnly) {
+      // The stored click-count setting decides the offsets (Q132), not the batch.
+      const clicks = clickCountsOf(state.settings);
+      sent = links.map((l) => ({ ...l, offset: offsetFor(l.offset, clicks) }));
+      linksJson = JSON.stringify(sent);
+    }
+    plan =
+      (await prep(
+        ctx.db,
+        linkPlanStatement(ctx.domainId, ctx.runId, linksJson, target),
+      ).first<LinkPlan>()) ?? undefined;
+    if (!plan) throw new Error("The import state was not read.");
+  }
+  const mode: GateMode = target.linkOnly ? "links" : "write";
+  const rows = linkBatchRows(plan, !target.linkOnly && state.holder === null);
+  check(ctx, state, rows, mode);
 
+  const write = linkWriteStatements(ctx.domainId, sent, target, {
+    runId: ctx.runId,
+    createdBy,
+    now: ctx.now,
+  });
   const statements: SqlStatement[] = [
     progressStatement(ctx.domainId, ctx.runId, {
       rows,
@@ -204,17 +342,71 @@ export async function writeLinkBatch(
       status: "running",
     }),
     linkStateStatement(ctx.domainId, slugsJson),
-    ...linkWriteStatements(ctx.domainId, linksJson, createdBy, ctx.now),
-    holderStatement(ctx.domainId, ctx.runId),
+    ...write,
+    target.linkOnly
+      ? tagWriteStatement(ctx.domainId, target, JSON.stringify(tagEntries(plan)))
+      : holderStatement(ctx.domainId, ctx.runId),
     stopOtherRunsStatement(ctx.domainId, ctx.runId, ctx.now),
     linkStateStatement(ctx.domainId, slugsJson),
   ];
-  const results = await guardedBatch(ctx, rows, "write", statements);
+  const results = await guardedBatch(ctx, rows, mode, statements, target.kind);
   // The gate, the usage, the progress, then the links before the batch; the links after it
   // are last.
   const before = (results[3]?.results ?? []) as LinkStateRow[];
   const after = (results[results.length - 1]?.results ?? []) as LinkStateRow[];
-  return links.map((link, i) => ({ slug: link.slug, ...linkStatus(link, before[i], after[i]) }));
+  const over = new Set(JSON.parse(plan.tags_over || "[]") as string[]);
+  return links.map((link, i) => {
+    const result: LinkWriteResult = {
+      slug: link.slug,
+      ...linkStatus(link, before[i], after[i], target),
+    };
+    if (result.status === "matched" && over.has(link.slug)) result.tagsOverLimit = true;
+    return result;
+  });
+}
+
+/**
+ * The end of a link-only run: one batch that marks the run as done and writes the
+ * `import_finished` audit row. There is nothing to compute: each new link got its
+ * `link_totals` row with `sort_clicks` = its offset in its own batch. No cursor.
+ */
+export async function finishLinksRun(
+  ctx: StepContext,
+  event: { userId: number | null; ua: string | null },
+): Promise<StepResult> {
+  const state = await readRunState(ctx);
+  const target = targetOf(state);
+  // The run row is written two times in this batch: its counters, and `done`.
+  const rows = ROWS.event + ROWS.call + 1;
+  check(ctx, state, rows, "links");
+  await guardedBatch(
+    ctx,
+    rows,
+    "links",
+    [
+      progressStatement(ctx.domainId, ctx.runId, { rows, now: ctx.now }),
+      eventStatement(ctx.domainId, "import_finished", event.userId, event.ua, ctx.now),
+      doneStatement(ctx.domainId, ctx.runId, ctx.now),
+    ],
+    target.kind,
+  );
+  return { done: true, cursor: null };
+}
+
+/**
+ * One step of `finish` for a run of any kind. The first step (no cursor) reads the run: a
+ * link-only run ends in that step (`finishLinksRun`). A YOURLS run goes on with `finishStep`.
+ */
+export async function finishRun(
+  ctx: StepContext,
+  cursor: FinishCursor,
+  event: { userId: number | null; ua: string | null },
+): Promise<StepResult> {
+  if (cursor.phase === "links" && cursor.after === 0) {
+    const state = await readRunState(ctx);
+    if (targetOf(state).linkOnly) return finishLinksRun(ctx, event);
+  }
+  return finishStep(ctx, cursor, event);
 }
 
 // ---------------------------------------------------------------------------------------

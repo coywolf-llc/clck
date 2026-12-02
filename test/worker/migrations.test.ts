@@ -701,6 +701,8 @@ const NEW_COLUMNS: Record<string, Record<string, Value>> = {
     safety_threat: null,
     // 0015_safety_valid_until.sql
     safety_valid_until: null,
+    // 0016_import_kind.sql: no old link was made by a CSV or Bitly import (Q130).
+    import_kind: null,
   },
   clicks: { variant: null },
   // 0013_fathom.sql

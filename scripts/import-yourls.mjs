@@ -40,6 +40,7 @@ import {
   eventStatement,
   existingLinksStatement,
   openRunStatement,
+  openRunsStatement,
   usageReadStatement,
 } from "../shared/importers/sql.ts";
 import { TimeZone } from "../shared/importers/timezone.ts";
@@ -697,6 +698,10 @@ function stopMessage(stop) {
       return "This import was stopped, because another import of this domain started (in the admin or on the command line). Run the command again to start a new one.";
     case "no_run":
       return "The import run is gone. Run the command again.";
+    case "import_open":
+      return "Another import of this domain is open (in the admin or on the command line). Nothing of this batch was written. Finish that import first, then run the command again.";
+    case "wrong_kind":
+      return "This run is not a YOURLS import. Nothing was written. Run the command again to start a new one.";
     default:
       return `The import stopped (${stop.problem}).`;
   }
@@ -822,12 +827,14 @@ export async function runImport(argv, deps) {
     }
 
     // What can be written today.
+    // The kind saves one read of the run for each links batch. The gate checks it in SQL.
     const scope = (runId) => ({
       db: session.db,
       config: { d1WriteBudget: limits.d1WriteBudget, maxClicksPerDay: limits.maxClicksPerDay },
       now: now(),
       domainId: domain.id,
       runId,
+      kind: "yourls",
     });
     let budget = null;
     if (session) {
@@ -852,6 +859,18 @@ export async function runImport(argv, deps) {
 
     if (report.blockers.length > 0)
       throw new Stop("Nothing was written. Fix the points above, then run the command again.");
+
+    // One open run that writes for a domain (Q131): another file or other settings wait
+    // until the open run is finished or stopped. Nothing is written.
+    if (!budget.open) {
+      const others = (await prep(session.db, openRunsStatement(domain.id)).all()).results;
+      const other = others.find((r) => r.fingerprint !== fingerprint);
+      if (other) {
+        throw new Stop(
+          `Another import of ${o.host} is open (run ${other.id}, ${safe(String(other.kind))}, ${n(other.links_done)} of ${n(other.links_total)} links). Nothing was written. Finish that import first: run it again with the same file and settings. Then run this command again.`,
+        );
+      }
+    }
 
     // 3. What the import does, and the typed domain name.
     const { state, open } = budget;

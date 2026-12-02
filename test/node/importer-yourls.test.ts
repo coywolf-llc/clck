@@ -6,6 +6,41 @@ import { dayOf } from "../../shared/day";
 import { linkBatches, splitBatches, totalsBatches } from "../../shared/importers/batches";
 import { type DumpEvent, readDump } from "../../shared/importers/mysqldump";
 import {
+  CLEAR_TABLES,
+  clearEndStatement,
+  clearLeftStatement,
+  clearPlanStatement,
+  clearRunsPlanStatement,
+  clearStartStatements,
+  clearStepStatements,
+  domainByHostnameStatement,
+  doneStatement,
+  eventStatement,
+  existingLinksStatement,
+  finishDomainReadStatements,
+  finishDomainStatements,
+  finishLinksStatement,
+  finishPlanStatement,
+  firstKey,
+  gateStatement,
+  holderStatement,
+  kindTarget,
+  linkPlanStatement,
+  linkStateStatement,
+  linkWriteStatements,
+  openRunStatement,
+  pauseStatement,
+  progressStatement,
+  runStateStatement,
+  type SqlStatement,
+  startRunStatements,
+  stopOtherRunsStatement,
+  totalsPlanStatement,
+  totalsWriteStatements,
+  usageReadStatement,
+  usageStatement,
+} from "../../shared/importers/sql";
+import {
   ImportBlockedError,
   type ImportContext,
   type ImportLink,
@@ -1233,5 +1268,102 @@ describe("Node.js loads the importer core (Q57)", () => {
     );
     const inVitest = await dryRun(input(BASIC), settings(), context());
     expect(JSON.parse(out)).toEqual(JSON.parse(JSON.stringify(inVitest.report)));
+  });
+});
+
+/**
+ * Every statement that a YOURLS import sends, as text, with fixed parameters. Phase 5 made the
+ * importer core work for more than one kind (docs/plan-phase-5.md, Task 1, R98). The file
+ * test/fixtures/yourls/sql.txt is the stored copy: a change to shared/importers/sql.ts that
+ * changes what YOURLS sends fails this test. Update the file on purpose, and read its diff in
+ * the review.
+ */
+function yourlsSqlText(): string {
+  const yourls = kindTarget("yourls");
+  if (!yourls) throw new Error("no yourls kind");
+  const scope = {
+    domainId: 7,
+    runId: 11,
+    today: 20_000,
+    limits: { budget: 90_000, reserve: 5000, maxClicks: 7500 },
+  };
+  const out: string[] = [];
+  const add = (name: string, s: SqlStatement | SqlStatement[]) => {
+    const list = Array.isArray(s) ? s : [s];
+    list.forEach((x, i) => {
+      out.push(`## ${name}${list.length > 1 ? ` [${i}]` : ""}`);
+      out.push(
+        x.sql
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .join("\n"),
+      );
+      out.push(`params: ${JSON.stringify(x.params)}`, "");
+    });
+  };
+  const links = '[{"slug":"a"}]';
+  add("runStateStatement", runStateStatement(scope));
+  for (const m of ["write", "clear", "clearing", "clear_end"] as const) {
+    add(`gateStatement ${m}`, gateStatement(scope, 10, m));
+  }
+  add("usageStatement", usageStatement(20_000, 10));
+  add(
+    "progressStatement",
+    progressStatement(7, 11, { rows: 10, now: 1, linksEnd: 5, totalsEnd: 6, status: "running" }),
+  );
+  add("holderStatement", holderStatement(7, 11));
+  add("pauseStatement", pauseStatement(7, 11, 1));
+  add(
+    "startRunStatements",
+    startRunStatements({
+      domainId: 7,
+      kind: "yourls",
+      source: "admin",
+      fingerprint: "f",
+      settingsJson: "{}",
+      reportJson: "{}",
+      linksTotal: 1,
+      totalsTotal: 2,
+      createdBy: 3,
+      now: 1,
+      nextId: "100",
+      convert: 36,
+    }),
+  );
+  add("linkStateStatement", linkStateStatement(7, '["a"]'));
+  add("linkPlanStatement", linkPlanStatement(7, 11, links, yourls));
+  add("stopOtherRunsStatement", stopOtherRunsStatement(7, 11, 1));
+  add(
+    "linkWriteStatements",
+    linkWriteStatements(7, JSON.parse(links), yourls, { runId: 11, createdBy: 3, now: 1 }),
+  );
+  add("totalsWriteStatements", totalsWriteStatements(7, "[]", "[]"));
+  add("totalsPlanStatement", totalsPlanStatement(7, "[]", "[]"));
+  add("finishPlanStatement", finishPlanStatement(7, 0, 500));
+  add("finishLinksStatement", finishLinksStatement(7, 0, 9));
+  add("finishDomainReadStatements", finishDomainReadStatements(7));
+  add("finishDomainStatements", finishDomainStatements(7, { set: [], zero: [] }));
+  add("doneStatement", doneStatement(7, 11, 1));
+  add("eventStatement", eventStatement(7, "import_finished", 3, "ua", 1));
+  add("clearLeftStatement", clearLeftStatement(7));
+  for (const t of CLEAR_TABLES) {
+    add(`clearPlanStatement ${t.name}`, clearPlanStatement(7, t, firstKey(t), 2000));
+    add(`clearStepStatements ${t.name}`, clearStepStatements(7, t, firstKey(t), firstKey(t)));
+  }
+  add("clearRunsPlanStatement", clearRunsPlanStatement(7, 11));
+  add("clearStartStatements", clearStartStatements(7, 11, 1));
+  add("clearEndStatement", clearEndStatement(7));
+  add("openRunStatement", openRunStatement(7, "f"));
+  add("domainByHostnameStatement", domainByHostnameStatement("h"));
+  add("usageReadStatement", usageReadStatement(20_000));
+  add("existingLinksStatement", existingLinksStatement(7, "", 1001));
+  return out.join("\n");
+}
+
+describe("YOURLS importer: the SQL text (Phase 5, R98)", () => {
+  it("sends the statements of the stored copy", () => {
+    const stored = readFileSync(join("test", "fixtures", "yourls", "sql.txt"), "utf8");
+    expect(yourlsSqlText()).toBe(stored);
   });
 });

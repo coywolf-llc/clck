@@ -13,12 +13,19 @@ import { REFERRER_HOST_MAX } from "../../../shared/referrer";
 import { SLUG_MAX_LENGTH } from "../../../shared/slug";
 import { logEvent } from "../../auth/events";
 import { readConfig } from "../../config";
-import { findImportRun, findOpenRun, importHolder, listImportRuns } from "../../db/import-runs";
+import {
+  findImportRun,
+  findOpenRun,
+  importHolder,
+  listImportRuns,
+  listOpenRuns,
+  type OpenRunRow,
+} from "../../db/import-runs";
 import type { DomainRow, ImportRunRow } from "../../db/types";
 import { json, jsonError } from "../../http/errors";
 import {
   clearStep,
-  finishStep,
+  finishRun,
   ImportStop,
   nextMidnight,
   parseClearCursor,
@@ -128,13 +135,20 @@ function parseJson(value: string | null): unknown {
 
 function runView(r: ImportRunRow) {
   return {
+    ...openRunView(r),
+    settings: parseJson(r.settings),
+    report: parseJson(r.report),
+  };
+}
+
+/** A run without its settings and report: the open run that refuses another (Q131). */
+function openRunView(r: OpenRunRow) {
+  return {
     id: r.id,
     kind: r.kind,
     source: r.source,
     status: r.status,
     fingerprint: r.fingerprint,
-    settings: parseJson(r.settings),
-    report: parseJson(r.report),
     linksTotal: r.links_total,
     linksDone: r.links_done,
     totalsTotal: r.totals_total,
@@ -307,11 +321,34 @@ function parseDims(value: unknown, today: number): DimTotal[] {
   });
 }
 
-/** The answer for a step that did not write. */
-function stopResponse(stop: ImportStop): Response {
+/**
+ * The answer for a step that did not write. `wrongKind` is the answer of the route for a run
+ * of another kind (`no_totals`, `no_clear`).
+ */
+function stopResponse(
+  stop: ImportStop,
+  wrongKind: { code: string; message: string } = {
+    code: "wrong_kind",
+    message: "This step is not for an import of this kind.",
+  },
+): Response {
   switch (stop.problem) {
     case "no_run":
       return jsonError(404, "not_found", "There is no such import run.");
+    case "wrong_kind":
+      return jsonError(400, wrongKind.code, wrongKind.message);
+    case "import_open":
+      return jsonError(
+        409,
+        "import_open",
+        "Another import of this domain is open. Finish it first. Nothing of this batch was written.",
+      );
+    case "clearing":
+      return jsonError(
+        409,
+        "import_clearing",
+        "The imported clicks of the YOURLS import are being removed. This import goes on when that is done. Nothing of this batch was written.",
+      );
     case "not_open":
       return jsonError(
         409,
@@ -361,15 +398,32 @@ async function step(
   ctx: StepContext,
   run: () => Promise<Response>,
   pauseOnBudget = true,
+  wrongKind?: { code: string; message: string },
 ): Promise<Response> {
   try {
     return await run();
   } catch (error) {
     if (!(error instanceof ImportStop)) throw error;
     if (error.problem === "budget" && pauseOnBudget) await pauseRun(ctx);
-    return stopResponse(error);
+    return stopResponse(error, wrongKind);
   }
 }
+
+/** A link-only run has no click totals. */
+const NO_TOTALS = {
+  code: "no_totals",
+  message: "A CSV or Bitly import has no click totals.",
+};
+
+/**
+ * `clear` removes the numbers of the YOURLS import only. A CSV or Bitly import has its own
+ * way back: run the file again with the click counts set to 0 (Q132).
+ */
+const NO_CLEAR = {
+  code: "no_clear",
+  message:
+    "Remove imported clicks is for the YOURLS import only. To set the click counts of a CSV or Bitly import to 0, import the file again with the click counts set to 0.",
+};
 
 export function importRoutes(app: AdminApp): void {
   // manageRoutes() has checked the session and the access to the domain. Import is for the
@@ -434,8 +488,8 @@ export function importRoutes(app: AdminApp): void {
   });
 
   // Starts a run, or returns the open run with the same fingerprint (resume). The audit
-  // event comes first. Another open run stays open: it stops when this run writes its first
-  // links, or at the first `clear` step, which the owner confirms.
+  // event comes first. While another run with another fingerprint is open, nothing is
+  // written: `409 import_open` with that run (Q131). The owner finishes it or stops it.
   app.post("/domains/:domainId/import/runs", requireFresh, async (c) => {
     const domain = c.get("domain");
     const b = await body(c.req.raw);
@@ -457,6 +511,20 @@ export function importRoutes(app: AdminApp): void {
 
     const open = await findOpenRun(c.env.DB, domain.id, fingerprint);
     if (open) return json({ run: runView(open), needsClear: needsClear(open), resumed: true });
+    const other = (await listOpenRuns(c.env.DB, domain.id))[0];
+    if (other) {
+      return json(
+        {
+          error: {
+            code: "import_open",
+            message:
+              "Another import of this domain is open. Finish it first: choose its file with the same settings, and select Resume the import. Nothing was written.",
+          },
+          run: openRunView(other),
+        },
+        409,
+      );
+    }
 
     const session = c.get("session");
     const now = Date.now();
@@ -536,23 +604,29 @@ export function importRoutes(app: AdminApp): void {
     // of a link that got no ID (they are not in the batch), so `end` can be past the rows sent.
     const sent = start + days.length + dims.length;
     const end = b.end === undefined ? sent : int(b.end, "end", sent, 1_000_000_000);
-    return step(ctx, async () => {
-      try {
-        await writeTotalsBatch(ctx, days, dims, end);
-      } catch (error) {
-        if (error instanceof TotalsBatchError) throw bad(error.message, "days");
-        throw error;
-      }
-      return json({ ok: true });
-    });
+    return step(
+      ctx,
+      async () => {
+        try {
+          await writeTotalsBatch(ctx, days, dims, end);
+        } catch (error) {
+          if (error instanceof TotalsBatchError) throw bad(error.message, "days");
+          throw error;
+        }
+        return json({ ok: true });
+      },
+      true,
+      NO_TOTALS,
+    );
   });
 
-  // Computes the imported totals again, in steps. The last step marks the run as done.
+  // Computes the imported totals again, in steps. The last step marks the run as done. A
+  // link-only run ends in its first step (no cursor).
   app.post("/domains/:domainId/import/runs/:runId/finish", async (c) => {
     const ctx = stepContext(c, idOf(c.req.param("runId")));
     const b = await body(c.req.raw);
     return step(ctx, async () => {
-      const result = await finishStep(ctx, parseFinishCursor(b.cursor), {
+      const result = await finishRun(ctx, parseFinishCursor(b.cursor), {
         userId: c.get("session").user_id,
         ua: c.get("ua"),
       });
@@ -576,9 +650,10 @@ export function importRoutes(app: AdminApp): void {
       async () => {
         const cursor = parseClearCursor(b.cursor);
         if (cursor.phase === "start") {
-          if (!(await findImportRun(c.env.DB, domain.id, ctx.runId))) {
-            throw new ImportStop("no_run");
-          }
+          const run = await findImportRun(c.env.DB, domain.id, ctx.runId);
+          if (!run) throw new ImportStop("no_run");
+          // Before the audit event: a link-only run has no `clear` (Q132).
+          if (run.kind !== "yourls") throw new ImportStop("wrong_kind");
           await logEvent(
             c.env.DB,
             c.get("session").user_id,
@@ -591,6 +666,7 @@ export function importRoutes(app: AdminApp): void {
         return json(await clearStep(ctx, cursor));
       },
       false,
+      NO_CLEAR,
     );
   });
 }

@@ -1280,7 +1280,9 @@ The import is safe to run again. Links are matched on the domain and the slug, a
 
 If the dates of the links are wrong after an import, the MySQL time zone was wrong. Import the same file again with the right MySQL time zone. The import sets the dates of the imported links again. It does not remove the imported clicks.
 
-An import of another file, or of the same file with other settings (the table prefix, `YOURLS_URL_CONVERT`, the PHP time zone, the breakdowns, or a choice of the report), first removes the imported clicks of the earlier import. You type the domain name to confirm. If you cancel, nothing changes, and an import that is not finished can still go on.
+An import of another file, or of the same file with other settings (the table prefix, `YOURLS_URL_CONVERT`, the PHP time zone, the breakdowns, or a choice of the report), first removes the imported clicks of the earlier import. You type the domain name to confirm. If you cancel, nothing changes.
+
+A domain has one open import at a time. While an import is not finished, an import of another file or with other settings does not start, and nothing is written: the admin and the command line say so. Finish the open import first: choose its file with the same settings, and select **Resume the import** (on the command line, run its command again).
 
 ### 4. Verify and cut over
 
@@ -1581,6 +1583,7 @@ The Free plan allows 500 MB for a database. If the database is larger, lower `RA
 | An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | In the dry run, choose **Rename with a -1 suffix**, or **Skip these**. |
 | The import says "Today's limit is reached" | The import reached the write budget of the day | After 00:00 UTC, choose the same file with the same settings and select **Resume the import**. On the command line, run the command that it printed. See [Import from YOURLS](#import-from-yourls). |
 | The import asks to remove the clicks of an earlier import | The domain has the imported clicks of another file, or of other settings | Type the domain name. The old numbers are removed first, so no old number stays. |
+| The import says "Another import of this domain is open" | An import of another file, or with other settings, is not finished | Finish it first: choose its file with the same settings and select **Resume the import**. Then start the new import. |
 | Clicks of today are not counted after some time | The click limit (`MAX_CLICKS_PER_DAY`) or the write budget (`D1_WRITE_BUDGET`) was reached. Redirects still work, except for links with a click limit. | Wait until 00:00 UTC. If it happens often, see [Plan limits](#plan-limits). |
 | A link with a click limit shows the 404 page, but it has not reached its limit | Clicks are stopped for today, so the link cannot count, or the request came from a bot or a link preview (see [Link rules](#link-rules)) | Wait until 00:00 UTC. To keep the link working on such days, remove its click limit. |
 | Every redirect fails until 00:00 UTC | The account reached a D1 daily limit. The writes and reads of other D1 databases in the account count too. | Lower `D1_WRITE_BUDGET` by the rows that the other databases write each day. Or use the Workers Paid plan. |

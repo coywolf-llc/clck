@@ -13,16 +13,42 @@ import type { Utm } from "../utm.ts";
 /** The dump file as text chunks. A function, because each step reads the file again. */
 export type DumpInput = () => AsyncIterable<string> | Iterable<string>;
 
+/**
+ * The importer of a run (`import_runs.kind`): a YOURLS dump, a Bitly export, or a CSV file.
+ * `bitly` and `csv` are link-only kinds: they write links, tags, and click offsets, and no
+ * daily click totals (docs/plan-phase-5.md, section 3).
+ */
+export type ImportKind = "yourls" | "bitly" | "csv";
+
+/** The `links.source` of an imported link. A Bitly link has `csv-import` too (Q130). */
+export type ImportSource = "yourls-import" | "csv-import";
+
+/** `links.import_kind`: the link-only kind of the run that made a link, or null (Q130). */
+export type LinkImportKind = "bitly" | "csv";
+
 /** A link that exists on the domain, for the dry run. */
 export interface ExistingLink {
   destination: string;
   source: string;
   deleted: boolean;
+  /**
+   * `links.import_kind`: `csv` or `bitly` for a link of a link-only run, else null. A link
+   * without it (an older reader) is read as null, so a link-only run never matches it.
+   */
+  importKind?: string | null;
+  /** `links.imported_click_offset`, when the reader has it. */
+  offset?: number;
 }
 
 /** The links of the domain by stored slug. A `Map` fits this type. */
 export interface ExistingLinks {
   get(slug: string): ExistingLink | undefined;
+}
+
+/** YOURLS keyword numbers that an import stored for the domain (Q54). */
+export interface YourlsReservation {
+  nextId: bigint;
+  convert: 36 | 62;
 }
 
 /** What the importer needs to know about the domain and the run. */
@@ -33,24 +59,51 @@ export interface ImportContext {
   existing?: ExistingLinks;
   /** The time of the run, for a link whose time cannot be read and that has no clicks. */
   now: number;
+  /**
+   * The YOURLS keyword numbers of the domain (Q54), for a link-only run: a slug that YOURLS
+   * gave out and that is not a link is skipped. The YOURLS importer does not read it.
+   */
+  reservation?: YourlsReservation | null;
 }
 
-/** A link for the writer. Its source is `yourls-import`. */
+/**
+ * A link for the writer. Its source and import kind come from the kind of the run
+ * (shared/importers/sql.ts), never from the link.
+ */
 export interface ImportLink {
   /** As stored: lowercase on a domain that is not case-sensitive. */
   slug: string;
   destination: string;
   title: string | null;
   utm: Utm;
-  created_at: number;
-  imported_click_offset: number;
+  /**
+   * The time of the link. Null (a link-only run, a file without a readable date): a new link
+   * gets the `created_at` of its run row, and a matched link keeps its date.
+   */
+  created_at: number | null;
+  /**
+   * `imported_click_offset`. Null (a link-only run, an empty or bad click count): a new link
+   * gets 0, and a matched link keeps its number.
+   */
+  imported_click_offset: number | null;
+  /** A link-only run: the note of the link. */
+  note?: string | null;
+  /** A link-only run: the tags of the link (at most 20, the rules of every link). */
+  tags?: readonly string[];
+  /**
+   * A link-only run: a tombstone (a Bitly link that is deleted at Bitly). It is made as a
+   * deleted link, only when the slug is free, so the slug stays taken and never redirects.
+   */
+  deleted?: boolean;
 }
 
 /**
  * What the database did with a link:
- * - `created`: a new link.
- * - `matched`: the link exists, has the source `yourls-import`, and the same destination.
- *   Only its offset is set.
+ * - `created`: a new link (or a new tombstone).
+ * - `matched`: the link exists, has the source and the import kind of the run, and the same
+ *   destination. Only its offset and its date are set (and its tags, with the setting "Add
+ *   tags to links that exist"). For a tombstone: the slug is a tombstone of the run's kind
+ *   with the same destination, and nothing changes.
  * - `kept`: the slug is another link. Nothing changes, and it gets no totals.
  * - `refused`: the link breaks a rule. Nothing is written.
  */
@@ -60,6 +113,11 @@ export interface LinkWriteResult {
   slug: string;
   id: number | null;
   status: LinkWriteStatus;
+  /**
+   * A matched link that keeps its tags: the tags of the file and the tags that it has are more
+   * than 20 together (Q138). Only with the setting "Add tags to links that exist".
+   */
+  tagsOverLimit?: true;
 }
 
 export type ImportDim = "referrer_host" | "country" | "device" | "browser" | "os";

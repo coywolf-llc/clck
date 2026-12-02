@@ -9,6 +9,12 @@ export type QueryMode = "pass" | "drop";
 export type Role = "owner" | "editor" | "viewer";
 export type LinkSource = "admin" | "api" | "emdash" | "yourls-import" | "csv-import";
 
+/**
+ * The importer of a run (`import_runs.kind`, shared/importers/types.ts). `bitly` and `csv` are
+ * link-only runs (docs/plan-phase-5.md).
+ */
+export type { ImportKind, LinkImportKind } from "../../shared/importers/types";
+
 export interface DomainRow {
   id: number;
   hostname: string;
@@ -145,6 +151,14 @@ export interface LinkRow {
    * Google's answer after the check, migration 0015). A warning is shown only before it.
    */
   safety_valid_until: number | null;
+  /*
+   * Phase 5 (migrations/0016_import_kind.sql).
+   */
+  /**
+   * The link-only import that made the link: `csv` or `bitly` (its `source` is `csv-import`).
+   * NULL for every other link (Q130). Read only by the import statements, and shown read-only.
+   */
+  import_kind: string | null;
 }
 
 export interface ApiTokenRow {

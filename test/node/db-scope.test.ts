@@ -166,6 +166,13 @@ describe("domain scope of SQL statements", () => {
     ).not.toBeNull();
     expect(scopeProblems("INSERT INTO link_totals (domain_id, link_id) VALUES (?, ?)")).toBeNull();
     expect(scopeProblems("UPDATE links SET title = ? WHERE id = ? AND domain_id = ?")).toBeNull();
+    // `+domain_id` (no index on the column, Phase 5) is a filter too.
+    expect(
+      scopeProblems("UPDATE links SET title = ? WHERE +domain_id = ?1 AND id IN (1)"),
+    ).toBeNull();
+    expect(
+      scopeProblems("SELECT COUNT(*) FROM link_tags y WHERE +y.domain_id = ?1 AND y.link_id = 2"),
+    ).toBeNull();
     expect(
       scopeProblems("DELETE FROM settings WHERE settings.domain_id = ? AND key = ?"),
     ).toBeNull();
@@ -175,7 +182,19 @@ describe("domain scope of SQL statements", () => {
     const problems: string[] = [];
     // The import statements are shared by the Worker and the CLI (docs/plan-phase-2.md).
     const importSql = join("shared", "importers", "sql.ts");
-    expect(sqlStrings(readFileSync(importSql, "utf8")).length).toBeGreaterThan(20);
+    const importStrings = sqlStrings(readFileSync(importSql, "utf8"));
+    expect(importStrings.length).toBeGreaterThan(20);
+    // Phase 5: the statements of link-only runs are read too (tags, tombstones, stop).
+    for (const piece of [
+      "INSERT INTO link_tags",
+      "import_kind, imported_click_offset",
+      "kind = 'yourls'",
+    ]) {
+      expect(
+        importStrings.some((sql) => sql.includes(piece)),
+        piece,
+      ).toBe(true);
+    }
     // The command-line importer and its D1 client have a few statements of their own.
     const cli = [join("scripts", "import-yourls.mjs"), join("scripts", "lib", "d1-rest.mjs")];
     for (const file of cli)

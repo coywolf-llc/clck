@@ -1,29 +1,38 @@
 import { dayStart } from "../day.ts";
+import { TAGS_MAX } from "../link-rules.ts";
+import type { ImportKind, ImportSource, LinkImportKind } from "./types.ts";
 
 /**
- * The import statements (docs/plan-phase-2.md, Task 12). The Worker (src/importers/write.ts)
- * and the CLI (Task 13) send these same statements to D1. They differ only in how a
- * statement reaches D1. No runtime APIs here: each function returns SQL text and its
- * parameters.
+ * The import statements (docs/plan-phase-2.md, Task 12, and docs/plan-phase-5.md, Task 1).
+ * The Worker (src/importers/write.ts) and the CLI send these same statements to D1. They
+ * differ only in how a statement reaches D1. No runtime APIs here: each function returns SQL
+ * text and its parameters.
  *
  * Rules:
  * - Every statement on a domain table filters by `domain_id` (test/node/db-scope.test.ts
  *   reads this file).
+ * - The kind of a run (`yourls`, `bitly`, `csv`) gives the source and the import kind of its
+ *   links through one fixed map (`kindTarget`). They are never text of a request.
  * - Each write call is one batch, and D1 runs a batch as one transaction. The first
  *   statement of each write batch is the gate (`gateStatement`): it fails when the run cannot
  *   write the batch, so the whole batch rolls back and nothing of it is written. The gate
- *   checks the run (it is on the domain, it is open, the domain holds no other import) and
- *   the write budget of the day, in SQL, in the same transaction as the rows.
+ *   checks the run (it is on the domain, it is open, it has the kind of the batch, the domain
+ *   holds no other import, no other import of the domain is open) and the write budget of
+ *   the day, in SQL, in the same transaction as the rows.
  * - The rows that a batch writes are counted before it runs (a read), and the batch adds
  *   that number to `write_usage.import_rows` and to the run's `rows_written`, in the same
  *   transaction. The count is exact or a little high, never low.
  * - Links: `INSERT … ON CONFLICT (domain_id, slug) DO NOTHING`. A link that exists, has the
- *   source `yourls-import`, and has the same destination is `matched`: only its
- *   `imported_click_offset` and its `created_at` (the date in YOURLS) are set again, and its
- *   `sort_clicks` moves by the change of the offset (Q52).
- * - One import at a time: a links batch stops every other open run of the domain. Starting a
- *   run stops nothing, so an open run stays open until another run really writes (or until
- *   the first `clear` step, which the owner confirms).
+ *   source and the import kind of the run, and has the same destination is `matched`: only
+ *   its `imported_click_offset` and its `created_at` are set again (a null in the batch keeps
+ *   the stored value), and its `sort_clicks` moves by the change of the offset (Q52).
+ * - One open run that writes for a domain, for every kind (Q131): the gate of every write
+ *   batch refuses a run while another run of the domain with another fingerprint is open.
+ *   No run stops a run of another fingerprint. A links batch stops only an older open run
+ *   with the same fingerprint, which it replaces. The owner stops a run (`stopRunStatement`).
+ * - A link-only run (`bitly`, `csv`) writes links, tags, and offsets. It never writes the
+ *   daily tables, `link_totals.imported`, or the domain's `import_fingerprint` (the holder),
+ *   and it never matches a link of another kind.
  * - Totals go only to links of the domain with the source `yourls-import`, and only into the
  *   `imported` columns, with set semantics: a batch sent two times changes no number. The
  *   daily rollup never writes these columns, and the import never writes `clicks`,
@@ -71,10 +80,14 @@ export const CLEARING = "clearing";
  */
 export const CRON_ROWS_PER_CLICK = 10;
 
-/** Written rows, measured on the local D1 (docs/plan-phase-2.md, Q52). */
+/** Written rows, measured on the local D1 (docs/plan-phase-2.md, Q52, and Phase 5, Task 1). */
 export const ROWS = {
   /** The link row, its two index rows, its `link_totals` row and that row's index row. */
   newLink: 5,
+  /** A tombstone (a link made as deleted): the same rows as a new link. */
+  newTombstone: 5,
+  /** A `link_tags` row, its primary key, and its index row (`link_tags_domain_tag`). */
+  tag: 3,
   /** The offset of a matched link, and its `sort_clicks` with the index row. */
   changedOffset: 3,
   /** The `created_at` of a matched link, and the index row of the links by date. */
@@ -105,6 +118,86 @@ export interface BudgetNumbers {
   reserve: number;
   /** `MAX_CLICKS_PER_DAY`. */
   maxClicks: number;
+}
+
+// ---------------------------------------------------------------------------------------
+// Kinds
+
+/** What the kind of a run means for the links that it writes (Q130). */
+export interface KindTarget {
+  kind: ImportKind;
+  /** `links.source` of its links. */
+  source: ImportSource;
+  /** `links.import_kind` of its links. Null for YOURLS. */
+  importKind: LinkImportKind | null;
+  /** Links, tags, and offsets only: no daily totals, no holder, no `clear`. */
+  linkOnly: boolean;
+}
+
+/**
+ * The one fixed map from the kind of a run to the source and the import kind of its links.
+ * A Bitly link has the source `csv-import` too: `import_kind` tells the two apart, so a run
+ * never matches a link of the other link-only kind.
+ */
+const KIND_TARGETS: Readonly<Record<ImportKind, Readonly<KindTarget>>> = Object.freeze({
+  yourls: Object.freeze({
+    kind: "yourls",
+    source: "yourls-import",
+    importKind: null,
+    linkOnly: false,
+  } as const),
+  bitly: Object.freeze({
+    kind: "bitly",
+    source: "csv-import",
+    importKind: "bitly",
+    linkOnly: true,
+  } as const),
+  csv: Object.freeze({
+    kind: "csv",
+    source: "csv-import",
+    importKind: "csv",
+    linkOnly: true,
+  } as const),
+});
+
+export const IMPORT_KINDS: readonly ImportKind[] = ["yourls", "bitly", "csv"];
+
+/** The target of a kind, or null when the text is not a kind. */
+export function kindTarget(kind: string | null | undefined): Readonly<KindTarget> | null {
+  return kind === "yourls" || kind === "bitly" || kind === "csv" ? KIND_TARGETS[kind] : null;
+}
+
+/** True for a link-only kind (`bitly`, `csv`). */
+export function isLinkOnly(kind: string | null | undefined): boolean {
+  return kindTarget(kind)?.linkOnly === true;
+}
+
+/**
+ * The click-count setting of a link-only run (Q132), `clicks` in its settings:
+ * - `import`: the offsets of the batch as they are (an empty or bad count is null: keep).
+ * - `keep`: a new link gets 0, a matched link keeps its offset.
+ * - `reset`: every link of the file gets 0. The owner types the domain name to start such a
+ *   run, and the `import_offsets_reset` audit row is written first (`beginRun`).
+ * The stored setting decides, not the batch: the writer applies it to every batch.
+ */
+export type ClickCounts = "import" | "keep" | "reset";
+
+/** The click-count setting of a run's settings JSON. A run without it (YOURLS) is `import`. */
+export function clickCountsOf(settingsJson: string | null): ClickCounts {
+  if (settingsJson === null) return "import";
+  try {
+    const value = (JSON.parse(settingsJson) as { clicks?: unknown } | null)?.clicks;
+    return value === "keep" || value === "reset" ? value : "import";
+  } catch {
+    return "import";
+  }
+}
+
+/** The offset of a batch link under the click-count setting. */
+export function offsetFor(offset: number | null, clicks: ClickCounts): number | null {
+  if (clicks === "reset") return 0;
+  if (clicks === "keep") return null;
+  return offset;
 }
 
 /** One run of one domain, on one UTC day. */
@@ -182,12 +275,19 @@ export function importAllowance(
 const HOLDER = `(SELECT f.value FROM settings f
     WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint')`;
 
+/** The open runs of the domain (?1) other than the run `r`, with another fingerprint. */
+const OTHER_OPEN = `(SELECT COUNT(*) FROM import_runs o
+    WHERE o.domain_id = ?1 AND o.id <> ?2 AND o.status IN ('running', 'paused')
+      AND o.fingerprint <> r.fingerprint)`;
+
 /**
  * The state of a run, the domain's import, and the rows that an import may write today.
- * With `runId` 0, only `holder` and `allowed` have values.
+ * With `runId` 0, only `holder` and `allowed` have values (`other_open` is 0).
  */
 export interface RunStateRow {
   id: number | null;
+  /** The kind of the run: `yourls`, `bitly`, or `csv`. */
+  kind: string | null;
   status: string | null;
   fingerprint: string | null;
   settings: string | null;
@@ -197,14 +297,16 @@ export interface RunStateRow {
   totals_done: number | null;
   rows_written: number | null;
   holder: string | null;
+  /** Other open runs of the domain with another fingerprint (Q131). */
+  other_open: number;
   allowed: number;
 }
 
 export function runStateStatement(scope: RunScope): SqlStatement {
   return {
-    sql: `SELECT r.id, r.status, r.fingerprint, r.settings, r.links_total, r.links_done,
+    sql: `SELECT r.id, r.kind, r.status, r.fingerprint, r.settings, r.links_total, r.links_done,
         r.totals_total, r.totals_done, r.rows_written, ${HOLDER} AS holder,
-        ${ALLOWED} AS allowed, ?3 AS rows
+        COALESCE(${OTHER_OPEN}, 0) AS other_open, ${ALLOWED} AS allowed, ?3 AS rows
       FROM (SELECT ?2 AS run_id) one
       LEFT JOIN import_runs r ON r.domain_id = ?1 AND r.id = one.run_id`,
     params: scopeParams(scope, 0),
@@ -213,15 +315,35 @@ export function runStateStatement(scope: RunScope): SqlStatement {
 
 /**
  * What a batch is, for its gate:
- * - `write`: links, totals, and `finish`.
- * - `clear`: the first step of `clear`.
+ * - `write`: links, totals, and `finish` of a YOURLS run.
+ * - `links`: links and `finish` of a link-only run (`bitly`, `csv`).
+ * - `clear`: the first step of `clear` (YOURLS only).
  * - `clearing`: a later step of `clear`. The first step must have run.
  * - `clear_end`: the last step of `clear`. Also, no imported number may be left.
  */
-export type GateMode = "write" | "clear" | "clearing" | "clear_end";
+export type GateMode = "write" | "links" | "clear" | "clearing" | "clear_end";
 
-/** Why a run cannot write, or null when it can. The same test as `gateStatement`. */
-export type GateProblem = "no_run" | "not_open" | "clear_needed" | "not_clearing" | "budget";
+/**
+ * Why a run cannot write, or null when it can. The same test as `gateStatement`.
+ * - `wrong_kind`: the step is not for a run of this kind (totals, `finish` with a cursor, or
+ *   `clear` of a link-only run; links of the YOURLS kind as a link-only batch).
+ * - `import_open`: another run of the domain with another fingerprint is open (Q131).
+ * - `clearing`: a link-only run waits while the YOURLS numbers are removed.
+ */
+export type GateProblem =
+  | "no_run"
+  | "wrong_kind"
+  | "not_open"
+  | "import_open"
+  | "clear_needed"
+  | "clearing"
+  | "not_clearing"
+  | "budget";
+
+/** True when a run of this kind may write a batch of this mode. */
+export function kindFits(kind: string | null, mode: GateMode): boolean {
+  return mode === "links" ? isLinkOnly(kind) : kind === "yourls";
+}
 
 /**
  * The problem that the state shows. For `clear_end` it cannot show imported numbers that are
@@ -229,9 +351,14 @@ export type GateProblem = "no_run" | "not_open" | "clear_needed" | "not_clearing
  */
 export function gateProblem(state: RunStateRow, rows: number, mode: GateMode): GateProblem | null {
   if (state.id === null) return "no_run";
-  if (mode === "write") {
+  if (!kindFits(state.kind, mode)) return "wrong_kind";
+  if (mode === "write" || mode === "links") {
     if (!(OPEN_STATUSES as readonly (string | null)[]).includes(state.status)) return "not_open";
-    if (state.holder !== null && state.holder !== state.fingerprint) return "clear_needed";
+    if (state.other_open > 0) return "import_open";
+    if (mode === "write" && state.holder !== null && state.holder !== state.fingerprint) {
+      return "clear_needed";
+    }
+    if (mode === "links" && state.holder === CLEARING) return "clearing";
   }
   if ((mode === "clearing" || mode === "clear_end") && state.holder !== CLEARING) {
     return "not_clearing";
@@ -240,24 +367,52 @@ export function gateProblem(state: RunStateRow, rows: number, mode: GateMode): G
   return null;
 }
 
+/** No other run of the domain with another fingerprint than the run `g` is open (Q131). */
+const NO_OTHER_OPEN = `NOT EXISTS (SELECT 1 FROM import_runs o
+           WHERE o.domain_id = ?1 AND o.id <> ?2 AND o.status IN ('running', 'paused')
+             AND o.fingerprint <> g.fingerprint)`;
+
+/** A YOURLS run: it is open, and the domain holds no other import (no `clear` needed or going on). */
+const OPEN_WRITE = `AND g.status IN ('running', 'paused')
+         AND NOT EXISTS (SELECT 1 FROM settings f
+           WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint' AND f.value <> g.fingerprint)`;
+
+/** A link-only run: it is open, and the YOURLS numbers of the domain are not being removed. */
+const OPEN_LINKS = `AND g.status IN ('running', 'paused')
+         AND NOT EXISTS (SELECT 1 FROM settings f
+           WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint' AND f.value = '${CLEARING}')`;
+
 /**
  * The first statement of every write batch. It writes nothing when the run may write
  * `rows` rows. Else it tries to write a `write_usage` row with `clicks_stopped = 2`, which
  * the CHECK of that column refuses: the statement fails, and D1 rolls back the whole batch.
  *
- * `write`: the run is on the domain, it is open, the domain holds no other import (no
- * `clear` needed and none going on), and `rows` fit in today's budget. `clear`: the run is on
- * the domain, and `rows` fit. `clearing`: also, the domain is in `clearing` (the first step
- * of `clear` ran, with its audit event). `clear_end`: also, no row of the domain has an
- * imported number. So a client cannot skip a step with a position that it made up.
+ * `write`: the run is on the domain, it is a YOURLS run, it is open, the domain holds no other
+ * import (no `clear` needed and none going on), no other run with another fingerprint is open,
+ * and `rows` fit in today's budget. `links`: the run is on the domain, it has the link-only
+ * kind `kind` (?10), it is open, the domain is not in `clearing`, no other run with another
+ * fingerprint is open, and `rows` fit. It does not look at the holder. `clear`: the run is a
+ * YOURLS run on the domain, and `rows` fit. `clearing`: also, the domain is in `clearing` (the
+ * first step of `clear` ran, with its audit event). `clear_end`: also, no row of the domain
+ * has an imported number. So a client cannot skip a step with a position that it made up.
  */
-export function gateStatement(scope: RunScope, rows: number, mode: GateMode): SqlStatement {
-  const open =
-    mode === "write"
-      ? `AND g.status IN ('running', 'paused')
-         AND NOT EXISTS (SELECT 1 FROM settings f
-           WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint' AND f.value <> g.fingerprint)`
-      : "";
+export function gateStatement(
+  scope: RunScope,
+  rows: number,
+  mode: GateMode,
+  kind: ImportKind = "yourls",
+): SqlStatement {
+  if (!kindFits(kind, mode)) throw new RangeError(`A ${mode} batch is not for a ${kind} run.`);
+  const params = scopeParams(scope, rows);
+  let runTest: string;
+  if (mode === "links") {
+    runTest = `AND g.kind = ?10 ${OPEN_LINKS} AND ${NO_OTHER_OPEN}`;
+    params.push(kind);
+  } else if (mode === "write") {
+    runTest = `AND g.kind = 'yourls' ${OPEN_WRITE} AND ${NO_OTHER_OPEN}`;
+  } else {
+    runTest = "AND g.kind = 'yourls'";
+  }
   const clearing =
     mode === "clearing" || mode === "clear_end"
       ? `AND EXISTS (SELECT 1 FROM settings f
@@ -268,10 +423,10 @@ export function gateStatement(scope: RunScope, rows: number, mode: GateMode): Sq
     sql: `INSERT INTO write_usage (day, clicks_stopped)
       SELECT ?4, 2
       WHERE NOT (
-        EXISTS (SELECT 1 FROM import_runs g WHERE g.domain_id = ?1 AND g.id = ?2 ${open})
+        EXISTS (SELECT 1 FROM import_runs g WHERE g.domain_id = ?1 AND g.id = ?2 ${runTest})
         ${clearing} ${nothingLeft}
         AND ?3 <= ${ALLOWED})`,
-    params: scopeParams(scope, rows),
+    params,
   };
 }
 
@@ -330,7 +485,7 @@ export function pauseStatement(domainId: number, runId: number, now: number): Sq
 
 export interface NewRun {
   domainId: number;
-  kind: string;
+  kind: ImportKind;
   source: "admin" | "cli";
   fingerprint: string;
   settingsJson: string;
@@ -339,21 +494,26 @@ export interface NewRun {
   totalsTotal: number;
   createdBy: number | null;
   now: number;
-  /** YOURLS `next_id` as decimal text, and `YOURLS_URL_CONVERT` (Q54). Null: not in the dump. */
+  /**
+   * YOURLS `next_id` as decimal text, and `YOURLS_URL_CONVERT` (Q54). Null: not in the dump.
+   * Only a YOURLS run stores them: for a link-only run they are never written.
+   */
   nextId: string | null;
   convert: 36 | 62;
 }
 
 /**
- * Starts a run: the run row, and the YOURLS keyword numbers of the domain (Q54). The run row
- * is the result of the first statement.
+ * Starts a run: the run row, and for a YOURLS run the YOURLS keyword numbers of the domain
+ * (Q54). The run row is the result of the first statement. A link-only run never writes
+ * `yourls_next_id` or `yourls_convert`, whatever `nextId` is.
  *
- * It does not stop another open run. A run with another fingerprint may need a `clear` that
- * the owner has not confirmed yet, and until then the open run must stay as it is, so the
- * owner can still go on with it. The first `clear` step stops the other runs, and so does
- * the first links batch of a run (`stopOtherRunsStatement`).
+ * It does not stop another open run. The gate of every write batch refuses a run while
+ * another run with another fingerprint is open (Q131), so the owner finishes or stops the
+ * open run first. The first `clear` step stops the open YOURLS runs, which the owner confirms.
  */
 export function startRunStatements(run: NewRun): SqlStatement[] {
+  if (!kindTarget(run.kind))
+    throw new RangeError("The kind of an import is yourls, bitly, or csv.");
   const out: SqlStatement[] = [
     {
       sql: `INSERT INTO import_runs (domain_id, kind, source, status, fingerprint, settings,
@@ -374,7 +534,7 @@ export function startRunStatements(run: NewRun): SqlStatement[] {
       ],
     },
   ];
-  if (run.nextId !== null) {
+  if (run.kind === "yourls" && run.nextId !== null) {
     for (const [key, value] of [
       ["yourls_next_id", run.nextId],
       ["yourls_convert", String(run.convert)],
@@ -407,8 +567,14 @@ export interface LinkRowJson {
   utm_content: string | null;
   /** JSON text of the custom parameters, or null. */
   utm_extra: string | null;
-  created_at: number;
-  offset: number;
+  /** Null: a new link gets the `created_at` of its run row, a matched link keeps its date. */
+  created_at: number | null;
+  /** Null: a new link gets 0, a matched link keeps its offset. */
+  offset: number | null;
+  /** Link-only runs: the tags (checked, lowercase, at most 20). Never on a tombstone. */
+  tags?: string[];
+  /** Link-only runs: a tombstone, made as a deleted link when the slug is free. */
+  deleted?: true;
 }
 
 /** A link of the domain with one of the slugs of a batch, as it is now. */
@@ -416,6 +582,7 @@ export interface LinkStateRow {
   slug: string;
   id: number | null;
   source: string | null;
+  import_kind: string | null;
   destination: string | null;
   deleted: number | null;
   offset: number | null;
@@ -424,7 +591,7 @@ export interface LinkStateRow {
 /** The links with the slugs of `slugsJson` (a JSON array of slugs), one row for each slug. */
 export function linkStateStatement(domainId: number, slugsJson: string): SqlStatement {
   return {
-    sql: `SELECT j.value AS slug, l.id, l.source, l.destination,
+    sql: `SELECT j.value AS slug, l.id, l.source, l.import_kind, l.destination,
         l.deleted_at IS NOT NULL AS deleted, l.imported_click_offset AS offset
       FROM json_each(?2) j
       LEFT JOIN links l ON l.domain_id = ?1 AND l.slug = j.value
@@ -433,139 +600,305 @@ export function linkStateStatement(domainId: number, slugsJson: string): SqlStat
   };
 }
 
-/** A link of the batch (`j`) that is `matched` with the link `l`. */
-const MATCHED = `l.source = 'yourls-import' AND l.deleted_at IS NULL
-      AND l.destination = json_extract(j.value, '$.destination')`;
+/*
+ * The parameters of the link statements: ?1 the domain, ?2 the links of the batch (JSON),
+ * ?3 the source and ?4 the import kind of the run's links (from `kindTarget`; ?4 is NULL for
+ * YOURLS). Each statement names the others it has.
+ *
+ * Reads: a batch reads its own links, never every link of the domain. Every join of the
+ * batch JSON with the links is a CROSS JOIN with the JSON on the left (`BATCH_LINKS`), so
+ * the JSON is the outer loop and each link is one lookup by `(domain_id, slug)`. With a plain `JOIN`, SQLite walks
+ * every link of the domain by `links_domain_created` and reads the JSON for each one (Phase 2
+ * read about 500,000 rows for one statement at 5,000 links). A count of the tags of one link
+ * names `+y.domain_id`, so it is a lookup by `(link_id, tag)` and not every tag of the domain.
+ * test/worker/import-links-runs.test.ts measures the rows read at 5,000 links.
+ */
+
+/** The batch links `j` with the link `l` of the same slug, if there is one. */
+const BATCH_LINKS = `json_each(?2) j
+          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')`;
+/** A link of the batch (`j`) that is live, not a tombstone. */
+const LIVE_ITEM = `json_extract(j.value, '$.deleted') IS NOT 1`;
+/** A link of the batch (`j`) that is a tombstone. */
+const TOMBSTONE_ITEM = `json_extract(j.value, '$.deleted') IS 1`;
+/**
+ * A link of the batch (`j`) that is `matched` with the link `l`: `l` has the source and the
+ * import kind of the run (?3, ?4), is not deleted, and has the same destination, and `j` is
+ * live. A tombstone never matches a link: an import never deletes a link.
+ */
+const MATCHED = `l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+      AND l.destination = json_extract(j.value, '$.destination') AND ${LIVE_ITEM}`;
+/** A null offset or date in the batch is "keep": `<>` with NULL is not true, so no change. */
 const OFFSET_CHANGES = `l.imported_click_offset <> CAST(json_extract(j.value, '$.offset') AS INTEGER)`;
 const CREATED_CHANGES = `l.created_at <> CAST(json_extract(j.value, '$.created_at') AS INTEGER)`;
 
+/**
+ * The setting "Add tags to links that exist" (Q138) of the run ?5: `addTags` in its settings.
+ * It is fixed when the run starts, and part of its fingerprint.
+ */
+const ADD_TAGS = `COALESCE((SELECT json_extract(m.settings, '$.addTags') FROM import_runs m
+      WHERE m.domain_id = ?1 AND m.id = ?5 AND json_valid(m.settings)), 0) IS 1`;
+
+/**
+ * The link `l` has at most 20 tags after the batch: the tags that it has, and the tags of the
+ * batch link `j` that it does not have yet (the tags of a batch link are distinct).
+ */
+const TAGS_FIT = `(SELECT COUNT(*) FROM link_tags y WHERE +y.domain_id = ?1 AND y.link_id = l.id)
+      + (SELECT COUNT(*) FROM json_each(json_extract(j.value, '$.tags')) u
+        WHERE NOT EXISTS (SELECT 1 FROM link_tags z
+          WHERE +z.domain_id = ?1 AND z.link_id = l.id AND z.tag = u.value)) <= ${TAGS_MAX}`;
+
+/** The tags of the batch link `j` that the link `l` does not have yet, as a JSON array. */
+const MISSING_TAGS = `json((SELECT json_group_array(t.value)
+        FROM json_each(json_extract(j.value, '$.tags')) t
+        WHERE NOT EXISTS (SELECT 1 FROM link_tags x
+          WHERE +x.domain_id = ?1 AND x.link_id = l.id AND x.tag = t.value)))`;
+
 /** What a links batch changes: the numbers for `linkBatchRows`. */
 export interface LinkPlan {
-  /** Links that the batch makes. */
+  /** Live links that the batch makes. */
   new_links: number;
+  /** Tombstones that the batch makes. */
+  new_tombstones: number;
   /** Matched links whose offset changes. */
   changed_links: number;
   /** Matched links whose `created_at` changes. */
   created_links: number;
-  /** Matched links with both changes (their link row is written one time). */
-  both_links: number;
-  /** Other open runs of the domain, which the batch stops. */
+  /** Older open runs of the domain with the same fingerprint, which the batch stops. */
   other_runs: number;
+  /** JSON `[{slug, destination, tags}, …]`: the tags of the links that the batch makes. */
+  new_tags: string;
+  /**
+   * JSON `[{slug, destination, tags}, …]`: the tags that matched links get, only with "Add
+   * tags to links that exist", only the tags that they do not have, and only for a link that
+   * keeps at most 20 tags.
+   */
+  matched_tags: string;
+  /** JSON `[slug, …]`: matched links that would have more than 20 tags. They get none. */
+  tags_over: string;
 }
 
-/** The links of a batch that the batch makes or changes, and the runs that it stops. */
+/**
+ * The links of a batch that the batch makes or changes, the tags that it adds, and the runs
+ * that it stops. Parameters: ?1 to ?4 (above), ?5 the run.
+ */
 export function linkPlanStatement(
   domainId: number,
   runId: number,
   linksJson: string,
+  target: Pick<KindTarget, "source" | "importKind">,
 ): SqlStatement {
   return {
     sql: `SELECT
         (SELECT COUNT(*) FROM json_each(?2) j
-          WHERE NOT EXISTS (SELECT 1 FROM links l
+          WHERE ${LIVE_ITEM} AND NOT EXISTS (SELECT 1 FROM links l
             WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_links,
         (SELECT COUNT(*) FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+          WHERE ${TOMBSTONE_ITEM} AND NOT EXISTS (SELECT 1 FROM links l
+            WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_tombstones,
+        (SELECT COUNT(*) FROM json_each(?2) j
+          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
           WHERE ${MATCHED} AND ${OFFSET_CHANGES}) AS changed_links,
         (SELECT COUNT(*) FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
           WHERE ${MATCHED} AND ${CREATED_CHANGES}) AS created_links,
-        (SELECT COUNT(*) FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-          WHERE ${MATCHED} AND ${OFFSET_CHANGES} AND ${CREATED_CHANGES}) AS both_links,
         (SELECT COUNT(*) FROM import_runs r
-          WHERE r.domain_id = ?1 AND r.id <> ?3 AND r.status IN ('running', 'paused'))
-          AS other_runs`,
-    params: [domainId, linksJson, runId],
+          WHERE r.domain_id = ?1 AND r.id <> ?5 AND r.status IN ('running', 'paused')
+            AND r.fingerprint = (SELECT k.fingerprint FROM import_runs k
+              WHERE k.domain_id = ?1 AND k.id = ?5)) AS other_runs,
+        (SELECT json_group_array(json_object('slug', json_extract(j.value, '$.slug'),
+            'destination', json_extract(j.value, '$.destination'),
+            'tags', json(json_extract(j.value, '$.tags'))))
+          FROM json_each(?2) j
+          WHERE ${LIVE_ITEM} AND json_array_length(json_extract(j.value, '$.tags')) > 0
+            AND NOT EXISTS (SELECT 1 FROM links l
+              WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_tags,
+        (SELECT json_group_array(json_object('slug', l.slug, 'destination', l.destination,
+            'tags', ${MISSING_TAGS}))
+          FROM json_each(?2) j
+          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+          WHERE ${ADD_TAGS} AND ${MATCHED} AND ${TAGS_FIT}
+            AND json_array_length(${MISSING_TAGS}) > 0) AS matched_tags,
+        (SELECT json_group_array(l.slug) FROM json_each(?2) j
+          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+          WHERE ${ADD_TAGS} AND ${MATCHED} AND NOT (${TAGS_FIT})) AS tags_over`,
+    params: [domainId, linksJson, target.source, target.importKind, runId],
   };
 }
 
-/** The rows that a links batch writes, from `linkPlanStatement` and the domain's import. */
-export function linkBatchRows(plan: LinkPlan, holder: boolean) {
+/** The tags that a links batch adds: one entry for each link, from its plan. */
+export interface TagEntry {
+  slug: string;
+  destination: string;
+  tags: string[];
+}
+
+/** The tag entries of a plan (`new_tags` and `matched_tags`), checked. */
+export function tagEntries(plan: Pick<LinkPlan, "new_tags" | "matched_tags">): TagEntry[] {
+  const read = (text: string): TagEntry[] => {
+    const value: unknown = JSON.parse(text || "[]");
+    if (!Array.isArray(value)) throw new Error("The tag plan is not a list.");
+    return value.map((e) => {
+      const entry = e as Partial<TagEntry> | null;
+      if (
+        typeof entry?.slug !== "string" ||
+        typeof entry.destination !== "string" ||
+        !Array.isArray(entry.tags) ||
+        !entry.tags.every((t) => typeof t === "string")
+      ) {
+        throw new Error("The tag plan is not a list of links and tags.");
+      }
+      return { slug: entry.slug, destination: entry.destination, tags: entry.tags };
+    });
+  };
+  return [...read(plan.new_tags), ...read(plan.matched_tags)];
+}
+
+/** The tags that a links batch adds, from its plan. */
+export function tagCount(plan: Pick<LinkPlan, "new_tags" | "matched_tags">): number {
+  return tagEntries(plan).reduce((n, e) => n + e.tags.length, 0);
+}
+
+/**
+ * The rows that a links batch writes, from `linkPlanStatement`. `setsHolder`: a YOURLS batch
+ * on a domain that holds no import, which sets the holder (a `settings` row). A link-only
+ * batch never sets it. The offset and the date of a matched link change in two statements,
+ * so a link with both changes writes the rows of each (measured).
+ */
+export function linkBatchRows(plan: LinkPlan, setsHolder: boolean): number {
   return (
     ROWS.newLink * plan.new_links +
+    ROWS.newTombstone * plan.new_tombstones +
+    ROWS.tag * tagCount(plan) +
     ROWS.changedOffset * plan.changed_links +
-    ROWS.changedCreated * plan.created_links -
-    plan.both_links +
+    ROWS.changedCreated * plan.created_links +
     plan.other_runs +
     ROWS.call +
-    (holder ? 0 : ROWS.setting)
+    (setsHolder ? ROWS.setting : 0)
   );
 }
 
 /**
- * Stops every other open run of the domain: one import at a time. It is part of a links
- * batch, after the gate. The gate has checked that the domain holds no other import, so no
- * other run could write any more: its numbers are not in the domain, or it has the same
- * fingerprint and this run goes on in its place.
+ * Stops the other open runs of the domain with the same fingerprint: an older run of the same
+ * file and settings, which this run replaces. It is part of a links batch, after the gate. A
+ * run with another fingerprint is never stopped here: the gate refuses the batch while one is
+ * open (Q131), and the owner stops it.
  */
 export function stopOtherRunsStatement(domainId: number, runId: number, now: number): SqlStatement {
   return {
     sql: `UPDATE import_runs SET status = 'stopped', updated_at = ?3
-      WHERE domain_id = ?1 AND id <> ?2 AND status IN ('running', 'paused')`,
+      WHERE domain_id = ?1 AND id <> ?2 AND status IN ('running', 'paused')
+        AND fingerprint = (SELECT r.fingerprint FROM import_runs r
+          WHERE r.domain_id = ?1 AND r.id = ?2)`,
     params: [domainId, runId, now],
   };
 }
 
+/** A slug that is safe in a JSON path as `$."<slug>"`: the characters of every slug. */
+const PATH_SAFE_SLUG = /^[A-Za-z0-9._-]{1,100}$/;
+
+/**
+ * The offset and the date of each link of a batch, by slug, as a JSON object. The `UPDATE`
+ * statements read the value of a row with one `json_extract`, instead of reading every link of
+ * the batch for each row.
+ */
+function bySlugJson(links: readonly LinkRowJson[]): string {
+  const out: Record<string, { offset: number | null; created_at: number | null }> = {};
+  for (const l of links) {
+    if (!PATH_SAFE_SLUG.test(l.slug)) throw new RangeError("A slug of the batch is not valid.");
+    Object.defineProperty(out, l.slug, {
+      value: { offset: l.offset, created_at: l.created_at },
+      enumerable: true,
+    });
+  }
+  return JSON.stringify(out);
+}
+
+/** The value of the link `<table>.slug` in the object of ?5 (`bySlugJson`). */
+const byslug = (table: string, field: "offset" | "created_at") =>
+  `CAST(json_extract(?5, '$."' || ${table}.slug || '".${field}') AS INTEGER)`;
+
 /**
  * The data statements of a links batch, in order: `sort_clicks` of the matched links moves
- * by the change of the offset (before the offset changes), the offset and `created_at` of
- * the matched links, the new links, and the `link_totals` row of each new link
- * (`sort_clicks` = the offset). An existing link that is not matched does not change.
+ * by the change of the offset (before the offset changes), the offset of the matched links,
+ * their `created_at`, the new links and tombstones, and the `link_totals` row of each new
+ * link (`sort_clicks` = the offset). An existing link that is not matched does not change.
  *
- * `created_at` of a matched link is the date of the link in YOURLS, as this dry run read it.
- * So a second import with the right MySQL time zone corrects the dates of the links.
+ * The offset and the date are two statements, each with only its column in `SET`: SQLite
+ * writes the index entry of `links_domain_created` again for every row whose `created_at` is
+ * in `SET`, also when the value stays the same. So a change of the offset alone writes 3 rows
+ * (`ROWS.changedOffset`), not 4 (Phase 2 had one statement and counted 1 row low). The rows to
+ * change are found by ID (`+domain_id` keeps SQLite from walking the domain's links by its
+ * index), and the value of each comes from the object of ?5.
+ *
+ * A null offset or `created_at` in the batch keeps the value of a matched link (`COALESCE`).
+ * A new link with a null offset gets 0, and with a null `created_at` the `created_at` of its
+ * run row, so a batch sent again and a resumed run store the same date. A tombstone gets
+ * `deleted_at` = `updated_at` = the time of the batch, and the offset 0.
+ *
+ * `created_at` of a matched link is the date of the link in the file, as this dry run read it.
+ * So a second import with the right time zone corrects the dates of the links.
+ *
+ * Parameters: ?1 to ?4 (above); the updates: ?5 the batch by slug; the insert: ?5 the user,
+ * ?6 the time of the batch, ?7 the run.
  */
 export function linkWriteStatements(
   domainId: number,
-  linksJson: string,
-  createdBy: number | null,
-  now: number,
+  links: readonly LinkRowJson[],
+  target: Pick<KindTarget, "source" | "importKind">,
+  run: { runId: number; createdBy: number | null; now: number },
 ): SqlStatement[] {
+  const linksJson = JSON.stringify(links);
+  const own: SqlParam[] = [domainId, linksJson, target.source, target.importKind];
+  const update = [...own, bySlugJson(links)];
   return [
     {
       sql: `UPDATE link_totals SET sort_clicks = sort_clicks + (
-          SELECT CAST(json_extract(j.value, '$.offset') AS INTEGER) - l.imported_click_offset
-          FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-          WHERE l.id = link_totals.link_id)
+          SELECT COALESCE(${byslug("l", "offset")}, l.imported_click_offset)
+            - l.imported_click_offset
+          FROM links l WHERE l.domain_id = ?1 AND l.id = link_totals.link_id)
         WHERE domain_id = ?1 AND link_id IN (
-          SELECT l.id FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+          SELECT l.id FROM ${BATCH_LINKS}
           WHERE ${MATCHED} AND ${OFFSET_CHANGES})`,
-      params: [domainId, linksJson],
+      params: update,
     },
     {
-      sql: `UPDATE links SET imported_click_offset = (
-          SELECT CAST(json_extract(j.value, '$.offset') AS INTEGER) FROM json_each(?2) j
-          WHERE json_extract(j.value, '$.slug') = links.slug),
-          created_at = (
-          SELECT CAST(json_extract(j.value, '$.created_at') AS INTEGER) FROM json_each(?2) j
-          WHERE json_extract(j.value, '$.slug') = links.slug)
-        WHERE domain_id = ?1
-          AND slug IN (SELECT json_extract(j.value, '$.slug') FROM json_each(?2) j)
-          AND id IN (
-            SELECT l.id FROM json_each(?2) j
-            JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-            WHERE ${MATCHED} AND (${OFFSET_CHANGES} OR ${CREATED_CHANGES}))`,
-      params: [domainId, linksJson],
+      sql: `UPDATE links
+        SET imported_click_offset = COALESCE(${byslug("links", "offset")}, imported_click_offset)
+        WHERE +domain_id = ?1 AND id IN (
+          SELECT l.id FROM ${BATCH_LINKS}
+          WHERE ${MATCHED} AND ${OFFSET_CHANGES})`,
+      params: update,
+    },
+    {
+      sql: `UPDATE links SET created_at = COALESCE(${byslug("links", "created_at")}, created_at)
+        WHERE +domain_id = ?1 AND id IN (
+          SELECT l.id FROM ${BATCH_LINKS}
+          WHERE ${MATCHED} AND ${CREATED_CHANGES})`,
+      params: update,
     },
     {
       sql: `INSERT INTO links (domain_id, slug, destination, title, note, status_code, query_mode,
           utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, source,
-          imported_click_offset, created_by, created_at, updated_at)
+          import_kind, imported_click_offset, created_by, created_at, updated_at, deleted_at)
         SELECT ?1, json_extract(j.value, '$.slug'), json_extract(j.value, '$.destination'),
           json_extract(j.value, '$.title'), json_extract(j.value, '$.note'), d.default_status,
           'pass',
           json_extract(j.value, '$.utm_source'), json_extract(j.value, '$.utm_medium'),
           json_extract(j.value, '$.utm_campaign'), json_extract(j.value, '$.utm_term'),
           json_extract(j.value, '$.utm_content'), json_extract(j.value, '$.utm_extra'),
-          'yourls-import', CAST(json_extract(j.value, '$.offset') AS INTEGER), ?3,
-          CAST(json_extract(j.value, '$.created_at') AS INTEGER), ?4
+          ?3, ?4,
+          CASE WHEN ${TOMBSTONE_ITEM} THEN 0
+            ELSE COALESCE(CAST(json_extract(j.value, '$.offset') AS INTEGER), 0) END,
+          ?5,
+          COALESCE(CAST(json_extract(j.value, '$.created_at') AS INTEGER),
+            (SELECT r.created_at FROM import_runs r WHERE r.domain_id = ?1 AND r.id = ?7)),
+          ?6,
+          CASE WHEN ${TOMBSTONE_ITEM} THEN ?6 END
         FROM json_each(?2) j JOIN domains d ON d.id = ?1
         WHERE true
         ON CONFLICT (domain_id, slug) DO NOTHING`,
-      params: [domainId, linksJson, createdBy, now],
+      params: [...own, run.createdBy, run.now, run.runId],
     },
     {
       sql: `INSERT INTO link_totals (domain_id, link_id, sort_clicks)
@@ -578,17 +911,53 @@ export function linkWriteStatements(
   ];
 }
 
+/**
+ * The tags of a link-only batch: the entries of its plan (`tagEntries`, as JSON in ?5), each
+ * on the link of its slug when that link is of the run's own kind, live, and has the
+ * destination of the entry (a link that the batch made is such a link), and only when the
+ * link then has at most 20 tags. A tag that is there already writes nothing. So the rows
+ * written are at most the rows counted. SQLite reads every row of the `SELECT` before it
+ * inserts one, so the count of 20 is the count before the batch, for every tag.
+ *
+ * Parameters: ?1, ?3, ?4 (above; ?2 is not used), ?5 the entries.
+ */
+export function tagWriteStatement(
+  domainId: number,
+  target: Pick<KindTarget, "source" | "importKind">,
+  entriesJson: string,
+): SqlStatement {
+  return {
+    sql: `INSERT INTO link_tags (domain_id, link_id, tag)
+      SELECT ?1, l.id, t.value
+      FROM json_each(?5) p
+      CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(p.value, '$.slug')
+      CROSS JOIN json_each(json_extract(p.value, '$.tags')) t
+      WHERE l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+        AND l.destination = json_extract(p.value, '$.destination')
+        AND (SELECT COUNT(*) FROM link_tags y WHERE +y.domain_id = ?1 AND y.link_id = l.id)
+          + (SELECT COUNT(*) FROM json_each(json_extract(p.value, '$.tags')) u
+            WHERE NOT EXISTS (SELECT 1 FROM link_tags z
+              WHERE +z.domain_id = ?1 AND z.link_id = l.id AND z.tag = u.value)) <= ${TAGS_MAX}
+      ON CONFLICT DO NOTHING`,
+    params: [domainId, null, target.source, target.importKind, entriesJson],
+  };
+}
+
 /** What a links batch did with one link, from the rows before and after the batch. */
 export function linkStatus(
-  sent: { destination: string },
+  sent: { destination: string; deleted?: boolean },
   before: LinkStateRow | undefined,
   after: LinkStateRow | undefined,
+  target: Pick<KindTarget, "source" | "importKind">,
 ): { id: number | null; status: "created" | "matched" | "kept" } {
+  // The run's own kind, the same destination, and live (or, for a tombstone, deleted).
+  const tombstone = sent.deleted === true;
   const ours = (row: LinkStateRow | undefined) =>
     row !== undefined &&
     row.id !== null &&
-    row.source === "yourls-import" &&
-    !row.deleted &&
+    row.source === target.source &&
+    (row.import_kind ?? null) === target.importKind &&
+    Boolean(row.deleted) === tombstone &&
     row.destination === sent.destination;
   if (before?.id === null || before === undefined) {
     return ours(after)
@@ -842,6 +1211,15 @@ export function finishDomainStatements(
   ];
 }
 
+/** Sets an open run to `stopped` (the owner's "Stop this import"). Nothing else changes. */
+export function stopRunStatement(domainId: number, runId: number, now: number): SqlStatement {
+  return {
+    sql: `UPDATE import_runs SET status = 'stopped', updated_at = ?3
+      WHERE domain_id = ?1 AND id = ?2 AND status IN ('running', 'paused')`,
+    params: [domainId, runId, now],
+  };
+}
+
 /** Marks the run as done. */
 export function doneStatement(domainId: number, runId: number, now: number): SqlStatement {
   return {
@@ -854,7 +1232,12 @@ export function doneStatement(domainId: number, runId: number, now: number): Sql
 /** An audit event with the domain name as the target, in the same batch as the change. */
 export function eventStatement(
   domainId: number,
-  type: "import_started" | "import_cleared" | "import_finished",
+  type:
+    | "import_started"
+    | "import_cleared"
+    | "import_finished"
+    | "import_stopped"
+    | "import_offsets_reset",
   userId: number | null,
   uaSummary: string | null,
   now: number,
@@ -1025,29 +1408,34 @@ export function clearRunsPlanStatement(domainId: number, runId: number): SqlStat
   return {
     sql: `SELECT
         (SELECT COUNT(*) FROM import_runs r
-          WHERE r.domain_id = ?1 AND r.status <> 'cleared' AND r.fingerprint = ${HOLDER})
+          WHERE r.domain_id = ?1 AND r.kind = 'yourls' AND r.status <> 'cleared'
+            AND r.fingerprint = ${HOLDER})
         + (SELECT COUNT(*) FROM import_runs r
-          WHERE r.domain_id = ?1 AND r.id <> ?2 AND r.status IN ('running', 'paused')
-            AND r.fingerprint IS NOT ${HOLDER}) AS runs`,
+          WHERE r.domain_id = ?1 AND r.kind = 'yourls' AND r.id <> ?2
+            AND r.status IN ('running', 'paused') AND r.fingerprint IS NOT ${HOLDER}) AS runs`,
     params: [domainId, runId],
   };
 }
 
 /**
  * The first `clear` step: the runs of the import that the domain holds become `cleared`,
- * every other open run except this one stops, and the domain's `import_fingerprint` becomes
- * `clearing`, so no run writes until the clear is done.
+ * every other open YOURLS run except this one stops, and the domain's `import_fingerprint`
+ * becomes `clearing`, so no run writes until the clear is done. A link-only run is not
+ * changed (Q131, Q132): `clear` removes the numbers of the YOURLS import only, and while the
+ * domain is `clearing` the gate holds the link-only run back. It goes on after the last step.
  */
 export function clearStartStatements(domainId: number, runId: number, now: number): SqlStatement[] {
   return [
     {
       sql: `UPDATE import_runs SET status = 'cleared', updated_at = ?2
-        WHERE domain_id = ?1 AND status <> 'cleared' AND fingerprint = ${HOLDER}`,
+        WHERE domain_id = ?1 AND kind = 'yourls' AND status <> 'cleared'
+          AND fingerprint = ${HOLDER}`,
       params: [domainId, now],
     },
     {
       sql: `UPDATE import_runs SET status = 'stopped', updated_at = ?3
-        WHERE domain_id = ?1 AND id <> ?2 AND status IN ('running', 'paused')`,
+        WHERE domain_id = ?1 AND kind = 'yourls' AND id <> ?2
+          AND status IN ('running', 'paused')`,
       params: [domainId, runId, now],
     },
     {
@@ -1072,6 +1460,20 @@ export function clearEndStatement(domainId: number): SqlStatement {
 
 // ---------------------------------------------------------------------------------------
 // Reads before a run
+
+/**
+ * The open runs of a domain, oldest first, with their kind and progress (no settings and no
+ * report). One of them with another fingerprint stops a new run (Q131).
+ */
+export function openRunsStatement(domainId: number): SqlStatement {
+  return {
+    sql: `SELECT id, kind, source, status, fingerprint, links_total, links_done, totals_total,
+        totals_done, rows_written, created_at, updated_at FROM import_runs
+      WHERE domain_id = ?1 AND status IN ('running', 'paused')
+      ORDER BY id`,
+    params: [domainId],
+  };
+}
 
 /** The open run of a domain with this fingerprint: the run to resume. */
 export function openRunStatement(domainId: number, fingerprint: string): SqlStatement {
@@ -1102,14 +1504,18 @@ export function usageReadStatement(today: number): SqlStatement {
 // ---------------------------------------------------------------------------------------
 // The domain's links, for the dry run
 
-/** One page of the domain's links by slug, for the dry run: slug, destination, source, deleted. */
+/**
+ * One page of the domain's links by slug, for the dry run: slug, destination, source,
+ * deleted, the import kind, and the offset.
+ */
 export function existingLinksStatement(
   domainId: number,
   afterSlug: string,
   limit: number,
 ): SqlStatement {
   return {
-    sql: `SELECT slug, destination, source, deleted_at IS NOT NULL AS deleted FROM links
+    sql: `SELECT slug, destination, source, deleted_at IS NOT NULL AS deleted, import_kind,
+        imported_click_offset AS offset FROM links
       WHERE domain_id = ?1 AND slug > ?2 ORDER BY slug LIMIT ?3`,
     params: [domainId, afterSlug, limit],
   };

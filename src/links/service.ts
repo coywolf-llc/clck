@@ -16,6 +16,7 @@ import {
   checkUtm,
   isoTimeMs,
   LinkRuleError,
+  normalizeTagList,
 } from "../../shared/link-rules";
 import { type ThreatType, threatName } from "../../shared/safe-browsing";
 import {
@@ -24,7 +25,6 @@ import {
   LinkCreateSchema,
   type LinkPatchInput,
   LinkPatchSchema,
-  TAG_MAX,
   unknownField,
 } from "../../shared/schemas";
 import {
@@ -63,7 +63,14 @@ import {
 } from "../db/links";
 import { isUniqueViolation } from "../db/query";
 import { findTemplate, templateUtm } from "../db/templates";
-import type { DomainRow, LinkRow, LinkSource, QueryMode, StatusCode } from "../db/types";
+import type {
+  DomainRow,
+  LinkImportKind,
+  LinkRow,
+  LinkSource,
+  QueryMode,
+  StatusCode,
+} from "../db/types";
 import type { AppEnv } from "../env";
 import {
   checkTargetLists,
@@ -199,6 +206,8 @@ export interface LinkView {
   health: HealthView;
   /** The stored Safe Browsing result of the destinations of the link (Q116). */
   safety: SafetyView;
+  /** The link-only import that made the link (`csv` or `bitly`), or null (Q130). Read-only. */
+  import_kind: LinkImportKind | null;
 }
 
 /**
@@ -359,7 +368,13 @@ export function toView(
     inactive_reason: reason,
     health: healthView(row),
     safety: safetyView(row),
+    import_kind: importKindOf(row.import_kind),
   };
+}
+
+/** `links.import_kind` as a known name, or null. */
+function importKindOf(value: string | null | undefined): LinkImportKind | null {
+  return value === "csv" || value === "bitly" ? value : null;
 }
 
 /**
@@ -398,23 +413,14 @@ export function checkDestination(destination: string): string {
   }
 }
 
+/** The rule of shared/link-rules.ts (the importers use it too), as a 400 answer. */
 export function normalizeTags(tags: string[] | undefined): string[] | undefined {
   if (tags === undefined) return undefined;
-  const out = new Set<string>();
-  for (const t of tags) {
-    const tag = t.trim().toLowerCase();
-    if (tag === "") continue;
-    if (tag.length > TAG_MAX || !/^[a-z0-9][a-z0-9 _.-]*$/.test(tag)) {
-      throw new ServiceError(
-        400,
-        "invalid_tag",
-        `"${t}" is not a valid tag. Use letters, digits, spaces, "-", "_", and ".".`,
-        "tags",
-      );
-    }
-    out.add(tag);
+  try {
+    return normalizeTagList(tags);
+  } catch (e) {
+    throw ruleError(e);
   }
-  return [...out];
 }
 
 export function utmColumns(utm: Utm) {
