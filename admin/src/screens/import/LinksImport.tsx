@@ -218,7 +218,10 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
     const w = worker();
     w.onProgress = onReadProgress;
     try {
-      const existing = await loadExisting(domain.id);
+      // The tags of the links are read only when the dry run uses them (each is a row read).
+      const existing = await loadExisting(domain.id, {
+        tags: linksSettings.kind === "csv" && linksSettings.settings.addTags === true,
+      });
       const result = await w.dryRunLinks({
         file,
         settings: linksSettings,

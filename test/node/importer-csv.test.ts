@@ -993,12 +993,110 @@ describe("import and sync", () => {
       expect(summary).toEqual({
         links: { created: 250, matched: 0, kept: 0, refused: 0 },
         linkBatches: 3,
+        linkBatchesSent: 3,
         totalsBatches: 0,
         totalsBatchesSent: 0,
         totalsRows: 0,
       });
       expect(totals()).toBe(0);
     }
+  });
+
+  it("does not send a batch again when every link of it is imported and the same (I1)", async () => {
+    // 450 links with a count, a date, and tags. The first 200 are imported already.
+    const lines = ["slug,destination,clicks,created_at,tags"];
+    for (let i = 0; i < 450; i++) {
+      lines.push(`s${i},https://example.com/${i},${i},2026-01-02T00:00:00Z,a;b`);
+    }
+    const text = lines.join("\n");
+    const at = Date.UTC(2026, 0, 2);
+    const done = (n: number, o: (i: number) => Partial<ExistingLink> = () => ({})) =>
+      new Map(
+        Array.from({ length: n }, (_, i): [string, ExistingLink] => [
+          `s${i}`,
+          own(`https://example.com/${i}`, { offset: i, createdAt: at, tags: ["a", "b"], ...o(i) }),
+        ]),
+      );
+    const starts = async (
+      existing: Map<string, ExistingLink>,
+      extra: Partial<CsvSettings> = {},
+    ) => {
+      const { writer, batches } = recorder();
+      const dry = await dryRun(fromText(text), settings({ addTags: true, ...extra }), {
+        ...ctx(),
+        existing,
+      });
+      const summary = await writeLinksImport(dry, writer);
+      return { starts: batches.map((b) => b.start), summary, dry };
+    };
+
+    // A run that goes on: the two batches that it wrote are not sent.
+    const resumed = await starts(done(200));
+    expect(resumed.starts).toEqual([200, 300, 400]);
+    expect(resumed.dry.unchanged?.filter(Boolean)).toHaveLength(200);
+    expect(resumed.summary).toMatchObject({
+      links: { created: 250, matched: 200, kept: 0, refused: 0 },
+      linkBatches: 5,
+      linkBatchesSent: 3,
+    });
+    // The numbers of the report do not change: every link is still planned.
+    expect(resumed.dry.report.counts).toMatchObject({ send: 450, match: 200, create: 250 });
+
+    // Every link is imported: only the last batch is sent (the progress of the run row).
+    expect((await starts(done(450))).starts).toEqual([400]);
+
+    // One link of a batch with another offset, another date, or a missing tag: the batch is sent.
+    expect((await starts(done(450, (i) => (i === 7 ? { offset: 1_000 } : {})))).starts).toEqual([
+      0, 400,
+    ]);
+    expect(
+      (await starts(done(450, (i) => (i === 107 ? { createdAt: at + 1 } : {})))).starts,
+    ).toEqual([100, 400]);
+    expect((await starts(done(450, (i) => (i === 207 ? { tags: ["a"] } : {})))).starts).toEqual([
+      200, 400,
+    ]);
+    // A value that the reader of the links did not give is never "the same".
+    const noOffset = done(450);
+    noOffset.set("s307", {
+      destination: "https://example.com/307",
+      source: "csv-import",
+      importKind: "csv",
+      deleted: false,
+      createdAt: at,
+      tags: ["a", "b"],
+    });
+    expect((await starts(noOffset)).starts).toEqual([300, 400]);
+    const noTags = done(450);
+    noTags.set("s7", own("https://example.com/7", { offset: 7, createdAt: at }));
+    expect((await starts(noTags)).starts).toEqual([0, 400]);
+    // Without "Add tags to links that exist", the tags do not matter.
+    expect((await starts(noTags, { addTags: false })).starts).toEqual([400]);
+    // A link over the tag limit is sent, so the import can say that it keeps its tags.
+    const over = done(450, (i) =>
+      i === 7 ? { tags: Array.from({ length: 19 }, (_, t) => `t${t}`) } : {},
+    );
+    expect((await starts(over)).starts).toEqual([0, 400]);
+    // A link that is not imported yet is in a batch that is sent.
+    const missing = done(450);
+    missing.delete("s107");
+    expect((await starts(missing)).starts).toEqual([100, 400]);
+    // A slug that is another link is kept and not sent: the 449 other links are the same.
+    const other = done(450);
+    other.set("s107", { destination: "https://example.com/107", source: "admin", deleted: false });
+    const kept = await starts(other);
+    expect(kept.starts).toEqual([400]);
+    // 449 links in all: 400 in the batches that are not sent, and the 49 of the last batch
+    // (this writer answers "created" for every link that it gets).
+    expect(kept.summary.links).toEqual({ created: 49, matched: 400, kept: 0, refused: 0 });
+    // "keep" sends null offsets: the offsets of the links do not matter.
+    expect(
+      (
+        await starts(
+          done(450, () => ({ offset: 99 })),
+          { clicks: "keep" },
+        )
+      ).starts,
+    ).toEqual([400]);
   });
 
   it("refuses a dry run with a blocker, and counts a result for another slug as refused", async () => {

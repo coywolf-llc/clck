@@ -369,15 +369,20 @@ export async function readDomain(db, host) {
 
 /**
  * The links of the domain, for the dry run, as the admin reads them (`GET …/import/links`):
- * slug, destination, source, deleted, the import kind, the offset, `created_at`, and the tags
- * of a link with an import kind.
+ * the ID, slug, destination, source, deleted, the import kind, the offset, and `created_at`.
+ * `tags`: also the tags of a link with an import kind, only for a CSV dry run with
+ * --add-tags (each tag is one more row read).
  */
-export async function readExisting(db, domainId) {
+export async function readExisting(db, domainId, { tags: withTags = false } = {}) {
   const out = new Map();
   let after = "";
   for (;;) {
-    const page = (await prep(db, existingLinksStatement(domainId, after, EXISTING_PAGE)).all())
-      .results;
+    const page = (
+      await prep(
+        db,
+        existingLinksStatement(domainId, after, EXISTING_PAGE, { tags: withTags }),
+      ).all()
+    ).results;
     for (const l of page) {
       let tags = null;
       if (typeof l.tags === "string") {
@@ -389,6 +394,7 @@ export async function readExisting(db, domainId) {
         }
       }
       out.set(String(l.slug), {
+        id: Number(l.id),
         destination: String(l.destination),
         source: String(l.source),
         deleted: l.deleted === 1,

@@ -173,6 +173,13 @@ export interface YourlsDryRun {
    * on the dump and the settings of the fingerprint, not on the links of the domain.
    */
   totalsTotal: number;
+  /**
+   * The links that are imported already and that this import does not change (the same
+   * offset and the same date), by slug, with the ID of the link. A links batch of such links
+   * only is not sent again (`writeImport`). The reader of the domain's links gives the IDs;
+   * without them the map is empty and every batch is sent.
+   */
+  unchanged?: ReadonlyMap<string, number>;
 }
 
 interface UrlEntry {
@@ -380,7 +387,21 @@ export async function dryRun(
     const totals = aggregator.totals(link.keyword, 0);
     totalsTotal += totals.days.length + totals.dims.length;
   }
-  return { report, links: plan.links, totals: aggregator, totalsTotal };
+  const unchanged = new Map<string, number>();
+  for (const link of plan.links) {
+    if (link.action !== "match" || link.slug === null) continue;
+    const existing = context.existing?.get(link.slug);
+    if (
+      existing?.id !== undefined &&
+      Number.isSafeInteger(existing.id) &&
+      existing.id > 0 &&
+      existing.offset === link.offset &&
+      existing.createdAt === link.createdAt
+    ) {
+      unchanged.set(link.slug, existing.id);
+    }
+  }
+  return { report, links: plan.links, totals: aggregator, totalsTotal, unchanged };
 }
 
 type CollisionGroup = PlanCollision;
@@ -635,9 +656,15 @@ function importLink(link: PlannedLink): ImportLink {
 /**
  * Writes a dry run: the links in batches of 100, then the totals in batches of 1,000 rows,
  * by link ID, only for links that the writer reports as `created` or `matched`. Refuses a
- * dry run with a blocker. A batch that the run already wrote is skipped with
- * `skipTotalsBatches` or `skipTotalsRows` (links are sent again: the writer finds them as
- * `matched`).
+ * dry run with a blocker. A totals batch that the run already wrote is skipped with
+ * `skipTotalsBatches` or `skipTotalsRows`.
+ *
+ * A links batch is not sent when the dry run found every link of it as imported with the same
+ * offset and the same date (`dry.unchanged`, Phase 5 review, I1): its links count as `matched`,
+ * and their totals go to the IDs that the reader of the domain's links gave. So a run that
+ * goes on does not send the links batches that it wrote. The last links batch is always sent:
+ * it sets the progress and the status of the run row. Every other batch is sent, and the
+ * writer finds a link that exists as `matched`.
  *
  * The position of a total row (`start` and `end` of a batch, and `skipTotalsRows`) counts the
  * rows of every link of the dump, in the order of the dump: also of a link that is skipped
@@ -656,6 +683,7 @@ export async function writeImport(
   const summary: ImportSummary = {
     links: { created: 0, matched: 0, kept: 0, refused: 0 },
     linkBatches: 0,
+    linkBatchesSent: 0,
     totalsBatches: 0,
     totalsBatchesSent: 0,
     totalsRows: 0,
@@ -663,10 +691,22 @@ export async function writeImport(
 
   const ids = new Map<string, number>();
   const batches = linkBatches(planned.map(importLink));
+  const unchanged = dry.unchanged;
   let linkStart = 0;
   for (const [index, links] of batches.entries()) {
-    const results: LinkWriteResult[] = await writer.writeLinks({ index, start: linkStart, links });
+    const start = linkStart;
     linkStart += links.length;
+    summary.linkBatches += 1;
+    if (
+      index < batches.length - 1 &&
+      unchanged !== undefined &&
+      links.every((l) => unchanged.has(l.slug))
+    ) {
+      for (const l of links) ids.set(l.slug, unchanged.get(l.slug) as number);
+      summary.links.matched += links.length;
+      continue;
+    }
+    const results: LinkWriteResult[] = await writer.writeLinks({ index, start, links });
     if (results.length !== links.length) {
       throw new Error("The writer must give one result for each link of a batch.");
     }
@@ -678,7 +718,7 @@ export async function writeImport(
         ids.set(sent.slug, r.id as number);
       }
     });
-    summary.linkBatches += 1;
+    summary.linkBatchesSent += 1;
   }
 
   const skip = options.skipTotalsBatches ?? 0;

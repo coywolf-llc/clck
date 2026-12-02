@@ -86,17 +86,23 @@ export function timeZones(): string[] {
 }
 
 /**
- * The domain's links for the dry run, page by page, with each link's import kind, offset,
- * date, and tags (so the dry run of a CSV or Bitly file counts its rows exactly).
+ * The domain's links for the dry run, page by page, with each link's ID, import kind, offset,
+ * and date (so the dry run counts its rows exactly, and a run that goes on does not send the
+ * batches again that it wrote). `tags`: also the tags of the links, only for a CSV dry run
+ * with "Add tags to links that exist": each tag is one more row that the database reads.
  */
-export async function loadExisting(domainId: number): Promise<Map<string, ExistingLink>> {
+export async function loadExisting(
+  domainId: number,
+  options: { tags?: boolean } = {},
+): Promise<Map<string, ExistingLink>> {
   const out = new Map<string, ExistingLink>();
+  const tags = options.tags ? "&tags=1" : "";
   let after = "";
   for (;;) {
     const page = await apiFetch<{
       links: (ExistingLink & { slug: string })[];
       next: string | null;
-    }>(`/domains/${domainId}/import/links?after=${encodeURIComponent(after)}`);
+    }>(`/domains/${domainId}/import/links?after=${encodeURIComponent(after)}${tags}`);
     for (const { slug, ...link } of page.links) out.set(slug, link);
     if (!page.next) return out;
     after = page.next;

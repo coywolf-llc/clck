@@ -604,7 +604,10 @@ export async function runImport(argv, deps) {
       : null;
     const source = { local: Boolean(session?.local), deployed };
     const domain = session ? await readDomain(session.db, o.host) : null;
-    const existing = domain ? await readExisting(session.db, domain.id) : undefined;
+    // The tags of the links are read only when the dry run uses them (each is a row read).
+    const existing = domain
+      ? await readExisting(session.db, domain.id, { tags: o.format === "csv" && o.addTags })
+      : undefined;
     const reservation = domain ? await readReservation(session.db, domain.id) : null;
     const caseSensitive = domain?.caseSensitive ?? false;
     const hostname = domain?.hostname ?? o.host;
@@ -844,6 +847,12 @@ export async function runImport(argv, deps) {
     io.print(
       `  Links created: ${n(summary.links.created)}. Already imported: ${n(summary.links.matched)}. Kept as CLCK links: ${n(summary.links.kept)}. Refused: ${n(summary.links.refused)}.`,
     );
+    const notSent = summary.linkBatches - summary.linkBatchesSent;
+    if (notSent > 0) {
+      io.print(
+        `  ${count(notSent, "batch of links was", "batches of links were")} not sent again: every link in them is imported already, with the same numbers.`,
+      );
+    }
     if (tagsOverLimit > 0) {
       io.print(
         `  Links that keep their tags, because they would have more than 20: ${n(tagsOverLimit)}.`,

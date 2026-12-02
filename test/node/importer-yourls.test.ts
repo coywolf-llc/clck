@@ -48,6 +48,7 @@ import {
   usageStatement,
 } from "../../shared/importers/sql";
 import {
+  type ExistingLink,
   ImportBlockedError,
   type ImportContext,
   type ImportLink,
@@ -1070,6 +1071,75 @@ describe("YOURLS importer: writing", () => {
     expect(again.sent.totals).toEqual(first.sent.totals.slice(2));
     // The links are sent again: the writer finds them as matched.
     expect(again.sent.links).toEqual(first.sent.links);
+  });
+
+  it("does not send a links batch again when its links are imported and the same (I1)", async () => {
+    const dump = bigDump(250, 2);
+    const first = await dryRun(input(dump), settings(), context());
+    const a = fakeWriter();
+    await writeImport(first, a.writer);
+    expect(a.sent.links.map((b) => b.start)).toEqual([0, 100, 200]);
+    // The links as the reader of the domain's links gives them after that run: with their ID.
+    const ids = new Map(first.links.map((l, i) => [l.slug as string, i + 1]));
+    const existing = (change: (slug: string) => Partial<ExistingLink> = () => ({})) =>
+      new Map(
+        first.links.map((l): [string, ExistingLink] => [
+          l.slug as string,
+          {
+            id: ids.get(l.slug as string) as number,
+            destination: l.destination as string,
+            source: "yourls-import",
+            deleted: false,
+            importKind: null,
+            offset: l.offset,
+            createdAt: l.createdAt,
+            ...change(l.slug as string),
+          },
+        ]),
+      );
+    const again = async (links: Map<string, ExistingLink>) => {
+      const dry = await dryRun(input(dump), settings(), context({ existing: links }));
+      const sent = { links: [] as LinkBatch[], totals: [] as TotalsBatch[] };
+      const summary = await writeImport(dry, {
+        writeLinks: async (batch) => {
+          sent.links.push(structuredClone(batch));
+          return batch.links.map((l) => ({
+            slug: l.slug,
+            id: ids.get(l.slug) as number,
+            status: "matched" as const,
+          }));
+        },
+        writeTotals: async (batch) => {
+          sent.totals.push(structuredClone(batch));
+        },
+      });
+      return { sent, summary };
+    };
+
+    // Only the last links batch is sent, and the totals go to the same IDs as in the first run.
+    const resumed = await again(existing());
+    expect(resumed.sent.links.map((b) => b.start)).toEqual([200]);
+    expect(resumed.summary).toMatchObject({
+      links: { created: 0, matched: 250, kept: 0, refused: 0 },
+      linkBatches: 3,
+      linkBatchesSent: 1,
+    });
+    expect(resumed.sent.totals).toEqual(a.sent.totals);
+
+    // Another offset or date, or a reader without the ID: the batch of the link is sent.
+    expect(
+      (await again(existing((s) => (s === "k5" ? { offset: 99 } : {})))).sent.links.map(
+        (b) => b.start,
+      ),
+    ).toEqual([0, 200]);
+    expect(
+      (await again(existing((s) => (s === "k150" ? { createdAt: 1 } : {})))).sent.links.map(
+        (b) => b.start,
+      ),
+    ).toEqual([100, 200]);
+    const noId = await again(existing((s) => (s === "k5" ? { id: undefined } : {})));
+    expect(noId.sent.links.map((b) => b.start)).toEqual([0, 200]);
+    expect(noId.sent.totals).toEqual(a.sent.totals);
   });
 
   it("goes on after the total rows that a run wrote (skipTotalsRows)", async () => {

@@ -620,19 +620,28 @@ export function importRoutes(app: AdminApp): void {
   // owner only (Q65 and Task 9).
   app.use("/domains/:domainId/import/*", requireOwner);
 
-  // The domain's links for the dry run, by slug: slug, destination, source, deleted, the
-  // import kind, the offset, `created_at`, and the tags of a link with an import kind (the
-  // only links that a CSV or Bitly run can match). Owner only, like every import route.
+  // The domain's links for the dry run, by slug: the ID, slug, destination, source, deleted,
+  // the import kind, the offset, and `created_at`. With `tags=1` also the tags of a link with
+  // an import kind (the only links that a CSV or Bitly run can match): the admin asks for them
+  // only for a CSV dry run with "Add tags to links that exist", because each tag is one more
+  // row read. Owner only, like every import route.
   app.get("/domains/:domainId/import/links", async (c) => {
     const domain = c.get("domain");
     const after = c.req.query("after") ?? "";
     if (after.length > SLUG_MAX_LENGTH)
       return jsonError(400, "invalid_cursor", "after is too long.");
-    const s = existingLinksStatement(domain.id, after, EXISTING_PAGE + 1);
+    const withTags = c.req.query("tags");
+    if (withTags !== undefined && withTags !== "1" && withTags !== "0") {
+      return jsonError(400, "invalid_request", "tags is 1 or 0.");
+    }
+    const s = existingLinksStatement(domain.id, after, EXISTING_PAGE + 1, {
+      tags: withTags === "1",
+    });
     const rows = (
       await c.env.DB.prepare(s.sql)
         .bind(...s.params)
         .all<{
+          id: number;
           slug: string;
           destination: string;
           source: string;
@@ -648,6 +657,7 @@ export function importRoutes(app: AdminApp): void {
       links: page.map((r) => {
         const tags = r.tags === null ? null : (parseJson(r.tags) as string[] | null);
         return {
+          id: r.id,
           slug: r.slug,
           destination: r.destination,
           source: r.source,

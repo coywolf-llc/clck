@@ -346,6 +346,8 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
 
   // The links that the batches send, and the rows that they write (ROWS of sql.ts).
   const links: ImportLink[] = [];
+  // For each link of `links`: a matched link that this import does not change.
+  const unchanged: boolean[] = [];
   const offsets: OffsetChange[] = [];
   const tagsOver: LinksDryRunReport["tagsOverLimit"]["items"] = [];
   const newDestinations: string[] = [];
@@ -366,6 +368,7 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
     if (r.deleted) link.deleted = true;
     else if (r.tags.length > 0) link.tags = r.tags;
     links.push(link);
+    unchanged.push(false);
     if (r.action !== "match") {
       if (r.deleted) {
         tombstones += 1;
@@ -379,8 +382,18 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
     }
     // A matched tombstone changes nothing. A live matched link: its offset, its date, and
     // (with "Add tags to links that exist") its missing tags, never past 20 (Q138).
-    if (r.deleted) continue;
+    if (r.deleted) {
+      unchanged[unchanged.length - 1] = true;
+      continue;
+    }
     const existing = context.existing?.get(r.slug as string);
+    // Nothing to change: the reader of the domain's links gave the value, and it is the same.
+    // A value that the reader did not give is never "the same". A link over the tag limit is
+    // sent, so the import says which links keep their tags.
+    let same =
+      (r.offset === null || (existing?.offset !== undefined && r.offset === existing.offset)) &&
+      (r.createdAt === null ||
+        (existing?.createdAt !== undefined && r.createdAt === existing.createdAt));
     if (r.offset !== null && r.offset !== r.oldOffset) {
       rowsWritten += ROWS.changedOffset;
       offsets.push({
@@ -397,11 +410,13 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
     if (settings.addTags && r.tags.length > 0) {
       const had = existing?.tags;
       if (had === undefined) {
+        same = false;
         rowsWritten += ROWS.tag * r.tags.length;
         tagRows += r.tags.length;
       } else {
         const old = new Set(had);
         const missing = r.tags.filter((t) => !old.has(t));
+        if (missing.length > 0) same = false;
         if (old.size + missing.length > TAGS_MAX) {
           tagsOver.push({
             line: r.line,
@@ -415,6 +430,7 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
         }
       }
     }
+    unchanged[unchanged.length - 1] = same;
   }
   const batches = linkBatches(links).length;
   if (links.length > 0) {
@@ -502,7 +518,7 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
     },
     blockers: [...f.blockers],
   };
-  return { report, rows, links, otherAddresses, collisions: plan.collisions };
+  return { report, rows, links, unchanged, otherAddresses, collisions: plan.collisions };
 }
 
 /**
@@ -557,9 +573,16 @@ export function dateSamples(drafts: readonly RowDraft[]): DateSample[] {
 
 /**
  * Writes a dry run: the links in batches of 100 (and under the size of a batch), in the order
- * of the file. A link-only run sends no totals. Refuses a dry run with a blocker. A run that
- * goes on sends every batch again: the writer finds the links that it made as `matched`, and
- * they write no row.
+ * of the file. A link-only run sends no totals. Refuses a dry run with a blocker.
+ *
+ * A batch is not sent when the dry run planned every link of it as `match` with nothing to
+ * change (`dry.unchanged`): the same offset, the same date, and no tag to add. So a run that
+ * goes on the next day does not send the batches that it wrote: each one would cost D1 calls
+ * and about 2,800 rows read, for no change, and the reads of a large file would grow with each
+ * day of the import (Phase 5 review, I1). Its links count as `matched`. The last batch is
+ * always sent: it sets the progress and the status of the run row, and stops an older open run
+ * of the same file. A batch with a link that the dry run did not find as imported and the same
+ * is sent whole, and the writer finds its other links as `matched`.
  */
 export async function writeLinksImport(
   dry: LinksDryRun,
@@ -569,14 +592,26 @@ export async function writeLinksImport(
   const summary: ImportSummary = {
     links: { created: 0, matched: 0, kept: 0, refused: 0 },
     linkBatches: 0,
+    linkBatchesSent: 0,
     totalsBatches: 0,
     totalsBatchesSent: 0,
     totalsRows: 0,
   };
+  const batches = linkBatches(dry.links);
   let start = 0;
-  for (const [index, links] of linkBatches(dry.links).entries()) {
-    const results: LinkWriteResult[] = await writer.writeLinks({ index, start, links });
+  for (const [index, links] of batches.entries()) {
+    const from = start;
     start += links.length;
+    summary.linkBatches += 1;
+    if (
+      index < batches.length - 1 &&
+      dry.unchanged !== undefined &&
+      links.every((_, i) => dry.unchanged?.[from + i] === true)
+    ) {
+      summary.links.matched += links.length;
+      continue;
+    }
+    const results: LinkWriteResult[] = await writer.writeLinks({ index, start: from, links });
     if (results.length !== links.length) {
       throw new Error("The writer must give one result for each link of a batch.");
     }
@@ -585,7 +620,7 @@ export async function writeLinksImport(
       const status: LinkWriteStatus = r.slug === sent.slug ? r.status : "refused";
       summary.links[status] += 1;
     });
-    summary.linkBatches += 1;
+    summary.linkBatchesSent += 1;
   }
   return summary;
 }

@@ -1594,7 +1594,7 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
 
    The command runs the dry run again and shows the domain, the links to create, the rows to write, the limits that it uses, and the rows that the write budget allows today. When the domain has the imported clicks of another import, it says that it removes them first. Type the domain name to go on. There is no `--yes`.
 
-5. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the command to run then. Run that command after that time. The import goes on where it stopped. You can also stop the command with Ctrl+C and run it again later. It never adds a link or a click twice.
+5. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the command to run then. Run that command after that time. The import goes on where it stopped: it does not send the batches of links again whose links are imported already with the same numbers. You can also stop the command with Ctrl+C and run it again later. It never adds a link or a click twice.
 
 6. When the command says `Done.`, do step 4 above (Verify and cut over).
 
@@ -1793,7 +1793,7 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
 
    The command runs the dry run again and shows the links to create, the rows to write and the days that they take, the limits that it uses, and the rows that the write budget allows today. Type the domain name to go on. There is no `--yes`. With `--clicks reset`, it then lists the links whose click count goes to 0, and you type the domain name a second time. The audit log gets an entry for it before anything changes.
 
-4. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the exact command to run then. Run that command after that time. The import goes on where it stopped. You can also stop the command with Ctrl+C and run it again later. It never adds a link twice.
+4. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the exact command to run then. Run that command after that time. The import goes on where it stopped: it does not send the batches again whose links are imported already with the same numbers, so they cost no database read. You can also stop the command with Ctrl+C and run it again later. It never adds a link twice.
 
 5. When the command says `Done.`, check a few links in the admin, then point the domain to CLCK.
 
@@ -1818,7 +1818,7 @@ npm run import:csv -- --file links.csv --domain localhost --format csv --local
 - A new link gets the source `csv-import` (the links list says **CSV or Bitly import**). It gets no webhook event and no Safe Browsing check in the import: the checks run checks it later, and it redirects before its check.
 - A slug that is a link already is not changed, unless an earlier import of the same kind made it with the same destination. Then only its click count and its date change (and its tags, with **Add tags to links that exist**). Its destination, title, and note stay as they are in CLCK, so the changes that you made stay.
 - A Bitly import and a CSV import never change each other's links, a YOURLS link, or a link made in CLCK. A domain that holds a YOURLS import keeps all of its numbers.
-- The import is safe to run again: a second import of the same file changes nothing. The batches write inside the write budget of the day. At the limit the import pauses: after 00:00 UTC, choose the same file with the same settings, run the dry run, and select **Resume the import**. **Pause after this batch** pauses it by hand.
+- The import is safe to run again: a second import of the same file changes nothing. The batches write inside the write budget of the day. At the limit the import pauses: after 00:00 UTC, choose the same file with the same settings, run the dry run, and select **Resume the import**. **Pause after this batch** pauses it by hand. An import that goes on does not send the batches again whose links are imported already with the same click count, date, and tags, so it reads the database only for what is left.
 
 ### Click counts of a Bitly or CSV import
 

@@ -28,6 +28,11 @@ export type LinkImportKind = "bitly" | "csv";
 
 /** A link that exists on the domain, for the dry run. */
 export interface ExistingLink {
+  /**
+   * `links.id`, when the reader has it. A YOURLS run needs it for a link whose batch is not
+   * sent again (a resumed run): the click totals go to the link by its ID.
+   */
+  id?: number;
   destination: string;
   source: string;
   deleted: boolean;
@@ -46,7 +51,9 @@ export interface ExistingLink {
   /**
    * The tags of the link, when the reader has them. A CSV dry run with "Add tags to links that
    * exist" uses them to count the new tag rows and to list the links that would go over 20
-   * tags; without them, every tag of the file is counted and no link is listed.
+   * tags; without them, every tag of the file is counted and no link is listed. The reader
+   * asks for them only for such a dry run (Phase 5 review, I7): they are one read for each
+   * tag of the domain.
    */
   tags?: readonly string[];
 }
@@ -194,8 +201,19 @@ export interface ImportOptions {
 }
 
 export interface ImportSummary {
+  /**
+   * What happened to each link. A link of a batch that was not sent again (`linkBatchesSent`)
+   * is counted as `matched`: the dry run found it as imported, with nothing to change.
+   */
   links: Record<LinkWriteStatus, number>;
   linkBatches: number;
+  /**
+   * Links batches that were sent in this call. A batch is not sent when the dry run planned
+   * every link of it as `match` with nothing to change (the same offset, the same date, and no
+   * tag to add): a run that goes on does not write, or read, what it already wrote. The last
+   * batch is always sent, so the run row has its progress and its status.
+   */
+  linkBatchesSent: number;
   totalsBatches: number;
   /** Totals batches that were sent in this call. */
   totalsBatchesSent: number;

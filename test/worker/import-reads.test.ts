@@ -2,9 +2,14 @@ import { env } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import { dayOf } from "../../shared/day";
 import { LINKS_JSON_MAX } from "../../shared/importers/batches";
+import {
+  dryRun as csvDryRun,
+  DEFAULT_CSV_SETTINGS,
+  writeLinksImport,
+} from "../../shared/importers/csv/index";
 import { checkImportLink, type ImportLinkInput } from "../../shared/importers/link-row";
-import type { LinkRowJson } from "../../shared/importers/sql";
-import type { DayTotal, DimTotal } from "../../shared/importers/types";
+import { existingLinksStatement, type LinkRowJson } from "../../shared/importers/sql";
+import type { DayTotal, DimTotal, ExistingLink, ImportWriter } from "../../shared/importers/types";
 import {
   LinkBatchError,
   type StepContext,
@@ -602,5 +607,175 @@ describe("the size of a links batch (Phase 5 review, I8)", () => {
     expect(JSON.stringify(half).length).toBeLessThan(LINKS_JSON_MAX);
     const results = await writeLinkBatch(ctx, half, 50, owner.userId);
     expect(results.every((x) => x.status === "created")).toBe(true);
+  });
+});
+
+/** The links of the domain as the command-line importer reads them for a dry run. */
+async function readExisting(
+  db: D1Database,
+  domainId: number,
+  tags: boolean,
+): Promise<Map<string, ExistingLink>> {
+  const out = new Map<string, ExistingLink>();
+  let after = "";
+  for (;;) {
+    const s = existingLinksStatement(domainId, after, 1000, { tags });
+    const page = (
+      await db
+        .prepare(s.sql)
+        .bind(...s.params)
+        .all<Record<string, unknown>>()
+    ).results;
+    for (const l of page) {
+      out.set(String(l.slug), {
+        id: Number(l.id),
+        destination: String(l.destination),
+        source: String(l.source),
+        deleted: l.deleted === 1,
+        importKind: (l.import_kind as string | null) ?? null,
+        offset: Number(l.offset),
+        createdAt: Number(l.created_at),
+        ...(typeof l.tags === "string" ? { tags: JSON.parse(l.tags) as string[] } : {}),
+      });
+    }
+    const last = page[page.length - 1];
+    if (page.length < 1000 || !last) return out;
+    after = String(last.slug);
+  }
+}
+
+describe("rows read by a run that goes on (Phase 5 review, I1)", () => {
+  it("costs no D1 call and no row read for a batch that the run wrote the day before", async () => {
+    await resetDb();
+    const owner = await setupOwner();
+    const domainId = (await env.DB.prepare("SELECT id FROM domains WHERE hostname = ?")
+      .bind(HOST)
+      .first<number>("id")) as number;
+    // 450 links with a count, a date, and two tags: 5 batches.
+    const lines = ["slug,destination,clicks,created_at,tags"];
+    for (let i = 0; i < 450; i++) {
+      lines.push(`c${i},https://example.com/${i},${i + 1},2026-01-01T00:00:00Z,a;b`);
+    }
+    const file = () => [lines.join("\n")];
+    const settings = { ...DEFAULT_CSV_SETTINGS, addTags: true };
+    const dry = async (now: number) =>
+      csvDryRun(file, settings, {
+        caseSensitive: false,
+        now,
+        hostname: HOST,
+        existing: await readExisting(env.DB, domainId, true),
+      });
+    const run = await startRun(env.DB, {
+      domainId,
+      kind: "csv",
+      source: "cli",
+      fingerprint: "e".repeat(64),
+      settingsJson: JSON.stringify({ ...settings, maxRowsPerDay: 0 }),
+      reportJson: null,
+      linksTotal: 450,
+      totalsTotal: 0,
+      createdBy: null,
+      now: T0,
+      nextId: null,
+      convert: 36,
+    });
+    /** A writer that sends each batch to D1, and stops after `max` batches. */
+    const writer = (db: D1Database, now: number, max: number): ImportWriter => {
+      let sent = 0;
+      return {
+        writeLinks: async (batch) => {
+          if (sent >= max) throw new Error("today's limit");
+          sent += 1;
+          const ctx: StepContext = { db, config: NO_LIMIT, now, domainId, runId: run.id };
+          return writeLinkBatch(
+            ctx,
+            batch.links.map((l) => rowOf(l)),
+            batch.start + batch.links.length,
+            owner.userId,
+          );
+        },
+        writeTotals: async () => {
+          throw new Error("no totals");
+        },
+      };
+    };
+    const linksDone = async () =>
+      (await env.DB.prepare("SELECT links_done FROM import_runs WHERE id = ?")
+        .bind(run.id)
+        .first<number>("links_done")) as number;
+
+    // Day 1: the write budget of the day ends after two batches.
+    await expect(writeLinksImport(await dry(T0), writer(env.DB, T0, 2))).rejects.toThrow(
+      "today's limit",
+    );
+    expect(await linksDone()).toBe(200);
+
+    // Day 2: the same file. The dry run finds the 200 links as imported and the same.
+    const day2 = T0 + 86_400_000;
+    const second = await dry(day2);
+    expect(second.unchanged?.filter(Boolean)).toHaveLength(200);
+    const m = meter();
+    const summary = await writeLinksImport(second, writer(m.db, day2, 99));
+    expect(summary).toMatchObject({
+      links: { created: 250, matched: 200, kept: 0, refused: 0 },
+      linkBatches: 5,
+      linkBatchesSent: 3,
+    });
+    // Three D1 calls for each batch that is sent (the run, the plan, and the write batch), and
+    // none for the two batches of day 1. Before, the run sent all 5 batches: 15 calls, and
+    // about 2,800 rows read for each batch that changed nothing.
+    expect(m.batches).toHaveLength(3 * 3);
+    const writes = m.batches.filter((b) => b[0]?.sql.includes("clicks_stopped"));
+    expect(writes).toHaveLength(3);
+    // Every write batch of day 2 made links: none of them is a batch of day 1.
+    for (const b of writes) {
+      expect(b.find((x) => x.sql.startsWith("INSERT INTO links"))?.written).toBeGreaterThan(0);
+    }
+    expect(await linksDone()).toBe(450);
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE domain_id = ?")
+        .bind(domainId)
+        .first<number>("n"),
+    ).toBe(450);
+
+    // The file again, when every link is imported: only the last batch is sent (it sets the
+    // progress and the status of the run row), and it writes its two counter rows only.
+    const third = await dry(day2 + 1);
+    expect(third.unchanged?.every(Boolean)).toBe(true);
+    const again = meter();
+    const before = await rowsWritten(run.id);
+    const last = await writeLinksImport(third, writer(again.db, day2 + 1, 99));
+    expect(last).toMatchObject({
+      links: { created: 0, matched: 450 },
+      linkBatches: 5,
+      linkBatchesSent: 1,
+    });
+    expect(again.batches).toHaveLength(3);
+    expect((await rowsWritten(run.id)) - before).toBe(2);
+  });
+});
+
+describe("rows read by the links of a dry run (Phase 5 review, I7)", () => {
+  it("reads one row for each link of a page, and the tags only when they are asked for", async () => {
+    await tagsAt(20, 0);
+    const domainId = (await env.DB.prepare("SELECT id FROM domains WHERE hostname = ?")
+      .bind(HOST)
+      .first<number>("id")) as number;
+    const read = async (tags: boolean) => {
+      const s = existingLinksStatement(domainId, "", 1001, { tags });
+      const r = await env.DB.prepare(s.sql)
+        .bind(...s.params)
+        .all<{ tags: string | null }>();
+      return { read: r.meta.rows_read ?? 0, rows: r.results };
+    };
+    // A page of 1,000 links, each with 20 tags: 22,022 rows before, for every dry run.
+    const plain = await read(false);
+    expect(plain.rows).toHaveLength(1001);
+    expect(plain.rows.every((r) => r.tags === null)).toBe(true);
+    expect(plain.read).toBeLessThanOrEqual(1_100);
+    // With the tags (a CSV dry run with "Add tags to links that exist"): the tags too.
+    const withTags = await read(true);
+    expect(JSON.parse(withTags.rows[0]?.tags ?? "[]")).toHaveLength(20);
+    expect(withTags.read).toBeGreaterThan(20_000);
   });
 });

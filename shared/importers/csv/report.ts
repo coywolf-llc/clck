@@ -244,6 +244,12 @@ export interface LinksDryRun {
   rows: PlannedRow[];
   /** The links that the import sends (create, rename, match), in the order of the file. */
   links: ImportLink[];
+  /**
+   * For each link of `links`: true when the link is imported already and this import changes
+   * nothing of it (the same offset, the same date, and no tag to add). A batch of such links
+   * only is not sent again (`writeLinksImport`). Without the list, every batch is sent.
+   */
+  unchanged?: readonly boolean[];
   /** Every old address that goes to another destination; the report has the first 200. */
   otherAddresses: OtherAddress[];
   /**

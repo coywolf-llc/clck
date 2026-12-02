@@ -67,6 +67,7 @@ import {
   checkMaxRows,
   clip,
   againCommand as commandAgain,
+  count,
   ensureRollback,
   errorExit,
   guardIo,
@@ -713,6 +714,12 @@ export async function runImport(argv, deps) {
     io.print(
       `  Links created: ${n(summary.links.created)}. Already imported: ${n(summary.links.matched)}. Kept as CLCK links: ${n(summary.links.kept)}. Refused: ${n(summary.links.refused)}.`,
     );
+    const notSent = summary.linkBatches - summary.linkBatchesSent;
+    if (notSent > 0) {
+      io.print(
+        `  ${count(notSent, "batch of links was", "batches of links were")} not sent again: every link in them is imported already, with the same numbers.`,
+      );
+    }
     io.print(`  Rows written by this import (all of its runs): ${n(final.rows_written ?? 0)}.`);
     io.print(
       "Check a few links in the admin, then point the domain to CLCK (docs/setup.md, Import from YOURLS).",

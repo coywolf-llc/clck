@@ -546,6 +546,61 @@ describe("Import screen: CSV and Bitly", () => {
     });
   });
 
+  it("does not send a batch again whose links are imported, and reads the tags only for Add tags", async () => {
+    // 150 of the 250 links of the file are imported already, with the same count and date.
+    const at = Date.UTC(2026, 0, 2);
+    const { calls } = mockApi(
+      routes({
+        "GET /domains/1/import/links": () => ({
+          body: {
+            links: Array.from({ length: 150 }, (_, i) => ({
+              id: i + 1,
+              slug: `s${i}`,
+              destination: `https://example.com/${i}`,
+              source: "csv-import",
+              deleted: false,
+              importKind: "csv",
+              offset: i,
+              createdAt: at,
+            })),
+            next: null,
+          },
+        }),
+        "POST /domains/1/import/runs": () => ({
+          status: 201,
+          body: { run: runOf("csv"), needsClear: false, resumed: false },
+        }),
+        "POST /domains/1/import/runs/7/links": linksHandler,
+        "POST /domains/1/import/runs/7/finish": () => ({ body: { done: true, cursor: null } }),
+      }),
+    );
+    render(<App />);
+    await chooseSource(/CSV file/);
+    const lines = ["slug,destination,clicks,created_at,tags"];
+    for (let i = 0; i < 250; i++) lines.push(`s${i},https://example.com/${i},${i},2026-01-02,a`);
+    await chooseFile("CSV file", file(lines.join("\n")));
+    await screen.findByText(/Columns that are read:/);
+    await submitDryRun();
+    await dryRunDone();
+    // No dry run but one with "Add tags to links that exist" asks for the tags of the links.
+    const reads = () => calls.filter((c) => c.path.startsWith("/domains/1/import/links"));
+    expect(reads().map((c) => c.path)).toEqual(["/domains/1/import/links?after="]);
+
+    fireEvent.click(startButton());
+    expect(await screen.findByText("The import is done.", { selector: "strong" })).toBeTruthy();
+    // The first batch (s0 to s99) is imported and the same: it is not sent. The second has new
+    // links, and the last batch is always sent.
+    const sent = calls.filter((c) => c.path === "/domains/1/import/runs/7/links");
+    expect(sent.map((c) => (c.body as { start: number }).start)).toEqual([100, 200]);
+    // Its 100 links count as imported already.
+    expect(screen.getByText(/150 links are new, 100 were already imported/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Add tags to links that exist" }));
+    await submitDryRun();
+    await waitFor(() => expect(reads()).toHaveLength(2));
+    expect(reads()[1]?.path).toBe("/domains/1/import/links?after=&tags=1");
+  });
+
   it("names an open import of another kind, goes on with it, or stops it", async () => {
     const open = runOf("bitly", {
       status: "paused",

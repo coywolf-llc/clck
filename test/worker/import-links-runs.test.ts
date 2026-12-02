@@ -1558,11 +1558,15 @@ describe("the admin routes of a CSV or Bitly run (Task 5)", () => {
       return res;
     }
 
-    async existing(): Promise<Map<string, ExistingLink>> {
+    /** As the admin reads them: the tags only for a CSV dry run with "Add tags to links that exist". */
+    async existing(tags = false): Promise<Map<string, ExistingLink>> {
       const out = new Map<string, ExistingLink>();
       let after = "";
       for (;;) {
-        const res = await this.call("GET", `/links?after=${encodeURIComponent(after)}`);
+        const res = await this.call(
+          "GET",
+          `/links?after=${encodeURIComponent(after)}${tags ? "&tags=1" : ""}`,
+        );
         const page = (await res.json()) as {
           links: (ExistingLink & { slug: string })[];
           next: string | null;
@@ -1578,7 +1582,7 @@ describe("the admin routes of a CSV or Bitly run (Task 5)", () => {
         caseSensitive: false,
         now: Date.now(),
         hostname: HOST,
-        existing: await this.existing(),
+        existing: await this.existing(kind === "csv" && (settings as CsvSettings).addTags),
       };
       const dry =
         kind === "csv"
@@ -1733,8 +1737,25 @@ describe("the admin routes of a CSV or Bitly run (Task 5)", () => {
     const client = new LinksClient(owner.cookie);
     await seedLink(domainId, "admin1", "https://example.com/admin1");
     await client.importAll("csv", SMALL, csvSettings());
-    const existing = await client.existing();
+    // Without `tags=1` no link has its tags: no dry run but a CSV one with "Add tags to links
+    // that exist" uses them, and each tag is one more row read (Phase 5 review, I7).
+    const plain = await client.existing();
+    expect(plain.get("c1")).toEqual({
+      id: expect.any(Number),
+      destination: "https://example.com/1",
+      source: "csv-import",
+      deleted: false,
+      importKind: "csv",
+      offset: 5,
+      createdAt: Date.UTC(2026, 0, 2),
+    });
+    expect([...plain.values()].some((l) => l.tags !== undefined)).toBe(false);
+    const badFlag = await client.call("GET", "/links?after=&tags=yes");
+    expect(badFlag.status).toBe(400);
+
+    const existing = await client.existing(true);
     expect(existing.get("admin1")).toEqual({
+      id: expect.any(Number),
       destination: "https://example.com/admin1",
       source: "admin",
       deleted: false,
@@ -1743,6 +1764,7 @@ describe("the admin routes of a CSV or Bitly run (Task 5)", () => {
       createdAt: expect.any(Number),
     });
     expect(existing.get("c1")).toEqual({
+      id: plain.get("c1")?.id,
       destination: "https://example.com/1",
       source: "csv-import",
       deleted: false,
@@ -1750,6 +1772,9 @@ describe("the admin routes of a CSV or Bitly run (Task 5)", () => {
       offset: 5,
       createdAt: Date.UTC(2026, 0, 2),
       tags: ["a", "b"],
+    });
+    expect(await one("SELECT id FROM links WHERE slug = 'c1'")).toEqual({
+      id: plain.get("c1")?.id,
     });
     expect(existing.get("c2")?.tags).toEqual([]);
 
