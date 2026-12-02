@@ -1,4 +1,5 @@
-import { useEffect, useState } from "preact/hooks";
+import type { RefObject } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { type OAuthScope, scopeLabel } from "../../../../shared/oauth";
 import { apiFetch, errorMessage } from "../../api/client";
 import { ConfirmDialog } from "../../components/dialog";
@@ -159,11 +160,25 @@ function GrantTable(props: {
   );
 }
 
-/** The confirm of a revoke, and the call. */
-function useRevoke(reload: () => Promise<void>, hostname: (id: number) => string) {
+/**
+ * The confirm of a revoke, and the call. After it, `done` reloads the grants (of both cards:
+ * the same grant can be in each), and the focus goes to the card's heading, because the row
+ * and its button are gone.
+ */
+function useRevoke(
+  done: () => void,
+  hostname: (id: number) => string,
+  heading: RefObject<HTMLHeadingElement | null>,
+) {
   const { toast } = useApp();
   const [target, setTarget] = useState<GrantView | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  // The focus moves in an effect, after the effect of the dialog that closes it: while the
+  // modal dialog is open, the rest of the page is inert and takes no focus.
+  const [refocus, setRefocus] = useState(0);
+  useEffect(() => {
+    if (refocus > 0) heading.current?.focus();
+  }, [refocus]);
   const dialog = (
     <ConfirmDialog
       open={target !== null}
@@ -182,7 +197,8 @@ function useRevoke(reload: () => Promise<void>, hostname: (id: number) => string
         } catch (error) {
           setProblem(errorMessage(error));
         }
-        await reload();
+        done();
+        setRefocus((n) => n + 1);
       }}
     >
       <p>
@@ -194,8 +210,15 @@ function useRevoke(reload: () => Promise<void>, hostname: (id: number) => string
   return { ask: setTarget, dialog, problem };
 }
 
+/** What the two cards share: a change of one reloads both. */
+export interface GrantCardProps {
+  /** Goes up after each revoke, in either card. */
+  version: number;
+  onRevoked: () => void;
+}
+
 /** "Connected apps": the user's own grants, read for each domain that the user can see. */
-export function ConnectedApps() {
+export function ConnectedApps(props: GrantCardProps) {
   const { me } = useApp();
   const [grants, setGrants] = useState<GrantView[] | null>(null);
   const [oauthOff, setOauthOff] = useState(false);
@@ -216,12 +239,15 @@ export function ConnectedApps() {
   };
   useEffect(() => {
     void load();
-  }, [me.domains]);
-  const revoke = useRevoke(load, hostname);
+  }, [me.domains, props.version]);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const revoke = useRevoke(props.onRevoked, hostname, heading);
 
   return (
     <div class="card stack">
-      <h2>Connected apps</h2>
+      <h2 ref={heading} tabIndex={-1}>
+        Connected apps
+      </h2>
       <p class="muted">
         The apps and AI tools that you approved. Each has access to one domain, with the scopes that
         you checked, for 90 days or until you revoke it. It can never do more than your role allows.
@@ -257,7 +283,7 @@ export function ConnectedApps() {
 }
 
 /** "All connected apps" (the owner): every grant of the active domain, with its user. */
-export function AllConnectedApps() {
+export function AllConnectedApps(props: GrantCardProps) {
   const { domain } = useApp();
   const [grants, setGrants] = useState<GrantView[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -275,13 +301,18 @@ export function AllConnectedApps() {
   };
   useEffect(() => {
     setGrants(null);
-    void load();
   }, [domain?.id]);
-  const revoke = useRevoke(load, hostname);
+  useEffect(() => {
+    void load();
+  }, [domain?.id, props.version]);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const revoke = useRevoke(props.onRevoked, hostname, heading);
 
   return (
     <div class="card stack">
-      <h2>All connected apps{domain ? ` on ${domain.hostname}` : ""}</h2>
+      <h2 ref={heading} tabIndex={-1}>
+        All connected apps{domain ? ` on ${domain.hostname}` : ""}
+      </h2>
       {!domain ? (
         <p class="muted">Choose one domain in the sidebar to see the apps of every user on it.</p>
       ) : (

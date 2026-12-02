@@ -17,6 +17,9 @@ import { Switches } from "./apps/Switches";
  */
 export function Apps() {
   const { isOwner } = useApp();
+  // A revoke in one grant card reloads both: the owner's own grant is in each.
+  const [version, setVersion] = useState(0);
+  const revoked = () => setVersion((v) => v + 1);
   return (
     <section class="stack" aria-labelledby="page-title">
       <PageHeading title="Apps" />
@@ -24,10 +27,10 @@ export function Apps() {
         Apps and AI tools get access to one domain when a user approves them on an approval screen.
         No token is pasted. An app can do only what the user checked and the user's role allows.
       </p>
-      <ConnectedApps />
+      <ConnectedApps version={version} onRevoked={revoked} />
       {isOwner ? (
         <>
-          <AllConnectedApps />
+          <AllConnectedApps version={version} onRevoked={revoked} />
           <Registry />
           <Switches />
         </>

@@ -251,6 +251,45 @@ describe("connected apps", () => {
     );
     expect(calls.find((c) => c.method === "DELETE")?.path).toBe("/domains/1/oauth/grants/7");
   });
+
+  it("reloads both grant cards after a revoke, and keeps the focus on the card (Task 16)", async () => {
+    // The owner's own grant is in "Connected apps" and in "All connected apps".
+    let gone = false;
+    const own = grant({ userEmail: "owner@example.com" });
+    const other = grant({ id: 8, userId: 5, userEmail: "ed@example.com" });
+    mockApi(
+      ownerRoutes({
+        "GET /domains/1/oauth/grants?mine=1": () => ({
+          body: { grants: gone ? [] : [own], oauth: true },
+        }),
+        "GET /domains/1/oauth/grants": () => ({
+          body: { grants: gone ? [other] : [own, other], oauth: true },
+        }),
+        "DELETE /domains/1/oauth/grants/7": () => {
+          gone = true;
+          return { status: 204 };
+        },
+      }),
+    );
+    await openApps();
+    const title = "All connected apps on links.example.com";
+    await waitFor(() => expect(card(title).textContent).toContain("owner@example.com"));
+    fireEvent.click(
+      within(card("Connected apps")).getByRole("button", {
+        name: "Revoke Claude on links.example.com",
+      }),
+    );
+    const dialog = (
+      await screen.findByRole("heading", { name: "Revoke Claude on links.example.com?" })
+    ).closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Revoke" }));
+    await waitFor(() => expect(card(title).textContent).not.toContain("owner@example.com"));
+    expect(card(title).textContent).toContain("ed@example.com");
+    // The row and its button are gone: the focus is on the heading of the card, not lost.
+    const heading = card("Connected apps").querySelector("h2") as HTMLElement;
+    expect(heading.getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(heading);
+  });
 });
 
 describe("the app registry", () => {
