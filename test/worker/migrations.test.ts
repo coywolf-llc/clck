@@ -1,0 +1,697 @@
+import { applyD1Migrations, env } from "cloudflare:test";
+import { afterEach, describe, expect, it } from "vitest";
+import { orphanRows, resetDb, sortClicksErrors } from "./helpers/db";
+
+/**
+ * Migrations over a database with data. The test drops every table, applies the released
+ * Phase 1 migrations, adds rows to every table, and then applies each later migration
+ * one at a time. After each one, every row must still be there with the same values.
+ * A table that a later migration makes gets its rows too, so the next migration is
+ * checked against it. A migration that rebuilds a table (and so loses child rows through
+ * a foreign key) fails here.
+ */
+
+type Migration = { name: string; queries: string[] };
+type Value = string | number | null | Uint8Array;
+type Row = Record<string, Value>;
+
+const migrations = (env as unknown as { TEST_MIGRATIONS: Migration[] }).TEST_MIGRATIONS;
+
+/** Released before Phase 2. Phase 2 does not edit them. */
+const RELEASED = ["0001_init.sql", "0002_auth_event_target.sql"];
+
+const T = 1_780_000_000_000; // a fixed time in 2026
+const DAY = Math.floor(T / 86_400_000);
+const bytes = (...values: number[]) => new Uint8Array(values);
+
+/**
+ * Rows for every table. Each row sets every column, so a default value cannot hide a
+ * lost value. A new migration that makes a table adds rows for it here.
+ */
+const SEED: Record<string, Row[]> = {
+  domains: [
+    {
+      id: 1,
+      hostname: "links.example.com",
+      is_primary: 1,
+      case_sensitive: 1,
+      root_mode: "redirect",
+      root_url: "https://example.com/",
+      root_status: 301,
+      not_found_mode: "redirect_root",
+      default_status: 308,
+      fathom_site_id: "ABCDEF",
+      created_at: T,
+    },
+    {
+      id: 2,
+      hostname: "two.example",
+      is_primary: 0,
+      case_sensitive: 0,
+      root_mode: "not_found",
+      root_url: null,
+      root_status: 302,
+      not_found_mode: "page",
+      default_status: 302,
+      fathom_site_id: null,
+      created_at: T + 1,
+    },
+  ],
+  users: [
+    {
+      id: 1,
+      email: "owner@example.com",
+      webauthn_user_id: "dXNlci1oYW5kbGUtb25l",
+      password_hash: "pbkdf2-sha256$100000$c2FsdA$aGFzaA",
+      role: "owner",
+      failed_attempts: 2,
+      locked_until: T + 900_000,
+      created_at: T,
+    },
+    {
+      id: 2,
+      email: "editor@example.com",
+      webauthn_user_id: "dXNlci1oYW5kbGUtdHdv",
+      password_hash: null,
+      role: "editor",
+      failed_attempts: 0,
+      locked_until: null,
+      created_at: T + 2,
+    },
+  ],
+  passkeys: [
+    {
+      id: 1,
+      user_id: 1,
+      credential_id: "Y3JlZGVudGlhbC1vbmU",
+      public_key: bytes(0xa5, 0x01, 0x02, 0x03, 0x26, 0x00, 0xff),
+      counter: 7,
+      transports: '["internal","hybrid"]',
+      device_type: "multiDevice",
+      backed_up: 1,
+      aaguid: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",
+      name: "iCloud Keychain",
+      created_at: T,
+      last_used_at: T + 5,
+    },
+    {
+      id: 2,
+      user_id: 2,
+      credential_id: "Y3JlZGVudGlhbC10d28",
+      public_key: bytes(0x00, 0x10, 0x20),
+      counter: 0,
+      transports: null,
+      device_type: null,
+      backed_up: 0,
+      aaguid: null,
+      name: "Security key",
+      created_at: T + 3,
+      last_used_at: null,
+    },
+  ],
+  totp: [
+    {
+      user_id: 1,
+      secret_encrypted: "v1.aXY.Y3Q",
+      confirmed_at: T + 10,
+      last_used_step: 59_333_333,
+    },
+  ],
+  recovery_codes: [
+    { id: 1, user_id: 1, code_hash: "hash-one", used_at: null },
+    { id: 2, user_id: 1, code_hash: "hash-two", used_at: T + 20 },
+  ],
+  sessions: [
+    {
+      id_hash: "session-one",
+      user_id: 1,
+      created_at: T,
+      expires_at: T + 30 * 86_400_000,
+      ua_summary: "Safari on macOS",
+    },
+    { id_hash: "session-two", user_id: 2, created_at: T, expires_at: T + 1, ua_summary: null },
+  ],
+  trusted_browsers: [
+    {
+      id_hash: "trust-one",
+      user_id: 1,
+      created_at: T,
+      expires_at: T + 30 * 86_400_000,
+      ua_summary: "Firefox on Linux",
+    },
+  ],
+  auth_challenges: [
+    {
+      id_hash: "challenge-one",
+      kind: "setup",
+      user_id: null,
+      challenge: "Y2hhbGxlbmdl",
+      data: null,
+      created_at: T,
+      expires_at: T + 300_000,
+    },
+    {
+      id_hash: "challenge-two",
+      kind: "second_factor",
+      user_id: 1,
+      challenge: null,
+      data: '{"trust":true}',
+      created_at: T,
+      expires_at: T + 300_000,
+    },
+  ],
+  auth_events: [
+    {
+      id: 1,
+      user_id: 1,
+      type: "domain_removed",
+      created_at: T,
+      ua_summary: "Chrome on Windows",
+      target: "old.example",
+    },
+    {
+      id: 2,
+      user_id: null,
+      type: "sign_in_failed",
+      created_at: T + 1,
+      ua_summary: null,
+      target: null,
+    },
+  ],
+  links: [
+    {
+      id: 10,
+      domain_id: 1,
+      slug: "Launch",
+      destination: "https://example.com/launch?ref=a",
+      title: "Launch post",
+      status_code: 301,
+      query_mode: "pass",
+      path_passthrough: 1,
+      utm_source: "newsletter",
+      utm_medium: "email",
+      utm_campaign: "launch",
+      utm_term: "links",
+      utm_content: "header",
+      utm_extra: '{"utm_id":"42"}',
+      group_id: 3,
+      password_hash: "pbkdf2-sha256$100000$c2FsdA$bGluaw",
+      preview: 1,
+      expires_at: T + 86_400_000,
+      max_clicks: 500,
+      note: "A note",
+      source: "yourls-import",
+      external_key: "emdash:site:1",
+      imported_click_offset: 12,
+      health_status: "ok",
+      health_checked_at: T + 30,
+      created_by: 1,
+      created_at: T,
+      updated_at: T + 40,
+      deleted_at: null,
+    },
+    {
+      id: 11,
+      domain_id: 1,
+      slug: "gone",
+      destination: "https://example.com/gone",
+      title: null,
+      status_code: 302,
+      query_mode: "drop",
+      path_passthrough: 0,
+      utm_source: null,
+      utm_medium: null,
+      utm_campaign: null,
+      utm_term: null,
+      utm_content: null,
+      utm_extra: null,
+      group_id: null,
+      password_hash: null,
+      preview: 0,
+      expires_at: null,
+      max_clicks: null,
+      note: null,
+      source: "admin",
+      external_key: null,
+      imported_click_offset: 4,
+      health_status: null,
+      health_checked_at: null,
+      created_by: null,
+      created_at: T + 1,
+      updated_at: T + 1,
+      deleted_at: T + 50,
+    },
+    {
+      id: 12,
+      domain_id: 2,
+      slug: "launch",
+      destination: "https://two.example/",
+      title: "Two",
+      status_code: 307,
+      query_mode: "pass",
+      path_passthrough: 0,
+      utm_source: null,
+      utm_medium: null,
+      utm_campaign: null,
+      utm_term: null,
+      utm_content: null,
+      utm_extra: null,
+      group_id: null,
+      password_hash: null,
+      preview: 0,
+      expires_at: null,
+      max_clicks: null,
+      note: null,
+      source: "api",
+      external_key: "key-12",
+      imported_click_offset: 0,
+      health_status: null,
+      health_checked_at: null,
+      created_by: 2,
+      created_at: T + 2,
+      updated_at: T + 2,
+      deleted_at: null,
+    },
+  ],
+  link_tags: [
+    { domain_id: 1, link_id: 10, tag: "news" },
+    { domain_id: 1, link_id: 10, tag: "blog" },
+    { domain_id: 2, link_id: 12, tag: "promo" },
+  ],
+  destination_history: [
+    {
+      id: 1,
+      domain_id: 1,
+      link_id: 10,
+      destination: "https://example.com/old",
+      changed_by: 1,
+      source: "admin",
+      changed_at: T + 40,
+    },
+    {
+      id: 2,
+      domain_id: 2,
+      link_id: 12,
+      destination: "https://two.example/old",
+      changed_by: null,
+      source: "api",
+      changed_at: T + 41,
+    },
+  ],
+  api_tokens: [
+    {
+      id: 1,
+      domain_id: 1,
+      name: "EmDash",
+      prefix: "clck_abc",
+      token_hash: "token-hash-one",
+      scopes: "links:read links:write",
+      expires_at: T + 86_400_000,
+      last_used_at: T + 60,
+      created_by: 1,
+      created_at: T,
+    },
+    {
+      id: 2,
+      domain_id: 2,
+      name: "Stats",
+      prefix: "clck_def",
+      token_hash: "token-hash-two",
+      scopes: "stats:read",
+      expires_at: null,
+      last_used_at: null,
+      created_by: null,
+      created_at: T,
+    },
+  ],
+  settings: [
+    { domain_id: 0, key: "install", value: "1" },
+    { domain_id: 1, key: "rollup_day", value: String(DAY - 1) },
+    { domain_id: 2, key: "theme", value: '{"a":1}' },
+  ],
+
+  // migrations/0003_clicks_reports.sql
+  clicks: [
+    {
+      domain_id: 1,
+      day: DAY,
+      link_id: 10,
+      id: 9_007_199_254_740_991,
+      ts: T,
+      referrer: "https://news.example/item?id=1",
+      referrer_host: "news.example",
+      country: "DE",
+      device: "mobile",
+      browser: "Safari",
+      os: "iOS",
+      is_bot: 0,
+      visitor_hash: bytes(1, 2, 3, 4, 5, 6, 7, 8),
+    },
+    {
+      domain_id: 2,
+      day: DAY,
+      link_id: 12,
+      id: 1,
+      ts: T + 1,
+      referrer: null,
+      referrer_host: null,
+      country: null,
+      device: null,
+      browser: null,
+      os: null,
+      is_bot: 1,
+      visitor_hash: null,
+    },
+  ],
+  salts: [{ day: DAY, salt: new Uint8Array(32).fill(7) }],
+  daily_link_stats: [
+    {
+      domain_id: 1,
+      link_id: 10,
+      day: DAY - 1,
+      clicks: 5,
+      uniques: 4,
+      bots: 1,
+      imported: 3,
+      imported_bots: 2,
+    },
+  ],
+  daily_dim_stats: [
+    {
+      domain_id: 1,
+      link_id: 10,
+      day: DAY - 1,
+      dim: "referrer_host",
+      value: "",
+      clicks: 2,
+      imported: 1,
+    },
+    {
+      domain_id: 1,
+      link_id: 10,
+      day: DAY - 1,
+      dim: "referrer_host",
+      value: "(other)",
+      clicks: 3,
+      imported: 0,
+    },
+  ],
+  daily_domain_stats: [
+    { domain_id: 1, day: DAY - 1, clicks: 5, uniques: 4, bots: 1, imported: 3, imported_bots: 2 },
+  ],
+  link_totals: [{ domain_id: 1, link_id: 10, clicks: 5, bots: 1, imported: 3, imported_bots: 2 }],
+  write_usage: [{ day: DAY, click_rows: 32, import_rows: 100, cron_rows: 20, clicks_stopped: 1 }],
+
+  // migrations/0005_users_invites.sql
+  user_domains: [
+    { user_id: 2, domain_id: 1, role: "editor", created_at: T + 3 },
+    { user_id: 2, domain_id: 2, role: "viewer", created_at: T + 4 },
+  ],
+  invites: [
+    {
+      id: 1,
+      token_hash: "invite-hash-one",
+      email: "new@example.com",
+      webauthn_user_id: "aW52aXRlLW9uZQ",
+      challenge: "aW52aXRlLWNoYWxsZW5nZQ",
+      challenge_expires_at: T + 300_000,
+      created_by: 1,
+      created_at: T,
+      expires_at: T + 7 * 86_400_000,
+      accepted_at: null,
+      revoked_at: null,
+      user_id: null,
+    },
+    {
+      id: 2,
+      token_hash: "invite-hash-two",
+      email: "editor@example.com",
+      webauthn_user_id: "dXNlci1oYW5kbGUtdHdv",
+      challenge: null,
+      challenge_expires_at: null,
+      created_by: null,
+      created_at: T - 10,
+      expires_at: T - 10 + 7 * 86_400_000,
+      accepted_at: T + 2,
+      revoked_at: null,
+      user_id: 2,
+    },
+  ],
+  invite_domains: [
+    { invite_id: 1, domain_id: 2, role: "viewer" },
+    { invite_id: 2, domain_id: 1, role: "editor" },
+    { invite_id: 2, domain_id: 2, role: "viewer" },
+  ],
+
+  // migrations/0006_import_runs.sql
+  import_runs: [
+    {
+      id: 1,
+      domain_id: 1,
+      kind: "yourls",
+      source: "admin",
+      status: "done",
+      fingerprint: "a".repeat(64),
+      settings: '{"prefix":"yourls_","convert":62}',
+      report: '{"counts":{"links":1}}',
+      links_total: 1,
+      links_done: 1,
+      totals_total: 4,
+      totals_done: 4,
+      rows_written: 13,
+      created_by: 1,
+      created_at: T + 5,
+      updated_at: T + 6,
+    },
+    {
+      id: 2,
+      domain_id: 2,
+      kind: "yourls",
+      source: "cli",
+      status: "paused",
+      fingerprint: "b".repeat(64),
+      settings: '{"prefix":"yo_","convert":36}',
+      report: null,
+      links_total: 2,
+      links_done: 0,
+      totals_total: 0,
+      totals_done: 0,
+      rows_written: 0,
+      created_by: null,
+      created_at: T + 7,
+      updated_at: T + 7,
+    },
+  ],
+};
+
+/**
+ * Rows that a migration adds, by design, to a table that has rows. After that migration,
+ * the check expects the seed rows and these rows, and nothing else.
+ */
+const ADDED: Record<string, Record<string, Row[]>> = {
+  // Every link gets a link_totals row (Q52), deleted links too, with 0 clicks.
+  "0004_link_totals_sort.sql": {
+    link_totals: [
+      { domain_id: 1, link_id: 11, clicks: 0, bots: 0, imported: 0, imported_bots: 0 },
+      { domain_id: 2, link_id: 12, clicks: 0, bots: 0, imported: 0, imported_bots: 0 },
+    ],
+  },
+};
+
+/** The rows that `ADDED` put into each table so far. */
+const added: Record<string, Row[]> = {};
+
+/** Every table and its columns, from the database, oldest table first (parents first). */
+async function schema(): Promise<Map<string, string[]>> {
+  const tables = await env.DB.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name <> 'd1_migrations' ORDER BY rowid",
+  ).all<{ name: string }>();
+  const out = new Map<string, string[]>();
+  for (const { name } of tables.results) {
+    const cols = await env.DB.prepare(`PRAGMA table_info(${name})`).all<{ name: string }>();
+    out.set(
+      name,
+      cols.results.map((c) => c.name),
+    );
+  }
+  return out;
+}
+
+/** A value in a form that compares: BLOB values become hex text. */
+function normalize(value: unknown): unknown {
+  let view: Uint8Array | null = null;
+  if (value instanceof ArrayBuffer) view = new Uint8Array(value);
+  else if (ArrayBuffer.isView(value)) {
+    view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  } else if (Array.isArray(value)) view = Uint8Array.from(value as number[]);
+  if (view) return `blob:${[...view].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+  return value;
+}
+
+/** The rows as sorted text, with the given columns in this order. */
+function rowsAsText(rows: Record<string, unknown>[], columns: string[]): string[] {
+  return rows.map((r) => JSON.stringify(columns.map((c) => normalize(r[c])))).sort();
+}
+
+/** The rows of a table, read from the database, with the seed's columns. */
+async function stored(table: string, columns: string[]): Promise<string[]> {
+  const rows = await env.DB.prepare(`SELECT ${columns.join(", ")} FROM ${table}`).all<
+    Record<string, unknown>
+  >();
+  return rowsAsText(rows.results, columns);
+}
+
+async function seedTable(table: string, rows: Row[]): Promise<void> {
+  const statements = rows.map((row) => {
+    const cols = Object.keys(row);
+    return env.DB.prepare(
+      `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+    ).bind(...cols.map((c) => row[c] ?? null));
+  });
+  await env.DB.batch(statements);
+}
+
+/** Checks every seeded table against its seed rows and the rows that migrations added. */
+async function expectSeedRows(seeded: string[], after: string): Promise<void> {
+  for (const table of seeded) {
+    const rows = [...(SEED[table] ?? []), ...(added[table] ?? [])];
+    const columns = Object.keys(rows[0] ?? {});
+    expect(await stored(table, columns), `${table} after ${after}`).toEqual(
+      rowsAsText(rows, columns),
+    );
+  }
+}
+
+/** Drops every table, the newest first, so a child table goes before its parent. */
+async function dropEveryTable(): Promise<void> {
+  await resetDb();
+  const all = await env.DB.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY rowid DESC",
+  ).all<{ name: string }>();
+  await env.DB.batch([
+    env.DB.prepare("PRAGMA defer_foreign_keys = ON"),
+    ...all.results.map(({ name }) => env.DB.prepare(`DROP TABLE ${name}`)),
+  ]);
+}
+
+describe("migrations over a database with data", () => {
+  // Leave the full schema behind, also when the test fails in the middle.
+  afterEach(async () => {
+    await applyD1Migrations(env.DB, migrations);
+    await resetDb();
+  });
+
+  it("the released migrations are first, and Phase 2 adds later ones", () => {
+    expect(migrations.slice(0, RELEASED.length).map((m) => m.name)).toEqual(RELEASED);
+    expect(migrations.length).toBeGreaterThan(RELEASED.length);
+  });
+
+  it("keeps every row of every table when the later migrations apply", async () => {
+    await dropEveryTable();
+    expect([...(await schema()).keys()]).toEqual([]);
+
+    // The database as Phase 1 left it, with rows in every table.
+    await applyD1Migrations(env.DB, migrations.slice(0, RELEASED.length));
+    const seeded: string[] = [];
+    const seedNewTables = async () => {
+      for (const [table, columns] of await schema()) {
+        if (seeded.includes(table)) continue;
+        const rows = SEED[table];
+        expect(rows, `add rows for ${table} to SEED in this test`).toBeDefined();
+        expect(rows?.length).toBeGreaterThan(0);
+        // Every column has a value in every row, so a default cannot hide a lost value.
+        for (const row of rows ?? []) {
+          expect(Object.keys(row).sort(), table).toEqual([...columns].sort());
+        }
+        await seedTable(table, rows ?? []);
+        seeded.push(table);
+      }
+    };
+    await seedNewTables();
+    expect([...seeded].sort()).toEqual(
+      [
+        "api_tokens",
+        "auth_challenges",
+        "auth_events",
+        "destination_history",
+        "domains",
+        "link_tags",
+        "links",
+        "passkeys",
+        "recovery_codes",
+        "sessions",
+        "settings",
+        "totp",
+        "trusted_browsers",
+        "users",
+      ].sort(),
+    );
+    await expectSeedRows(seeded, "the seed");
+
+    // Each later migration, one at a time.
+    for (const migration of migrations.slice(RELEASED.length)) {
+      await applyD1Migrations(env.DB, [migration]);
+      for (const [table, rows] of Object.entries(ADDED[migration.name] ?? {})) {
+        added[table] = [...(added[table] ?? []), ...rows];
+      }
+      await expectSeedRows(seeded, migration.name);
+      const fk = await env.DB.prepare("PRAGMA foreign_key_check").all();
+      expect(fk.results, `foreign_key_check after ${migration.name}`).toEqual([]);
+      await seedNewTables();
+    }
+
+    // Every migration is recorded, every table of the final schema has rows, and the
+    // rows of the click and report tables belong to a link of their own domain.
+    const applied = await env.DB.prepare("SELECT name FROM d1_migrations ORDER BY id").all<{
+      name: string;
+    }>();
+    expect(applied.results.map((r) => r.name)).toEqual(migrations.map((m) => m.name));
+    expect([...seeded].sort()).toEqual([...(await schema()).keys()].sort());
+    await expectSeedRows(seeded, "every migration");
+    expect(await orphanRows()).toEqual([]);
+
+    // 0004: sort_clicks is the YOURLS offset + clicks + imported of every link, and the
+    // order "Clicks, all time" has its index.
+    const sort = await env.DB.prepare(
+      "SELECT domain_id, link_id, sort_clicks FROM link_totals ORDER BY domain_id, link_id",
+    ).all();
+    expect(sort.results).toEqual([
+      { domain_id: 1, link_id: 10, sort_clicks: 12 + 5 + 3 },
+      { domain_id: 1, link_id: 11, sort_clicks: 4 },
+      { domain_id: 2, link_id: 12, sort_clicks: 0 },
+    ]);
+    expect(await sortClicksErrors()).toEqual([]);
+    const index = await env.DB.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'link_totals_sort'",
+    ).first<{ sql: string }>();
+    expect(index?.sql).toMatch(/\(domain_id, sort_clicks DESC, link_id DESC\)/);
+  });
+
+  it("the orphan check finds rows without a link on their own domain", async () => {
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO domains (id, hostname, created_at) VALUES (1, 'a.example', 0)"),
+      env.DB.prepare("INSERT INTO domains (id, hostname, created_at) VALUES (2, 'b.example', 0)"),
+      env.DB.prepare(
+        `INSERT INTO links (id, domain_id, slug, destination, status_code, created_at, updated_at)
+         VALUES (20, 2, 'b', 'https://example.com/', 301, 0, 0)`,
+      ),
+      // Good rows.
+      env.DB.prepare(
+        "INSERT INTO clicks (domain_id, day, link_id, id, ts) VALUES (2, 0, 20, 1, 0)",
+      ),
+      env.DB.prepare("INSERT INTO link_totals (domain_id, link_id, clicks) VALUES (2, 20, 1)"),
+      env.DB.prepare("INSERT INTO daily_domain_stats (domain_id, day, clicks) VALUES (2, 0, 1)"),
+      // A link that does not exist, a link of another domain, and a domain that does not exist.
+      env.DB.prepare(
+        "INSERT INTO clicks (domain_id, day, link_id, id, ts) VALUES (1, 0, 99, 1, 0)",
+      ),
+      env.DB.prepare("INSERT INTO link_totals (domain_id, link_id, clicks) VALUES (1, 20, 1)"),
+      env.DB.prepare("INSERT INTO daily_domain_stats (domain_id, day, clicks) VALUES (5, 0, 1)"),
+    ]);
+    expect(await orphanRows()).toEqual([
+      "clicks: domain 1, link 99",
+      "link_totals: domain 1, link 20",
+      "daily_domain_stats: domain 5, link null",
+    ]);
+  });
+});

@@ -25,6 +25,16 @@ export interface LinkItem {
   updated_at: string;
   /** Only in the "All domains" list. */
   domain?: string;
+  /** Only in a list with `stats=1`: the click numbers of the link, without bots. */
+  stats?: LinkStats | null;
+}
+
+/** The click numbers of a link in the links list (`stats=1`). */
+export interface LinkStats {
+  /** All-time clicks without bots, with imported clicks and the YOURLS counter. */
+  all_time: number;
+  /** Clicks of each of the last 14 UTC days, oldest first, today last. */
+  last_14_days: number[];
 }
 
 /** The base of short links on a domain, as visitors use it. */

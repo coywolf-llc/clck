@@ -1,27 +1,30 @@
-import { first, run } from "./query";
+import { first, run, stmt } from "./query";
 import type { ChallengeKind, ChallengeRow } from "./types";
 
 export async function insertChallenge(
   db: D1Database,
   row: Omit<ChallengeRow, "created_at"> & { created_at: number },
 ): Promise<void> {
-  await db.batch([
-    db.prepare("DELETE FROM auth_challenges WHERE expires_at <= ?").bind(row.created_at),
-    db
-      .prepare(
-        `INSERT INTO auth_challenges (id_hash, kind, user_id, challenge, data, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        row.id_hash,
-        row.kind,
-        row.user_id,
-        row.challenge,
-        row.data,
-        row.created_at,
-        row.expires_at,
-      ),
-  ]);
+  await run(
+    db,
+    `INSERT INTO auth_challenges (id_hash, kind, user_id, challenge, data, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    row.id_hash,
+    row.kind,
+    row.user_id,
+    row.challenge,
+    row.data,
+    row.created_at,
+    row.expires_at,
+  );
+}
+
+/**
+ * Expired challenges. Every read checks `expires_at`, so an expired row works for nothing.
+ * The daily job deletes them (src/cron/housekeeping.ts).
+ */
+export function deleteExpiredChallenges(db: D1Database, now: number): D1PreparedStatement {
+  return stmt(db, "DELETE FROM auth_challenges WHERE expires_at <= ?", now);
 }
 
 /** Deletes and returns a challenge that is not expired. A challenge works one time. */

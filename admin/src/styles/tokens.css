@@ -20,6 +20,18 @@
     --danger: #a3261b;
     --danger-soft: #fcecea;
 
+    /* Charts. The current period is the accent. Earlier days of a sparkline and the bars of
+       a breakdown are a lighter step of it. The previous period and a day with no clicks are
+       the muted gray. Each mark carries data, so it has at least 3:1 on the surface and on
+       the track that it can sit on (WCAG 1.4.11; test/node/admin-styles.test.ts checks it):
+       the accent 7.0 and 6.1, the soft step 4.0 and 3.5, the gray 6.4 and 5.6. Every chart
+       also has its numbers as text. */
+    --chart-current: var(--accent);
+    --chart-soft: #5b7bd5;
+    --chart-previous: var(--text-muted);
+    --chart-zero: var(--text-muted);
+    --chart-track: var(--surface-sunk);
+
     --font-body: "Inter Variable", Inter, system-ui, sans-serif;
     --font-heading: "Space Grotesk Variable", "Space Grotesk", system-ui, sans-serif;
     --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;

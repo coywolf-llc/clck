@@ -1,10 +1,10 @@
 import * as v from "valibot";
+import { DESTINATION_MAX, NOTE_MAX, TITLE_MAX } from "./link-rules.ts";
 
 /** Request schemas shared by the Worker and the admin interface. */
 
-export const DESTINATION_MAX = 2048;
-export const TITLE_MAX = 200;
-export const NOTE_MAX = 1000;
+/** The lengths are link rules (shared/link-rules.ts). */
+export { DESTINATION_MAX, NOTE_MAX, TITLE_MAX };
 export const TAG_MAX = 40;
 export const TAGS_MAX = 20;
 export const EXTERNAL_KEY_MAX = 200;

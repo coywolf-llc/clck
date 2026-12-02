@@ -1,6 +1,8 @@
 import { createExecutionContext, env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { handleRequest } from "../../../src/app";
+import { createSession } from "../../../src/auth/sessions";
+import type { MemberRole } from "../../../src/db/types";
 import type { AppEnv } from "../../../src/env";
 import { SoftAuthenticator } from "./webauthn-authenticator";
 
@@ -102,4 +104,38 @@ export async function passkeySignIn(authenticator: SoftAuthenticator): Promise<R
   };
   const response = await authenticator.authenticate(options, PRIMARY);
   return api("/auth/passkey/verify", { body: { challengeId, response } });
+}
+
+export interface Member {
+  cookie: string;
+  userId: number;
+}
+
+/**
+ * Makes a user who is not the owner (`users.role = 'viewer'`, Q44), with a role on each
+ * given domain, and a session for that user. No row for a domain means no access.
+ */
+export async function memberSession(
+  email: string,
+  roles: Record<number, MemberRole>,
+  now = Date.now(),
+): Promise<Member> {
+  const row = await env.DB.prepare(
+    "INSERT INTO users (email, webauthn_user_id, role, created_at) VALUES (?, ?, 'viewer', ?) RETURNING id",
+  )
+    .bind(email, `handle-${email}`, now)
+    .first<{ id: number }>();
+  if (!row) throw new Error("memberSession: no user");
+  const entries = Object.entries(roles);
+  if (entries.length > 0) {
+    await env.DB.batch(
+      entries.map(([domainId, role]) =>
+        env.DB.prepare(
+          "INSERT INTO user_domains (user_id, domain_id, role, created_at) VALUES (?, ?, ?, ?)",
+        ).bind(row.id, Number(domainId), role, now),
+      ),
+    );
+  }
+  const { setCookie } = await createSession(env as AppEnv, row.id, null, now);
+  return { cookie: setCookie.split(";")[0] as string, userId: row.id };
 }

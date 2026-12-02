@@ -9,7 +9,7 @@ If the user asks to install, deploy, update, or add a domain, follow `.claude/sk
 ## Rules for all changes
 
 - Never store, log, or send IP addresses. This includes the D1 database, `console.log`, queues, and calls to Fathom or other services.
-- Do not remove or change referrer data. Reports use it.
+- Do not remove or change referrer data. Reports use it. Three exceptions only: a raw click keeps the `Referer` header cut to 1,024 characters. The daily totals keep the 20 referrer hosts with the most clicks for each link and day, and `(other)` for the rest. An imported YOURLS click log keeps referrer hosts only, in the daily totals.
 - Keep `observability.enabled` set to `false` in `wrangler.jsonc`.
 - Every table that holds links, clicks, tokens, or settings has a `domain_id` column. Every query must filter by `domain_id`.
 - An API token works on one domain only. Check the token's domain against the request `Host`.
@@ -25,3 +25,4 @@ If the user asks to install, deploy, update, or add a domain, follow `.claude/sk
 - The root (`/`) of each domain follows that domain's root setting: redirect (301 or 302), link-in-bio page, or 404.
 - `/login` and `/admin/*` work only on `PRIMARY_DOMAIN`. On other domains, redirect them to the same path on `PRIMARY_DOMAIN`.
 - Keep the redirect path fast. It must not wait for the click write. Use `ctx.waitUntil()`.
+- Every code path that writes many rows (clicks, the daily job, imports) checks the write budget first (`src/budget.ts`), in the same batch as the write where it can. At a D1 daily limit no query runs, so every redirect fails. `0` means no limit (Workers Paid plan). Count the rows in `write_usage`.

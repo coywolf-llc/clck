@@ -7,7 +7,7 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "dev": "wrangler dev --infer-origin-from-routes=false",
+    "dev": "wrangler dev --infer-origin-from-routes=false --test-scheduled",
     "build": "vite build --config admin/vite.config.ts && node scripts/check-build.mjs",
     "types": "wrangler types --strict-vars=false",
     "typecheck": "wrangler types --strict-vars=false >/dev/null && tsc -p tsconfig.worker.json && tsc -p tsconfig.node.json && tsc -p admin/tsconfig.json",
@@ -19,12 +19,13 @@
     "deploy": "node scripts/check-config.mjs && node scripts/sync-routes.mjs && npm run build && npm run db:migrate:remote && wrangler deploy",
     "setup": "node scripts/setup.mjs",
     "cf": "node scripts/cf.mjs",
-    "import:yourls": "node scripts/import-yourls.mjs"
+    "import:yourls": "node --experimental-strip-types scripts/import-yourls.mjs"
   },
   "dependencies": {
     "@hono/standard-validator": "^0.4.1",
     "@simplewebauthn/server": "^14.1.0",
     "hono": "^4.13.23",
+    "isbot": "^5.2.5",
     "otpauth": "^9.6.0",
     "valibot": "^1.5.0"
   },

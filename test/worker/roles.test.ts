@@ -1,0 +1,504 @@
+import { env } from "cloudflare:test";
+import { beforeEach, describe, expect, it } from "vitest";
+import { createSession } from "../../src/auth/sessions";
+import type { AppEnv } from "../../src/env";
+import { adminApi } from "../../src/routes/admin-api/app";
+import { resetDb, seedDomain, seedLink, sortClicksErrors } from "./helpers/db";
+import { api, type Member, memberSession, type Owner, setupOwner } from "./helpers/request";
+
+/**
+ * Roles for each domain (docs/plan-phase-2.md, Task 9, Q44). The owner has every domain. Any
+ * other user has only the domains of its `user_domains` rows: no row is a 404, as for a
+ * domain that does not exist, and a viewer gets 403 on every route that changes data.
+ */
+
+let owner: Owner;
+let a: number;
+let b: number;
+let c: number;
+let linkA: number;
+let linkB: number;
+let linkC: number;
+
+const MUTATING = new Set(["POST", "PATCH", "PUT", "DELETE"]);
+
+/** Every route of the admin API under `/domains/:domainId`, from the router itself. */
+function domainRoutes(): { method: string; path: string }[] {
+  const seen = new Set<string>();
+  const out: { method: string; path: string }[] = [];
+  for (const r of adminApi.routes) {
+    if (r.method === "ALL") continue; // middleware
+    const path = r.path.replace(/^\/admin\/api/, "");
+    if (path !== "/domains/:domainId" && !path.startsWith("/domains/:domainId/")) continue;
+    const key = `${r.method} ${path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ method: r.method, path });
+  }
+  return out;
+}
+
+/** A route path with real IDs. `:id` is a link of the domain (or a token, which then is unknown). */
+function fill(path: string, domainId: number, linkId: number): string {
+  return path
+    .replace(":domainId", String(domainId))
+    .replace(":id", String(linkId))
+    .replace(/:[A-Za-z]+/g, "1");
+}
+
+/** The routes that change data and that only the owner may use (Q65, Task 9). */
+const OWNER_ONLY = new Set([
+  "PATCH /domains/:domainId",
+  "DELETE /domains/:domainId",
+  "POST /domains/:domainId/tokens",
+  "DELETE /domains/:domainId/tokens/:id",
+  // The YOURLS import (Task 12).
+  "POST /domains/:domainId/import/runs",
+  "POST /domains/:domainId/import/runs/:runId/links",
+  "POST /domains/:domainId/import/runs/:runId/totals",
+  "POST /domains/:domainId/import/runs/:runId/finish",
+  "POST /domains/:domainId/import/runs/:runId/clear",
+]);
+
+/** Bodies that make the routes for editors work. */
+const BODIES: Record<string, unknown> = {
+  "POST /domains/:domainId/links": { destination: "https://example.com/new" },
+  "PATCH /domains/:domainId/links/:id": { title: "Changed" },
+};
+
+async function call(
+  method: string,
+  path: string,
+  cookie: string,
+  body?: unknown,
+): Promise<Response> {
+  return api(path, {
+    method,
+    cookie,
+    ...(MUTATING.has(method) ? { body: body ?? {} } : {}),
+  });
+}
+
+async function linkCount(domainId: number): Promise<number> {
+  return (
+    (await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM links WHERE domain_id = ? AND deleted_at IS NULL",
+    )
+      .bind(domainId)
+      .first<number>("n")) ?? 0
+  );
+}
+
+describe("roles for each domain", () => {
+  beforeEach(async () => {
+    await resetDb();
+    owner = await setupOwner();
+    a = (await env.DB.prepare("SELECT id FROM domains WHERE is_primary = 1").first<number>(
+      "id",
+    )) as number;
+    b = await seedDomain({ hostname: "b.example.net" });
+    c = await seedDomain({ hostname: "c.example.net" });
+    linkA = await seedLink(a, "a1", "https://example.com/a");
+    linkB = await seedLink(b, "b1", "https://example.com/b");
+    linkC = await seedLink(c, "c1", "https://example.com/c");
+  });
+
+  it("finds the domain routes to test, so the loops below are not empty", () => {
+    const keys = domainRoutes().map((r) => `${r.method} ${r.path}`);
+    for (const k of [
+      "GET /domains/:domainId/links",
+      "POST /domains/:domainId/links",
+      "PATCH /domains/:domainId/links/:id",
+      "DELETE /domains/:domainId/links/:id",
+      "GET /domains/:domainId/stats",
+      "GET /domains/:domainId/links/:id/stats.csv",
+      "GET /domains/:domainId/tokens",
+      ...OWNER_ONLY,
+    ]) {
+      expect(keys).toContain(k);
+    }
+  });
+
+  it("gives 404 on every domain route for a user without a membership", async () => {
+    const outsider = await memberSession("out@example.com", { [a]: "editor" });
+    const unknown = await api("/domains/999999/links", { cookie: outsider.cookie });
+    expect(unknown.status).toBe(404);
+    const unknownBody = await unknown.json();
+    for (const r of domainRoutes()) {
+      const res = await call(
+        r.method,
+        fill(r.path, c, linkC),
+        outsider.cookie,
+        BODIES[`${r.method} ${r.path}`],
+      );
+      expect(res.status, `${r.method} ${r.path}`).toBe(404);
+      // The same answer as for a domain that does not exist.
+      expect(await res.json(), `${r.method} ${r.path}`).toEqual(unknownBody);
+    }
+    // Nothing changed on domain C.
+    expect(await linkCount(c)).toBe(1);
+    expect(
+      await env.DB.prepare("SELECT hostname FROM domains WHERE id = ?").bind(c).first("hostname"),
+    ).toBe("c.example.net");
+  });
+
+  it("gives 403 on every route of a viewer's domain that changes data, and works for the editor", async () => {
+    const user = await memberSession("mixed@example.com", { [a]: "editor", [b]: "viewer" });
+    const mutating = domainRoutes().filter((r) => MUTATING.has(r.method));
+    expect(mutating.length).toBeGreaterThanOrEqual(7);
+
+    for (const r of mutating) {
+      const key = `${r.method} ${r.path}`;
+      const res = await call(r.method, fill(r.path, b, linkB), user.cookie, BODIES[key]);
+      expect(res.status, `${key} on the viewer's domain`).toBe(403);
+    }
+    expect(await linkCount(b)).toBe(1);
+
+    for (const r of mutating) {
+      const key = `${r.method} ${r.path}`;
+      const res = await call(r.method, fill(r.path, a, linkA), user.cookie, BODIES[key]);
+      if (OWNER_ONLY.has(key)) {
+        expect(res.status, `${key} is for the owner`).toBe(403);
+      } else {
+        expect(res.status, `${key} on the editor's domain`).toBeLessThan(300);
+      }
+    }
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
+  it("lets a viewer read the domain", async () => {
+    const viewer = await memberSession("v@example.com", { [b]: "viewer" });
+    for (const path of [
+      `/domains/${b}/links`,
+      `/domains/${b}/links/${linkB}`,
+      `/domains/${b}/stats`,
+      `/domains/${b}/links/${linkB}/stats`,
+      `/domains/${b}/links/${linkB}/stats.csv`,
+      `/domains/${b}/stats.csv`,
+      `/domains/${b}/slug-check?slug=x`,
+      `/domains/${b}/utm-values?field=source`,
+    ]) {
+      expect((await api(path, { cookie: viewer.cookie })).status, path).toBe(200);
+    }
+    // The usage notes are for the owner only.
+    const stats = (await (await api(`/domains/${b}/stats`, { cookie: viewer.cookie })).json()) as {
+      usage?: unknown;
+    };
+    expect(stats.usage).toBeUndefined();
+  });
+
+  it("applies a role change on the next request of a session that was open before", async () => {
+    const user = await memberSession("ed@example.com", { [a]: "editor" });
+    const made = await api(`/domains/${a}/links`, {
+      body: { destination: "https://example.com/1" },
+      cookie: user.cookie,
+    });
+    expect(made.status).toBe(201);
+
+    const change = await api(`/users/${user.userId}`, {
+      method: "PATCH",
+      body: { domains: [{ id: a, role: "viewer" }] },
+      cookie: owner.cookie,
+    });
+    expect(change.status).toBe(200);
+    const again = await api(`/domains/${a}/links`, {
+      body: { destination: "https://example.com/2" },
+      cookie: user.cookie,
+    });
+    expect(again.status).toBe(403);
+    expect((await api(`/domains/${a}/links`, { cookie: user.cookie })).status).toBe(200);
+
+    // No role at all: the domain is gone for the user.
+    await api(`/users/${user.userId}`, {
+      method: "PATCH",
+      body: { domains: [] },
+      cookie: owner.cookie,
+    });
+    expect((await api(`/domains/${a}/links`, { cookie: user.cookie })).status).toBe(404);
+    const event = await env.DB.prepare(
+      "SELECT target FROM auth_events WHERE type = 'user_roles_changed' ORDER BY id DESC",
+    ).first("target");
+    expect(event).toBe("ed@example.com");
+  });
+
+  it("ends the sessions of a removed user and keeps the user's links", async () => {
+    const user = await memberSession("gone@example.com", { [a]: "editor" });
+    const made = await api(`/domains/${a}/links`, {
+      body: { destination: "https://example.com/kept", slug: "kept" },
+      cookie: user.cookie,
+    });
+    expect(made.status).toBe(201);
+    expect((await api("/me", { cookie: user.cookie })).status).toBe(200);
+
+    const wrong = await api(`/users/${user.userId}`, {
+      method: "DELETE",
+      body: { confirm: "other@example.com" },
+      cookie: owner.cookie,
+    });
+    expect(wrong.status).toBe(400);
+    const empty = await api(`/users/${user.userId}`, {
+      method: "DELETE",
+      body: { confirm: "" },
+      cookie: owner.cookie,
+    });
+    expect(empty.status).toBe(400);
+    const removed = await api(`/users/${user.userId}`, {
+      method: "DELETE",
+      body: { confirm: " Gone@Example.com " },
+      cookie: owner.cookie,
+    });
+    expect(removed.status).toBe(204);
+
+    expect((await api("/me", { cookie: user.cookie })).status).toBe(401);
+    expect((await api(`/domains/${a}/links`, { cookie: user.cookie })).status).toBe(401);
+    const link = await env.DB.prepare(
+      "SELECT created_by FROM links WHERE domain_id = ? AND slug = 'kept'",
+    )
+      .bind(a)
+      .first();
+    expect(link).toEqual({ created_by: null });
+    for (const table of ["sessions", "user_domains", "passkeys", "recovery_codes"]) {
+      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE user_id = ?`)
+        .bind(user.userId)
+        .first<number>("n");
+      expect(n, table).toBe(0);
+    }
+    const event = await env.DB.prepare(
+      "SELECT user_id, target FROM auth_events WHERE type = 'user_removed'",
+    ).first();
+    expect(event).toEqual({ user_id: owner.userId, target: "gone@example.com" });
+  });
+
+  it("shows only the user's domains in /me, the domain list, and All domains", async () => {
+    const user = await memberSession("two@example.com", { [a]: "viewer", [b]: "editor" });
+
+    const me = (await (await api("/me", { cookie: user.cookie })).json()) as {
+      user: { role: string };
+      domains: { id: number; role: string }[];
+      cloudflare?: unknown;
+    };
+    expect(me.user.role).toBe("viewer");
+    expect(me.cloudflare).toBeUndefined();
+    expect(me.domains.map((d) => [d.id, d.role])).toEqual([
+      [a, "viewer"],
+      [b, "editor"],
+    ]);
+
+    const list = (await (await api("/domains", { cookie: user.cookie })).json()) as {
+      domains: { id: number; role: string; members?: number }[];
+    };
+    expect(list.domains.map((d) => [d.id, d.role])).toEqual([
+      [a, "viewer"],
+      [b, "editor"],
+    ]);
+    expect(list.domains.every((d) => d.members === undefined)).toBe(true);
+
+    const all = (await (await api("/links?scope=all", { cookie: user.cookie })).json()) as {
+      links: { slug: string }[];
+    };
+    expect(all.links.map((l) => l.slug).sort()).toEqual(["a1", "b1"]);
+
+    // The owner sees every domain, with the number of members (the owner included).
+    const ownerMe = (await (await api("/me", { cookie: owner.cookie })).json()) as {
+      domains: { id: number; role: string }[];
+    };
+    expect(ownerMe.domains.map((d) => [d.id, d.role])).toEqual([
+      [a, "owner"],
+      [b, "owner"],
+      [c, "owner"],
+    ]);
+    const ownerList = (await (await api("/domains", { cookie: owner.cookie })).json()) as {
+      domains: { id: number; members: number }[];
+    };
+    expect(ownerList.domains.map((d) => [d.id, d.members])).toEqual([
+      [a, 2],
+      [b, 2],
+      [c, 1],
+    ]);
+    const ownerAll = (await (await api("/links?scope=all", { cookie: owner.cookie })).json()) as {
+      links: { slug: string }[];
+    };
+    expect(ownerAll.links.map((l) => l.slug).sort()).toEqual(["a1", "b1", "c1"]);
+
+    // A user without any membership sees no domain and no link.
+    const none = await memberSession("none@example.com", {});
+    const noneMe = (await (await api("/me", { cookie: none.cookie })).json()) as {
+      domains: unknown[];
+    };
+    expect(noneMe.domains).toEqual([]);
+    const noneAll = (await (await api("/links?scope=all", { cookie: none.cookie })).json()) as {
+      links: unknown[];
+    };
+    expect(noneAll.links).toEqual([]);
+  });
+
+  it("keeps the owner-only areas for the owner", async () => {
+    const editor = await memberSession("ed@example.com", { [a]: "editor", [b]: "editor" });
+    const checks: [string, string, unknown?][] = [
+      ["POST", "/domains", { hostname: "x.example" }],
+      ["GET", `/domains/${a}/tokens`],
+      ["POST", `/domains/${a}/tokens`, { name: "t", scopes: ["links:read"] }],
+      ["PATCH", `/domains/${b}`, { rootMode: "not_found" }],
+      ["DELETE", `/domains/${b}`, { confirm: "b.example.net" }],
+      ["GET", "/users"],
+      ["PATCH", `/users/${editor.userId}`, { domains: [] }],
+      ["DELETE", `/users/${owner.userId}`, { confirm: "owner@example.com" }],
+      ["GET", "/invites"],
+      ["POST", "/invites", { email: "x@example.com", domains: [{ id: a, role: "editor" }] }],
+      ["DELETE", "/invites/1"],
+      ["GET", "/cloudflare/status"],
+    ];
+    for (const [method, path, body] of checks) {
+      const res = await call(method, path, editor.cookie, body);
+      expect(res.status, `${method} ${path}`).toBe(403);
+    }
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM invites").first<number>("n")).toBe(0);
+    expect(await linkCount(b)).toBe(1);
+  });
+
+  it("gives nothing for users.role = 'editor': only user_domains decides", async () => {
+    // A row from before Q44, or made by hand.
+    const row = await env.DB.prepare(
+      "INSERT INTO users (email, webauthn_user_id, role, created_at) VALUES ('old@example.com', 'old', 'editor', ?) RETURNING id",
+    )
+      .bind(Date.now())
+      .first<{ id: number }>();
+    const userId = (row as { id: number }).id;
+    const { setCookie } = await createSession(env as AppEnv, userId, null);
+    const cookie = setCookie.split(";")[0] as string;
+    expect((await api(`/domains/${a}/links`, { cookie })).status).toBe(404);
+    expect(
+      (await api(`/domains/${a}/links`, { body: { destination: "https://e.org/" }, cookie }))
+        .status,
+    ).toBe(404);
+    expect((await api("/domains", { body: { hostname: "x.example" }, cookie })).status).toBe(403);
+
+    await env.DB.prepare(
+      "INSERT INTO user_domains (user_id, domain_id, role, created_at) VALUES (?, ?, 'viewer', 0)",
+    )
+      .bind(userId, a)
+      .run();
+    expect((await api(`/domains/${a}/links`, { cookie })).status).toBe(200);
+    expect(
+      (await api(`/domains/${a}/links`, { body: { destination: "https://e.org/" }, cookie }))
+        .status,
+    ).toBe(403);
+  });
+
+  it("needs a fresh session to change roles or remove a user, and refuses the owner's row", async () => {
+    const user = await memberSession("ed@example.com", { [a]: "editor" });
+    const old = await createSession(env as AppEnv, owner.userId, null, Date.now() - 16 * 60_000);
+    const stale = old.setCookie.split(";")[0] as string;
+    const patch = await api(`/users/${user.userId}`, {
+      method: "PATCH",
+      body: { domains: [] },
+      cookie: stale,
+    });
+    expect(patch.status).toBe(403);
+    expect(await patch.json()).toMatchObject({ error: { code: "reauth_required" } });
+    const del = await api(`/users/${user.userId}`, {
+      method: "DELETE",
+      body: { confirm: "ed@example.com" },
+      cookie: stale,
+    });
+    expect(del.status).toBe(403);
+    expect(
+      await env.DB.prepare("SELECT role FROM user_domains WHERE user_id = ?")
+        .bind(user.userId)
+        .first("role"),
+    ).toBe("editor");
+
+    const ownPatch = await api(`/users/${owner.userId}`, {
+      method: "PATCH",
+      body: { domains: [{ id: a, role: "viewer" }] },
+      cookie: owner.cookie,
+    });
+    expect(ownPatch.status).toBe(409);
+    const ownDelete = await api(`/users/${owner.userId}`, {
+      method: "DELETE",
+      body: { confirm: "owner@example.com" },
+      cookie: owner.cookie,
+    });
+    expect(ownDelete.status).toBe(409);
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM user_domains WHERE user_id = ?")
+        .bind(owner.userId)
+        .first<number>("n"),
+    ).toBe(0);
+    expect(
+      await env.DB.prepare("SELECT role FROM users WHERE id = ?").bind(owner.userId).first("role"),
+    ).toBe("owner");
+  });
+
+  it("refuses the owner role, unknown domains, and repeated domains in a role change", async () => {
+    const user = await memberSession("ed@example.com", { [a]: "editor" });
+    for (const domains of [
+      [{ id: a, role: "owner" }],
+      [{ id: 999_999, role: "viewer" }],
+      [
+        { id: a, role: "viewer" },
+        { id: a, role: "editor" },
+      ],
+      "all",
+    ]) {
+      const res = await api(`/users/${user.userId}`, {
+        method: "PATCH",
+        body: { domains },
+        cookie: owner.cookie,
+      });
+      expect(res.status, JSON.stringify(domains)).toBe(400);
+    }
+    expect(
+      await env.DB.prepare("SELECT role FROM users WHERE id = ?").bind(user.userId).first("role"),
+    ).toBe("viewer");
+    expect(
+      await env.DB.prepare("SELECT role FROM user_domains WHERE user_id = ?")
+        .bind(user.userId)
+        .first("role"),
+    ).toBe("editor");
+  });
+
+  it("lists users with their domains and roles", async () => {
+    const user: Member = await memberSession("ed@example.com", { [a]: "editor", [c]: "viewer" });
+    const res = (await (await api("/users", { cookie: owner.cookie })).json()) as {
+      users: { id: number; email: string; owner: boolean; domains: unknown[] }[];
+    };
+    expect(res.users.map((u) => [u.email, u.owner])).toEqual([
+      ["owner@example.com", true],
+      ["ed@example.com", false],
+    ]);
+    expect(res.users[0]?.domains).toEqual([]);
+    expect(res.users[1]).toMatchObject({
+      id: user.userId,
+      domains: [
+        { id: a, hostname: "links.example.com", role: "editor" },
+        { id: c, hostname: "c.example.net", role: "viewer" },
+      ],
+    });
+  });
+
+  it("deletes the memberships and invite roles of a removed domain", async () => {
+    const user = await memberSession("ed@example.com", { [a]: "editor", [c]: "viewer" });
+    await env.DB.prepare("DELETE FROM link_totals WHERE domain_id = ?").bind(c).run();
+    await env.DB.prepare("DELETE FROM links WHERE domain_id = ?").bind(c).run();
+    const invite = await api("/invites", {
+      body: { email: "new@example.com", domains: [{ id: c, role: "viewer" }] },
+      cookie: owner.cookie,
+    });
+    expect(invite.status).toBe(201);
+    const res = await api(`/domains/${c}`, {
+      method: "DELETE",
+      body: { confirm: "c.example.net" },
+      cookie: owner.cookie,
+    });
+    expect(res.status).toBe(204);
+    expect(
+      await env.DB.prepare("SELECT domain_id FROM user_domains WHERE user_id = ?")
+        .bind(user.userId)
+        .all(),
+    ).toMatchObject({ results: [{ domain_id: a }] });
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM invite_domains").first<number>("n"),
+    ).toBe(0);
+  });
+});

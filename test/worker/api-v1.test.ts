@@ -48,6 +48,30 @@ describe("REST API", () => {
     expect((await call(A, "/links", tokA)).status).toBe(200);
   });
 
+  it("lists a page of 100 links with their tags", async () => {
+    // A page of 100 links needs more than 100 values for the tag read. D1 allows 100 bound
+    // parameters for one statement, so the link IDs go in as one JSON parameter.
+    await env.DB.prepare(
+      `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 100)
+       INSERT INTO links (domain_id, slug, destination, status_code, query_mode, created_at, updated_at)
+       SELECT ?1, 'p' || i, 'https://example.com/' || i, 301, 'pass', i, i FROM seq`,
+    )
+      .bind(aId)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO link_tags (domain_id, link_id, tag)
+       SELECT domain_id, id, 'news' FROM links WHERE domain_id = ?1`,
+    )
+      .bind(aId)
+      .run();
+    const tok = await token(aId, ["links:read"]);
+    const res = await call(A, "/links?limit=100", tok);
+    expect(res.status).toBe(200);
+    const page = (await res.json()) as { links: { tags: string[] }[] };
+    expect(page.links).toHaveLength(100);
+    expect(page.links.every((l) => l.tags.join(",") === "news")).toBe(true);
+  });
+
   it("gives 401 for a missing, wrong, or expired token, and 403 without the scope", async () => {
     expect((await call(A, "/links", null)).status).toBe(401);
     expect((await call(A, "/links", "clck_wrong")).status).toBe(401);
@@ -137,7 +161,7 @@ describe("REST API", () => {
     expect(list.links).toHaveLength(0);
   });
 
-  it("serves an OpenAPI 3.1 document with every Phase 1 route", async () => {
+  it("serves an OpenAPI 3.1 document with every route", async () => {
     const res = await call(A, "/openapi.json", null);
     expect(res.status).toBe(200);
     const doc = (await res.json()) as {
@@ -147,6 +171,9 @@ describe("REST API", () => {
     expect(doc.openapi).toBe("3.1.0");
     expect(Object.keys(doc.paths["/links"] ?? {}).sort()).toEqual(["get", "post"]);
     expect(Object.keys(doc.paths["/links/{id}"] ?? {}).sort()).toEqual(["delete", "get", "patch"]);
+    expect(Object.keys(doc.paths["/links/{id}/stats"] ?? {})).toEqual(["get"]);
+    expect(Object.keys(doc.paths["/stats"] ?? {})).toEqual(["get"]);
+    expect(JSON.stringify(doc.paths["/stats"])).toContain("stats:read");
   });
 
   it("answers 400 for a body that is not JSON", async () => {

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ADMIN_TOKEN_PERMISSIONS } from "../../shared/cloudflare";
 import { App } from "../src/app";
 import { formValues } from "../src/screens/Cloudflare";
-import { goTo, ME, mockApi } from "./helpers";
+import { goTo, ME, memberMe, mockApi } from "./helpers";
 
 const CONNECTED = { ...ME, cloudflare: { configured: true } };
 const ZONE = "0123456789abcdef0123456789abcdef";
@@ -125,7 +125,7 @@ describe("Cloudflare screen", () => {
     expect(await screen.findByRole("link", { name: "Cloudflare" })).toBeTruthy();
     cleanup();
     goTo("/admin/cloudflare");
-    mockApi({ "GET /me": () => ({ body: { ...ME, user: { ...ME.user, role: "editor" } } }) });
+    mockApi({ "GET /me": () => ({ body: memberMe({ 1: "editor" }) }) });
     render(<App />);
     expect(await screen.findByRole("link", { name: "Links" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Cloudflare" })).toBeNull();

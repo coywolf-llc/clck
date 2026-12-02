@@ -2,7 +2,21 @@
 // wrangler.jsonc still has a placeholder value that would make the deploy fail.
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { varProblem } from "./cf.mjs";
 import { parseJsonc } from "./jsonc.mjs";
+import { limitsLine, limitWarnings } from "./lib/limits.mjs";
+
+/**
+ * The vars that src/config.ts reads. A value that is not valid does not stop the deploy:
+ * the Worker then uses the default (for UNIQUE_VISITORS: off).
+ */
+const CHECKED_VARS = [
+  "UNIQUE_VISITORS",
+  "RAW_CLICK_RETENTION_DAYS",
+  "D1_WRITE_BUDGET",
+  "MAX_CLICKS_PER_DAY",
+  "STORAGE_GUARD_MB",
+];
 
 export function checkConfig(config) {
   const problems = [];
@@ -40,7 +54,35 @@ export function configWarnings(config) {
       `vars.WORKER_NAME (${workerName}) is not the Worker name (${config.name}). The Cloudflare screen in the admin uses WORKER_NAME. Set it to ${config.name}.`,
     );
   }
+  for (const name of CHECKED_VARS) {
+    const value = config.vars?.[name];
+    // A missing var has its default, which fits the Workers Free plan.
+    if (value === undefined) continue;
+    // The Worker trims the values, and reads UNIQUE_VISITORS without case.
+    const text = String(value).trim();
+    const problem = varProblem(
+      name,
+      name === "UNIQUE_VISITORS" ? text.toLowerCase() : text,
+      config,
+    );
+    if (problem) {
+      const fallback = name === "UNIQUE_VISITORS" ? "off" : "its default";
+      warnings.push(
+        `vars.${name} (${JSON.stringify(value)}) is not valid, so the Worker uses ${fallback}. ${problem}`,
+      );
+    }
+  }
+  // Limits that do not fit together (src/budget.ts).
+  warnings.push(...limitWarnings(config.vars));
   return warnings;
+}
+
+/**
+ * The limits that this deploy uses, in one line. An update (`git pull`) can add the limit
+ * vars with the Workers Free plan values, so every deploy says which limits are active.
+ */
+export function limitsNote(config) {
+  return limitsLine(config.vars);
 }
 
 /** True when this file is the script that Node.js runs (not an import). */
@@ -60,6 +102,7 @@ function isMain() {
 if (isMain()) {
   const config = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
   for (const w of configWarnings(config)) console.warn(`WARNING: ${w}\n`);
+  console.log(`${limitsNote(config)}\n`);
   const problems = checkConfig(config);
   if (problems.length > 0) {
     console.error("The deploy stopped. Fix wrangler.jsonc first:\n");

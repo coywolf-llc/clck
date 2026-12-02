@@ -1,3 +1,4 @@
+import { visibleDomains } from "../../auth/access";
 import { readSignedChallenge, signChallenge, useSignedChallenge } from "../../auth/challenges";
 import { logEvent } from "../../auth/events";
 import { createSession, endSession, isFresh, readSession } from "../../auth/sessions";
@@ -7,7 +8,7 @@ import {
   userHandleOf,
   verifyAuthentication,
 } from "../../auth/webauthn";
-import { ensurePrimaryDomain, listDomains } from "../../db/domains";
+import { ensurePrimaryDomain } from "../../db/domains";
 import { countUserPasskeys, findPasskeyByCredentialId, markPasskeyUsed } from "../../db/passkeys";
 import { first } from "../../db/query";
 import { countUnusedRecoveryCodes } from "../../db/recovery-codes";
@@ -15,7 +16,7 @@ import { findUserById } from "../../db/users";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
 import type { AdminApp } from "./index";
-import { jsonBody, requireSession } from "./index";
+import { isOwner, jsonBody, requireSession } from "./index";
 
 /** Passkey sign-in, sign-out, and /me (spec section 10). */
 export function authRoutes(app: AdminApp): void {
@@ -85,7 +86,7 @@ export function authRoutes(app: AdminApp): void {
     // Makes the primary domain row again if PRIMARY_DOMAIN changed (plan Q6).
     await ensurePrimaryDomain(db, primaryHostname(c.env));
     const [domains, passkeys, recoveryCodes, totp] = await Promise.all([
-      listDomains(db),
+      visibleDomains(db, session.user),
       countUserPasskeys(db, session.user_id),
       countUnusedRecoveryCodes(db, session.user_id),
       first<{ confirmed_at: number | null }>(
@@ -98,7 +99,8 @@ export function authRoutes(app: AdminApp): void {
       user: { id: session.user.id, email: session.user.email, role: session.user.role },
       primaryDomain: primaryHostname(c.env),
       localMode: isLocalMode(c.env),
-      domains: domains.map((d) => ({
+      // Only the user's domains, each with the user's role on it (Q44). The owner has all.
+      domains: domains.map(({ domain: d, role }) => ({
         id: d.id,
         hostname: d.hostname,
         isPrimary: d.is_primary === 1,
@@ -108,6 +110,7 @@ export function authRoutes(app: AdminApp): void {
         rootStatus: d.root_status,
         notFoundMode: d.not_found_mode,
         defaultStatus: d.default_status,
+        role,
       })),
       methods: {
         passkeys,
@@ -116,8 +119,10 @@ export function authRoutes(app: AdminApp): void {
         recoveryCodes,
       },
       session: { fresh: isFresh(session), createdAt: new Date(session.created_at).toISOString() },
-      // Only whether the optional admin token is set. Never the token.
-      cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) },
+      // Only whether the optional admin token is set, and only for the owner. Never the token.
+      ...(isOwner(session)
+        ? { cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) } }
+        : {}),
     });
   });
 }

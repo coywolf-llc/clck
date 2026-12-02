@@ -14,7 +14,7 @@ import {
   ServiceError,
   searchLinks,
 } from "../../src/links/service";
-import { resetDb, seedDomain } from "./helpers/db";
+import { resetDb, seedDomain, setLinkTotals, sortClicksErrors } from "./helpers/db";
 
 const admin = { userId: null, source: "admin" as const };
 const api = { userId: null, source: "api" as const };
@@ -314,6 +314,83 @@ describe("links service", () => {
     expect(
       (await searchLinks(env.DB, a.id, { source: "api" })).links.map((l) => l.link.slug),
     ).toEqual(["t2"]);
+  });
+
+  it("makes the link_totals row of a new link in the same batch (Q52)", async () => {
+    const { link } = await createLink(
+      env.DB,
+      a,
+      { destination: "https://example.com/n", slug: "new", tags: ["x"] },
+      admin,
+    );
+    // A random slug, an external key, and each source that makes links.
+    await createLink(env.DB, a, { destination: "https://example.com/r" }, api);
+    await createLink(env.DB, b, { destination: "https://example.com/k", external_key: "k:1" }, api);
+    expect(
+      await env.DB.prepare(
+        "SELECT clicks, bots, imported, imported_bots, sort_clicks FROM link_totals WHERE domain_id = ? AND link_id = ?",
+      )
+        .bind(a.id, link.id)
+        .first(),
+    ).toEqual({ clicks: 0, bots: 0, imported: 0, imported_bots: 0, sort_clicks: 0 });
+    expect(await sortClicksErrors()).toEqual([]);
+
+    // A link whose slug is taken makes no row: the batch is one transaction.
+    await expectError(
+      createLink(env.DB, a, { destination: "https://example.com/n", slug: "NEW" }, admin),
+      409,
+      "slug_taken",
+    );
+    const count = await env.DB.prepare("SELECT COUNT(*) AS n FROM link_totals").first<number>("n");
+    expect(count).toBe(3);
+  });
+
+  it("sorts by all-time clicks, pages from the cursor, and keeps the filters (Q52)", async () => {
+    const made: Record<string, number> = {};
+    for (const [slug, clicks, extra] of [
+      ["low", 1, { tags: ["promo"] }],
+      ["mid", 5, { utm: { campaign: "spring" } }],
+      ["top", 9, { tags: ["promo"] }],
+      ["tie-1", 5, {}],
+      ["gone", 50, {}],
+      ["zero", 0, {}],
+    ] as const) {
+      const { link } = await createLink(
+        env.DB,
+        a,
+        { destination: `https://example.com/${slug}`, slug, ...extra },
+        slug === "zero" ? api : admin,
+      );
+      made[slug] = link.id;
+      await setLinkTotals(a.id, link.id, { clicks, bots: 2 }).run();
+    }
+    await removeLink(env.DB, a.id, made.gone as number);
+    // Another domain's link with more clicks is never in the list.
+    const { link: other } = await createLink(
+      env.DB,
+      b,
+      { destination: "https://example.com/b", slug: "big" },
+      admin,
+    );
+    await setLinkTotals(b.id, other.id, { clicks: 99 }).run();
+
+    const slugs = async (q: Parameters<typeof searchLinks>[2]) =>
+      (await searchLinks(env.DB, a.id, { sort: "clicks", ...q })).links.map((l) => l.link.slug);
+    // Ties: the newest link (the higher ID) first.
+    expect(await slugs({})).toEqual(["top", "tie-1", "mid", "low", "zero"]);
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await searchLinks(env.DB, a.id, { sort: "clicks", limit: 2, cursor });
+      seen.push(...page.links.map((l) => l.link.slug));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    expect(seen).toEqual(["top", "tie-1", "mid", "low", "zero"]);
+    expect(await slugs({ tag: "promo" })).toEqual(["top", "low"]);
+    expect(await slugs({ campaign: "spring" })).toEqual(["mid"]);
+    expect(await slugs({ source: "api" })).toEqual(["zero"]);
+    expect(await slugs({ q: "i" })).toEqual(["tie-1", "mid"]);
+    expect(await sortClicksErrors()).toEqual([]);
   });
 
   it("changes only the UTM fields that a patch has", async () => {

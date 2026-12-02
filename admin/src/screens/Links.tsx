@@ -1,9 +1,22 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "../api/client";
+import { dayOf, formatDay, parseDay } from "../../../shared/day";
+import { apiFetch, apiReport, errorMessage } from "../api/client";
+import { Sparkline, type Stat, StatCards, sparklineLabel } from "../components/charts";
 import { CopyButton } from "../components/copy";
 import { ConfirmDialog } from "../components/dialog";
 import { PageHeading } from "../components/page";
+import { TableWrap } from "../components/table";
 import { type LinkItem, SOURCE_LABELS } from "../links";
+import {
+  changeText,
+  type DomainStats,
+  dateTime,
+  formatNumber,
+  longDate,
+  type SeriesDay,
+  type UsageNotes,
+  UTC_NOTE,
+} from "../reports";
 import { useApp } from "../state";
 
 const SEARCH_MIN = 2;
@@ -19,12 +32,19 @@ function isTyping(target: EventTarget | null): boolean {
   );
 }
 
-/** Links list (Main.dc.html, Phase 1 parts): search directly above the table. */
+type Sort = "newest" | "clicks";
+
+/**
+ * Links list (Main.dc.html within Phase 2): the totals cards of the active domain, the
+ * owner's notes, search directly above the table, and for each link its all-time clicks
+ * and a 14-day sparkline.
+ */
 export function Links() {
-  const { active, domain, canEditLinks, toast } = useApp();
+  const { me, active, domain, canEditLinks, toast } = useApp();
   const [q, setQ] = useState("");
   const [tag, setTag] = useState("");
   const [source, setSource] = useState("");
+  const [sort, setSort] = useState<Sort>("newest");
   const [items, setItems] = useState<LinkItem[]>([]);
   const [next, setNext] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -41,9 +61,11 @@ export function Links() {
 
   const pathFor = (cursor?: string) => {
     const params = new URLSearchParams();
+    if (!all) params.set("stats", "1");
     if (query) params.set("q", query);
     if (!all && tag.trim()) params.set("tag", tag.trim());
     if (!all && source) params.set("source", source);
+    if (!all && sort !== "newest") params.set("sort", sort);
     if (cursor) params.set("cursor", cursor);
     if (all) return `/links?scope=all${params.size ? `&${params}` : ""}`;
     return `/domains/${active}/links${params.size ? `?${params}` : ""}`;
@@ -74,7 +96,7 @@ export function Links() {
       query ? 250 : 0,
     );
     return () => clearTimeout(timer);
-  }, [active, query, tag, source]);
+  }, [active, query, tag, source, sort]);
 
   // "/" moves focus to the search box.
   useEffect(() => {
@@ -118,7 +140,9 @@ export function Links() {
     }
   };
 
-  const subtitle = all ? "All domains · read only" : (domain?.hostname ?? "");
+  const subtitle = all
+    ? "All domains · read only"
+    : `${domain?.hostname ?? ""}${domain?.role === "viewer" ? " · viewer, read only" : ""}`;
 
   return (
     <section class="stack" aria-labelledby="page-title">
@@ -134,11 +158,18 @@ export function Links() {
         ) : null}
       </div>
 
-      {all ? (
+      {active === "all" && me.domains.length === 0 ? (
         <p class="note">
-          This view shows links of every domain. It is read only. Choose a domain to change links.
+          You have no domains yet. Ask the owner of this CLCK to give you a role on a domain.
         </p>
-      ) : null}
+      ) : active === "all" ? (
+        <p class="note">
+          This view shows links of {me.user.role === "owner" ? "every domain" : "your domains"}. It
+          is read only. Choose a domain to change links and to see clicks.
+        </p>
+      ) : (
+        <Overview domainId={active} />
+      )}
 
       <search>
         <form class="cluster" onSubmit={(e) => e.preventDefault()}>
@@ -172,6 +203,18 @@ export function Links() {
                   value={tag}
                   onInput={(e) => setTag((e.currentTarget as HTMLInputElement).value)}
                 />
+              </div>
+              <div class="field grow-1">
+                <label for="sort">Sort</label>
+                <select
+                  id="sort"
+                  class="select"
+                  value={sort}
+                  onChange={(e) => setSort((e.currentTarget as HTMLSelectElement).value as Sort)}
+                >
+                  <option value="newest">Newest</option>
+                  <option value="clicks">Clicks, all time</option>
+                </select>
               </div>
               <div class="field grow-1">
                 <label for="source-filter">Source</label>
@@ -212,14 +255,22 @@ export function Links() {
       ) : null}
 
       {items.length > 0 ? (
-        <div class="table-wrap">
-          <table>
+        <TableWrap label="Links">
+          <table class={all ? undefined : "links-table"}>
             <caption class="visually-hidden">Links</caption>
             <thead>
               <tr>
                 <th scope="col">Short link</th>
                 <th scope="col">Destination</th>
                 <th scope="col">Tags</th>
+                {all ? null : (
+                  <>
+                    <th scope="col">Last 14 days</th>
+                    <th scope="col" class="num">
+                      Clicks, all time
+                    </th>
+                  </>
+                )}
                 <th scope="col">{all ? "Domain" : "Actions"}</th>
               </tr>
             </thead>
@@ -228,14 +279,21 @@ export function Links() {
                 <tr key={`${link.domain ?? ""}${link.id}`}>
                   <td>
                     <div class="stack-sm">
-                      <a
-                        class="slug"
-                        href={link.short_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        /{link.slug}
-                      </a>
+                      {all ? (
+                        <a
+                          class="slug"
+                          href={link.short_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          /{link.slug}
+                        </a>
+                      ) : (
+                        // The report of the link (LinkDetail.dc.html), as in Main.dc.html.
+                        <a class="slug" href={`/admin/links/${link.id}/stats`}>
+                          /{link.slug}
+                        </a>
+                      )}
                       <CopyButton text={link.short_url} label="Copy" small />
                     </div>
                   </td>
@@ -256,6 +314,7 @@ export function Links() {
                       </ul>
                     ) : null}
                   </td>
+                  {all ? null : <ClickCells link={link} />}
                   <td>
                     {all ? (
                       link.domain
@@ -278,7 +337,7 @@ export function Links() {
               ))}
             </tbody>
           </table>
-        </div>
+        </TableWrap>
       ) : null}
 
       {next ? (
@@ -303,5 +362,196 @@ export function Links() {
         <p>The short link stops working. Its slug stays taken and cannot be used again.</p>
       </ConfirmDialog>
     </section>
+  );
+}
+
+/** The two click cells of a row: the 14-day sparkline and the all-time clicks. */
+function ClickCells(props: { link: LinkItem }) {
+  const stats = props.link.stats;
+  const days = stats?.last_14_days ?? new Array<number>(14).fill(0);
+  return (
+    <>
+      <td>
+        <Sparkline values={days} label={sparklineLabel(days)} />
+      </td>
+      <td class="num">
+        <strong>{formatNumber(stats?.all_time ?? 0)}</strong>
+      </td>
+    </>
+  );
+}
+
+/**
+ * The totals of the active domain for the last 30 days, and the notes for the owner. The
+ * report is kept in memory for 60 seconds (apiReport). While another domain loads, the old
+ * numbers stay, marked as busy, so the page does not jump.
+ */
+function Overview(props: { domainId: number }) {
+  const [data, setData] = useState<{ domainId: number; report: DomainStats } | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    setFailed(null);
+    apiReport<DomainStats>(`/domains/${props.domainId}/stats`)
+      .then((report) => {
+        if (live) setData({ domainId: props.domainId, report });
+      })
+      .catch((error) => {
+        if (live) setFailed(errorMessage(error));
+      });
+    return () => {
+      live = false;
+    };
+  }, [props.domainId]);
+
+  if (failed) {
+    return (
+      <p class="error-text" role="alert">
+        The totals did not load. {failed}
+      </p>
+    );
+  }
+  if (!data) return <p class="muted">Loading totals…</p>;
+  const r = data.report;
+  const busy = data.domainId !== props.domainId;
+  const period = `${r.days} days`;
+  const stats: Stat[] = [
+    {
+      label: `Clicks, ${period}`,
+      value: formatNumber(r.totals.clicks),
+      sub: changeText(r.totals.clicks, r.previous.totals.clicks, period),
+    },
+    {
+      label: "Unique visitors",
+      value: formatNumber(r.totals.estimated_uniques ?? 0),
+      sub: "Estimated. IP addresses are never stored.",
+    },
+    {
+      label: "Bot clicks filtered",
+      value: formatNumber(r.totals.bots),
+      sub: "Not counted in the clicks",
+    },
+  ];
+  if (r.totals.imported > 0) {
+    stats.push({
+      label: `Imported clicks, ${period}`,
+      value: formatNumber(r.totals.imported),
+      sub: "From the YOURLS import",
+    });
+  }
+  return (
+    <>
+      {r.usage && !busy ? <OwnerNotes usage={r.usage} today={r.today} series={r.series} /> : null}
+      <div class="stack-sm">
+        <StatCards stats={stats} label={`Totals of the last ${period}`} busy={busy} />
+        <p class="muted small">
+          {UTC_NOTE} Bot clicks are not counted. Your own clicks are not counted while you are
+          signed in, but only on the primary domain. IP addresses are never stored.
+        </p>
+      </div>
+    </>
+  );
+}
+
+const JOB_LATE_MS = 36 * 60 * 60 * 1000;
+
+/**
+ * Why the daily job needs the owner's attention (Task 4, Task 7), or an empty list:
+ * - the last good run is more than 36 hours ago,
+ * - a domain is more than one day behind (`lag_days` > 1),
+ * - a step of the last run has a code that is not `ok`,
+ * - the job never ran, but there are clicks of a day before yesterday, which the job
+ *   should have rolled up. (A new install with no clicks gets no warning.)
+ */
+export function jobProblems(
+  usage: UsageNotes,
+  now: number,
+  today: string,
+  series: SeriesDay[],
+): string[] {
+  const status = usage.cron_status;
+  if (!status) {
+    const todayDay = parseDay(today) ?? dayOf(now);
+    const before = formatDay(todayDay - 1);
+    const old = series.some((d) => d.date < before && d.clicks + d.bots > 0);
+    return old ? ["It has not run yet. It runs each day at 06:17 UTC."] : [];
+  }
+  const out: string[] = [];
+  const lastOk = status.last_ok_at ? Date.parse(status.last_ok_at) : null;
+  const started = status.started_at ? Date.parse(status.started_at) : null;
+  if (lastOk !== null) {
+    if (now - lastOk > JOB_LATE_MS) {
+      out.push(
+        `Its last run in which every step ended well was ${dateTime(status.last_ok_at ?? "")}.`,
+      );
+    }
+  } else if (started === null || now - started > JOB_LATE_MS) {
+    out.push("No run has ended well yet.");
+  }
+  if (status.lag_days !== null && status.lag_days > 1) {
+    out.push(`It is ${formatNumber(status.lag_days)} days behind with the daily totals.`);
+  }
+  const failed = Object.entries(status.steps).filter(([, code]) => code !== "ok");
+  if (failed.length > 0) {
+    const when = status.ended_at ? ` (${dateTime(status.ended_at)})` : "";
+    const list = failed.map(([step, code]) => `${step}: ${code}`).join(", ");
+    out.push(`In its last run${when}, these steps did not end with ok: ${list}.`);
+  }
+  return out;
+}
+
+/** The notes for the owner: clicks stopped today, the storage warning, and the daily job. */
+function OwnerNotes(props: { usage: UsageNotes; today: string; series: SeriesDay[] }) {
+  const { usage } = props;
+  const job = jobProblems(usage, Date.now(), props.today, props.series);
+  const storage = usage.storage_warning;
+  if (!usage.clicks_stopped && !storage && job.length === 0) return null;
+  return (
+    <div class="stack-sm">
+      {usage.clicks_stopped ? (
+        <div class="note warn stack-sm">
+          <p>
+            <strong>Clicks are not recorded today.</strong> The click limit (
+            <code>MAX_CLICKS_PER_DAY</code>) or the write budget (<code>D1_WRITE_BUDGET</code>) was
+            reached. Redirects still work. Clicks are recorded again from 00:00 UTC.
+          </p>
+          <p>If this happens often, see "Plan limits" in docs/setup.md.</p>
+        </div>
+      ) : null}
+      {storage ? (
+        <div class="note warn stack-sm">
+          <p>
+            <strong>
+              The database is {formatNumber(Math.round(storage.size_bytes / 1_000_000))} MB. The
+              storage guard is {formatNumber(storage.guard_mb)} MB.
+            </strong>{" "}
+            Since {longDate(storage.at.slice(0, 10))}, the daily job deletes the oldest raw clicks
+            that are already in the daily totals, and then the oldest breakdown rows. Link and
+            domain totals are kept.
+          </p>
+          <p>
+            Lower <code>RAW_CLICK_RETENTION_DAYS</code>, or use the Workers Paid plan. See "Plan
+            limits" in docs/setup.md.
+          </p>
+        </div>
+      ) : null}
+      {job.length > 0 ? (
+        <div class="note warn stack-sm">
+          <p>
+            <strong>The daily job needs your attention.</strong>
+          </p>
+          <ul class="note-list">
+            {job.map((text) => (
+              <li key={text}>{text}</li>
+            ))}
+          </ul>
+          <p>
+            Reports still include the clicks of days that are not rolled up. See "The daily job" in
+            docs/setup.md for what each code means and what to do.
+          </p>
+        </div>
+      ) : null}
+    </div>
   );
 }

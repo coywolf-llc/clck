@@ -1,9 +1,10 @@
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { createMiddleware } from "hono/factory";
+import { domainAccess, isOwnerUser, roleAllows } from "../../auth/access";
 import { ConfigError } from "../../auth/crypto";
 import { isFresh, readSession, type SessionWithUser } from "../../auth/sessions";
 import { uaSummary } from "../../auth/ua-summary";
-import type { DomainRow, Role } from "../../db/types";
+import type { DomainRole, DomainRow, MemberRole } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { jsonError } from "../../http/errors";
 import { checkOrigin } from "../../http/origin";
@@ -14,6 +15,8 @@ export type AdminVars = {
   ua: string | null;
   /** Set by the routes under /domains/:domainId. */
   domain: DomainRow;
+  /** The user's role on `domain`, read from D1 for this request (Q44). */
+  domainRole: DomainRole;
 };
 
 export type AdminEnv = { Bindings: AppEnv; Variables: AdminVars };
@@ -45,27 +48,84 @@ export function errorResponse(err: unknown): Response {
   return jsonError(500, "internal", "Something went wrong. Try again.");
 }
 
-const ROLE_RANK: Record<Role, number> = { viewer: 1, editor: 2, owner: 3 };
-
-/** Middleware: needs a valid session, and at least `role`. */
-export function requireSession(role: Role = "viewer") {
+/**
+ * Middleware: needs a valid session. `requireSession("owner")` also needs the owner. Roles
+ * on a domain come from `user_domains` (requireDomainAccess and requireDomainRole), never
+ * from `users.role`: for a user who is not the owner it is `viewer` and gives nothing (Q44).
+ */
+export function requireSession(only?: "owner") {
   return createMiddleware<AdminEnv>(async (c, next) => {
     const session = await readSession(c.env, c.req.raw);
     if (!session) return jsonError(401, "signed_out", "Sign in to continue.");
-    if (ROLE_RANK[session.user.role] < ROLE_RANK[role]) {
-      return jsonError(403, "forbidden", "Your role does not allow this.");
-    }
+    if (only === "owner" && !isOwner(session)) return forbidden();
     c.set("session", session);
+    await next();
+  });
+}
+
+const forbidden = () => jsonError(403, "forbidden", "Your role does not allow this.");
+
+/** True when the user of the session is the owner of the install. */
+export function isOwner(session: SessionWithUser): boolean {
+  return isOwnerUser(session.user);
+}
+
+/** The session that requireSession() set, or undefined when no such middleware ran. */
+function sessionOf(c: Context<AdminEnv>): SessionWithUser | undefined {
+  return c.get("session") as SessionWithUser | undefined;
+}
+
+/**
+ * Middleware: only the owner. Use it after requireSession(). Without a session in the
+ * context it refuses, so a route that forgot requireSession() fails closed.
+ */
+export const requireOwner = createMiddleware<AdminEnv>(async (c, next) => {
+  const session = sessionOf(c);
+  if (!session) return jsonError(401, "signed_out", "Sign in to continue.");
+  if (!isOwner(session)) return forbidden();
+  await next();
+});
+
+/**
+ * Middleware for every route under `/domains/:domainId`: loads the domain and the user's
+ * role on it into the context, or answers 404. Use it after requireSession(). This is the
+ * one place where the access to a domain is checked (Q44). The owner has every domain. Any
+ * other user needs a `user_domains` row: without one, the answer is the same 404 as for a
+ * domain that does not exist. The role is read from D1 for each request.
+ */
+export const requireDomainAccess = createMiddleware<AdminEnv>(async (c, next) => {
+  const session = sessionOf(c);
+  if (!session) return jsonError(401, "signed_out", "Sign in to continue.");
+  const access = await domainAccess(c.env.DB, session.user, Number(c.req.param("domainId")));
+  if (!access) return jsonError(404, "not_found", "There is no such domain.");
+  c.set("domain", access.domain);
+  c.set("domainRole", access.role);
+  await next();
+});
+
+/**
+ * Middleware: at least `needed` on the domain of the path. Use it after requireDomainAccess.
+ * Without a role in the context it refuses.
+ */
+export function requireDomainRole(needed: MemberRole) {
+  return createMiddleware<AdminEnv>(async (c, next) => {
+    const role = c.get("domainRole") as DomainRole | undefined;
+    if (!role || !roleAllows(role, needed)) {
+      return jsonError(403, "forbidden", "Your role on this domain does not allow this.");
+    }
     await next();
   });
 }
 
 /**
  * Sensitive changes need a session younger than 15 minutes (plan Q28): account changes,
- * Cloudflare changes, and domain removal. Use it after requireSession().
+ * Cloudflare changes, domain removal, invites, role changes, and user removal. Use it after
+ * requireSession().
  */
 export const requireFresh = createMiddleware<AdminEnv>(async (c, next) => {
-  if (!isFresh(c.get("session"))) {
+  const session = sessionOf(c);
+  if (!session) return jsonError(401, "signed_out", "Sign in to continue.");
+  if (!isFresh(session)) {
     return jsonError(
       403,
       "reauth_required",

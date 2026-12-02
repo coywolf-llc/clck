@@ -1,15 +1,28 @@
-import { createExecutionContext, env } from "cloudflare:test";
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildDestination } from "../../shared/build-url";
 import { handleRequest } from "../../src/app";
 import type { AppEnv } from "../../src/env";
+import { CHROME_UA, fixedSource, isolate, openLink, wrapDb } from "./helpers/clicks";
 import { resetDb, seedDomain, seedLink } from "./helpers/db";
 
 const HOST = "https://two.example.net";
 const get = (path: string, init?: RequestInit) =>
   exports.default.fetch(`${HOST}${path}`, { redirect: "manual", ...init });
 const noUtm = { source: null, medium: null, campaign: null, term: null, content: null, extra: {} };
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Clicks with a referrer that only one test sends. The tests that use exports.default.fetch
+ * write their clicks in the background, so a test counts only its own clicks.
+ */
+async function clicksWithReferrer(referrer: string): Promise<number> {
+  const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE referrer = ?")
+    .bind(referrer)
+    .first<{ n: number }>();
+  return row?.n ?? 0;
+}
 
 let domainId: number;
 
@@ -44,6 +57,23 @@ describe("redirect path", () => {
     await seedLink(domainId, "ref", "https://example.com/");
     const res = await get("/ref");
     expect(res.headers.get("Referrer-Policy")).toBeNull();
+  });
+
+  it("keeps Cache-Control on 301 and 308 and sends no Referrer-Policy while it records clicks (spec section 17)", async () => {
+    const recorder = isolate(fixedSource({ now: Date.now() }));
+    for (const status of [301, 302, 307, 308]) {
+      await seedLink(domainId, `rec${status}`, "https://example.com/", { status_code: status });
+      const referrer = `https://headers.example/${status}`;
+      const res = await openLink(`${HOST}/rec${status}`, {
+        headers: { "User-Agent": CHROME_UA, Referer: referrer },
+        recorder,
+      });
+      expect(res.status).toBe(status);
+      const expected = status === 301 || status === 308 ? "private, max-age=90" : null;
+      expect(res.headers.get("Cache-Control")).toBe(expected);
+      expect(res.headers.get("Referrer-Policy")).toBeNull();
+      expect(await clicksWithReferrer(referrer)).toBe(1);
+    }
   });
 
   it("finds the slug without case on a domain that is not case-sensitive", async () => {
@@ -101,33 +131,137 @@ describe("redirect path", () => {
     expect((await get("/drop?x=1")).headers.get("Location")).toBe("https://example.com/d");
   });
 
-  it("makes one D1 query and no D1 write", async () => {
+  it("the response needs one query, and every other statement runs inside waitUntil", async () => {
     await seedLink(domainId, "hot", "https://example.com/hot");
-    const statements: string[] = [];
-    const db = new Proxy(env.DB, {
-      get(target, prop, receiver) {
-        if (prop === "prepare") {
-          return (sql: string) => {
-            statements.push(sql);
-            return target.prepare(sql);
-          };
-        }
-        if (prop === "batch" || prop === "exec") {
-          return () => {
-            throw new Error(`${String(prop)} on the hot path`);
-          };
-        }
-        return Reflect.get(target, prop, receiver);
+    const log: string[] = [];
+    const db = wrapDb(env.DB, {
+      onPrepare: (sql) => log.push(`prepare: ${sql.replace(/\s+/g, " ").trim()}`),
+      beforeBatch: () => {
+        log.push("batch");
       },
     });
+    const ctx = createExecutionContext();
+    const waitUntil = ctx.waitUntil.bind(ctx);
+    ctx.waitUntil = (promise) => {
+      log.push("waitUntil");
+      waitUntil(promise);
+    };
     const res = await handleRequest(
-      new Request(`${HOST}/hot`),
+      new Request(`${HOST}/hot`, { headers: { "User-Agent": CHROME_UA } }),
       { ...env, DB: db } as AppEnv,
-      createExecutionContext(),
+      ctx,
+      isolate(fixedSource({ now: Date.now(), sample: "always" })),
     );
     expect(res.status).toBe(301);
-    expect(statements).toHaveLength(1);
-    expect(statements[0]).toMatch(/^\s*SELECT/);
+    await waitOnExecutionContext(ctx);
+
+    // One SELECT (the lookup), then waitUntil, then only the click statements.
+    expect(log[0]).toMatch(/^prepare: SELECT d\.id AS d_id/);
+    expect(log[1]).toBe("waitUntil");
+    const later = log.slice(2);
+    expect(later.filter((l) => l === "waitUntil")).toEqual([]);
+    for (const entry of later) {
+      expect(entry).toMatch(/^batch$|^prepare: .*\b(salts|clicks|write_usage)\b/);
+    }
+    expect(later.some((l) => l.startsWith("prepare: INSERT OR IGNORE INTO clicks"))).toBe(true);
+    expect(later).toContain("batch");
+  });
+
+  it("the response arrives while the click write is still waiting (spec section 17)", async () => {
+    await seedLink(domainId, "gate", "https://example.com/gate");
+    let openGate = () => {};
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    let waiting = 0;
+    const wait = async () => {
+      waiting += 1;
+      await gate;
+    };
+    // The first statement (the lookup) runs as usual. Every later statement and every
+    // batch waits for the gate.
+    const db = wrapDb(env.DB, {
+      beforeRun: (_sql, index) => (index === 0 ? undefined : wait()),
+      beforeBatch: wait,
+    });
+    const ctx = createExecutionContext();
+    const referrer = "https://gate.example/section-17";
+    const pending = handleRequest(
+      new Request(`${HOST}/gate`, { headers: { "User-Agent": CHROME_UA, Referer: referrer } }),
+      { ...env, DB: db } as AppEnv,
+      ctx,
+      isolate(fixedSource({ now: Date.now() })),
+    );
+    try {
+      const first = await Promise.race([pending, sleep(1000).then(() => "no response")]);
+      expect(first).toBeInstanceOf(Response);
+      expect((first as Response).status).toBe(301);
+      // The click function started, and it is waiting at the gate.
+      expect(waiting).toBeGreaterThan(0);
+      expect(await clicksWithReferrer(referrer)).toBe(0);
+    } finally {
+      openGate();
+    }
+    await waitOnExecutionContext(ctx);
+    expect(await clicksWithReferrer(referrer)).toBe(1);
+  });
+
+  it("the response arrives when the click writes never finish", async () => {
+    await seedLink(domainId, "stuck", "https://example.com/stuck");
+    const never = () => new Promise<void>(() => {});
+    const db = wrapDb(env.DB, {
+      beforeRun: (_sql, index) => (index === 0 ? undefined : never()),
+      beforeBatch: never,
+    });
+    const kept: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => {
+        kept.push(promise);
+      },
+      passThroughOnException: () => {},
+      props: {},
+    } as unknown as ExecutionContext;
+    const res = await Promise.race([
+      handleRequest(
+        new Request(`${HOST}/stuck`, { headers: { "User-Agent": CHROME_UA } }),
+        { ...env, DB: db } as AppEnv,
+        ctx,
+        isolate(fixedSource({ now: Date.now() })),
+      ),
+      sleep(1000).then(() => "no response"),
+    ]);
+    expect(res).toBeInstanceOf(Response);
+    expect((res as Response).status).toBe(301);
+    expect(kept).toHaveLength(1);
+  });
+
+  it("redirects and logs nothing when D1 refuses the click write", async () => {
+    await seedLink(domainId, "limit", "https://example.com/limit");
+    const refuse = () => {
+      throw new Error("D1_ERROR: Exceeded maximum daily row writes: SQLITE_ERROR");
+    };
+    const db = wrapDb(env.DB, {
+      beforeRun: (_sql, index) => (index === 0 ? undefined : refuse()),
+      beforeBatch: refuse,
+    });
+    const spies = (["log", "info", "warn", "error", "debug", "trace"] as const).map((name) =>
+      vi.spyOn(console, name),
+    );
+    try {
+      const ctx = createExecutionContext();
+      const res = await handleRequest(
+        new Request(`${HOST}/limit`, { headers: { "User-Agent": CHROME_UA } }),
+        { ...env, DB: db } as AppEnv,
+        ctx,
+        isolate(fixedSource({ now: Date.now() })),
+      );
+      expect(res.status).toBe(301);
+      expect(res.headers.get("Location")).toBe("https://example.com/limit");
+      await expect(waitOnExecutionContext(ctx)).resolves.toBeUndefined();
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 
   it("drops a visitor's UTM parameter in another case", async () => {

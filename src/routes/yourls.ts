@@ -1,16 +1,30 @@
 import { normalizeSlug } from "../../shared/slug";
 import { checkToken, type Scope } from "../auth/api-tokens";
 import { first } from "../db/query";
+import type { StatsFilter } from "../db/reports";
 import type { DomainRow, LinkRow } from "../db/types";
 import type { AppEnv } from "../env";
 import { domainBaseUrl } from "../http/context";
 import { checkDestination, createLink, ServiceError } from "../links/service";
+import {
+  allTimeClicksPart,
+  type DomainLinkTotals,
+  domainLinkTotalsPart,
+  runParts,
+  statsLinksPart,
+} from "../reports/service";
 
 /**
- * YOURLS-compatible API (spec section 11): `shorturl` and `expand` in Phase 1, with
- * `format=json|xml|simple` (default xml, as in YOURLS). Auth: `signature=<api token>`,
- * the plain form only. Differences from YOURLS 1.9: no `ip` key, no `jsonp`, and the
- * title is not fetched from the destination.
+ * YOURLS-compatible API (spec section 11): `shorturl`, `expand`, `url-stats`, `stats`, and
+ * `db-stats`, with `format=json|xml|simple` (default xml, as in YOURLS). Auth:
+ * `signature=<api token>`, the plain form only. The keys, their order, and the messages
+ * follow the YOURLS 1.9.2 source (`includes/functions-api.php`, `functions.php`,
+ * `functions-shorturls.php`). Differences from YOURLS 1.9: no `ip` key, no `jsonp`, the
+ * title is not fetched from the destination, and (Q51) `clicks` has no bot clicks and
+ * `limit` of `stats` is at most 100.
+ *
+ * `clicks` of a link is the same number in every answer: the YOURLS offset of an imported
+ * link, plus its live and imported clicks without bots (src/reports/service.ts).
  */
 
 type Output = Record<string, unknown> & { simple?: string };
@@ -29,6 +43,12 @@ function yourlsDate(ms: number): string {
 function xmlEscape(text: string): string {
   return text.replace(/[<>&'"]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
+
+/** The `simple` answer of the stats actions, as in YOURLS. */
+const NEED_FORMAT = "Need either XML or JSON format for stats";
+
+/** The most links that one `stats` call returns (Q51). YOURLS has no limit. */
+export const STATS_MAX_LIMIT = 100;
 
 function xmlValue(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -54,7 +74,8 @@ function output(format: string, out: Output): Response {
   }
   if (format === "xml") {
     headers.set("Content-Type", "application/xml; charset=utf-8");
-    const body = `<?xml version="1.0" encoding="UTF-8"?>\n<result>${xmlValue(rest)}</result>`;
+    // YOURLS 1.9 encodes with spatie/array-to-xml, whose root element is `root`.
+    const body = `<?xml version="1.0" encoding="UTF-8"?>\n<root>${xmlValue(rest)}</root>\n`;
     return new Response(body, { status: code, headers });
   }
   headers.set("Content-Type", "text/plain; charset=utf-8");
@@ -166,6 +187,7 @@ async function shorturl(
   }
   const existing = await existingForDestination(env.DB, domain.id, destination);
   if (existing) {
+    const clicks = await allTimeClicks(env.DB, domain.id, existing.id);
     return {
       ...fail(
         "error:url",
@@ -176,7 +198,7 @@ async function shorturl(
         url: destination,
         title: existing.title ?? "",
         date: yourlsDate(existing.created_at),
-        clicks: existing.imported_click_offset,
+        clicks,
       },
       title: existing.title ?? "",
       shorturl: `${base}/${existing.slug}`,
@@ -214,12 +236,22 @@ async function shorturl(
   }
 }
 
-async function expand(
+/** The all-time clicks of one link without bots (Q51), the number of every answer. */
+async function allTimeClicks(db: D1Database, domainId: number, linkId: number): Promise<number> {
+  const [clicks] = await runParts(db, [allTimeClicksPart(db, domainId, [linkId])] as const);
+  return clicks.get(linkId) ?? 0;
+}
+
+/**
+ * The link of the `shorturl` parameter: a slug, or a full short URL of this domain. Like
+ * YOURLS, the site prefix is removed first. Deleted links are not found.
+ */
+async function linkOfShorturl(
   env: AppEnv,
   domain: DomainRow,
   p: URLSearchParams,
   base: string,
-): Promise<Output> {
+): Promise<{ slug: string; link: LinkRow | null }> {
   let keyword = (p.get("shorturl") ?? "").trim();
   // Accept either https://<domain>/abc or abc.
   for (const prefix of [`${base}/`, `https://${domain.hostname}/`, `http://${domain.hostname}/`]) {
@@ -234,6 +266,16 @@ async function expand(
         slug,
       )
     : null;
+  return { slug, link };
+}
+
+async function expand(
+  env: AppEnv,
+  domain: DomainRow,
+  p: URLSearchParams,
+  base: string,
+): Promise<Output> {
+  const { slug, link } = await linkOfShorturl(env, domain, p, base);
   if (!link) {
     return {
       keyword: slug,
@@ -253,9 +295,117 @@ async function expand(
   };
 }
 
-const ACTIONS: Record<string, { scope: Scope; run: typeof shorturl }> = {
-  shorturl: { scope: "links:write", run: shorturl },
-  expand: { scope: "links:read", run: expand },
+/** A link as YOURLS lists it in `url-stats` and `stats`, without the `ip` key. */
+function statsLink(
+  base: string,
+  link: Pick<LinkRow, "slug" | "destination" | "title" | "created_at">,
+  clicks: number,
+) {
+  return {
+    shorturl: `${base}/${link.slug}`,
+    url: link.destination,
+    title: link.title ?? "",
+    timestamp: yourlsDate(link.created_at),
+    clicks,
+  };
+}
+
+/** `url-stats` (yourls_get_keyword_stats): one link and its clicks. */
+async function urlStats(
+  env: AppEnv,
+  domain: DomainRow,
+  p: URLSearchParams,
+  base: string,
+): Promise<Output> {
+  const { link } = await linkOfShorturl(env, domain, p, base);
+  if (!link) {
+    return { statusCode: 404, message: "Error: short URL not found", simple: NEED_FORMAT };
+  }
+  const clicks = await allTimeClicks(env.DB, domain.id, link.id);
+  return {
+    statusCode: 200,
+    message: "success",
+    link: statsLink(base, link, clicks),
+    simple: NEED_FORMAT,
+  };
+}
+
+/** PHP `intval()` of a request value: leading digits with a sign, else 0. */
+function intval(value: string | null): number {
+  const m = /^\s*([+-]?\d+)/.exec(value ?? "");
+  if (!m) return 0;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** The YOURLS filters. Any other value means `top`, as in YOURLS. */
+function statsFilter(value: string | null): StatsFilter {
+  switch (value) {
+    case "bottom":
+    case "last":
+      return value;
+    case "rand":
+    case "random":
+      return "random";
+    default:
+      return "top";
+  }
+}
+
+/**
+ * `stats` (yourls_get_stats): with a `limit` above 0, a page of links in the order of the
+ * filter, as `link_1`, `link_2`, …; then the totals of the domain. Without a `limit`, or
+ * with `limit` 0, or when the page is empty, there is no `links` key, as in YOURLS.
+ * `top` and `bottom` read `link_totals` and today's raw clicks, not the click history.
+ */
+async function stats(
+  env: AppEnv,
+  domain: DomainRow,
+  p: URLSearchParams,
+  base: string,
+): Promise<Output> {
+  const limit = Math.min(intval(p.get("limit")), STATS_MAX_LIMIT);
+  const start = Math.min(Math.max(intval(p.get("start")), 0), 1_000_000_000);
+  const totals = domainLinkTotalsPart(env.DB, domain.id);
+  const out: Output = {};
+  let totalsResult: DomainLinkTotals;
+  if (limit > 0) {
+    const page = statsLinksPart(env.DB, domain.id, statsFilter(p.get("filter")), limit, start);
+    const [rows, t] = await runParts(env.DB, [page, totals] as const);
+    totalsResult = t;
+    if (rows.length > 0) {
+      out.links = Object.fromEntries(
+        rows.map((row, i) => [`link_${i + 1}`, statsLink(base, row, row.clicks)]),
+      );
+    }
+  } else {
+    [totalsResult] = await runParts(env.DB, [totals] as const);
+  }
+  out.stats = totalsResult;
+  out.statusCode = 200;
+  out.message = "success";
+  out.simple = NEED_FORMAT;
+  return out;
+}
+
+/** `db-stats` (yourls_get_db_stats): the links of the domain and their clicks. */
+async function dbStats(env: AppEnv, domain: DomainRow): Promise<Output> {
+  const [totals] = await runParts(env.DB, [domainLinkTotalsPart(env.DB, domain.id)] as const);
+  return { "db-stats": totals, statusCode: 200, simple: NEED_FORMAT, message: "success" };
+}
+
+type Action = (env: AppEnv, domain: DomainRow, p: URLSearchParams, base: string) => Promise<Output>;
+
+/**
+ * The actions and their scopes (spec section 11). One scope of the list is enough. The
+ * three stats actions need `links:read` or `stats:read`.
+ */
+const ACTIONS: Record<string, { scopes: readonly Scope[]; run: Action }> = {
+  shorturl: { scopes: ["links:write"], run: shorturl },
+  expand: { scopes: ["links:read"], run: expand },
+  "url-stats": { scopes: ["links:read", "stats:read"], run: urlStats },
+  stats: { scopes: ["links:read", "stats:read"], run: stats },
+  "db-stats": { scopes: ["links:read", "stats:read"], run: dbStats },
 };
 
 export async function yourlsApi(
@@ -278,9 +428,10 @@ export async function yourlsApi(
     });
   }
   // Like YOURLS: the token is checked before the action.
-  const action = ACTIONS[p.get("action") ?? ""];
+  const name = p.get("action") ?? "";
+  const action = Object.hasOwn(ACTIONS, name) ? ACTIONS[name] : undefined;
   const signature = p.get("signature");
-  const check = await checkToken(env.DB, signature, domain, action?.scope ?? null, ctx);
+  const check = await checkToken(env.DB, signature, domain, action?.scopes ?? null, ctx);
   if (!check.ok) {
     const message = signature ? "Invalid username or password" : "Please log in";
     return output(format, { simple: message, message, errorCode: 403 });

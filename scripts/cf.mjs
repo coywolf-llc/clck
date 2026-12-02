@@ -25,6 +25,7 @@ import {
 import { backupAndDeleteRecords, restoreDnsRecords } from "./lib/dns-backup.mjs";
 import { normalizeHostname } from "./lib/hostname.mjs";
 import { createIo } from "./lib/io.mjs";
+import { limitWarnings } from "./lib/limits.mjs";
 import { ADMIN_TOKEN_PERMISSIONS, printPermissions } from "./lib/permissions.mjs";
 import {
   childEnv,
@@ -124,7 +125,7 @@ export function parseArgs(argv) {
     if (a === "--") continue;
     if (a.startsWith("--")) {
       const key = a.slice(2);
-      if (key === "confirm" || key === "account" || key === "domain") {
+      if (key === "confirm" || key === "account" || key === "domain" || key === "plan") {
         flags[key] = argv[i + 1];
         // --confirm can be given more than once (setup can need several names).
         if (key === "confirm") flags.confirmed = [...(flags.confirmed ?? []), argv[i + 1]];
@@ -148,10 +149,16 @@ export function varProblem(name, value, config) {
   if (name === "UNIQUE_VISITORS" && value !== "on" && value !== "off") {
     return "UNIQUE_VISITORS is on or off.";
   }
+  // The same ranges as src/config.ts. The Worker uses the default for any other value.
   if (name === "RAW_CLICK_RETENTION_DAYS") {
     const n = Number(value);
-    if (!/^\d+$/.test(value) || n < 1 || n > 3650) {
-      return "RAW_CLICK_RETENTION_DAYS is a whole number of days, 1 to 3650.";
+    if (!/^\d{1,10}$/.test(value) || n < 2 || n > 3650) {
+      return "RAW_CLICK_RETENTION_DAYS is a whole number of days, 2 to 3650.";
+    }
+  }
+  if (["D1_WRITE_BUDGET", "MAX_CLICKS_PER_DAY", "STORAGE_GUARD_MB"].includes(name)) {
+    if (!/^\d{1,10}$/.test(value) || Number(value) > 1_000_000_000) {
+      return `${name} is a whole number from 0 to 1000000000. 0 means no limit.`;
     }
   }
   if (name === "PRIMARY_DOMAIN") {
@@ -357,8 +364,14 @@ async function varsCommand(sub, args, flags, deps) {
   if (name === "PRIMARY_DOMAIN" && !sameHost(value, config.vars?.PRIMARY_DOMAIN)) {
     if (!(await typedConfirm(io, flags, name, PRIMARY_DOMAIN_WARNING))) return 1;
   }
-  writeFileSync(deps.configPath, setVar(text, name, value));
+  const next = setVar(text, name, value);
+  writeFileSync(deps.configPath, next);
   io.print(`Changed ${name} in wrangler.jsonc.`);
+  if (name === "D1_WRITE_BUDGET" || name === "MAX_CLICKS_PER_DAY") {
+    // Limits that do not fit together (src/budget.ts). With `--no-deploy`, the next
+    // `vars set` can still fix it, so this only warns.
+    for (const w of limitWarnings(parseJsonc(next).vars)) io.warn(`WARNING: ${w}`);
+  }
   let deploy = Boolean(flags.deploy);
   if (!flags.deploy && !flags["no-deploy"] && io.interactive) {
     deploy = await io.confirm("Deploy now with npm run deploy?", true);

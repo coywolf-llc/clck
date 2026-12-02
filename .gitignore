@@ -5,9 +5,13 @@ dist/
 .env
 *.sql
 backup*.sql
+# The dry-run report of a YOURLS import holds link data.
+yourls-*.csv
 coverage/
 .DS_Store
 !migrations/*.sql
+# Small dumps made by hand for the importer tests. Never put a real dump here.
+!test/fixtures/yourls/*.sql
 worker-configuration.d.ts
 !test/fixtures/dist/
 .clck-dns-backup-*.json

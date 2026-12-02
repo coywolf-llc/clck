@@ -1,4 +1,10 @@
 import * as v from "valibot";
+import { isSequentialKeyword } from "../../shared/importers/yourls/keywords";
+import {
+  checkDestination as checkDestinationRule,
+  checkUtm,
+  LinkRuleError,
+} from "../../shared/link-rules";
 import {
   firstIssue,
   type LinkCreateInput,
@@ -14,7 +20,8 @@ import {
   SLUG_PROBLEM_TEXT,
   slugProblem,
 } from "../../shared/slug";
-import { normalizeUtm, UTM_FIELDS, type Utm, UtmError, type UtmInput } from "../../shared/utm";
+import { UTM_FIELDS, type Utm, type UtmInput } from "../../shared/utm";
+import { yourlsReservation } from "../db/import-runs";
 import {
   findLinkByExternalKey,
   findLinkById,
@@ -23,6 +30,7 @@ import {
   type LinkChanges,
   type ListFilter,
   listLinks,
+  listLinksByClicks,
   softDeleteLink,
   tagsForLinks,
   updateLink,
@@ -114,36 +122,21 @@ export function toView(row: LinkRow, tags: string[], baseUrl: BaseUrl): LinkView
   };
 }
 
-/** Throws ServiceError unless the destination is an absolute http or https URL. */
+/** A rule error of shared/link-rules.ts as a 400 answer. */
+function ruleError(e: unknown): unknown {
+  return e instanceof LinkRuleError ? new ServiceError(400, e.code, e.message, e.field) : e;
+}
+
+/**
+ * Throws ServiceError unless the destination is an absolute http or https URL. The rule is
+ * in shared/link-rules.ts, so the importers check a destination the same way.
+ */
 export function checkDestination(destination: string): string {
-  let url: URL;
   try {
-    url = new URL(destination);
-  } catch {
-    throw new ServiceError(
-      400,
-      "invalid_destination",
-      "The destination is not a valid URL.",
-      "destination",
-    );
+    return checkDestinationRule(destination);
+  } catch (e) {
+    throw ruleError(e);
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new ServiceError(
-      400,
-      "invalid_destination",
-      "The destination must start with http:// or https://.",
-      "destination",
-    );
-  }
-  if (!url.hostname) {
-    throw new ServiceError(
-      400,
-      "invalid_destination",
-      "The destination has no host.",
-      "destination",
-    );
-  }
-  return url.href;
 }
 
 function normalizeTags(tags: string[] | undefined): string[] | undefined {
@@ -178,10 +171,9 @@ function utmColumns(utm: Utm) {
 
 function parseUtm(input: UtmInput | null | undefined): Utm {
   try {
-    return normalizeUtm(input);
+    return checkUtm(input);
   } catch (e) {
-    if (e instanceof UtmError) throw new ServiceError(400, "invalid_utm", e.message, e.field);
-    throw e;
+    throw ruleError(e);
   }
 }
 
@@ -202,9 +194,29 @@ export type SlugCheck =
   | { available: true; slug: string }
   | {
       available: false;
-      reason: "taken" | "taken_deleted" | "reserved" | "invalid";
+      reason: "taken" | "taken_deleted" | "taken_yourls" | "reserved" | "invalid";
       message: string;
     };
+
+/** The text for a slug that YOURLS gave out before (Q54). */
+export const YOURLS_KEYWORD_TEXT =
+  "The YOURLS install of this domain gave out this slug before. It cannot be used again.";
+
+/**
+ * True when YOURLS could have given out the slug before an import (its number is below the
+ * stored `next_id`, Q54). Such a slug that is not a link stays unused, so an old short link
+ * never points to a new place. Domains without an import have no numbers.
+ */
+async function isYourlsKeyword(db: D1Database, domain: DomainRow, slug: string): Promise<boolean> {
+  const reservation = await yourlsReservation(db, domain.id);
+  if (!reservation) return false;
+  return isSequentialKeyword(
+    slug,
+    reservation.nextId,
+    reservation.convert,
+    domain.case_sensitive === 1,
+  );
+}
 
 /** "Available", or the reason a slug cannot be used on this domain. */
 export async function checkSlug(
@@ -227,6 +239,9 @@ export async function checkSlug(
           reason: "taken_deleted",
           message: "This slug belonged to a deleted link. It cannot be used again.",
         };
+  }
+  if (await isYourlsKeyword(db, domain, normalized)) {
+    return { available: false, reason: "taken_yourls", message: YOURLS_KEYWORD_TEXT };
   }
   return { available: true, slug: normalized };
 }
@@ -284,14 +299,32 @@ export async function createLink(
   if (wanted !== null) {
     const check = await checkSlug(db, domain, wanted);
     if (!check.available) {
-      const status = check.reason === "taken" || check.reason === "taken_deleted" ? 409 : 400;
+      const status =
+        check.reason === "taken" ||
+        check.reason === "taken_deleted" ||
+        check.reason === "taken_yourls"
+          ? 409
+          : 400;
       throw new ServiceError(status, `slug_${check.reason}`, check.message, "slug");
     }
   }
 
+  // A random slug that YOURLS gave out before (Q54) is not used: another one is tried.
+  const reservation = wanted === null ? await yourlsReservation(db, domain.id) : null;
   for (let attempt = 0; attempt < 5; attempt++) {
     const slug =
       wanted !== null ? normalizeSlug(wanted, domain.case_sensitive === 1) : randomSlug();
+    if (
+      reservation &&
+      isSequentialKeyword(
+        slug,
+        reservation.nextId,
+        reservation.convert,
+        domain.case_sensitive === 1,
+      )
+    ) {
+      continue;
+    }
     try {
       const link = await insertLink(db, domain.id, { ...base, slug }, tags, Date.now());
       return { link, tags, created: true };
@@ -413,6 +446,10 @@ export async function removeLink(db: D1Database, domainId: number, id: number): 
   }
 }
 
+/** The order of a links list: newest first, or most all-time clicks first (Q52). */
+export const LINK_SORTS = ["newest", "clicks"] as const;
+export type LinkSort = (typeof LINK_SORTS)[number];
+
 export interface ListQuery {
   q?: string | undefined;
   tag?: string | undefined;
@@ -420,23 +457,44 @@ export interface ListQuery {
   campaign?: string | undefined;
   cursor?: string | undefined;
   limit?: number | undefined;
+  /** Default "newest". */
+  sort?: LinkSort | undefined;
+  /** The largest page. Default 100. */
+  maxLimit?: number | undefined;
 }
 
 export function encodeCursor(row: LinkRow): string {
   return btoa(`${row.created_at}:${row.id}`).replace(/=+$/, "");
 }
 
+function cursorText(cursor: string): string {
+  try {
+    return atob(cursor);
+  } catch {
+    return "";
+  }
+}
+
+function invalidCursor(): ServiceError {
+  return new ServiceError(400, "invalid_cursor", "The cursor is not valid.", "cursor");
+}
+
 /** The position of a list cursor. Throws ServiceError (400) when the cursor is not valid. */
 export function decodeCursor(cursor: string): { createdAt: number; id: number } {
-  let text = "";
-  try {
-    text = atob(cursor);
-  } catch {
-    // handled below
-  }
-  const m = /^(\d+):(\d+)$/.exec(text);
-  if (!m) throw new ServiceError(400, "invalid_cursor", "The cursor is not valid.", "cursor");
+  const m = /^(\d+):(\d+)$/.exec(cursorText(cursor));
+  if (!m) throw invalidCursor();
   return { createdAt: Number(m[1]), id: Number(m[2]) };
+}
+
+/** The cursor of the order "clicks": `c:<all-time clicks>:<id>`. */
+function encodeClicksCursor(clicks: number, id: number): string {
+  return btoa(`c:${clicks}:${id}`).replace(/=+$/, "");
+}
+
+function decodeClicksCursor(cursor: string): { clicks: number; id: number } {
+  const m = /^c:(\d{1,15}):(\d{1,15})$/.exec(cursorText(cursor));
+  if (!m) throw invalidCursor();
+  return { clicks: Number(m[1]), id: Number(m[2]) };
 }
 
 export async function searchLinks(
@@ -444,16 +502,29 @@ export async function searchLinks(
   domainId: number,
   query: ListQuery,
 ): Promise<{ links: { link: LinkRow; tags: string[] }[]; nextCursor: string | null }> {
-  const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50) || 50, 1), 100);
+  const max = query.maxLimit ?? 100;
+  const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50) || 50, 1), max);
+  const byClicks = query.sort === "clicks";
   const filter: ListFilter = {
     q: query.q?.trim() || undefined,
     tag: query.tag?.trim().toLowerCase() || undefined,
     source: query.source?.trim() || undefined,
     campaign: query.campaign?.trim().toLowerCase() || undefined,
-    before: query.cursor ? decodeCursor(query.cursor) : undefined,
+    before: query.cursor && !byClicks ? decodeCursor(query.cursor) : undefined,
+    afterClicks: query.cursor && byClicks ? decodeClicksCursor(query.cursor) : undefined,
     limit,
   };
-  const rows = await listLinks(db, domainId, filter);
+  let rows: LinkRow[];
+  let next: ((last: LinkRow) => string) | null;
+  if (byClicks) {
+    const sorted = await listLinksByClicks(db, domainId, filter);
+    const clicksOf = new Map(sorted.map((r) => [r.id, r.sort_clicks]));
+    rows = sorted;
+    next = (last) => encodeClicksCursor(clicksOf.get(last.id) ?? 0, last.id);
+  } else {
+    rows = await listLinks(db, domainId, filter);
+    next = encodeCursor;
+  }
   const page = rows.slice(0, limit);
   const tags = await tagsForLinks(
     db,
@@ -463,6 +534,6 @@ export async function searchLinks(
   const last = page[page.length - 1];
   return {
     links: page.map((link) => ({ link, tags: tags.get(link.id) ?? [] })),
-    nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
+    nextCursor: rows.length > limit && last ? next(last) : null,
   };
 }

@@ -1,4 +1,6 @@
-/** Row types for the Phase 1 tables (migrations/0001_init.sql). */
+import type { Device } from "../../shared/user-agent";
+
+/** Row types for the D1 tables (migrations/). */
 
 export type RootMode = "redirect" | "bio" | "not_found";
 export type NotFoundMode = "page" | "redirect_root";
@@ -117,4 +119,145 @@ export interface ApiTokenRow {
   last_used_at: number | null;
   created_by: number | null;
   created_at: number;
+}
+
+/* Row types for the Phase 2 click and report tables (migrations/0003_clicks_reports.sql). */
+
+/** The device of a click (shared/user-agent.ts). */
+export type { Device };
+
+/** A breakdown in daily_dim_stats. The column has no CHECK list. The code checks the value. */
+export type StatsDim = "referrer_host" | "country" | "device" | "browser" | "os";
+
+export interface ClickRow {
+  domain_id: number;
+  /** The UTC day of `ts` (shared/day.ts). */
+  day: number;
+  link_id: number;
+  /** A random 53-bit number, made in the Worker. */
+  id: number;
+  ts: number;
+  referrer: string | null;
+  referrer_host: string | null;
+  country: string | null;
+  device: Device | null;
+  browser: string | null;
+  os: string | null;
+  is_bot: 0 | 1;
+  /** The first 8 bytes of the uniques hash, until the daily job rolls up the day (Q70). */
+  visitor_hash: ArrayBuffer | null;
+}
+
+export interface SaltRow {
+  day: number;
+  salt: ArrayBuffer;
+}
+
+export interface DailyLinkStatsRow {
+  domain_id: number;
+  link_id: number;
+  day: number;
+  clicks: number;
+  uniques: number;
+  bots: number;
+  imported: number;
+  imported_bots: number;
+}
+
+export interface DailyDimStatsRow {
+  domain_id: number;
+  link_id: number;
+  day: number;
+  dim: StatsDim;
+  /** '' when the click had no value. '(other)' for referrer hosts after the top 20 (Q69). */
+  value: string;
+  clicks: number;
+  imported: number;
+}
+
+export interface DailyDomainStatsRow {
+  domain_id: number;
+  day: number;
+  clicks: number;
+  uniques: number;
+  bots: number;
+  imported: number;
+  imported_bots: number;
+}
+
+export interface LinkTotalsRow {
+  domain_id: number;
+  link_id: number;
+  clicks: number;
+  bots: number;
+  imported: number;
+  imported_bots: number;
+  /** `links.imported_click_offset` + `clicks` + `imported`: the key of the sort by clicks (Q52). */
+  sort_clicks: number;
+}
+
+export interface WriteUsageRow {
+  day: number;
+  /** An estimate: 1 click in 16 adds 16. */
+  click_rows: number;
+  import_rows: number;
+  cron_rows: number;
+  clicks_stopped: 0 | 1;
+}
+
+/* Row types for roles and invites (migrations/0005_users_invites.sql). */
+
+/** The role of a user who is not the owner, on one domain (Q44). */
+export type MemberRole = "editor" | "viewer";
+
+/** What a user may do on one domain: the owner has every domain. */
+export type DomainRole = "owner" | MemberRole;
+
+export interface UserDomainRow {
+  user_id: number;
+  domain_id: number;
+  role: MemberRole;
+  created_at: number;
+}
+
+export interface InviteRow {
+  id: number;
+  /** SHA-256 of the token. The token itself is never stored. */
+  token_hash: string;
+  email: string;
+  webauthn_user_id: string;
+  challenge: string | null;
+  challenge_expires_at: number | null;
+  created_by: number | null;
+  created_at: number;
+  expires_at: number;
+  accepted_at: number | null;
+  revoked_at: number | null;
+  user_id: number | null;
+}
+
+export interface InviteDomainRow {
+  invite_id: number;
+  domain_id: number;
+  role: MemberRole;
+}
+
+/** A row of `import_runs` (migrations/0006_import_runs.sql). */
+export interface ImportRunRow {
+  id: number;
+  domain_id: number;
+  kind: string;
+  source: string;
+  status: string;
+  fingerprint: string;
+  settings: string;
+  report: string | null;
+  links_total: number;
+  links_done: number;
+  totals_total: number;
+  totals_done: number;
+  rows_written: number;
+  created_by: number | null;
+  created_at: number;
+  updated_at: number;
 }

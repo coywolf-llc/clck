@@ -24,12 +24,12 @@ You make API tokens in the Cloudflare dashboard: **My Profile** > **API Tokens**
 
 ### The setup token (stays on your computer)
 
-`npm run setup`, `npm run cf`, and `npm run deploy` use this token. Keep it in a password manager. The tools read it from your shell and never store it.
+`npm run setup`, `npm run cf`, `npm run deploy`, and `npm run import:yourls` use this token. Keep it in a password manager. The tools read it from your shell and never store it.
 
 | Permission | Use |
 |---|---|
-| Account > Workers Scripts > Edit | Deploy, secrets, versions, rollback, and custom domains |
-| Account > D1 > Edit | Make the database and apply migrations |
+| Account > Workers Scripts > Edit | Deploy, secrets, versions, rollback, and custom domains. The command-line import reads the Worker's limit vars with it. |
+| Account > D1 > Edit | Make the database, apply migrations, and import from YOURLS on the command line |
 | Account > Account Settings > Read | Find the account |
 | Zone > Zone > Read | Find the zone of a domain |
 | Zone > DNS > Edit | Delete DNS records that block a custom domain |
@@ -99,7 +99,8 @@ Setup does these steps. Each step is safe to run again. It skips what is done.
 5. Sets the secrets `SESSION_SECRET`, `ENCRYPTION_KEY`, and `SETUP_TOKEN` to random values. A secret that exists stays as it is. If setup cannot read the secret names, it stops and changes no secret. It shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time. Save `ENCRYPTION_KEY` in a password manager. If you lose it, every authenticator app and every password stop working.
 6. Asks for the admin token, for the Cloudflare screen. You can skip it. It never stores the setup token, or a token with a permission that is not in the [admin token table](#the-admin-token-stored-in-the-worker-as-cf_api_token).
 7. Offers the sign-in rate-limiting rule. See [Limit sign-in requests](#limit-sign-in-requests-optional).
-8. Runs `npm run deploy` and checks `https://<primary-domain>/_health`. The certificate can take a few minutes.
+8. Asks which Workers plan the account has, `free` or `paid`, and sets the daily limits in `wrangler.jsonc` (see [Plan limits](#plan-limits)). Press Enter to keep the limits as they are. A new install keeps the Free plan limits. Setup prints the commands that change them later.
+9. Runs `npm run deploy` and checks `https://<primary-domain>/_health`. The certificate can take a few minutes.
 
 If `wrangler.jsonc` already has your own `PRIMARY_DOMAIN` and you choose another domain, setup asks you to type `PRIMARY_DOMAIN` first (or to add `--confirm PRIMARY_DOMAIN`). Every passkey stops working after that change.
 
@@ -111,6 +112,7 @@ Options for a run without questions:
 |---|---|
 | `--domain <host>` | The primary domain |
 | `--account <id>` | The account, when the token sees several. `CLOUDFLARE_ACCOUNT_ID` also works. |
+| `--plan free` or `--plan paid` | The Workers plan of the account. It sets the daily limits without the question. Without it, `--yes` keeps the limits as they are. |
 | `--yes` | Answers yes to the yes-or-no questions, also to deleting DNS records. It never confirms a change that needs a typed name. |
 | `--rotate` | Sets new values for secrets that exist. A new `ENCRYPTION_KEY`, `SESSION_SECRET`, or `CF_API_TOKEN` also needs its name typed, or `--confirm <NAME>` for each one. |
 | `--confirm <NAME>` | Confirms one change that needs a typed name. You can give it more than once. |
@@ -157,6 +159,24 @@ Open `wrangler.jsonc` and change these values:
 | `vars.PRIMARY_DOMAIN` | Your primary domain, for example `links.example.com` |
 | `routes[0].pattern` | Your primary domain |
 | `vars.CF_ACCOUNT_ID` | Optional. Your account ID, for the **Cloudflare** screen in the admin. `npx wrangler whoami` shows it. |
+
+These limits have defaults that fit the Workers Free plan. Change them only when you need to:
+
+| Key | Default | Use |
+|---|---|---|
+| `vars.D1_WRITE_BUDGET` | `90000` | Rows that this install may write to D1 in one UTC day. Clicks, the daily job, and imports stop before it. The D1 limits are for the whole account, so lower this value when other D1 databases in the account write too. A lower budget also lowers the clicks of a day (see [Plan limits](#plan-limits)). `0` means no budget (Workers Paid plan). |
+| `vars.MAX_CLICKS_PER_DAY` | `7500` | Clicks recorded in one UTC day. After it, redirects still work, but clicks are not recorded until 00:00 UTC. With a budget, the app never records more clicks than the budget pays for: `D1_WRITE_BUDGET` minus 5,000, divided by 11. `0` means no limit of its own (Workers Paid plan). |
+| `vars.STORAGE_GUARD_MB` | `400` | Database size in MB. Above it, the daily job shows a warning in the admin and deletes the oldest raw clicks that are already in the daily totals, never the last 7 days. If that is not enough, it deletes the oldest breakdown rows (referrer, country, device, browser, OS). Link and domain totals are never deleted. `0` turns it off. The Free plan allows 500 MB. |
+
+Each value is a whole number. Any other value means the default. `npm run deploy` warns about a value that is not valid. A var that is missing from `wrangler.jsonc` also has its default.
+
+On the Workers Paid plan, turn these limits off. See [Workers Paid plan](#workers-paid-plan).
+
+Commit the file when you are done, so that a later update (`git pull`) can merge with your settings. The file has no secrets:
+
+```sh
+git commit -am "My settings"
+```
 
 Do not change `observability.enabled`. It is `false` so that Cloudflare does not keep request logs. Request logs can contain IP addresses.
 
@@ -270,7 +290,7 @@ To add the rule automatically, use `npm run setup`, or **Cloudflare** > **Sign-i
 
 If your plan does not offer a field of the expression, remove that part. The two paths are the important part.
 
-The rule matches `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` only. These are the calls that check a passkey, a password, a code, a recovery code, or the setup token. The `/login` page itself only loads the sign-in screen. Cloudflare counts the requests. The app still stores no IP address.
+The rule matches `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` only. These are the calls that check a passkey, a password, a code, a recovery code, an invite link, or the setup token. The `/login` page itself only loads the sign-in screen. Cloudflare counts the requests. The app still stores no IP address.
 
 ## 8. Remove the setup token
 
@@ -289,6 +309,9 @@ npm run cf -- secrets delete SETUP_TOKEN
 1. Sign in at `https://<primary-domain>/login`.
 2. In **Links**, select **New link**. Type a destination and select **Create link**.
 3. Open the short link in a private browser window. Make sure that it redirects.
+4. Make sure that the click shows in the report. In **Links**, select the slug of the link. The click is in **Clicks per day**, on today's date (UTC). It shows at once. If the report was open before the click, reload the page.
+
+   Use a private window or another browser for step 3. The app does not count your own clicks while you are signed in to the admin (on the primary domain only). It does not count a request from `curl` either: that is a bot click.
 
 ## 10. Set the root of each domain
 
@@ -319,7 +342,7 @@ These paths are used by the app on every domain. You cannot use them as slugs.
 |---|---|
 | `/` | The root setting of the domain |
 | `/login` | Sign-in page. It redirects to `/admin` after sign-in. |
-| `/admin` and `/admin/*` | Admin interface, including its files in `/admin/assets/*` |
+| `/admin` and `/admin/*` | Admin interface, including its files in `/admin/assets/*` and `/admin/workers/*` |
 | `/api/*` | API for the domain |
 | `/yourls-api.php` | YOURLS-compatible API |
 | `/_health` | Health check. It returns `200`. |
@@ -372,6 +395,52 @@ The admin does not attach domains itself. Attaching a custom domain needs **Work
 
 Without `CLOUDFLARE_API_TOKEN` (for example after `npx wrangler login`), `npm run deploy` cannot do this check. It prints a WARNING and continues. Before such a deploy, make sure that every custom domain of the Worker is in `routes`.
 
+## Invite users
+
+The owner can give other people access to the admin. Each user has a role on each domain:
+
+| Role | What the user can do on the domain |
+|---|---|
+| Viewer | See the links, the reports, and the CSV exports. |
+| Editor | Also make, change, and delete links. |
+| No access | Nothing. The domain does not show for the user. A new domain has no members. |
+
+Only the owner manages domains, API tokens, domain settings, users and invites, imports, and the **Cloudflare** screen. Every user manages their own passkeys, password, recovery codes, and sessions in **Account**. There is one owner. An invite cannot make another owner.
+
+An invite is a link for one email address:
+
+- It works one time and ends after 7 days.
+- It works only for an email address that has no account. Your own address does not work.
+- A new invite for the same address ends the old link.
+- CLCK sends no email. You send the link yourself, for example in a chat message.
+- The link has the form `https://<primary-domain>/admin/invite#<token>`. Browsers never send the part after `#` to a server. CLCK stores only a hash of the token, so it cannot show the link again. If you lose the link, make a new invite.
+- The invited person opens the link on the primary domain, adds a passkey, and saves 10 recovery codes. Then they are signed in.
+
+To invite a user:
+
+1. In the admin, go to **Users**. Only the owner sees this item.
+2. In **Invite a user**, type the email address of the person.
+3. For each domain, choose **No access**, **Viewer**, or **Editor**. Choose a role on at least one domain.
+4. Select **Make invite link**.
+5. Select **Copy link**, and send the link to the person yourself. The screen says: "Send this link yourself. CLCK sends no email. It works one time and ends in 7 days." The link shows only this one time.
+
+The person opens the link, selects **Add a passkey and make the account**, and saves the recovery codes. If the link was used, revoked, or is more than 7 days old, the screen says "This invite link does not work".
+
+In **Users**:
+
+- **Open invites** lists the invites that were not used. Select **Revoke** to end a link. The screen asks first.
+- **Change roles** sets the role of a user on each domain. **No access** hides the domain from the user.
+- **Remove user** asks you to type the user's email address.
+- Your own row (the owner) has no role controls and no remove button.
+
+**Domains and API** shows the number of members of each domain, you included.
+
+To make an invite, change roles, or remove a user, you must have signed in in the last 15 minutes. A role change applies to the user's next request. When you remove a user, their sessions end at once, and their passkeys and roles are deleted. Their links stay.
+
+An invite gives a role on at least one domain. When you remove a domain from CLCK, an open invite for only that domain is revoked, and the audit log gets a row for it. Make a new invite for another domain.
+
+The daily job deletes an invite 30 days after its 7 days are over, also when it was used or revoked earlier. The audit log keeps a row for each invite and each change, with the email address. It never stores the link.
+
 ## Manage Cloudflare from the admin (optional)
 
 With the admin token in `CF_API_TOKEN`, the owner sees a **Cloudflare** screen in the admin:
@@ -423,7 +492,7 @@ These changes need you to type the name first (or `--confirm <NAME>` without a t
 
 `secrets set` checks the length: `ENCRYPTION_KEY` and `SESSION_SECRET` need at least 32 characters, and `SETUP_TOKEN` needs at least 16. The value that you type is hidden. If your terminal cannot hide it, the command stops. Then pipe the value in through stdin, for example `npm run cf -- secrets set <NAME> --confirm <NAME> < file-with-the-value`. Delete the file after that.
 
-`vars set` checks the value: `UNIQUE_VISITORS` is `on` or `off`, and `RAW_CLICK_RETENTION_DAYS` is a whole number of days. A deploy writes the variables from `wrangler.jsonc`, so change them there (or with `vars set`), not in the dashboard. Secrets are not in `wrangler.jsonc`. A deploy keeps them.
+`vars set` checks the value: `UNIQUE_VISITORS` is `on` or `off`, `RAW_CLICK_RETENTION_DAYS` is a whole number of days from 2 to 3650, and `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` are whole numbers (`0` means no limit). It warns when `D1_WRITE_BUDGET` does not pay for `MAX_CLICKS_PER_DAY`, and when it leaves no room for clicks. `npm run deploy` prints the same warnings. A deploy writes the variables from `wrangler.jsonc`, so change them there (or with `vars set`), not in the dashboard. Secrets are not in `wrangler.jsonc`. A deploy keeps them.
 
 Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 
@@ -436,6 +505,13 @@ Each domain has its own API at `https://<domain>/api/v1`. A token works on one d
 5. Paste the token.
 6. Add the domain as an allowed network host for the plugin.
 
+The `stats:read` scope lets the plugin read click numbers:
+
+- `GET /api/v1/links/{id}/stats`: totals, a daily series, the previous period, and breakdowns by referrer host, country, device, browser, and OS for one link.
+- `GET /api/v1/stats`: totals, a daily series, and the previous period for the domain.
+
+Both take `from` and `to` (`YYYY-MM-DD`). Days are UTC days. A range has at most 366 days. The default is the last 30 days. `bots=1` adds bot clicks. Totals of past days update each day at 06:17 UTC. `GET /api/v1/openapi.json` describes every field.
+
 ## Use the YOURLS-compatible API
 
 Tools that work with the YOURLS API can use `https://<domain>/yourls-api.php`. Make an API token for the domain in **Domains and API**. Send it as the `signature` parameter.
@@ -444,8 +520,13 @@ Tools that work with the YOURLS API can use `https://<domain>/yourls-api.php`. M
 |---|---|---|
 | `shorturl` | `links:write` | Makes a short link. Parameters: `url`, optional `keyword` and `title`. A `url` without a scheme gets `http://`, as in YOURLS. |
 | `expand` | `links:read` | Returns the destination of a short link. Parameter: `shorturl` (the slug or the full short URL). |
+| `url-stats` | `links:read` or `stats:read` | Returns one link with its clicks. Parameter: `shorturl` (the slug or the full short URL). |
+| `stats` | `links:read` or `stats:read` | Returns the number of links and clicks of the domain. With `limit`, it also returns that many links. Parameters: `filter` (`top`, `bottom`, `last`, `rand`, or `random`; any other value means `top`), `limit` (at most 100), and `start` (the offset). Without `limit`, or with `limit=0`, there is no `links` key, as in YOURLS. |
+| `db-stats` | `links:read` or `stats:read` | Returns the number of links and clicks of the domain. |
 
-Formats: `format=xml` (the default), `format=json`, and `format=simple`.
+Formats: `format=xml` (the default), `format=json`, and `format=simple`. For `url-stats`, `stats`, and `db-stats`, `format=simple` returns `Need either XML or JSON format for stats`, as in YOURLS.
+
+`clicks` of a link is the same number in every action and in the links list of the admin. It counts the link's clicks without bot clicks and its imported clicks. For a link from a YOURLS import, it also counts the clicks that YOURLS counted without a log row. `total_clicks` is the sum for the links that are not deleted. `timestamp` is in UTC.
 
 The token is checked before the action, as in YOURLS. A request without a valid token gets `403`, also when the action is unknown.
 
@@ -456,23 +537,155 @@ Differences from YOURLS:
 - When no `title` is given, the title stays empty. The app does not fetch the destination page.
 - `format=jsonp` is not supported.
 - A `POST` body can have at most 16 KB. A larger body gets `413`.
-- The other actions (`url-stats`, `stats`, `db-stats`) arrive with click reports.
+- `clicks` and `total_clicks` do not count bot clicks. YOURLS counts every request.
+- `limit` of `stats` is at most 100. YOURLS has no top value.
+
+Each `stats` or `db-stats` call reads about two rows for each link of the domain, plus today's clicks. The D1 read limit is 5 million rows each day, for the whole account. At 5,000 links, keep these calls under about 300 each day.
 
 ## Import from YOURLS
 
-> This section describes Phase 2. The import screen in the admin and the import script (`npm run import:yourls`) arrive in Phase 2. They do not work yet.
+Only the owner imports. Import YOURLS into a domain before the domain points to CLCK, so the old short links keep working when you switch.
 
-For a small database, use **Import** in the admin. Upload a `mysqldump` file.
+You can import in the admin (steps 2 and 3) or on the command line (see [Import on the command line](#import-on-the-command-line)). Both do the same dry run, the same checks, and write the same rows. Use the command line for a large dump.
 
-For a large database, use the command line:
+### 1. Make a dump of the YOURLS database
+
+On the YOURLS server, make a `mysqldump` file of the three YOURLS tables. Use your own database user and name. If your table prefix is not `yourls_`, change the table names.
 
 ```sh
-npm run import:yourls -- --file yourls.sql --prefix yourls_ --timezone America/Chicago --dry-run
+mysqldump --single-transaction --no-tablespaces --default-character-set=utf8mb4 \
+  -u USER -p DATABASE yourls_url yourls_log yourls_options > yourls.sql
 ```
 
-Read the dry-run report. Then run the command again without `--dry-run`.
+Dump one database only, and keep the whole file. The dry run refuses a file that is cut off, and a file with the YOURLS tables of two databases.
 
-IP address columns are not read.
+Then find the time zone of the YOURLS database:
+
+```sh
+mysql -u USER -p -e "SELECT @@global.time_zone, @@system_time_zone;"
+```
+
+If the first value is `SYSTEM`, the time zone is the second value. Note it. For example `America/Chicago`, or `UTC`.
+
+### 2. Run the dry run in the admin
+
+1. Open **Import** in the admin.
+2. Choose the domain in **Import into**.
+3. Choose the `yourls.sql` file. The file is read in your browser. It is not uploaded, so the IP address columns of YOURLS never leave your computer.
+4. Check the settings:
+   - **Table prefix**: as found in the dump.
+   - **YOURLS_URL_CONVERT**: the value in the `config.php` of YOURLS. `36` means lowercase slugs, `62` means case-sensitive slugs.
+   - **PHP time zone**: `UTC`. YOURLS sets PHP to UTC. Change it only when a plugin changed the time zone of YOURLS.
+   - **MySQL time zone**: the time zone from step 1. It sets the dates of the links.
+   - **Also import devices, browsers, and operating systems**: optional. Referrer hosts and countries are always imported.
+   - **Rows to write each day**: optional. Leave it empty to use what the write budget of the day allows.
+5. Select **Run the dry run**. The dry run writes nothing.
+
+Read the report:
+
+- **Needs a decision**: slugs that are reserved paths (for example `admin`), and slugs with characters that CLCK does not allow. Choose **Skip these** or **Rename with a -1 suffix**. On a domain that is not case-sensitive, two keywords that are the same in lowercase (for example `Abc` and `abc`) need a choice too: choose the keyword that keeps the slug. To import both, make the domain case-sensitive in **Domains and API** before it has links.
+- Destinations that are not `http` or `https` are skipped. A slug that is already a CLCK link keeps the CLCK link, and it gets no imported clicks.
+- **Dates and times**: check that the times in UTC are right. A wrong MySQL time zone moves the date of every link. The report counts the times that cannot be read, and the times before 1970 or later than tomorrow. A link with such a date gets the date of its first click, or today. A click with such a time is not in the daily totals. It stays in the click count of its link.
+- **Active YOURLS plugins**: what CLCK does instead of each plugin.
+
+After you change a choice or a setting, select **Run the dry run again**. **Download dry-run report (CSV)** saves the report with one line for each link.
+
+### 3. Import
+
+Select **Import**. The admin asks you to sign in again when your sign-in is older than 15 minutes.
+
+- The links are made with the source `yourls-import`. The click log becomes daily click totals for each link. Raw clicks are not imported. IP addresses are not read, and user agents are read only to find bots.
+- The YOURLS click counter of a link minus its log rows is kept as a starting number, so the all-time clicks of each link stay the same.
+- Slugs that YOURLS gave out before (below `next_id`) and that are no longer links are never given to a new link.
+- The import writes inside the write budget of the day (see [Plan limits](#plan-limits)). On the Free plan, a large import takes more than one day. When the limit of the day is reached, the screen says so. After 00:00 UTC, open **Import**, choose the same file with the same settings, run the dry run, and select **Resume the import**.
+
+The import is safe to run again. Links are matched on the domain and the slug, and the numbers are set, not added. A second import of the same file changes nothing, and it uses almost none of the write budget.
+
+If the dates of the links are wrong after an import, the MySQL time zone was wrong. Import the same file again with the right MySQL time zone. The import sets the dates of the imported links again. It does not remove the imported clicks.
+
+An import of another file, or of the same file with other settings (the table prefix, `YOURLS_URL_CONVERT`, the PHP time zone, the breakdowns, or a choice of the report), first removes the imported clicks of the earlier import. You type the domain name to confirm. If you cancel, nothing changes, and an import that is not finished can still go on.
+
+### 4. Verify and cut over
+
+Check a few links in the links list and their reports. Then point the domain to CLCK (see [Add more domains](#add-more-domains)). YOURLS users are not imported. Invite them in **Users** (see [Invite users](#invite-users)).
+
+### Remove imported clicks
+
+**Import** shows **Remove imported clicks** when a domain has imported clicks. Type the domain name to confirm. Every imported click number of the domain becomes 0: the daily click totals, and the part of the YOURLS click counter that an imported link kept as its starting number. So an imported link then shows only the clicks that CLCK recorded. The imported links stay, and the clicks that CLCK recorded stay. To get the numbers back, import the same file again.
+
+### Import on the command line
+
+The command line does the same as the admin import. Use it for a dump that is too large for the browser. The dump stays on your computer. The command never reads the IP address columns of YOURLS. It sends the links and the daily click totals to your D1 database with your setup token.
+
+You need Node.js 22.12 or later, this repository with `npm install` done, and the `wrangler.jsonc` of your install. `npm run setup` writes the account ID and the database ID into it. On Node.js 22.12 to 22.17, Node.js prints a warning that type stripping is experimental. You can ignore it.
+
+1. Make the dump and find the time zone of the YOURLS database. See step 1 above.
+
+2. Run the dry run. It writes nothing. Without a token, it makes no call to Cloudflare. Use your own domain and the time zone from step 1:
+
+   ```sh
+   npm run import:yourls -- --file yourls.sql --domain clck.io --prefix yourls_ \
+     --convert 36 --mysql-timezone America/Chicago --dry-run
+   ```
+
+   - `--convert` is `YOURLS_URL_CONVERT` in the `config.php` of YOURLS. Use `36` when it is not there.
+   - `--php-timezone` is `UTC` when you do not give it. Change it only when a plugin changed the time zone of YOURLS.
+   - `--prefix` is the table prefix. Without it, the command finds the prefix in the dump.
+
+   Read the report as in step 2 above. Check that the times in UTC are right. Without a token, the dry run cannot see the links that the domain already has in CLCK. It assumes that the domain has no links and is not case-sensitive. The import checks both before it writes.
+
+   To save the report with one line for each link, add `--report yourls-dry-run.csv`. The file holds your link data. Do not commit it.
+
+   The choices of the report are options:
+
+   | Option | Use |
+   |---|---|
+   | `--reserved rename` | Keywords that are reserved paths (for example `admin`) get a `-1` suffix. Without it, they are skipped. |
+   | `--invalid rename` | Keywords with characters that CLCK does not allow get a `-1` suffix. Without it, they are skipped. |
+   | `--keep <keyword>` | In a case collision (for example `Abc` and `abc`), the keyword that keeps the slug. Give it once for each group. |
+   | `--keep-file <file>` | A file with one `--keep` keyword on each line, for many groups. |
+   | `--keep-first` | In each group without `--keep`, the first keyword of the dump keeps the slug. |
+   | `--others rename` | The other keywords of each group get a `-1` suffix. Without it, they are skipped. |
+   | `--all-dims` | Also import devices, browsers, and operating systems. |
+   | `--max-rows <n>` | Write at most `n` rows each day. Without it, the import writes what the write budget of the day allows. |
+
+   After you change an option, run the dry run again.
+
+3. Put the setup token in your shell. `read -rs` keeps it out of your shell history. Paste the token and press Enter:
+
+   ```sh
+   read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN
+   ```
+
+   The token needs **Account > D1 > Edit** (see [The setup token](#the-setup-token-stays-on-your-computer)). The command never stores or prints it. With the token in your shell, a dry run also reads the links that the domain already has. It only reads.
+
+   The command takes the limits of the day (`D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY`) from the `wrangler.jsonc` on your computer. It prints both numbers and says where they come from. With the token, it also reads the vars of the deployed Worker to compare them. It uses **Account > Workers Scripts > Edit** of the setup token for that, and it only reads. If the Worker runs with other numbers, the import writes nothing. Then run `npm run deploy`, or change the vars in `wrangler.jsonc`, so that both are the same. If the command cannot read the Worker, it says so and goes on with the numbers of the file.
+
+4. Run the same command without `--dry-run`:
+
+   ```sh
+   npm run import:yourls -- --file yourls.sql --domain clck.io --prefix yourls_ \
+     --convert 36 --mysql-timezone America/Chicago
+   ```
+
+   The command runs the dry run again and shows the domain, the links to create, the rows to write, the limits that it uses, and the rows that the write budget allows today. When the domain has the imported clicks of another import, it says that it removes them first. Type the domain name to go on. There is no `--yes`.
+
+5. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the command to run then. Run that command after that time. The import goes on where it stopped. You can also stop the command with Ctrl+C and run it again later. It never adds a link or a click twice.
+
+6. When the command says `Done.`, do step 4 above (Verify and cut over).
+
+The admin and the command line use the same import runs. An import that you started in the admin goes on with the command line when you use the same file and the same choices, and the other way around.
+
+On the Workers Paid plan, with `D1_WRITE_BUDGET` set to `0`, the import has no daily limit (see [Workers Paid plan](#workers-paid-plan)).
+
+To try an import on your computer first, use the local database of `npm run dev` (see [Run it on your computer](#run-it-on-your-computer)). Add the domain there, or use `localhost`. Stop `npm run dev`. Then run the command with `--local`, and start `npm run dev` again when it is done:
+
+```sh
+npm run import:yourls -- --file yourls.sql --domain localhost --convert 36 \
+  --mysql-timezone America/Chicago --local
+```
+
+`--local` writes only to the local database on your computer. It needs no token.
 
 ## Update
 
@@ -482,7 +695,29 @@ npm install
 npm run deploy
 ```
 
+If `git pull` stops because of `wrangler.jsonc` (your settings are not committed), commit the file first. Then pull again:
+
+```sh
+git commit -am "My settings"
+git pull
+```
+
 `npm run deploy` applies new migrations before it deploys.
+
+An update keeps the settings that are in your `wrangler.jsonc`. But check the daily limits after the pull. An update from a version without click reports adds `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to your `wrangler.jsonc`, with the values for the Workers Free plan. With these values, the app records at most 7,500 clicks each day. `npm run deploy` prints the limits that it uses, in a line that starts with `Daily limits:`.
+
+On the Workers Paid plan, turn the daily limits off after the pull (see [Workers Paid plan](#workers-paid-plan)):
+
+```sh
+npm run cf -- vars set D1_WRITE_BUDGET 0 --no-deploy
+npm run cf -- vars set MAX_CLICKS_PER_DAY 0 --no-deploy
+npm run cf -- vars set STORAGE_GUARD_MB 8000 --no-deploy
+npm run deploy
+```
+
+Then commit `wrangler.jsonc` again, so that the next update keeps the values.
+
+A link that is made while the update runs can be missing from the order **Clicks, all time** in the links list. The next run of the daily job adds it.
 
 If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically.
 
@@ -516,6 +751,12 @@ Use this to try the app or to work on the code. Nothing is sent to Cloudflare.
 
 4. Open `http://localhost:8787/admin/setup` and make the owner account.
 
+To run the daily job by hand while `npm run dev` runs:
+
+```sh
+curl "http://localhost:8787/__scheduled?cron=17+6+*+*+*"
+```
+
 To test a second domain, add `two.localhost` in **Domains and API**. Then open `http://two.localhost:8787/`. Browsers send `*.localhost` names to your computer.
 
 Use Chrome for passkeys on `http://localhost`.
@@ -533,9 +774,10 @@ Do not commit backup files. They contain your link data.
 ## Privacy
 
 - The app never stores or logs IP addresses.
-- (Phase 2, with click reports.) Country comes from Cloudflare's request data. The app does not read the IP address to get it.
-- (Phase 2, with click reports.) For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt. It does this in memory. It stores the hash only. The salt changes each day and the old salt is deleted. To turn this off, set `vars.UNIQUE_VISITORS` to `off`.
-- (Phase 2, with click reports.) The app keeps the full referrer for reports.
+- Country comes from Cloudflare's request data. The app does not read the IP address to get it.
+- For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt, with a key from `ENCRYPTION_KEY`. It does this in memory. It stores only the first 8 bytes of the hash. The salt changes each day and the old salt is deleted. The daily job deletes the hashes of a day when it adds the day to the daily totals. To turn this off, set `vars.UNIQUE_VISITORS` to `off`. Then the app does not read the IP address at all.
+- The app keeps the referrer for reports, up to 1,024 characters, in the raw clicks. The daily totals keep the referrer host only: the 20 hosts with the most clicks for each link and day, and `(other)` for the rest. A YOURLS import keeps the referrer host only.
+- The app does not count your own clicks while you are signed in to the admin. This works on the primary domain only. The sign-in cookie belongs to the primary domain, so the browser does not send it to your other domains. Your clicks on short links of other domains are counted.
 - Keep `observability.enabled` set to `false`.
 
 ## Plan limits
@@ -545,12 +787,55 @@ These are the Workers Free plan limits that apply to this app:
 | Limit | Free plan | Effect |
 |---|---|---|
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
-| CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. |
-| D1 rows read | 5 million each day | A redirect reads 1 or 2 rows. A search in the admin reads every link of the domain. |
-| D1 rows written | 100,000 each day | Now: a new or changed link and a sign-in write a few rows. A redirect writes none. From Phase 2 (click recording): each click writes about 3 rows. That is about 30,000 clicks each day. |
-| D1 storage | 500 MB for one database (5 GB for the account) | From Phase 2: raw clicks are kept for 90 days. Daily totals are kept permanently. |
+| CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself. |
+| D1 queries | 50 for each request or job run | The daily job makes at most 40. |
+| D1 rows read | 5 million each day | A redirect and its click read about 3 rows. A page of the links list with its click numbers reads a few hundred rows, also when it is sorted by clicks. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. |
+| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A new link writes 5 or 6 rows, and 3 more for each tag. A changed link and a sign-in write a few rows. |
+| D1 storage | 500 MB for one database (5 GB for the account) | A raw click uses about 130 bytes, and up to 1.2 KB with a long referrer. At 7,500 clicks each day, 90 days of raw clicks use about 90 MB. Daily totals are kept permanently: 20 to 230 bytes for each click. The storage guard (`STORAGE_GUARD_MB`) acts at 400 MB. |
 
-For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/).
+The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, and imports check it. 5,000 rows of it are kept for the admin and the APIs.
+
+- When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC.
+- The daily job stops where the budget ends and goes on the next day. It keeps the rows that the clicks of the rest of the day can still need, so the job never takes the place of a click. A domain with a day that does not fit waits, and the other domains go on.
+- If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
+- The budget also limits the clicks of a day, so that the daily job can always roll up one day of clicks inside one day's budget. The app records at most (`D1_WRITE_BUDGET` minus 5,000) divided by 11 clicks each day, also when `MAX_CLICKS_PER_DAY` is higher or `0`. With `50000`, that is 4,090 clicks. With the default `90000`, it is 7,727, so the default `MAX_CLICKS_PER_DAY` of 7,500 applies. `npm run deploy` and `npm run cf -- vars set` warn when the budget sets the limit.
+- A `D1_WRITE_BUDGET` from `1` to `5010` leaves no room for a click. The app then records no click. Redirects still work.
+- 7,500 clicks each day fit in every case. When most clicks go to a few links, the daily job writes fewer rows, and about 18,000 clicks each day fit. If you raise `MAX_CLICKS_PER_DAY`, check the daily job (see [Troubleshooting](#the-daily-job)). A domain that falls behind more each day needs a lower limit.
+
+### Workers Paid plan
+
+For a domain with real traffic, we recommend the Workers Paid plan. On the Free plan, the app records about 7,500 clicks each day, a large import takes several days, and every D1 database in the account shares the daily limits. The Paid plan has no daily D1 limits. It includes 25 billion rows read and 50 million rows written each month, and bills more use. A database can have 10 GB. See [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/).
+
+On the Paid plan, turn off the daily limits of the app: set `D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY` to `0` (no limit) and `STORAGE_GUARD_MB` to `8000`. Run these commands in the folder of your install. `npm run deploy` needs the setup token in your shell (see [Run setup](#run-setup)) or `npx wrangler login`:
+
+```sh
+npm run cf -- vars set D1_WRITE_BUDGET 0 --no-deploy
+npm run cf -- vars set MAX_CLICKS_PER_DAY 0 --no-deploy
+npm run cf -- vars set STORAGE_GUARD_MB 8000 --no-deploy
+npm run deploy
+```
+
+`npm run setup -- --plan paid` does the same, and runs the other setup steps again (each step skips what is done). Commit `wrangler.jsonc` to keep the change.
+
+With these values:
+
+- Every click is recorded.
+- The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 150 domain-days. A longer backlog takes more runs.
+- An import has no daily limit. **Rows to write each day** in the admin, or `--max-rows` on the command line, still sets one.
+- The storage guard acts at 8,000 MB, under the 10 GB of a database.
+- The app still counts its rows in the database, so a change back to the Free plan sees the rows of the day.
+- A click can cost up to 11 rows written (see the table above). 50 million rows each month are about 150,000 clicks each day in the worst case, and more when clicks go to a few links.
+
+Before the account moves back to the Free plan, set the Free plan values first:
+
+```sh
+npm run cf -- vars set D1_WRITE_BUDGET 90000 --no-deploy
+npm run cf -- vars set MAX_CLICKS_PER_DAY 7500 --no-deploy
+npm run cf -- vars set STORAGE_GUARD_MB 400 --no-deploy
+npm run deploy
+```
+
+The Free plan allows 500 MB for a database. If the database is larger, lower `RAW_CLICK_RETENTION_DAYS` first, and wait until the daily job has deleted enough raw clicks.
 
 ## Troubleshooting
 
@@ -560,8 +845,13 @@ For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](ht
 | The domain shows a certificate error | The certificate is not issued yet | Wait 5 minutes. |
 | Passkey sign-in fails | You opened the sign-in page on a different domain | Use `https://<primary-domain>/login`. |
 | The root of a domain redirects to an old URL | The browser keeps 301 redirects in its cache | Change the root redirect to 302. Clear the browser cache. |
-| (Phase 2) An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | Rename the slug in the import dry run. |
-| (Phase 2) Clicks do not show | The daily D1 write limit was reached | Wait until 00:00 UTC, or use the Workers Paid plan. |
+| An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | In the dry run, choose **Rename with a -1 suffix**, or **Skip these**. |
+| The import says "Today's limit is reached" | The import reached the write budget of the day | After 00:00 UTC, choose the same file with the same settings and select **Resume the import**. On the command line, run the command that it printed. See [Import from YOURLS](#import-from-yourls). |
+| The import asks to remove the clicks of an earlier import | The domain has the imported clicks of another file, or of other settings | Type the domain name. The old numbers are removed first, so no old number stays. |
+| Clicks of today are not counted after some time | The click limit (`MAX_CLICKS_PER_DAY`) or the write budget (`D1_WRITE_BUDGET`) was reached. Redirects still work. | Wait until 00:00 UTC. If it happens often, see [Plan limits](#plan-limits). |
+| Every redirect fails until 00:00 UTC | The account reached a D1 daily limit. The writes and reads of other D1 databases in the account count too. | Lower `D1_WRITE_BUDGET` by the rows that the other databases write each day. Or use the Workers Paid plan. |
+| The admin says that the daily job is late, behind, or has a step that failed | The daily job stopped at a limit, D1 refused a query, or the job did not run | Read the result of the last run. See [The daily job](#the-daily-job). |
+| The admin shows a storage warning | The database is larger than `STORAGE_GUARD_MB`. The daily job deletes the oldest raw clicks that are already in the daily totals, then the oldest breakdown rows. | Lower `RAW_CLICK_RETENTION_DAYS`, or use the Workers Paid plan. |
 | The admin shows "The SETUP_TOKEN secret is too short" | `SETUP_TOKEN` has fewer than 16 characters | Set a longer token: `npx wrangler secret put SETUP_TOKEN`. |
 | `npm run deploy` prints a WARNING about `PRIMARY_DOMAIN` | `vars.PRIMARY_DOMAIN` is still `links.example.com`, or it is not in `routes` | Set your own domain in `wrangler.jsonc`, in both places. |
 | `/admin/setup` shows "Not available" | An owner account exists | Sign in at `/login`. |
@@ -573,3 +863,43 @@ For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](ht
 | The Cloudflare screen says that the token cannot read a Worker | `vars.WORKER_NAME` is not the `name` in `wrangler.jsonc` | Run `npm run cf -- vars set WORKER_NAME <name>`. |
 | The Cloudflare screen says "Missing" for a feature | The admin token does not have that permission | Add the permission that the screen names to the admin token. |
 | A Cloudflare change says "sign in again" | Changes need a sign-in in the last 15 minutes | Sign out, sign in, and try again. |
+
+### The daily job
+
+The daily job runs at 06:17 UTC. It rolls up the clicks of past days into daily totals and clears their unique-visitor hashes. It deletes raw clicks after `RAW_CLICK_RETENTION_DAYS`, deletes old salts, runs the storage guard, and deletes expired sign-in data. It logs nothing. It stores the result of its last run in the database. The admin shows a warning on the links screen when the last good run is more than 36 hours ago, when a domain is more than one day behind, or when a step did not end with `ok`.
+
+To read the result yourself:
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT value FROM settings WHERE domain_id = 0 AND key = 'cron_status'"
+```
+
+The value has these fields. Times are milliseconds since 1970-01-01 UTC.
+
+| Field | Meaning |
+|---|---|
+| `started_at` | The start of the last run. When it is later than `ended_at`, the last run did not end. |
+| `ended_at` | The end of the last run. |
+| `last_ok_at` | The end of the last run in which every step had the code `ok`. |
+| `lag_days` | How many days the domain that is the most behind waits for its rollup. `0` means that every day before today is rolled up. |
+| `steps` | One code for each step: `salts`, `rollup`, `prune`, `storage`, `housekeeping`. |
+
+| Code | Meaning | Fix |
+|---|---|---|
+| `ok` | The step finished. | None. |
+| `budget` | The step stopped at the write budget. The rest waits for the next day. In the rollup, a domain with a day that does not fit waits, and the other domains go on. | None, if `lag_days` goes down in the next days. If it grows, see [A day that does not fit in the budget](#a-day-that-does-not-fit-in-the-budget). |
+| `calls` | The step stopped at the limit of 40 D1 calls for each run. The rest waits for the next day. | None. This happens after a long pause, or with many domains. |
+| `d1_error` | D1 refused a query. The other steps still ran. Pruning and the storage guard never delete raw clicks that are not in the daily totals. | Wait for the next run. If the code stays for several days, check the [Cloudflare status page](https://www.cloudflarestatus.com/) and open an issue. |
+
+#### A day that does not fit in the budget
+
+The app records only as many clicks in a day as the budget pays for, so this does not happen with settings that stay the same. It can happen after you lower `D1_WRITE_BUDGET`: a day that was recorded with the higher budget can need more rows than the new budget allows. Then `rollup` has the code `budget` every day and `lag_days` grows for that domain. A lower `MAX_CLICKS_PER_DAY` does not help, because the day is already recorded.
+
+Raise the budget for one run of the daily job. The day needs 5,000 rows plus 10 rows for each of its clicks. For a day with 7,500 clicks, that is `80000`:
+
+```sh
+npm run cf -- vars set D1_WRITE_BUDGET 80000 --deploy
+```
+
+Wait for the next run of the daily job (06:17 UTC), and check that `lag_days` went down. Then set your own value again with the same command. The D1 limit of 100,000 rows each day is for the whole account, so on that day the other D1 databases in the account must write less. Raw clicks of a day that is not rolled up are never deleted.
+

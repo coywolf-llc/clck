@@ -63,13 +63,14 @@ export type TokenCheck =
 
 /**
  * Checks a token, in order: it exists (401), it has not expired (401), its domain is the
- * domain of the host (403), it has the scope (403). With `scope` null, any scope passes.
+ * domain of the host (403), it has the scope (403). With a list of scopes, one of them is
+ * enough. With `scope` null, any scope passes.
  */
 export async function checkToken(
   db: D1Database,
   token: string | null,
   domain: DomainRow,
-  scope: Scope | null,
+  scope: Scope | readonly Scope[] | null,
   ctx: { waitUntil(promise: Promise<unknown>): void },
   now = Date.now(),
 ): Promise<TokenCheck> {
@@ -95,12 +96,18 @@ export async function checkToken(
       message: "This API token belongs to another domain.",
     };
   }
-  if (scope !== null && !row.scopes.split(" ").includes(scope)) {
+  const wanted: readonly Scope[] =
+    scope === null ? [] : typeof scope === "string" ? [scope] : scope;
+  const has = row.scopes.split(" ");
+  if (scope !== null && !wanted.some((s) => has.includes(s))) {
     return {
       ok: false,
       status: 403,
       code: "missing_scope",
-      message: `This API token does not have the ${scope} scope.`,
+      message:
+        wanted.length === 1
+          ? `This API token does not have the ${wanted[0]} scope.`
+          : `This API token needs one of these scopes: ${wanted.join(", ")}.`,
     };
   }
   ctx.waitUntil(touchApiToken(db, domain.id, row.id, now).catch(() => {}));

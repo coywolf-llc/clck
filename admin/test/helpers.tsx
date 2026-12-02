@@ -54,6 +54,7 @@ export const ME = {
       rootStatus: 302,
       notFoundMode: "page",
       defaultStatus: 301,
+      role: "owner",
     },
     {
       id: 2,
@@ -65,8 +66,23 @@ export const ME = {
       rootStatus: 302,
       notFoundMode: "page",
       defaultStatus: 301,
+      role: "owner",
     },
   ],
   methods: { passkeys: 1, totp: false, password: false, recoveryCodes: 10 },
   session: { fresh: true, createdAt: new Date().toISOString() },
 };
+
+/**
+ * `/me` of a user who is not the owner (Q44): `users.role` is `viewer`, and each domain has the
+ * user's role. A domain that is not in `roles` is not in the list.
+ */
+export function memberMe(roles: Record<number, "editor" | "viewer">) {
+  return {
+    ...ME,
+    user: { id: 5, email: "member@example.com", role: "viewer" },
+    domains: ME.domains
+      .filter((d) => roles[d.id] !== undefined)
+      .map((d) => ({ ...d, role: roles[d.id] })),
+  };
+}

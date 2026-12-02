@@ -18,6 +18,7 @@ import { CopyButton } from "../components/copy";
 import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { TableWrap } from "../components/table";
 import { useApp } from "../state";
 
 export interface CfStatus {
@@ -254,7 +255,7 @@ function Connection(props: { status: CfStatus }) {
         </div>
       ) : null}
       {s.features ? (
-        <div class="table-wrap">
+        <TableWrap label="Token permissions">
           <table>
             <caption class="visually-hidden">Token permissions</caption>
             <thead>
@@ -282,7 +283,7 @@ function Connection(props: { status: CfStatus }) {
               ))}
             </tbody>
           </table>
-        </div>
+        </TableWrap>
       ) : null}
     </div>
   );
@@ -338,7 +339,7 @@ function WorkerCard() {
             <p class="muted">Not known.</p>
           )}
           {info.versions && info.versions.length > 0 ? (
-            <div class="table-wrap">
+            <TableWrap label="Recent versions">
               <table>
                 <caption class="visually-hidden">Recent versions</caption>
                 <thead>
@@ -367,7 +368,7 @@ function WorkerCard() {
                   ))}
                 </tbody>
               </table>
-            </div>
+            </TableWrap>
           ) : null}
           <h3>Secrets</h3>
           {info.secrets ? (
@@ -384,7 +385,7 @@ function WorkerCard() {
           )}
           <h3>Variables</h3>
           {info.vars ? (
-            <div class="table-wrap">
+            <TableWrap label="Variables">
               <table>
                 <caption class="visually-hidden">Variables</caption>
                 <thead>
@@ -410,7 +411,7 @@ function WorkerCard() {
                   ))}
                 </tbody>
               </table>
-            </div>
+            </TableWrap>
           ) : (
             <p class="muted">Not known.</p>
           )}
@@ -777,7 +778,7 @@ function Rules(props: { zone: CfZone; kind: RuleKind; writable: boolean }) {
       <ErrorSummary problems={problems} />
       <WriteNote writable={props.writable} />
       {rules && rules.length > 0 ? (
-        <div class="table-wrap">
+        <TableWrap label={text.title}>
           <table>
             <caption class="visually-hidden">{text.title}</caption>
             <thead>
@@ -828,7 +829,7 @@ function Rules(props: { zone: CfZone; kind: RuleKind; writable: boolean }) {
               ))}
             </tbody>
           </table>
-        </div>
+        </TableWrap>
       ) : rules ? (
         <p class="muted">No rules yet.</p>
       ) : null}

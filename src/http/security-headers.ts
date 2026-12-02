@@ -15,6 +15,10 @@ const COMMON: Record<string, string> = {
 export const ADMIN_CSP = [
   "default-src 'self'",
   "script-src 'self'",
+  // The YOURLS import parses the dump in a module Web Worker, a file of /admin/workers/
+  // that the Worker serves with `WORKER_FILE_CSP`. Never blob: (scripts/check-build.mjs
+  // checks the build).
+  "worker-src 'self'",
   "style-src 'self'",
   "img-src 'self' data: blob:",
   "font-src 'self'",
@@ -33,6 +37,14 @@ export const PAGE_CSP = [
   "form-action 'none'",
   "frame-ancestors 'none'",
 ].join("; ");
+
+/**
+ * The import Web Worker file. A dedicated worker takes its CSP from its own response, not
+ * from the page that starts it. The worker reads raw dump bytes (IP columns too), so it may
+ * load nothing and send nothing: no import, no fetch, no eval. It only gets and posts
+ * messages. scripts/check-build.mjs checks that the built file needs none of these.
+ */
+export const WORKER_FILE_CSP = "default-src 'none'";
 
 export const ADMIN_PERMISSIONS_POLICY =
   "camera=(), microphone=(), geolocation=(), payment=(), usb=(), " +
@@ -54,5 +66,16 @@ export function pageHeaders(): Headers {
     "Content-Type": "text/html; charset=utf-8",
     "Content-Security-Policy": PAGE_CSP,
     "Cache-Control": "no-store",
+  });
+}
+
+/** Headers of a Web Worker file of the admin build. The file name has a content hash. */
+export function workerFileHeaders(): Headers {
+  return new Headers({
+    "Content-Type": "text/javascript; charset=utf-8",
+    "Content-Security-Policy": WORKER_FILE_CSP,
+    "X-Content-Type-Options": "nosniff",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cache-Control": "public, max-age=31536000, immutable",
   });
 }

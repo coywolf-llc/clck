@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error plain JavaScript module without types
 import * as perms from "../../scripts/lib/permissions.mjs";
+// @ts-expect-error plain JavaScript module without types
+import { PLAN_VARS, planCommands } from "../../scripts/setup.mjs";
 import { ADMIN_TOKEN_PERMISSIONS } from "../../shared/cloudflare";
 
 const setupDoc = readFileSync("docs/setup.md", "utf8");
@@ -45,5 +47,98 @@ describe("docs/setup.md", () => {
     ]) {
       expect(readFileSync(file, "utf8")).not.toContain("CF_DOMAINS_API_TOKEN");
     }
+  });
+
+  /** The lines of every fenced code block of a file, block by block. */
+  function codeBlocks(file: string): string[][] {
+    const blocks: string[][] = [];
+    let open: string[] | null = null;
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (line.trim().startsWith("```")) {
+        if (open) blocks.push(open);
+        open = open ? null : [];
+      } else if (open) open.push(line.trim());
+    }
+    return blocks;
+  }
+
+  it("gives the plan commands of the setup script, in every file that has them (C9)", () => {
+    const starts = (plan: string) => planCommands(plan)[0] as string;
+    const expected: Record<string, string[]> = {
+      "README.md": ["paid"],
+      "docs/setup.md": ["paid", "paid", "free"],
+      ".claude/skills/deploy-to-cloudflare/SKILL.md": ["paid"],
+    };
+    for (const [file, plans] of Object.entries(expected)) {
+      // Every block that sets a limit var is a whole block of planCommands().
+      const blocks = codeBlocks(file).filter((b) =>
+        b.some((line) =>
+          /vars set (D1_WRITE_BUDGET|MAX_CLICKS_PER_DAY|STORAGE_GUARD_MB) \d+ --no-deploy/.test(
+            line,
+          ),
+        ),
+      );
+      const found = blocks.map((b) =>
+        b[0] === starts("paid") ? "paid" : b[0] === starts("free") ? "free" : "other",
+      );
+      expect(found, file).toEqual(plans);
+      blocks.forEach((b, i) => {
+        expect(b, `${file}, block ${i + 1}`).toEqual(planCommands(plans[i] as string));
+      });
+    }
+    // The values in the text are the values of the script.
+    const text = setupDoc;
+    for (const [name, value] of Object.entries(PLAN_VARS.free as Record<string, string>)) {
+      expect(text).toContain(`| \`vars.${name}\` | \`${value}\` |`);
+    }
+    const skill = readFileSync(".claude/skills/deploy-to-cloudflare/SKILL.md", "utf8");
+    for (const plan of ["free", "paid"]) {
+      for (const [name, value] of Object.entries(PLAN_VARS[plan] as Record<string, string>)) {
+        expect(skill, `${plan} ${name}`).toMatch(
+          new RegExp(`\`${name}\`[^\n]{0,12}\`"?${value}"?\``),
+        );
+      }
+    }
+  });
+
+  it("an update never leaves the Free plan limits on a Paid plan install without a word (C1)", () => {
+    const update = setupDoc.slice(
+      setupDoc.indexOf("\n## Update"),
+      setupDoc.indexOf("\n## Run it on your computer"),
+    );
+    // The pull adds the limit vars with the Free plan values. The docs say so, and give
+    // the Paid plan commands in the section itself.
+    expect(update).toMatch(
+      /adds .*`D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB`.*Workers Free plan/s,
+    );
+    for (const line of planCommands("paid")) expect(update).toContain(line);
+    expect(update).toContain("Daily limits:");
+    expect(update).not.toContain("does not have yet uses its default");
+    // The skill asks for the plan when the vars are missing or have the Free plan values.
+    const skill = readFileSync(".claude/skills/deploy-to-cloudflare/SKILL.md", "utf8");
+    const steps = skill.slice(skill.indexOf("\n## Update"), skill.indexOf("\n## Add a domain"));
+    expect(steps).toMatch(/missing, or (they )?have the Free plan values/);
+    expect(steps).toContain("git pull");
+    expect(steps).toMatch(/Ask the user which Workers plan/);
+    expect(steps).toContain("Daily limits:");
+    expect(steps).not.toMatch(/If `wrangler.jsonc` has no `D1_WRITE_BUDGET`/);
+  });
+
+  it("says what to do when git pull stops at wrangler.jsonc (C4)", () => {
+    const update = setupDoc.slice(
+      setupDoc.indexOf("\n## Update"),
+      setupDoc.indexOf("\n## Run it on your computer"),
+    );
+    expect(update).toContain('git commit -am "My settings"');
+    const edit = setupDoc.slice(
+      setupDoc.indexOf("\n## 4. Edit `wrangler.jsonc`"),
+      setupDoc.indexOf("\n## 5. Add the secrets"),
+    );
+    expect(edit).toContain('git commit -am "My settings"');
+  });
+
+  it("says when the daily job deletes an invite, as the code does (C5)", () => {
+    expect(setupDoc).toContain("deletes an invite 30 days after its 7 days are over");
+    expect(setupDoc).not.toContain("30 days after it ended");
   });
 });

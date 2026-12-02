@@ -32,12 +32,13 @@ interface RedirectRow {
 export type RedirectLookup =
   | { kind: "unknown_host" }
   | { kind: "not_found"; domain: DomainRow }
-  | { kind: "link"; domain: DomainRow; response: Response };
+  | { kind: "link"; domain: DomainRow; linkId: number; response: Response };
 
 /**
  * The hot path (spec section 8). One D1 query finds the domain by host and the link by
  * slug, with both unique indexes. On a domain that is not case-sensitive, the slug is
- * lowercased in SQL. Phase 1 records no click.
+ * lowercased in SQL. This is the only query that the response needs. The click is
+ * recorded later, in `ctx.waitUntil()` (src/app.ts), with the link ID of the result.
  */
 export async function lookupRedirect(
   db: D1Database,
@@ -92,7 +93,12 @@ export async function lookupRedirect(
     }),
     incomingSearch,
   );
-  return { kind: "link", domain, response: redirectResponse(location, row.status_code ?? 301) };
+  return {
+    kind: "link",
+    domain,
+    linkId: row.id,
+    response: redirectResponse(location, row.status_code ?? 301),
+  };
 }
 
 /**

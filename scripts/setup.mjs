@@ -4,7 +4,8 @@
 // set). The token stays in your shell: setup never stores it, prints it, or writes it to
 // a file. Every step is safe to run again. Setup asks before each change to your account
 // that can break something (DNS records, secrets that exist). Flags for a run without
-// questions: --domain <host> --account <id> --yes. Others: --rotate, --skip-deploy.
+// questions: --domain <host> --account <id> --plan free|paid --yes. Others: --rotate,
+// --skip-deploy.
 // `--yes` never confirms a change of PRIMARY_DOMAIN or a new ENCRYPTION_KEY,
 // SESSION_SECRET, or CF_API_TOKEN. Those need the name typed, or --confirm <NAME>.
 //
@@ -42,6 +43,7 @@ import {
 import { backupAndDeleteRecords, restoreDnsRecords } from "./lib/dns-backup.mjs";
 import { normalizeHostname } from "./lib/hostname.mjs";
 import { createIo } from "./lib/io.mjs";
+import { PLAN_NAMES, PLAN_VARS, planCommands, planOf } from "./lib/limits.mjs";
 import {
   ADMIN_TOKEN_PERMISSIONS,
   printPermissions,
@@ -55,6 +57,8 @@ import {
   setTopLevelString,
   setVar,
 } from "./lib/wrangler-config.mjs";
+
+export { PLAN_VARS, planCommands, planOf };
 
 const PLACEHOLDER_DOMAIN = "links.example.com";
 
@@ -338,7 +342,52 @@ export async function stepRateLimit(ctx) {
   }
 }
 
-/** Step 8: deploy, check /_health, and say what to do next. */
+/**
+ * Step 8: the Workers plan of the account sets the three limit vars. `--plan free|paid`
+ * answers without the question. Without an answer (or with `--yes` alone), the vars stay
+ * as they are. So a new install keeps the Free plan limits: the safe choice, because
+ * without them a busy day on the Free plan stops every redirect.
+ */
+export async function stepPlan(ctx) {
+  const { io } = ctx;
+  const current = planOf(config(ctx).vars);
+  let plan = ctx.flags.plan ?? null;
+  io.print("");
+  io.print("CLCK keeps its D1 writes inside the daily limits of the Workers Free plan.");
+  io.print("On the Workers Paid plan, it needs no daily limit.");
+  if (!plan && io.interactive && !ctx.flags.yes) {
+    const keep = current === "custom" ? "keep the values" : current;
+    const answer = await io.ask(
+      `Which Workers plan does this account have? Type free or paid [${keep}]:`,
+    );
+    const a = (answer ?? "").trim().toLowerCase();
+    if (Object.hasOwn(PLAN_VARS, a)) plan = a;
+    else if (a) io.print("That is not free or paid. The limits do not change.");
+  }
+  if (plan && plan !== current) {
+    edit(ctx, (t) =>
+      Object.entries(PLAN_VARS[plan]).reduce((next, [name, value]) => setVar(next, name, value), t),
+    );
+  }
+  const now = plan ?? current;
+  const values = Object.keys(PLAN_VARS.free)
+    .map((name) => `${name}=${config(ctx).vars?.[name] ?? PLAN_VARS.free[name]}`)
+    .join(", ");
+  io.print(
+    now === "custom"
+      ? `The limits stay as they are: ${values}. See "Plan limits" in docs/setup.md.`
+      : `Limits for the ${PLAN_NAMES[now]}: ${values}.`,
+  );
+  if (now !== "paid") {
+    io.print("If the account is on the Workers Paid plan, turn the daily limits off with:");
+    for (const line of planCommands("paid")) io.print(`  ${line}`);
+  } else {
+    io.print("If the account moves to the Workers Free plan, set the limits first with:");
+    for (const line of planCommands("free")) io.print(`  ${line}`);
+  }
+}
+
+/** Step 9: deploy, check /_health, and say what to do next. */
 export async function stepDeploy(ctx) {
   const { io } = ctx;
   const notDeployed = (text) => {
@@ -393,12 +442,22 @@ export const STEPS = [
   stepSecrets,
   stepAdminToken,
   stepRateLimit,
+  stepPlan,
   stepDeploy,
 ];
 
 export async function setup(argv, deps) {
   const { flags } = parseArgs(argv);
   const { io } = deps;
+  if ("plan" in flags) {
+    flags.plan = String(flags.plan ?? "")
+      .trim()
+      .toLowerCase();
+    if (!Object.hasOwn(PLAN_VARS, flags.plan)) {
+      io.warn("--plan is free or paid. For example: npm run setup -- --plan paid");
+      return 1;
+    }
+  }
   const token = (deps.env.CLOUDFLARE_API_TOKEN ?? "").trim();
   if (!token) {
     io.warn("Set CLOUDFLARE_API_TOKEN to a setup token first. It needs these permissions:");

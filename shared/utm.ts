@@ -21,11 +21,11 @@ export type UtmInput = Partial<Record<UtmField, string | null>> & {
 };
 
 export class UtmError extends Error {
-  constructor(
-    message: string,
-    readonly field: string,
-  ) {
+  // A plain field, not a parameter property: Node.js loads this file with type stripping (Q57).
+  readonly field: string;
+  constructor(message: string, field: string) {
     super(message);
+    this.field = field;
   }
 }
 

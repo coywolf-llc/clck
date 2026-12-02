@@ -6,8 +6,50 @@ import { resetDb, seedDomain, seedLink } from "./helpers/db";
 const migrations = (env as unknown as { TEST_MIGRATIONS: { name: string; queries: string[] }[] })
   .TEST_MIGRATIONS;
 
-/** A column name that holds an IP address: "ip" as a word part, or a known alias. */
-const IP_COLUMN = /(^|_)ip(_|$)|^ip[a-z]*addr|remote_?addr|forwarded_for|connecting_ip/i;
+/**
+ * Words that have the letters "ip" and are not an IP address. A column name is split at
+ * `_`, and a part with "ip" in it must be one of these words. So a new name such as `ipv4`,
+ * `visitor_ipv6`, or `clientip` is found, and a new real word must be added here on purpose.
+ */
+const IP_FREE_WORDS = new Set([
+  "description",
+  "descriptions",
+  "zip",
+  "skip",
+  "skipped",
+  "tip",
+  "tips",
+  "recipient",
+  "recipients",
+  "shipping",
+  "ship",
+  "script",
+  "scripts",
+  "subscription",
+  "subscriptions",
+  "multiple",
+  "principal",
+  "participant",
+  "participants",
+  "snippet",
+  "pipeline",
+  "clip",
+  "strip",
+  "stripped",
+  "trip",
+  "equipment",
+  "recipe",
+]);
+
+/** Other names of an IP address column, with no "ip" in them. */
+const IP_ALIAS = /(remote|client|peer|source|src)_?addr|^addr(ess)?$|forwarded(_for)?$|^xff$/i;
+
+/** True when a column name can hold an IP address. */
+function isIpColumn(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (IP_ALIAS.test(lower)) return true;
+  return lower.split(/[^a-z0-9]+/).some((part) => part.includes("ip") && !IP_FREE_WORDS.has(part));
+}
 
 async function tables(): Promise<string[]> {
   const rows = await env.DB.prepare(
@@ -27,16 +69,44 @@ describe("schema", () => {
   it("the IP pattern finds IP columns and not other words", () => {
     for (const name of [
       "ip",
+      "IP",
       "ip_address",
       "client_ip",
       "remote_addr",
       "ipaddr",
       "connecting_ip",
+      // Names that the old pattern (`ip` as a whole word part) did not find.
+      "ipv4",
+      "ipv6",
+      "visitor_ipv6",
+      "clientip",
+      "userip",
+      "ip4",
+      "ips",
+      "ipaddress",
+      "geoip",
+      "last_ipv4_hash",
+      "x_forwarded_for",
+      "client_addr",
+      "forwarded",
     ]) {
-      expect(name).toMatch(IP_COLUMN);
+      expect(isIpColumn(name), name).toBe(true);
     }
-    for (const name of ["description", "skip_count", "zip", "tip_text", "shipping", "recipient"]) {
-      expect(name).not.toMatch(IP_COLUMN);
+    for (const name of [
+      "description",
+      "skip_count",
+      "zip",
+      "tip_text",
+      "shipping",
+      "recipient",
+      "script_name",
+      "email_address",
+      "ua_summary",
+      "visitor_hash",
+      "id",
+      "expires_at",
+    ]) {
+      expect(isIpColumn(name), name).toBe(false);
     }
   });
 
@@ -44,17 +114,18 @@ describe("schema", () => {
     expect(migrations.length).toBeGreaterThan(0);
     for (const table of await tables()) {
       for (const column of await columns(table)) {
-        expect(`${table}.${column}`).not.toMatch(new RegExp(`\\.(${IP_COLUMN.source})`, "i"));
-        expect(column).not.toMatch(IP_COLUMN);
+        expect(isIpColumn(column), `${table}.${column}`).toBe(false);
       }
     }
     // Also read the migration text, so a column that a later migration drops still counts.
     for (const m of migrations) {
       for (const q of m.queries) {
         for (const match of q.matchAll(/^\s*([a-z_]+)\s+(INTEGER|TEXT|BLOB|REAL|ANY)\b/gim)) {
-          expect(match[1]).not.toMatch(IP_COLUMN);
+          expect(isIpColumn(match[1] ?? ""), match[1]).toBe(false);
         }
-        expect(q).not.toMatch(/ADD\s+COLUMN\s+\w*ip\w*/i);
+        for (const match of q.matchAll(/ADD\s+COLUMN\s+(\w+)/gi)) {
+          expect(isIpColumn(match[1] ?? ""), match[1]).toBe(false);
+        }
       }
     }
   });
@@ -64,6 +135,40 @@ describe("schema", () => {
     for (const table of DOMAIN_TABLES) {
       expect(all).toContain(table);
       expect(await columns(table)).toContain("domain_id");
+    }
+  });
+
+  it("the five large tables have no foreign keys (Q68)", async () => {
+    for (const table of [
+      "clicks",
+      "daily_link_stats",
+      "daily_dim_stats",
+      "daily_domain_stats",
+      "link_totals",
+    ]) {
+      const fks = await env.DB.prepare(`PRAGMA foreign_key_list(${table})`).all();
+      expect(fks.results, table).toEqual([]);
+    }
+  });
+
+  it("clicks has only its primary key, so a click writes one row (Q36)", async () => {
+    const sql = await env.DB.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'clicks'",
+    ).first<{ sql: string }>();
+    expect(sql?.sql).toMatch(/WITHOUT ROWID/);
+    expect(sql?.sql).toMatch(/PRIMARY KEY \(domain_id, day, link_id, id\)/);
+    const indexes = await env.DB.prepare("PRAGMA index_list(clicks)").all<{ origin: string }>();
+    expect(indexes.results.map((i) => i.origin)).toEqual(["pk"]);
+  });
+
+  it("new columns whose list of values can grow have no CHECK list", async () => {
+    for (const table of ["clicks", "daily_dim_stats"]) {
+      const row = await env.DB.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+      )
+        .bind(table)
+        .first<{ sql: string }>();
+      expect(row?.sql).not.toMatch(/CHECK\s*\(\s*(device|browser|os|dim)\b/i);
     }
   });
 

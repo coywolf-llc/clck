@@ -30,10 +30,20 @@ If the user has a Cloudflare API token, or wants to make one, use the tools in t
    read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN
    ```
 
-2. **Install:** ask for the primary domain. Then tell the user to run `npm run setup` in their terminal. It asks before each change that can break something (deleting DNS records, replacing secrets), shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time, and asks for an optional admin token. Do not run it with `--yes` unless the user approved each step in this conversation. Then continue at step 10 of "Install" below.
+2. **Install:** ask for the primary domain, and ask if the account is on the Workers Free plan or the Workers Paid plan. Then tell the user to run `npm run setup` in their terminal. It asks before each change that can break something (deleting DNS records, replacing secrets), shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time, asks for an optional admin token, and asks for the Workers plan (`free` or `paid`), which sets the daily limits. Do not run it with `--yes` unless the user approved each step in this conversation. Then continue at step 10 of "Install" below.
 3. **Add a domain:** `npm run cf -- domains add <domain>`. It asks before it deletes DNS records. Then step 5 of "Add a domain" below.
 4. **Secrets, variables, versions:** `npm run cf -- secrets set <NAME>`, `npm run cf -- vars set <NAME> <VALUE>`, `npm run cf -- rollback`. Ask the user before each one. Changing `ENCRYPTION_KEY`, `SESSION_SECRET`, `CF_API_TOKEN`, or `PRIMARY_DOMAIN`, and a rollback, need the user to type the name. `--yes` never confirms them. Explain the warning it shows. Never pass `--confirm` for the user.
-5. **Update:** `npm run deploy` with the token in the shell. It keeps attached custom domains in `routes` first.
+5. **Update:** follow "Update" below (it checks the daily limits for the Workers plan), with the token in the shell for `npm run deploy`. The deploy keeps attached custom domains in `routes` first.
+6. **Workers plan:** on the Workers Paid plan, the daily limits of the app must be off. Ask the user before you change them, then run:
+
+   ```sh
+   npm run cf -- vars set D1_WRITE_BUDGET 0 --no-deploy
+   npm run cf -- vars set MAX_CLICKS_PER_DAY 0 --no-deploy
+   npm run cf -- vars set STORAGE_GUARD_MB 8000 --no-deploy
+   npm run deploy
+   ```
+
+   Before an account moves back to the Free plan, set `90000`, `7500`, and `400` the same way. See "Workers Paid plan" in `docs/setup.md`.
 
 Without a token, use the steps below.
 
@@ -64,6 +74,9 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
    - `d1_databases[0].database_id`: the value from step 5.
    - `vars.PRIMARY_DOMAIN`: the primary domain.
    - `routes`: one entry `{ "pattern": "<primary domain>", "custom_domain": true }`.
+   - Ask the user if the account is on the Workers Free plan or the Workers Paid plan.
+     - Free plan: keep the limits `D1_WRITE_BUDGET` (`90000`), `MAX_CLICKS_PER_DAY` (`7500`), and `STORAGE_GUARD_MB` (`400`) at their defaults. The D1 limits are for the whole account. If other D1 databases in the account write, tell the user to lower `D1_WRITE_BUDGET` (see "Edit `wrangler.jsonc`" in `docs/setup.md`).
+     - Paid plan: set `D1_WRITE_BUDGET` to `"0"`, `MAX_CLICKS_PER_DAY` to `"0"`, and `STORAGE_GUARD_MB` to `"8000"`. `0` means no limit. Tell the user that the Paid plan is recommended for real traffic.
 7. Set the required secrets. Do not show the values:
 
    ```sh
@@ -80,16 +93,20 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 11. Delete the setup token: `npx wrangler secret delete SETUP_TOKEN`.
 12. Test:
     - `curl -sI https://<primary domain>/_health` must return `200`.
-    - Tell the user to make a test link and open it.
+    - Tell the user to make a test link and open it in a private browser window. Then tell them to select the slug in **Links** and check that the click shows in **Clicks per day**. Clicks of a signed-in admin on the primary domain and `curl` requests are not counted.
 13. Ask the user where the root of the primary domain must go: a redirect URL, or not found (the default). Tell them to set it in the admin: **Domains and API** > **Settings** for the domain > **Root of the domain** > **Save settings**. Recommend 302 until they are sure about the target.
 14. Tell the user what you did. Include the sign-in URL `https://<primary domain>/login`. Tell them to commit the changed `wrangler.jsonc` if they want to keep it.
 
 ## Update
 
-1. Run `git status`. If there are uncommitted changes, ask the user what to do.
+1. Run `git status`. If there are uncommitted changes, ask the user what to do. For a changed `wrangler.jsonc` (the user's settings), offer to commit it: `git commit -am "My settings"`. Without a commit, `git pull` stops.
 2. Run `git pull`, then `npm install`.
-3. Run `npm run deploy`. It applies new D1 migrations before it deploys.
-4. Run `curl -sI https://<primary domain>/_health`. It must return `200`.
+3. Check the daily limits. Do this on every update, after the pull: `git pull` can add `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to `wrangler.jsonc` with the Free plan values, also on an install that is on the Workers Paid plan. Read the three vars in `wrangler.jsonc`. If they are missing, or have the Free plan values (`D1_WRITE_BUDGET` `90000`, `MAX_CLICKS_PER_DAY` `7500`, `STORAGE_GUARD_MB` `400`), the app records at most 7,500 clicks each day. Ask the user which Workers plan the account has. Never guess the plan.
+   - Paid plan: set the values of "With a Cloudflare API token", step 6, after the user approves. Tell the user to commit `wrangler.jsonc`.
+   - Free plan: keep the values. Never set a limit to `0` on the Free plan: at a D1 daily limit, every redirect fails.
+   - Other values: the user chose them. Keep them, and tell the user what they are.
+4. Run `npm run deploy`. It applies new D1 migrations before it deploys. It prints a line that starts with `Daily limits:`. Show that line to the user, with any `WARNING` line.
+5. Run `curl -sI https://<primary domain>/_health`. It must return `200`.
 
 ## Add a domain
 
@@ -99,6 +116,10 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 4. Run `npm run deploy`. Never run `npx wrangler deploy` directly: it detaches every custom domain that is not in `routes`.
 5. Tell the user to open **Domains and API** in the admin. In **Add a domain**, they type the domain and select **Add domain**. That makes the domain's settings and API.
 6. Ask the user where the root of the new domain must go. Tell them to set it in **Root of the domain**.
+
+## Import from YOURLS
+
+Follow "Import from YOURLS" in `docs/setup.md`. The owner imports in the admin (**Import**), or on the command line with `npm run import:yourls`. Ask the user for the dump file, the domain, `YOURLS_URL_CONVERT`, and the time zone of the YOURLS database. You can run the dry run (`--dry-run`) and explain the report. It writes nothing. The import itself asks the user to type the domain name, so tell the user to run it in their own terminal, with the setup token in their shell. Never commit the dump or the CSV report. They hold the user's link data.
 
 ## Back up before risky changes
 

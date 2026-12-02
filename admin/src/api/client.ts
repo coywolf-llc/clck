@@ -5,6 +5,8 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** For `429`: when to try again (ISO 8601), from the answer. */
+    readonly retryAt: string | null = null,
   ) {
     super(message);
   }
@@ -18,6 +20,8 @@ export interface RequestOptions {
 
 export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const method = options.method ?? (options.body === undefined ? "GET" : "POST");
+  // A change can change a report (a new link, a new destination, a removed domain).
+  if (method !== "GET") clearReportCache();
   const init: RequestInit = {
     method,
     credentials: "same-origin",
@@ -37,14 +41,56 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     data = null;
   }
   if (!res.ok) {
-    const error = (data as { error?: { code?: string; message?: string } } | null)?.error;
+    const error = (
+      data as { error?: { code?: string; message?: string; retryAt?: unknown } } | null
+    )?.error;
     throw new ApiError(
       res.status,
       error?.code ?? "error",
       error?.message ?? "Something went wrong. Try again.",
+      typeof error?.retryAt === "string" ? error.retryAt : null,
     );
   }
   return data as T;
+}
+
+/**
+ * Reports (docs/plan-phase-2.md, section 3): the server sends them with `no-store`, and the
+ * admin keeps each result in the memory of the tab for 60 seconds at most. So a change of
+ * screen and back reads nothing from D1. A reload of the page, or any change made in the
+ * admin, reads again. Nothing is written to browser storage.
+ */
+export const REPORT_CACHE_MS = 60_000;
+const REPORT_CACHE_MAX = 40;
+const reportCache = new Map<string, { at: number; value: unknown }>();
+/** Goes up at each clear, so an answer that was on its way during a change is not kept. */
+let cacheGeneration = 0;
+
+export function clearReportCache(): void {
+  cacheGeneration++;
+  reportCache.clear();
+}
+
+/** A GET of a report, from the 60-second memory when it is there. Errors are not kept. */
+export async function apiReport<T>(
+  path: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<T> {
+  const now = Date.now();
+  for (const [key, entry] of reportCache) {
+    if (now - entry.at >= REPORT_CACHE_MS) reportCache.delete(key);
+  }
+  const hit = reportCache.get(path);
+  if (hit) return hit.value as T;
+  const generation = cacheGeneration;
+  const value = await apiFetch<T>(path, options);
+  if (generation !== cacheGeneration) return value;
+  if (reportCache.size >= REPORT_CACHE_MAX) {
+    const oldest = reportCache.keys().next().value;
+    if (oldest !== undefined) reportCache.delete(oldest);
+  }
+  reportCache.set(path, { at: Date.now(), value });
+  return value;
 }
 
 /** The message to show for any error. */

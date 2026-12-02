@@ -46,18 +46,55 @@ describe("routing", () => {
 
   describe("admin shell", () => {
     it("serves the shell with security headers on the primary domain", async () => {
-      for (const path of ["/login", "/admin", "/admin/links/new"]) {
+      for (const path of ["/login", "/admin", "/admin/links/new", "/admin/import"]) {
         const res = await get(`${PRIMARY}${path}`);
         expect(res.status).toBe(200);
         expect(res.headers.get("Content-Type")).toMatch(/^text\/html/);
         expect(await res.text()).toContain('<div id="app">');
         const csp = res.headers.get("Content-Security-Policy") ?? "";
         expect(csp).toContain("script-src 'self'");
+        // The import screen's Web Worker is a same-origin file, never a blob: URL (Task 12).
+        expect(csp).toContain("worker-src 'self'");
+        expect(csp).not.toMatch(/worker-src[^;]*(blob|data):/);
         expect(csp).toContain("frame-ancestors 'none'");
         expect(csp).not.toMatch(/https?:/);
         expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
         expect(res.headers.get("Permissions-Policy")).toContain("publickey-credentials-get=(self)");
       }
+    });
+
+    it("serves the import Web Worker through the Worker, with its own CSP (S2)", async () => {
+      // A worker takes its CSP from its own response, not from the page. The file reads
+      // raw dump bytes (IP columns too), so it may load and send nothing.
+      const path = "/admin/workers/import-worker-Test_0-1.js";
+      for (const method of ["GET", "HEAD"]) {
+        const res = await get(`${PRIMARY}${path}`, { method });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("Content-Type")).toBe("text/javascript; charset=utf-8");
+        expect(res.headers.get("Content-Security-Policy")).toBe("default-src 'none'");
+        expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+        expect(res.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
+        expect(await res.text()).toBe(
+          method === "GET" ? "self.onmessage = (e) => self.postMessage(e.data);\n" : "",
+        );
+      }
+      // Only a worker file of the build: no other name, no other folder, no path tricks.
+      for (const bad of [
+        "/admin/workers/other.js",
+        "/admin/workers/import-worker-nope.js",
+        "/admin/workers/import-worker-Test_0-1.js/x",
+        "/admin/workers/import-worker-..%2Findex.js",
+        "/admin/workers/",
+      ]) {
+        const res = await get(`${PRIMARY}${bad}`);
+        expect(res.headers.get("Content-Type") ?? "", bad).not.toMatch(/javascript/);
+      }
+      expect((await get(`${PRIMARY}/admin/workers/import-worker-nope.js`)).status).toBe(404);
+      expect((await get(`${PRIMARY}${path}`, { method: "POST" })).status).toBe(405);
+      // The file is not in /admin/assets/, the only folder that is served without the Worker.
+      expect((await get(`${PRIMARY}/admin/assets/import-worker-Test_0-1.js`)).status).toBe(404);
+      // Another domain has no admin files.
+      expect((await get(`${OTHER}${path}`)).status).toBe(302);
     });
 
     it("serves the shell before a primary domain row exists (first run)", async () => {

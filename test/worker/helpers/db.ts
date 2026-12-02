@@ -1,7 +1,21 @@
 import { env } from "cloudflare:test";
 
 /** Tables in an order that respects foreign keys when rows are deleted. */
-const TABLES = [
+export const TABLES = [
+  // Phase 2 click and report tables. They have no foreign keys (Q68).
+  "clicks",
+  "salts",
+  "daily_link_stats",
+  "daily_dim_stats",
+  "daily_domain_stats",
+  "link_totals",
+  "write_usage",
+  // Phase 2 import runs, roles, and invites. They refer to users and domains.
+  "import_runs",
+  "invite_domains",
+  "invites",
+  "user_domains",
+  // Phase 1 tables.
   "link_tags",
   "destination_history",
   "links",
@@ -21,6 +35,47 @@ const TABLES = [
 /** Deletes every row, so that each test starts from an empty database. */
 export async function resetDb(): Promise<void> {
   await env.DB.batch(TABLES.map((t) => env.DB.prepare(`DELETE FROM ${t}`)));
+}
+
+/**
+ * The five large tables have no foreign keys (Q68). This finds their rows that have no
+ * link on the same domain (or, for daily_domain_stats, no domain). A test that writes
+ * clicks, totals, or imports calls it at its end and expects an empty list.
+ */
+export async function orphanRows(): Promise<string[]> {
+  const checks: [string, string][] = [
+    [
+      "clicks",
+      `SELECT t.domain_id, t.link_id FROM clicks t
+       LEFT JOIN links l ON l.id = t.link_id AND l.domain_id = t.domain_id WHERE l.id IS NULL`,
+    ],
+    [
+      "daily_link_stats",
+      `SELECT t.domain_id, t.link_id FROM daily_link_stats t
+       LEFT JOIN links l ON l.id = t.link_id AND l.domain_id = t.domain_id WHERE l.id IS NULL`,
+    ],
+    [
+      "daily_dim_stats",
+      `SELECT t.domain_id, t.link_id FROM daily_dim_stats t
+       LEFT JOIN links l ON l.id = t.link_id AND l.domain_id = t.domain_id WHERE l.id IS NULL`,
+    ],
+    [
+      "link_totals",
+      `SELECT t.domain_id, t.link_id FROM link_totals t
+       LEFT JOIN links l ON l.id = t.link_id AND l.domain_id = t.domain_id WHERE l.id IS NULL`,
+    ],
+    [
+      "daily_domain_stats",
+      `SELECT t.domain_id, NULL AS link_id FROM daily_domain_stats t
+       LEFT JOIN domains d ON d.id = t.domain_id WHERE d.id IS NULL`,
+    ],
+  ];
+  const results = await env.DB.batch<{ domain_id: number; link_id: number | null }>(
+    checks.map(([, sql]) => env.DB.prepare(sql)),
+  );
+  return results.flatMap((r, i) =>
+    r.results.map((row) => `${checks[i]?.[0]}: domain ${row.domain_id}, link ${row.link_id}`),
+  );
 }
 
 export interface SeedDomain {
@@ -57,7 +112,10 @@ export async function seedDomain(d: SeedDomain): Promise<number> {
   return row.id;
 }
 
-/** Inserts a link row with defaults and returns its ID. */
+/**
+ * Inserts a link row with defaults and its `link_totals` row, as the links service does
+ * (every link has one, Q52), and returns the link's ID.
+ */
 export async function seedLink(
   domainId: number,
   slug: string,
@@ -74,12 +132,12 @@ export async function seedLink(
   }> = {},
 ): Promise<number> {
   const now = Date.now();
-  const row = await env.DB.prepare(
-    `INSERT INTO links (domain_id, slug, destination, status_code, query_mode, utm_source,
-       utm_medium, utm_campaign, utm_extra, deleted_at, external_key, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-  )
-    .bind(
+  const [inserted] = await env.DB.batch<{ id: number }>([
+    env.DB.prepare(
+      `INSERT INTO links (domain_id, slug, destination, status_code, query_mode, utm_source,
+         utm_medium, utm_campaign, utm_extra, deleted_at, external_key, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    ).bind(
       domainId,
       slug,
       destination,
@@ -93,8 +151,70 @@ export async function seedLink(
       extra.external_key ?? null,
       now,
       now,
-    )
-    .first<{ id: number }>();
+    ),
+    env.DB.prepare(
+      `INSERT INTO link_totals (domain_id, link_id, sort_clicks)
+       SELECT domain_id, id, imported_click_offset FROM links WHERE domain_id = ? AND slug = ?`,
+    ).bind(domainId, slug),
+  ]);
+  const row = inserted?.results[0];
   if (!row) throw new Error("seedLink failed");
   return row.id;
+}
+
+/** The numbers of a `link_totals` row. A number that is not given is 0. */
+export interface LinkTotalsSeed {
+  clicks?: number;
+  bots?: number;
+  imported?: number;
+  imported_bots?: number;
+}
+
+/**
+ * Sets the `link_totals` row of a link (for example, as the daily job or Task 12 would leave
+ * it), with `sort_clicks` = the link's YOURLS offset + `clicks` + `imported`. Change the
+ * offset first. Returns the statement, so a test can put it in a batch.
+ */
+export function setLinkTotals(
+  domainId: number,
+  linkId: number,
+  t: LinkTotalsSeed,
+): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT INTO link_totals (domain_id, link_id, clicks, bots, imported, imported_bots,
+       sort_clicks)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, l.imported_click_offset + ?3 + ?5
+     FROM links l WHERE l.domain_id = ?1 AND l.id = ?2
+     ON CONFLICT (domain_id, link_id) DO UPDATE SET clicks = excluded.clicks,
+       bots = excluded.bots, imported = excluded.imported,
+       imported_bots = excluded.imported_bots, sort_clicks = excluded.sort_clicks`,
+  ).bind(domainId, linkId, t.clicks ?? 0, t.bots ?? 0, t.imported ?? 0, t.imported_bots ?? 0);
+}
+
+/**
+ * The rule of the order "Clicks, all time" (Q52): every link has a `link_totals` row, and its
+ * `sort_clicks` is the link's YOURLS offset + `clicks` + `imported`. Returns one line for each
+ * link that breaks it. A test that makes links or writes totals calls it at its end.
+ */
+export async function sortClicksErrors(): Promise<string[]> {
+  const rows = await env.DB.prepare(
+    `SELECT l.domain_id, l.id AS link_id, t.link_id IS NULL AS missing, t.sort_clicks,
+       l.imported_click_offset + COALESCE(t.clicks, 0) + COALESCE(t.imported, 0) AS expected
+     FROM links l
+     LEFT JOIN link_totals t ON t.domain_id = l.domain_id AND t.link_id = l.id
+     WHERE t.link_id IS NULL
+       OR t.sort_clicks <> l.imported_click_offset + t.clicks + t.imported
+     ORDER BY l.domain_id, l.id`,
+  ).all<{
+    domain_id: number;
+    link_id: number;
+    missing: number;
+    sort_clicks: number | null;
+    expected: number;
+  }>();
+  return rows.results.map((r) =>
+    r.missing
+      ? `link_totals: domain ${r.domain_id}, link ${r.link_id} has no row`
+      : `link_totals: domain ${r.domain_id}, link ${r.link_id} sort_clicks ${r.sort_clicks}, expected ${r.expected}`,
+  );
 }

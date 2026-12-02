@@ -9,7 +9,7 @@ This file is the source of truth for what to build. `AGENTS.md` has the rules fo
 - Better UX than YOURLS. Common tasks take one screen.
 - Better reports than YOURLS, with no plugins.
 - Privacy by design. IP addresses are never stored.
-- Runs on the Cloudflare Workers Free plan for personal use.
+- Runs on the Cloudflare Workers Free plan for personal use, and on the Workers Paid plan for real traffic (section 4).
 - Installs with the Deploy to Cloudflare button, the command line (step by step, or `npm run setup` with a Cloudflare API token), or an AI coding tool.
 - Imports from YOURLS and stays compatible with the YOURLS API.
 
@@ -46,7 +46,10 @@ Do not use KV, Queues, Durable Objects, R2, or external databases. One Worker an
 |---|---|
 | `PRIMARY_DOMAIN` | Domain for the admin, sign-in, and passkeys (WebAuthn RP ID) |
 | `UNIQUE_VISITORS` | `on` or `off` |
-| `RAW_CLICK_RETENTION_DAYS` | Default `90` |
+| `RAW_CLICK_RETENTION_DAYS` | Default `90`. A whole number from 2 to 3650. |
+| `D1_WRITE_BUDGET` | Rows that the install may write to D1 in one UTC day. Default `90000`. `0` means no budget. Clicks, the daily job, and imports check it, and 5,000 rows of it are kept for the admin and the APIs. A budget with room for less than one click (11 rows after the reserve) records no click. |
+| `MAX_CLICKS_PER_DAY` | Clicks recorded in one UTC day. Default `7500`. `0` means no limit. After the limit, redirects work and clicks are not recorded until 00:00 UTC. With a budget, the limit is never more than the budget pays for: (`D1_WRITE_BUDGET` - 5,000) / 11, rounded down, because one click can cost 11 written rows (the click, 9 in the rollup, and its delete). So the rollup of one day always fits in the budget of one day. |
+| `STORAGE_GUARD_MB` | Database size at which the daily job warns and deletes the oldest rolled-up raw clicks, then the oldest breakdown rows. Default `400`. `0` turns it off. |
 | `WORKER_NAME` | The Worker name, default `clck`. Must match `name`. The Cloudflare screen reads the Worker with it. |
 | `CF_ACCOUNT_ID` | The Cloudflare account ID for the Cloudflare screen. `npm run setup` writes it. When empty, the account is the only one that the token can see. |
 
@@ -60,6 +63,12 @@ Secrets:
 | `FATHOM_API_TOKEN` | No | Fathom reports |
 | `SAFE_BROWSING_API_KEY` | No | Destination checks |
 | `CF_API_TOKEN` | No | The one optional token for Cloudflare management in the admin (the admin token) |
+
+A number var with a value that is not a whole number in its range uses its default.
+
+The D1 daily limits are for the whole Cloudflare account, and at a limit no query runs, so redirects fail too. The write budget and the click limit keep the install under the Free plan limit.
+
+The defaults fit the Workers Free plan, and a missing var uses its default. On the Workers Paid plan, D1 has no daily limit: set `D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY` to `0` (no limit) and `STORAGE_GUARD_MB` to `8000` (a database can have 10 GB). `npm run setup` asks for the plan and sets the three vars. `docs/setup.md` gives the commands for both plans.
 
 `observability.enabled` is `false`. Do not change it.
 
@@ -78,6 +87,7 @@ Order of checks for each request:
 
 1. `/_health` → `200` with body `ok`, on every host, before the host check. No database read.
 2. `/admin/assets/*` → static assets.
+   - Only this folder is served without the Worker. The build puts a Web Worker file in `/admin/workers/` instead, and the Worker serves it on `PRIMARY_DOMAIN` (step 3) with `Content-Security-Policy: default-src 'none'` and `X-Content-Type-Options: nosniff`. A worker takes its CSP from the response of its own file, not from the page. The import worker reads the raw dump, so it may load nothing and send nothing.
 3. `/login`, `/admin`, `/admin/*`:
    - On `PRIMARY_DOMAIN`: the admin interface and the admin API (`/admin/api/*`).
    - On other domains: `302` to the same path on `PRIMARY_DOMAIN`.
@@ -95,15 +105,17 @@ Order of checks for each request:
 
 ## 6. Data model
 
-All tables that hold domain data have `domain_id`. Every query filters by `domain_id`. Times are UTC, stored as integer milliseconds.
+All tables that hold domain data have `domain_id`. Every query filters by `domain_id`. Times are UTC, stored as integer milliseconds. A `day` is a UTC day, stored as the number of days since 1970-01-01 (`ts / 86400000`, rounded down).
 
 No table has a column for an IP address. A test checks this.
 
 | Table | Main columns |
 |---|---|
 | `domains` | `id`, `hostname` (unique, lowercase), `is_primary`, `case_sensitive` (default off), `root_mode` (`redirect`, `bio`, `not_found`), `root_url`, `root_status` (301/302), `not_found_mode` (`page`, `redirect_root`), `default_status` (default 301), `fathom_site_id`, `created_at` |
-| `users` | `id`, `email`, `webauthn_user_id` (random user handle), `password_hash` (nullable), `role` (`owner`, `editor`, `viewer`), `locked_until`, `failed_attempts`, `created_at` |
-| `user_domains` | `user_id`, `domain_id`, `role` |
+| `users` | `id`, `email`, `webauthn_user_id` (random user handle), `password_hash` (nullable), `role` (`owner`, `editor`, `viewer`), `locked_until`, `failed_attempts`, `created_at`. One user is `owner`. Every other user is `viewer`, and this role gives nothing: `user_domains` decides (section 10). |
+| `user_domains` | `user_id`, `domain_id`, `role` (`editor`, `viewer`), `created_at`. The owner has no rows. No row means no access to the domain. |
+| `invites` | `id`, `token_hash` (SHA-256 of the token), `email`, `webauthn_user_id`, `challenge`, `challenge_expires_at` (the WebAuthn challenge of the accept step), `created_by`, `created_at`, `expires_at`, `accepted_at`, `revoked_at`, `user_id`. One open invite for each email address. |
+| `invite_domains` | `invite_id`, `domain_id`, `role` (`editor`, `viewer`) |
 | `passkeys` | `id`, `user_id`, `credential_id`, `public_key`, `counter`, `transports`, `device_type`, `backed_up`, `aaguid`, `name`, `created_at`, `last_used_at` |
 | `totp` | `user_id`, `secret_encrypted`, `confirmed_at`, `last_used_step` (a code works one time) |
 | `recovery_codes` | `id`, `user_id`, `code_hash`, `used_at` |
@@ -116,22 +128,28 @@ No table has a column for an IP address. A test checks this.
 | `destination_groups` | `id`, `domain_id`, `name`, `destination` (shared destination for channel links) |
 | `destination_history` | `id`, `domain_id`, `link_id`, `destination`, `changed_by`, `source`, `changed_at` |
 | `utm_templates` | `id`, `domain_id`, `name`, `source`, `medium`, `campaign`, `term`, `content`, `extra`, `channels` (JSON) |
-| `clicks` | `id`, `domain_id`, `link_id`, `ts`, `referrer`, `referrer_host`, `country`, `device`, `browser`, `os`, `is_bot`, `visitor_hash`, `source` (`live`, `import`) |
-| `daily_link_stats` | `domain_id`, `link_id`, `day`, `clicks`, `uniques`, `bots` |
-| `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks` |
+| `clicks` | `domain_id`, `day`, `link_id`, `id` (random 53-bit number), `ts`, `referrer`, `referrer_host`, `country`, `device`, `browser`, `os`, `is_bot`, `visitor_hash`. Live clicks only. Imported clicks are daily totals. |
+| `daily_link_stats` | `domain_id`, `link_id`, `day`, `clicks`, `uniques`, `bots` (the daily job), `imported`, `imported_bots` (the importer) |
+| `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks`, `imported` |
+| `daily_domain_stats` | `domain_id`, `day`, `clicks`, `uniques`, `bots`, `imported`, `imported_bots` (dashboard totals) |
+| `link_totals` | `domain_id`, `link_id`, `clicks`, `bots`, `imported`, `imported_bots` (all-time totals up to the last rolled-up day), `sort_clicks` (`links.imported_click_offset` + `clicks` + `imported`, for the sort by clicks). Every link has a row, made with the link. |
+| `write_usage` | `day`, `click_rows`, `import_rows`, `cron_rows`, `clicks_stopped` (rows written on one day, for the write budget) |
 | `salts` | `day`, `salt` (only the current day is kept) |
 | `api_tokens` | `id`, `domain_id`, `name`, `prefix`, `token_hash`, `scopes`, `expires_at`, `last_used_at`, `created_by`, `created_at` |
 | `fathom_daily` | `domain_id`, `campaign`, `source`, `day`, `visits`, `conversions` |
 | `bio_pages`, `bio_items` | Link-in-bio page for a domain |
 | `webhooks` | `id`, `domain_id`, `url`, `events`, `secret_encrypted` |
-| `import_runs` | `id`, `kind`, `status`, `report` (JSON), `created_at` |
-| `settings` | `domain_id` (`0` = the whole install), `key`, `value` |
+| `import_runs` | `id`, `domain_id`, `kind`, `source`, `status`, `fingerprint`, `settings` (JSON), `report` (JSON), `links_total`, `links_done`, `totals_total`, `totals_done`, `rows_written`, `created_by`, `created_at`, `updated_at` |
+| `settings` | `domain_id` (`0` = the whole install), `key`, `value`. Keys include `rollup_day`, `import_fingerprint`, `yourls_next_id`, and `yourls_convert` for a domain, and `cron_status` and `storage_warning` for the install. |
 
 Indexes:
 - `links (domain_id, slug)` unique. On a case-insensitive domain, store `slug` in lowercase.
 - `links (domain_id, external_key)` unique where `external_key` is not null.
-- `clicks (domain_id, link_id, ts)`.
+- `clicks` is a `WITHOUT ROWID` table with the primary key `(domain_id, day, link_id, id)` and no other index. So a click writes one row, and the clicks of one domain and day are one range.
+- `link_totals (domain_id, sort_clicks DESC, link_id DESC)`, for the links list sorted by "Clicks, all time". A sorted page reads about one page of rows. The daily job writes one more row for each link with clicks on the day.
 - Keep indexes on `clicks` to the minimum. Each index adds a written row for each click.
+
+Foreign keys: `clicks`, `daily_link_stats`, `daily_dim_stats`, `daily_domain_stats`, and `link_totals` have none, so a later rebuild of `links` or `domains` does not have to copy them. The code writes their rows only for a link that it just read. Links are soft-deleted, and a domain with links cannot be removed. A test looks for rows without a link.
 
 Slugs:
 - Allowed characters: `A-Z a-z 0-9 - _ .`. Length 1 to 100. Not `.` or `..`. No `~` at the end (the preview suffix). No `/`.
@@ -167,21 +185,21 @@ This is the hot path. Keep it small.
 7. Record the click in `ctx.waitUntil()`. The response must not wait for it.
 
 Click record:
-- `referrer`: the full `Referer` header, as received. `referrer_host`: its host.
+- `referrer`: the `Referer` header, as received, cut to 1,024 characters. `referrer_host`: its host name in lowercase, at most 253 characters. It has no value when the referrer is not a URL or its host is not a host name (for example an IP address).
 - `country`: `request.cf.country`. Do not read the IP address to get it.
 - `device`, `browser`, `os`: parsed from the user agent. Do not store the full user agent.
 - `is_bot`: user-agent bot list (for example the `isbot` package). Bot clicks are stored but not counted by default.
-- Skip the click if the request has a valid admin session cookie.
-- `visitor_hash`: only if `UNIQUE_VISITORS` is `on`. It is SHA-256 of today's salt, the `CF-Connecting-IP` value, the user agent, and the link ID. Compute it in memory. Never write the IP address or the salt input anywhere.
+- Skip the click if the request has a valid admin session cookie. The cookie is host-only on `PRIMARY_DOMAIN`, so this works on the primary domain only. Clicks of a signed-in user on other domains are counted.
+- `visitor_hash`: only if `UNIQUE_VISITORS` is `on`, and not for a bot click. The daily key is HMAC-SHA-256 of today's salt with a key derived from `ENCRYPTION_KEY`, so the database alone is not enough to test a hash. `visitor_hash` is the first 8 bytes of HMAC-SHA-256 with the daily key over the `CF-Connecting-IP` value, `0x00`, the user agent, `0x00`, and the link ID. Compute it in memory. Never write the IP address or the salt input anywhere. The first click of a day makes that day's salt. The daily job sets `visitor_hash` to NULL when it rolls up the day (section 13).
 
-If the click write fails (for example the D1 daily write limit), the redirect still works.
+If the click write fails, the redirect still works. At a D1 daily limit no query runs, also not the lookup, so the app stops recording clicks before the limit: the click insert checks `MAX_CLICKS_PER_DAY` and the write budget (section 4) in the same statement. After that, redirects go on and clicks are not recorded until 00:00 UTC.
 
 ## 9. Privacy rules
 
 - Never write an IP address to D1, to logs, to `console.log`, to webhooks, or to third parties.
 - `salts` keeps only today's salt. The cron job deletes older salts. So hashes from different days cannot be joined.
 - `UNIQUE_VISITORS=off` removes all IP use, also in memory.
-- Keep the full referrer.
+- Keep the referrer for reports. A raw click keeps it cut to 1,024 characters (section 8). The daily totals keep referrer hosts only (section 13), and an imported YOURLS click log too (section 15).
 - `sessions` and `auth_events` do not store IP addresses.
 - Login protection does not use IP addresses. Lock an account for 15 minutes after 5 failed password or second-factor attempts. `docs/setup.md` tells the owner how to add a Cloudflare rate-limiting rule for `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` on the primary domain, if they want one.
 - The YOURLS importer does not read IP columns.
@@ -196,7 +214,10 @@ If the click write fails (for example the D1 daily write limit), the redirect st
   - Email and a recovery code. This is account recovery for a user who lost every passkey. It needs no password. Each code works one time. It uses the same lock as password sign-in, and it never sets "Trust this browser". After it, the admin asks the user to add a new passkey.
 - Hash passwords with PBKDF2-SHA256 in Web Crypto at 100,000 iterations, the most that Workers allow. The input is an HMAC of the password with a key derived from `ENCRYPTION_KEY`, so a copy of the database alone is not enough to test passwords. Store the algorithm and parameters with the hash. Minimum length: 12 characters.
 - Users can add more passkeys, set up TOTP, set or remove a password, and make new recovery codes. A user always keeps at least one passkey.
-- The owner invites users by link. The invite link expires after 7 days. Invited users add a passkey. (Phase 2.)
+- Roles. The owner has every domain, and only the owner manages domains, API tokens, domain settings, users and invites, imports, and the Cloudflare screen. For every other user, only the `user_domains` row of a domain decides: `viewer` (read links and reports) or `editor` (also make, change, and delete links). No row means no access: the admin API answers `404` for that domain, the same as for a domain that does not exist. A new domain has no members. `users.role` of a user who is not the owner is `viewer` and gives nothing, so a check that still reads it refuses. The role is read from D1 on every request, never from the session cookie or the client. There is one owner.
+- The owner invites users by link. An invite is for one email address and gives a role on each chosen domain, at least one. An address that has an account, also the owner's, is refused. The token is 32 random bytes. The link is `https://<PRIMARY_DOMAIN>/admin/invite#<token>`, so the token is never in a request line. D1 stores only the SHA-256 of the token. The link is shown one time. It works one time and expires after 7 days. The owner can revoke it, and a new invite for the same address revokes the open one. CLCK sends no email: the owner sends the link. The invited user adds a passkey and gets 10 recovery codes. One batch makes the user, the passkey, the roles, the codes, and a session, with a guard so that two accepts cannot both win. An unknown, used, revoked, or expired token gets `404`. The daily job deletes an invite 30 days after it expired. Audit events have the email address, never the token.
+- An invite gives a role on at least one domain. The accept step checks this in its batch. Removing a domain revokes the open invites that have no other domain, with an `invite_revoked` audit event in the same batch.
+- Making an invite, changing roles, and removing a user need a session that is less than 15 minutes old. The owner removes a user by typing the user's email address. This deletes the user's passkeys, sessions, and roles. The user's links stay. The owner's own row cannot be changed or removed.
 - Passkeys use discoverable credentials and `userVerification: "required"`.
 - Adding or removing a passkey, setting a password, removing TOTP, and making new recovery codes need a session that is less than 15 minutes old.
 - Session cookie: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only on `PRIMARY_DOMAIN`, 30 days. "Trust this browser" skips the second factor for 30 days. It sets a separate `__Host-clck_trust` cookie, stored as a hash in `trusted_browsers`, so it stays after sign-out.
@@ -228,7 +249,7 @@ Scopes: `links:read`, `links:write`, `stats:read`.
 
 ### YOURLS-compatible API
 
-`/yourls-api.php` supports the actions `shorturl`, `expand`, `url-stats`, `stats`, and `db-stats`, with `format=json|xml|simple`. Auth: `signature=<api token>` (the plain form only, not the time-limited form). Behavior matches YOURLS 1.9 for these actions, with these differences: responses have no `ip` key, `format=jsonp` is not supported, and the title is not fetched from the destination. `shorturl` needs the `links:write` scope. The other actions need `links:read` or `stats:read`.
+`/yourls-api.php` supports the actions `shorturl`, `expand`, `url-stats`, `stats`, and `db-stats`, with `format=json|xml|simple`. Auth: `signature=<api token>` (the plain form only, not the time-limited form). Behavior matches YOURLS 1.9 for these actions, with these differences: responses have no `ip` key, `format=jsonp` is not supported, and the title is not fetched from the destination. `shorturl` needs the `links:write` scope. `expand` needs `links:read`. `url-stats`, `stats`, and `db-stats` need `links:read` or `stats:read`.
 
 ### EmDash / Coywolf Pack contract
 
@@ -249,6 +270,8 @@ Screens (see `docs/design/`):
 | YOURLS import | `Import.dc.html` |
 | Domains and API | `Domains.dc.html` |
 | Cloudflare (owner only, needs `CF_API_TOKEN`) | No mockup. Cards in the style of `Domains.dc.html`. |
+| Users (owner only: users, roles for each domain, and invites) | No mockup. Cards and tables in the style of `Domains.dc.html`. |
+| Accept an invite (`/admin/invite`, no session) | No mockup. One card in the style of `Login.dc.html`. |
 | EmDash panel (built in the Coywolf Pack repo, not here) | `EmDashPanel.dc.html` |
 
 Rules:
@@ -275,25 +298,43 @@ Cloudflare screen (owner only):
 
 ## 13. Scheduled job (daily cron)
 
-Run these in order. Do heavy work in SQL (`INSERT ... SELECT`), not in Worker code. The Free plan allows 10 ms of CPU for each invocation.
+The job runs each day at 06:17 UTC. Run these steps in order. Do heavy work in SQL (`INSERT ... SELECT`), not in Worker code. The Free plan allows 10 ms of CPU and 50 D1 calls for each invocation. The job makes at most 40 D1 calls. A `db.batch()` is one call.
 
-1. Make a new salt for today. Delete older salts.
-2. Roll up yesterday's clicks into `daily_link_stats` and `daily_dim_stats`.
-3. Delete raw clicks older than `RAW_CLICK_RETENTION_DAYS`.
-4. Check link health for up to 40 links (oldest `health_checked_at` first). The Free plan limits subrequests for each invocation. Record the final status and redirect chain length.
-5. If Fathom is configured: pull yesterday's aggregation for each domain's Fathom site, grouped by `utm_campaign` and `utm_source`. Store in `fathom_daily`.
-6. Send webhook events that are due (for example click thresholds).
+1. Write the start time to `cron_status` (`settings`, domain `0`), so a run that dies is visible.
+2. Delete the salts of days before today. The day starts at 00:00 UTC, before the job runs, so the first click of a day makes that day's salt and deletes older salts (section 8). The job deletes them for a day with no clicks.
+3. Roll up the raw clicks of past days that are not rolled up yet into `daily_link_stats`, `daily_dim_stats`, `daily_domain_stats`, and `link_totals`. Then set the domain's `rollup_day` to the day. The domain that is the most days behind goes first. Today is never rolled up.
+   - One domain-day is one transaction. Every statement checks that the day is after `rollup_day` and that the domain has no raw clicks between `rollup_day` and the day. So a day is rolled up one time only, and a failed transaction leaves no totals.
+   - The rollup writes only `clicks`, `uniques`, and `bots`. It never writes the `imported` columns.
+   - Bot clicks are not counted in the breakdowns. A click with no value counts as `''`.
+   - For `referrer_host`, a link and day keeps the 20 hosts with the most clicks. The other hosts are one row with the value `(other)`. Clicks with no referrer (`''`) keep their own row.
+   - After the uniques are counted, set `visitor_hash` to NULL on the raw clicks of the day, in the same transaction.
+   - Write budget: before each domain-day, estimate its rows: 9 for each raw click, plus 3. When that does not fit in what is left of `D1_WRITE_BUDGET` after the reserve of 5,000 rows, count the rows that the day really writes. When that does not fit either, skip that domain for the rest of the run (its days go in order) and go on with the other domains. The step gets the code `budget`. "What is left" also keeps the rows that today's clicks can still need (the click limit minus the clicks counted today), as the import gate does, so the job never takes a row that a click of the same day needs.
+4. Delete raw clicks older than `RAW_CLICK_RETENTION_DAYS` (with 90, day `today - 90` stays and day `today - 91` goes). Delete only days up to the domain's `rollup_day`. Take the oldest days first, while they fit in the budget.
+5. Storage guard: when the database is larger than `STORAGE_GUARD_MB`, store `storage_warning` for the admin. Delete the oldest rolled-up day of raw clicks of each domain, never one of the last 7 days. When no raw clicks older than 7 days are left and the size is still above the guard, delete the oldest day of `daily_dim_stats` rows of each domain. Never delete link or domain totals. Stay within the budget.
+6. Housekeeping: delete expired sessions, trusted browsers, and sign-in challenges, invites that expired more than 30 days ago (section 10), and `write_usage` rows older than 35 days. Insert the `link_totals` row of links made in the last 3 days that have none (a link that the Worker of an older release made during an update), for each domain, within the budget.
+7. Check link health for up to 40 links (oldest `health_checked_at` first). The Free plan limits subrequests for each invocation. Record the final status and redirect chain length.
+8. If Fathom is configured: pull yesterday's aggregation for each domain's Fathom site, grouped by `utm_campaign` and `utm_source`. Store in `fathom_daily`.
+9. Send webhook events that are due (for example click thresholds).
+10. Write `cron_status`: the end time, the last time that every step ended with `ok`, the largest lag in days over all domains, and one code for each step: `ok`, `budget` (stopped at the write budget), `calls` (stopped at the call limit), or `d1_error`. Store only these fixed codes, never an error message.
+
+Every D1 call adds the rows that the job wrote to `write_usage.cron_rows`. Each step has its own error handling: a failed step gets its code, and the next step runs. Pruning and the storage guard never delete raw clicks of a day that is not rolled up. The job logs nothing.
+
+The admin shows the owner a warning when the last run in which every step ended with `ok` is more than 36 hours old, when a domain is more than one day behind, or when a step of the last run did not end with `ok`. A domain that stays behind at the write budget gets this warning only. There is no stronger alert.
+
+With `D1_WRITE_BUDGET=0` (Workers Paid plan), the job has no write budget. It still makes at most 40 D1 calls, so one run rolls up at most 150 domain-days.
 
 ## 14. Reports
 
-- Totals: clicks, uniques (sum of daily uniques, shown as "estimated"), bots filtered, Fathom visits and conversions.
-- Daily series with comparison to the previous period.
+- Totals: clicks, uniques (sum of daily uniques, shown as "estimated"), bots filtered, imported clicks, Fathom visits and conversions. Bot clicks are not counted unless the report asks for them (`bots=1`).
+- Daily series with comparison to the previous period. A series has a row for every day of the range, also for days with no clicks.
+- Link analytics also has the last 24 hours by hour, from the raw clicks, and the destination history as a list.
 - Breakdowns: referrer host, country, device, browser, OS.
+- Links list: the all-time clicks of each link (`link_totals.sort_clicks` plus the raw clicks after the last rolled-up day, without bots) and a 14-day sparkline. Sort by "Newest" or "Clicks, all time".
 - Channel links: clicks and conversions for each link in a group.
 - Fathom funnel: clicks → Fathom visits → conversions, matched by `utm_campaign`.
-- CSV export for any report. PDF export in a later phase.
+- CSV export for any report. A cell that starts with `=`, `+`, `-`, `@`, a tab, or a carriage return gets a `'` in front, so a spreadsheet does not run a referrer as a formula. PDF export in a later phase.
 
-Reports read `daily_*` tables for past days and `clicks` for today.
+Days are UTC days. A range has at most 366 days. Reports read the `daily_*` tables and `link_totals` for days up to the domain's `rollup_day`, and `clicks` for the days after it (today, and yesterday before the daily job ran). So a report gives the same numbers before and after a rollup.
 
 ## 15. Importers
 
@@ -308,16 +349,22 @@ Input: a `mysqldump` file (admin upload for small files, CLI for large files) or
 | `yourls_url.keyword` | `slug` (exact) |
 | `yourls_url.url` | `destination`. Existing `utm_*` parameters move to the UTM fields. |
 | `yourls_url.title` | `title` |
-| `yourls_url.timestamp` | `created_at` (convert from the source timezone) |
+| `yourls_url.timestamp` | `created_at`. MySQL read the text of PHP in the MySQL time zone. The importer turns it back and reads it in the PHP time zone. |
 | `yourls_url.clicks` | `imported_click_offset` (the counter minus the imported log rows) |
 | `yourls_url.ip` | Not read |
-| `yourls_log.*` | `clicks` with `source = import`. `ip_address` is not read. |
+| `yourls_log.*` | Daily totals in the `imported` columns of `daily_link_stats`, `daily_dim_stats`, `daily_domain_stats`, and `link_totals`, never raw clicks. Breakdowns: referrer host and country, plus device, browser, and OS on request. `referrer` keeps its host only. `user_agent` is read to find bots and is not stored. `click_time` is read in the PHP time zone. `ip_address` is not read. |
 | `yourls_options.active_plugins` | Report. Map known plugins to built-in features. |
-| `yourls_options.next_id` | Reserve all sequential keywords already used |
+| `yourls_options.next_id` | Reserve all sequential keywords already used. The domain stores `yourls_next_id` and `yourls_convert`, and the links service refuses a new slug whose YOURLS number is below `next_id` and that is not a link. |
 
-Settings from the user: table prefix, `YOURLS_URL_CONVERT` (62 = case-sensitive, 36 = lowercase), source timezone.
+Input in Phase 2: the `mysqldump` file only. The admin reads it in the browser (a module Web Worker), so the file and its IP columns never reach a server. The CLI reads it on the owner's computer and writes with the D1 `query` API and the setup token, never stored. The read-only MySQL connection is for a later phase.
 
-Dry-run report: counts, invalid destinations, reserved-path slugs, case collisions, counter mismatches, unmapped plugins. Nothing is written until the user approves.
+Settings from the user: table prefix, `YOURLS_URL_CONVERT` (62 = case-sensitive, 36 = lowercase), the PHP time zone (default `UTC`, because YOURLS sets PHP to UTC), and the MySQL time zone of the YOURLS database (no default).
+
+Dry-run report: counts, the span of days, sample rows of both time columns (in the dump, as read, and UTC), invalid destinations, reserved-path slugs, slugs with characters that CLCK does not allow, case collisions, slugs that are CLCK links already, counter mismatches, log rows without a link, unmapped plugins, reserved sequential keywords, and the rows to write. A CSV form of it goes through the same formula guard as the reports. Nothing is written until the user approves.
+
+Choices: reserved or invalid slugs are skipped or renamed with a `-1` suffix. A case collision must be solved before the import starts. Destinations that are not `http` or `https` are skipped. A slug that is a CLCK link already keeps the CLCK link and gets no imported clicks.
+
+Writes: links with `INSERT … ON CONFLICT (domain_id, slug) DO NOTHING`, and totals by setting the `imported` columns, never by adding. The importer never writes `clicks`, `uniques`, or `bots`. Every batch checks the write budget in the same statement (section 4). A run can stop at any time and resume with the same file. A domain holds the numbers of one import (`import_fingerprint`). Another file or other settings first remove the imported numbers (`clear`, with the domain name typed). The owner can also remove the imported clicks alone. Imported links stay.
 
 Users from `config.php` are not migrated. The owner invites them.
 
@@ -329,7 +376,9 @@ Bitly CSV and a generic CSV (`slug,destination,title,tags,created_at`).
 
 Each phase ends with tests that pass, updated docs, and a working `wrangler dev`.
 
-### Phase 1: Core
+Phases 1 and 2 are built. Phase 3 is next.
+
+### Phase 1: Core (built)
 
 - Project layout, `wrangler.jsonc`, `package.json` scripts, TypeScript config, lint, tests.
 - D1 schema and migrations for: domains, users, passkeys, totp, recovery codes, sessions, auth events, links, tags, destination history, api tokens, settings.
@@ -341,7 +390,7 @@ Each phase ends with tests that pass, updated docs, and a working `wrangler dev`
 - `/_health`.
 - Added after the Phase 1 review, on the owner's request (moved from Phase 5): `npm run setup` (install with a Cloudflare API token), `npm run cf` (secrets, variables, versions, rollback, custom domains), the custom-domain sync in `npm run deploy`, and Cloudflare management in the admin with the optional `CF_API_TOKEN` (section 12).
 
-### Phase 2: Clicks, reports, import
+### Phase 2: Clicks, reports, import (built)
 
 - Click recording, bot filter, uniques hash, salts.
 - Daily cron: salts, rollups, pruning.
@@ -349,6 +398,8 @@ Each phase ends with tests that pass, updated docs, and a working `wrangler dev`
 - Remaining YOURLS-compatible actions.
 - Invites and roles for each domain (`user_domains`).
 - YOURLS importer: CLI and admin upload, with dry run. Click-log import.
+- Added during the build, on the owner's request: the write budget and the click limit for the Workers Free plan, with the values for the Workers Paid plan (section 4), and the index for the sort by all-time clicks.
+- Not in Phase 2: the read-only MySQL connection of the YOURLS importer (section 15).
 
 After Phase 2, `clck.io` can move from YOURLS to CLCK.
 

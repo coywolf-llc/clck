@@ -1,16 +1,20 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { LocationProvider, useLocation } from "preact-iso";
-import { ApiError, apiFetch, errorMessage } from "./api/client";
-import { Brand } from "./components/page";
+import { ApiError, errorMessage } from "./api/client";
+import { Sidebar } from "./components/sidebar";
 import { Account } from "./screens/Account";
 import { Cloudflare } from "./screens/Cloudflare";
 import { Domains } from "./screens/Domains";
+import { Import } from "./screens/Import";
+import { Invite } from "./screens/Invite";
+import { LinkDetail } from "./screens/LinkDetail";
 import { LinkForm } from "./screens/LinkForm";
 import { Links } from "./screens/Links";
 import { Login } from "./screens/Login";
 import { NotFound } from "./screens/NotFound";
 import { Setup } from "./screens/Setup";
+import { Users } from "./screens/Users";
 import { AppProvider, loadMe, type Me, useApp } from "./state";
 
 export function App() {
@@ -25,6 +29,8 @@ function Routes() {
   const { path } = useLocation();
   if (path === "/login") return <Login />;
   if (path === "/admin/setup") return <Setup />;
+  // No session: the invited person has no account yet.
+  if (path === "/admin/invite") return <Invite />;
   if (path === "/admin" || path.startsWith("/admin/")) return <Shell />;
   return (
     <main class="center-page">
@@ -98,7 +104,26 @@ function Screen() {
   if (path === "/admin/links/new") return <LinkForm />;
   const edit = /^\/admin\/links\/(\d+)$/.exec(path);
   if (edit) return <LinkForm id={Number(edit[1])} />;
-  if (path === "/admin/domains") return <Domains />;
+  const stats = /^\/admin\/links\/(\d+)\/stats$/.exec(path);
+  if (stats) return <LinkDetail id={Number(stats[1])} />;
+  if (path === "/admin/domains")
+    return (
+      <OwnerOnly>
+        <Domains />
+      </OwnerOnly>
+    );
+  if (path === "/admin/users")
+    return (
+      <OwnerOnly>
+        <Users />
+      </OwnerOnly>
+    );
+  if (path === "/admin/import")
+    return (
+      <OwnerOnly>
+        <Import />
+      </OwnerOnly>
+    );
   if (path === "/admin/account") return <Account />;
   if (path === "/admin/cloudflare")
     return (
@@ -113,75 +138,4 @@ function OwnerOnly(props: { children: ComponentChildren }) {
   const { isOwner } = useApp();
   if (!isOwner) return <NotFound />;
   return <div class="stack">{props.children}</div>;
-}
-
-function NavLink(props: { href: string; label: string; match?: (path: string) => boolean }) {
-  const { path } = useLocation();
-  const current = props.match ? props.match(path) : path === props.href;
-  return (
-    <li>
-      <a href={props.href} aria-current={current ? "page" : undefined}>
-        {props.label}
-      </a>
-    </li>
-  );
-}
-
-function Sidebar() {
-  const { me, active, setActive, isOwner } = useApp();
-  const { route } = useLocation();
-  const signOut = async () => {
-    try {
-      await apiFetch("/auth/sign-out", { body: {} });
-    } finally {
-      route("/login");
-    }
-  };
-  return (
-    <nav class="sidebar" aria-label="Main">
-      <Brand />
-      <div class="field">
-        <label for="domain-switcher">Domain</label>
-        <select
-          id="domain-switcher"
-          class="select"
-          value={String(active)}
-          onChange={(e) => {
-            const v = (e.currentTarget as HTMLSelectElement).value;
-            setActive(v === "all" ? "all" : Number(v));
-          }}
-        >
-          {me.domains.map((d) => (
-            <option key={d.id} value={String(d.id)}>
-              {d.hostname}
-            </option>
-          ))}
-          <option value="all">All domains (read only)</option>
-        </select>
-        {isOwner ? (
-          <a class="small" href="/admin/domains">
-            Add or manage domains
-          </a>
-        ) : null}
-      </div>
-      <ul class="nav-list">
-        <NavLink
-          href="/admin/links"
-          label="Links"
-          match={(p) => p === "/admin" || p === "/admin/" || p.startsWith("/admin/links")}
-        />
-      </ul>
-      <ul class="nav-list nav-group">
-        <NavLink href="/admin/domains" label="Domains and API" />
-        {isOwner ? <NavLink href="/admin/cloudflare" label="Cloudflare" /> : null}
-        <NavLink href="/admin/account" label="Account" />
-        <li>
-          <button type="button" onClick={signOut}>
-            Sign out
-          </button>
-        </li>
-      </ul>
-      <p class="muted small">{me.user.email}</p>
-    </nav>
-  );
 }

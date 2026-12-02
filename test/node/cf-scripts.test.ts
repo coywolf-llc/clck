@@ -524,6 +524,14 @@ describe("npm run cf", () => {
     expect(varProblem("RAW_CLICK_RETENTION_DAYS", "0", c)).toMatch(/whole number/);
     expect(varProblem("RAW_CLICK_RETENTION_DAYS", "1.5", c)).toMatch(/whole number/);
     expect(varProblem("RAW_CLICK_RETENTION_DAYS", "30", c)).toBeNull();
+    expect(varProblem("RAW_CLICK_RETENTION_DAYS", "1", c)).toMatch(/2 to 3650/);
+    for (const name of ["D1_WRITE_BUDGET", "MAX_CLICKS_PER_DAY", "STORAGE_GUARD_MB"]) {
+      expect(varProblem(name, "0", c)).toBeNull();
+      expect(varProblem(name, "50000", c)).toBeNull();
+      expect(varProblem(name, "-1", c)).toMatch(/whole number/);
+      expect(varProblem(name, "5k", c)).toMatch(/whole number/);
+      expect(varProblem(name, "1000000001", c)).toMatch(/whole number/);
+    }
     expect(varProblem("SESSION_SECRET", "x", c)).toMatch(/is a secret/);
     expect(varProblem("lower", "x", c)).toMatch(/capital/);
     expect(varProblem("PRIMARY_DOMAIN", "go.example.org", c)).toMatch(/not in routes/);
@@ -545,6 +553,31 @@ describe("npm run cf", () => {
     expect(calls).toEqual([
       expect.objectContaining({ command: "npm", args: ["run", "deploy"], inherit: true }),
     ]);
+  });
+
+  it("warns when the write budget does not pay for the click limit (R2, R3)", async () => {
+    const { spawn } = fakeSpawn();
+    const set = async (name: string, value: string) => {
+      const io = fakeIo();
+      expect(
+        await runCf(["vars", "set", name, value, "--no-deploy"], deps({ spawn, io: io.io })),
+      ).toBe(0);
+      return io.out.join("\n");
+    };
+    // 50,000 - 5,000 reserved pay for 4,090 clicks at 11 rows. MAX_CLICKS_PER_DAY is 7,500.
+    const low = await set("D1_WRITE_BUDGET", "50000");
+    expect(low).toMatch(/WARNING: .*D1_WRITE_BUDGET \(50000\) pays for 4090 clicks a day/);
+    expect(low).toContain("records at most 4090 clicks a day");
+    // A click limit that the budget pays for: no warning.
+    expect(await set("MAX_CLICKS_PER_DAY", "4000")).not.toContain("WARNING");
+    // No click limit with a budget: the budget sets one.
+    expect(await set("MAX_CLICKS_PER_DAY", "0")).toMatch(/MAX_CLICKS_PER_DAY is 0 \(no limit\)/);
+    // A budget at or under the reserve: no click is recorded.
+    expect(await set("D1_WRITE_BUDGET", "1000")).toMatch(/WARNING: .*The Worker records no click/);
+    // The Paid plan values and the Free plan values: no warning.
+    expect(await set("D1_WRITE_BUDGET", "0")).not.toContain("WARNING");
+    expect(await set("D1_WRITE_BUDGET", "90000")).toContain("WARNING");
+    expect(await set("MAX_CLICKS_PER_DAY", "7500")).not.toContain("WARNING");
   });
 
   it("needs the name typed to change PRIMARY_DOMAIN", async () => {
@@ -986,6 +1019,55 @@ describe("npm run setup", () => {
     writeFileSync(configPath, wc.setVar(read(), "PRIMARY_DOMAIN", "old.example.com"));
     const typed = fakeIo(["PRIMARY_DOMAIN"], true);
     expect(await run(args, { fetch, spawn, io: typed.io })).toBe(0);
+  });
+
+  it("sets the limits of the Workers plan only when one is chosen, and prints the commands", async () => {
+    const all = ["SESSION_SECRET", "ENCRYPTION_KEY", "SETUP_TOKEN", "CF_API_TOKEN"];
+    const { fetch, calls } = setupFetch({ d1: true, secrets: () => all });
+    const limits = () => {
+      const v = parseJsonc(read()).vars;
+      return [v.D1_WRITE_BUDGET, v.MAX_CLICKS_PER_DAY, v.STORAGE_GUARD_MB];
+    };
+    const base = ["--domain", "go.example.com", "--skip-deploy"];
+
+    // --yes alone keeps the limits of the Free plan, and prints the commands for Paid.
+    const yes = fakeIo([], false);
+    expect(await run([...base, "--yes"], { fetch, io: yes.io })).toBe(0);
+    expect(limits()).toEqual(["90000", "7500", "400"]);
+    expect(yes.out).toContain("  npm run cf -- vars set D1_WRITE_BUDGET 0 --no-deploy");
+    expect(yes.out).toContain("  npm run cf -- vars set STORAGE_GUARD_MB 8000 --no-deploy");
+
+    // --plan paid turns the daily limits off. The comments of the file stay.
+    const paid = fakeIo([], false);
+    expect(await run([...base, "--yes", "--plan", "PAID"], { fetch, io: paid.io })).toBe(0);
+    expect(limits()).toEqual(["0", "0", "8000"]);
+    expect(comments(read()).length).toBeGreaterThanOrEqual(
+      comments(readFileSync("wrangler.jsonc", "utf8")).length,
+    );
+    expect(paid.out).toContain("  npm run cf -- vars set D1_WRITE_BUDGET 90000 --no-deploy");
+
+    // On a terminal, setup asks (after the question about the sign-in rule).
+    const free = fakeIo(["n", "free"], true);
+    expect(await run(base, { fetch, io: free.io })).toBe(0);
+    expect(limits()).toEqual(["90000", "7500", "400"]);
+
+    // An own value stays: with --yes alone, an empty answer, or an answer that is not a plan.
+    writeFileSync(configPath, wc.setVar(read(), "D1_WRITE_BUDGET", "50000"));
+    for (const answer of [null, "", "gold", "constructor"]) {
+      const io = answer === null ? fakeIo([], false) : fakeIo(["n", answer], true);
+      expect(await run(answer === null ? [...base, "--yes"] : base, { fetch, io: io.io })).toBe(0);
+      expect(limits()).toEqual(["50000", "7500", "400"]);
+    }
+
+    // A --plan that is not free or paid stops setup before any call.
+    const before = calls.length;
+    for (const value of ["gold", "constructor"]) {
+      const bad = fakeIo([], false);
+      expect(await run([...base, "--yes", "--plan", value], { fetch, io: bad.io })).toBe(1);
+      expect(bad.out.join("\n")).toContain("--plan is free or paid");
+    }
+    expect(calls.length).toBe(before);
+    expect(limits()).toEqual(["50000", "7500", "400"]);
   });
 
   it("rotates ENCRYPTION_KEY, SESSION_SECRET, and CF_API_TOKEN only after each name is typed", async () => {
