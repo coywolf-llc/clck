@@ -1,0 +1,13 @@
+﻿Link,Custom Link,Date Created,Title,Destination URL,,"Engagements Max History (Nov 1, 2024 - Nov 30, 2026)",Status,IP
+https://brand.example/3xYzAbC,https://brand.example/launch,11/28/2026,Launch,https://example.com/launch?utm_source=bitly,,120,Active,192.0.2.10
+https://brand.example/4aBcDeF,,11/27/2026,No custom,https://example.com/plain,,7,Active,198.51.100.7
+https://bit.ly/5zZzZzZ,,11/26/2026,On bit.ly,https://example.com/bitly,,3,Active,2001:db8::1
+brand.example/6noScheme,,11/25/2026,No scheme,https://example.com/noscheme,,,Active,203.0.113.5
+https://brand.example/a/b,,11/24/2026,Two parts,https://example.com/two,,1,Active,192.0.2.11
+https://brand.example/7gOnE00,https://brand.example/old-promo,11/23/2026,Deleted at Bitly,https://example.com/gone,,50,Deleted,192.0.2.12
+https://brand.example/Promo,,11/22/2026,Upper,https://example.com/upper,,4,Active,2001:db8::ff
+https://brand.example/promo,,11/21/2026,Lower,https://example.com/lower,,5,Hidden,198.51.100.99
+https://brand.example/Lxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,,11/20/2026,Long,https://example.com/long,,0,Active,203.0.113.250
+https://brand.example/ADMIN,,11/19/2026,Reserved,https://example.com/admin,,2,Active,192.0.2.150
+https://brand.example/=cmd,,11/18/2026,"=HYPERLINK(""https://evil.example"")",https://example.com/formula,,abc,Active,2001:db8::150
+https://bit.ly/9oNbItLy,https://brand.example/moved,11/17/2026,Custom on the brand,https://example.com/moved,,9,Active,192.0.2.151

@@ -421,7 +421,7 @@ export function blockerText(blocker: LinksBlocker, kind: LinkImportKind): string
  */
 export function collisionNote(kind: LinkImportKind): string {
   const key = KEY_WORD[kind];
-  return `This domain is not case-sensitive, and the ${key}s of this file are. A domain can become case-sensitive only while it has no links: to keep every ${key}, stop here and turn on case-sensitive slugs first. Else the old address of a ${key} that is skipped or renamed still works, because CLCK compares slugs without case, and it now goes to the destination of the link that keeps the slug.`;
+  return `This domain is not case-sensitive, and the ${key}s of this file are. A domain can become case-sensitive only while it has no links: to keep every ${key}, stop here and make the domain case-sensitive first (Domains and API). Else the old address of a ${key} that is skipped or renamed still works, because CLCK compares slugs without case, and it now goes to the destination of the link that keeps the slug.`;
 }
 
 /** What the dry run says about Safe Browsing (Q149). */

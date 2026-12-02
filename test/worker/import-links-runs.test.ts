@@ -2,6 +2,7 @@ import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { dayOf } from "../../shared/day";
+import { dryRun as bitlyDryRun, DEFAULT_BITLY_SETTINGS } from "../../shared/importers/bitly/index";
 import {
   dryRun as csvDryRun,
   DEFAULT_CSV_SETTINGS,
@@ -1392,6 +1393,87 @@ describe("the batches of the file importers", () => {
       expect(s.read, s.sql).toBeLessThan(3000);
     });
     // And the rows written do not grow with the domain either.
+    expect(large.batches.map((b) => b.written)).toEqual(small.batches.map((b) => b.written));
+  });
+
+  /** 50 matched links, 50 new rows with a custom back-half, 20 deleted rows with one. */
+  function bitlyFile(): string {
+    const lines = ["Link,Custom Link,Date Created,Title,Destination URL,Engagements,Status"];
+    for (let i = 1; i <= 50; i++) {
+      lines.push(`https://${HOST}/s${i},,1/2/2026,T,https://example.com/${i},4,Active`);
+    }
+    for (let i = 1; i <= 50; i++) {
+      lines.push(
+        `https://${HOST}/r${i},${HOST}/c${i},1/2/2026,T,https://example.com/r${i},9,Active`,
+      );
+    }
+    for (let i = 1; i <= 20; i++) {
+      lines.push(
+        `https://${HOST}/g${i},https://${HOST}/gc${i},1/2/2026,T,https://example.com/g${i},3,Deleted`,
+      );
+    }
+    lines.push("https://bit.ly/other,,1/2/2026,T,https://example.com/o,1,Active");
+    return lines.join("\n");
+  }
+
+  async function bitlyAt(size: number, fingerprint = fp("a")) {
+    if (size > 0) await seedDomain(size, "bitly");
+    const context = {
+      caseSensitive: false,
+      now: Date.now(),
+      hostname: HOST,
+      existing: await existingLinks(),
+    };
+    const dry = await bitlyDryRun(() => [bitlyFile()], DEFAULT_BITLY_SETTINGS, context);
+    expect(dry.report.blockers).toEqual([]);
+    const run = await start("bitly", fingerprint, DEFAULT_BITLY_SETTINGS);
+    const result = await importDry(dry, run.id);
+    await finishRun(ctxOf(run.id), parseFinishCursor(null), ev);
+    return { dry, run, ...result };
+  }
+
+  it("Bitly: count two links of a row and tombstones exactly, and read the same at 5,000 links", async () => {
+    const small = await bitlyAt(100);
+    expect(small.summary.links).toEqual({ created: 140, matched: 50, kept: 0, refused: 0 });
+    expect(small.dry.report.counts).toMatchObject({ tombstones: 40, send: 190 });
+    for (const b of small.batches) expect(b.counted).toBe(b.written);
+    const total = (
+      await one<{ rows_written: number }>(
+        "SELECT rows_written FROM import_runs WHERE id = ?",
+        small.run.id,
+      )
+    ).rows_written;
+    expect(total).toBe(small.dry.report.writes.rows);
+    expect(await linkRow("c1")).toMatchObject({
+      import_kind: "bitly",
+      imported_click_offset: 9,
+      deleted_at: null,
+    });
+    expect(await linkRow("r1")).toMatchObject({ imported_click_offset: 0 });
+    const tomb = await linkRow("gc1");
+    expect(tomb.deleted_at).not.toBeNull();
+    expect(tomb.imported_click_offset).toBe(0);
+    expect(await tagsOf("c1")).toEqual([]);
+    expect(await sortClicksErrors()).toEqual([]);
+
+    // The same export again: every link is matched, and the batches write no link row.
+    const before = await tables();
+    const again = await bitlyAt(0, fp("b"));
+    expect(again.summary.links.matched).toBe(190);
+    for (const b of again.batches) expect(b.written).toBe(ROWS.call);
+    const strip = (t: string) => {
+      const o = JSON.parse(t) as Record<string, unknown>;
+      return JSON.stringify([o.links, o.link_tags, o.link_totals]);
+    };
+    expect(strip(await tables())).toBe(strip(before));
+
+    const large = await bitlyAt(5000);
+    const reads = (x: typeof small) => x.batches.flatMap((b) => b.reads);
+    expect(reads(large).map((r) => r.sql)).toEqual(reads(small).map((r) => r.sql));
+    reads(large).forEach((r, i) => {
+      expect(r.read - (reads(small)[i]?.read ?? 0), r.sql).toBeLessThanOrEqual(10);
+      expect(r.read, r.sql).toBeLessThan(3000);
+    });
     expect(large.batches.map((b) => b.written)).toEqual(small.batches.map((b) => b.written));
   });
 

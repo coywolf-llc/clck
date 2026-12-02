@@ -1368,6 +1368,33 @@ npm run import:yourls -- --file yourls.sql --domain localhost --convert 36 \
 
 `--local` writes only to the local database on your computer. It needs no token.
 
+## Import from Bitly
+
+A `bit.ly` address cannot move to CLCK: the `bit.ly` domain belongs to Bitly. Only the links on a domain of your own (a branded short domain) go on to work after you point that domain to CLCK.
+
+The import reads the file of Bitly's **Export all links** (in Bitly: **Links**, then **Export**). Bitly sends the file by email. CLCK calls no Bitly API and needs no Bitly token. Bitly's click numbers cover only the click history of your Bitly plan (30 days to 2 years).
+
+### Check the Bitly columns first
+
+Bitly's help pages list the fields of the export, but not its header row. The CLCK project made its test files from those fields, without a real export. So before your first Bitly import, check that CLCK knows the columns of your file. Send the CLCK project the header line only. Never send the file: it has your links.
+
+1. Export the links of your Bitly account, and save the file as `bitly.csv`.
+2. Show the first bytes of the file. They show the encoding, a byte order mark, and the line ends:
+
+   ```sh
+   head -c 600 bitly.csv | xxd | head -20
+   ```
+
+3. Show the first three lines:
+
+   ```sh
+   head -3 bitly.csv
+   ```
+
+4. Send the CLCK project two things: the header line of step 3 (the line with the column names), and the `xxd` lines of step 2 up to the end of that header line (the first `0a`, or `0d 0a`). Do not send the lines after the header: they have your links. If the file has lines before the header, send those lines only when they have no link or name in them.
+
+CLCK expects these columns, in any order: `Link, Custom Link, Date Created, Title, Destination URL, Engagements, Status`, or the older names `Bitlink, Custom Bitlink, Date Created, Title, Long URL, Clicks for all time, Status`. `Link` and `Destination URL` are needed. When the import does not find such a header row in the first 10 lines of the file, it stops and says "This file is not a Bitly export", and lists the columns that it expects.
+
 ## Update
 
 ```sh
