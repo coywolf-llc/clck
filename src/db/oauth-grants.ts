@@ -276,6 +276,8 @@ export async function approvalCounts(
 
 /** The app of a grant, as the token endpoint and the checks need it. */
 export interface GrantApp {
+  /** The hostname of the grant's domain (the token endpoint compares a sent `resource`). */
+  domain_hostname: string;
   /** The client ID text of the app. */
   app_client_id: string;
   app_kind: OAuthClientKind;
@@ -286,7 +288,7 @@ export interface GrantApp {
   app_name: string;
 }
 
-const APP_COLUMNS = `c.client_id AS app_client_id, c.kind AS app_kind,
+const APP_COLUMNS = `d.hostname AS domain_hostname, c.client_id AS app_client_id, c.kind AS app_kind,
   c.secret_hash AS app_secret_hash, c.members AS app_members, c.disabled_at AS app_disabled_at,
   c.name AS app_name`;
 
@@ -302,6 +304,7 @@ export function findGrantByCode(
     db,
     `SELECT g.*, ${APP_COLUMNS}
      FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
+       JOIN domains d ON d.id = g.domain_id
      WHERE g.code_hash = ?1
      -- no-domain-filter: the token endpoint is on the primary domain and gets no domain; the code names the grant`,
     codeHash,
@@ -394,7 +397,7 @@ export function findGrantByRefreshHandle(
        ${switchOnSql("0", "oauth")} AS oauth_on,
        ${switchOnSql("g.domain_id", "mcp")} AS mcp_on
      FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
-       JOIN users u ON u.id = g.user_id
+       JOIN users u ON u.id = g.user_id JOIN domains d ON d.id = g.domain_id
      WHERE g.refresh_handle_hash = ?1
      -- no-domain-filter: the token endpoint is on the primary domain and gets no domain; the handle names the grant`,
     handleHash,

@@ -182,3 +182,45 @@ export function authorizeQuery(
 export function redirectParams(redirectTo: string): Record<string, string> {
   return Object.fromEntries(new URL(redirectTo).searchParams);
 }
+
+/** Every value of every row of every table, as one text (a test looks for a secret in it). */
+export async function everyValue(): Promise<string> {
+  const tables = await env.DB.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+  ).all<{ name: string }>();
+  const out: unknown[] = [];
+  for (const { name } of tables.results) {
+    out.push((await env.DB.prepare(`SELECT * FROM ${name}`).all()).results);
+  }
+  return JSON.stringify(out);
+}
+
+/** A request to the token or revoke endpoint, as an app sends it. */
+export function oauthPost(
+  url: string,
+  fields: Record<string, string>,
+  o: { basic?: [string, string]; headers?: Record<string, string> } = {},
+): Request {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    ...(o.headers ?? {}),
+  };
+  if (o.basic) {
+    const enc = (s: string) => encodeURIComponent(s);
+    headers.Authorization = `Basic ${btoa(`${enc(o.basic[0])}:${enc(o.basic[1])}`)}`;
+  }
+  return new Request(url, {
+    method: "POST",
+    headers,
+    body: new URLSearchParams(fields).toString(),
+  });
+}
+
+/** The token answer of RFC 6749 section 5.1. */
+export interface TokenBody {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  refresh_token: string;
+  scope: string;
+}

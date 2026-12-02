@@ -29,6 +29,7 @@ import {
   unsafePage,
 } from "./routes/link-pages";
 import { notFound } from "./routes/not-found";
+import { oauthEndpoints } from "./routes/oauth";
 import { lookupRedirect, redirectResponse } from "./routes/redirect";
 import { favicon, robotsTxt } from "./routes/reserved-files";
 import { root } from "./routes/root";
@@ -141,8 +142,12 @@ export async function handleRequest(
   const domain = await findDomainByHostname(env.DB, hostname);
   if (!domain) return plainNotFound();
 
-  // 5. REST API, MCP endpoint, and OAuth token endpoints for this domain.
+  // 5. REST API, MCP endpoint, and OAuth token endpoints for this domain. The token and revoke
+  //    endpoints are on the primary domain only (src/routes/oauth.ts).
   if (reserved === "api") {
+    if (rest === "oauth" || rest.startsWith("oauth/")) {
+      return oauthEndpoints(request, env, url, isPrimary, rest);
+    }
     requestDomain.set(request, domain);
     return apiV1.fetch(request, env, ctx);
   }

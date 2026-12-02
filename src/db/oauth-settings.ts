@@ -52,6 +52,12 @@ export function hostSwitches(db: D1Database, hostname: string): Promise<HostSwit
   );
 }
 
+/** True when the install's `oauth` switch is on. One small read. */
+export async function oauthSwitchOn(db: D1Database): Promise<boolean> {
+  const row = await first<{ on: number }>(db, `SELECT ${switchOnSql("0", "oauth")} AS "on"`);
+  return row?.on === 1;
+}
+
 /** Every switch: the install's, and each domain's. One batch, one row for each domain. */
 export async function readSwitches(db: D1Database): Promise<SwitchState> {
   const [install, domains] = await db.batch([

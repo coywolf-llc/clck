@@ -37,6 +37,7 @@ import { isChallenge, isChallengeMethod, isVerifier, s256, verifyPkce } from "..
 import { isSwitchKey, SWITCH_KEYS, SWITCHES } from "../../src/oauth/settings";
 import {
   ACCESS_TTL_MS,
+  accessHandleFor,
   CODE_TTL_MS,
   GRANT_TTL_MS,
   handleOf,
@@ -325,6 +326,21 @@ describe("codes and tokens (Q158)", () => {
       handleHash: next.handleHash,
       hash: next.hash,
     });
+  });
+
+  it("makes the access handle from the refresh handle, one way (Task 7)", async () => {
+    const refresh = await makeHandleToken("refresh");
+    const handle = await accessHandleFor(refresh.handle);
+    expect(handle).toMatch(/^[A-Za-z0-9]{22}$/);
+    expect(handle).not.toBe(refresh.handle);
+    // The same refresh handle gives the same access handle; another gives another.
+    expect(await accessHandleFor(refresh.handle)).toBe(handle);
+    expect(await accessHandleFor((await makeHandleToken("refresh")).handle)).not.toBe(handle);
+    const access = await makeHandleToken("access", handle);
+    expect(tokenKind(access.token)).toBe("access");
+    expect(handleOf(access.token)).toBe(handle);
+    // The refresh handle is in no part of the access token.
+    expect(access.token).not.toContain(refresh.handle);
   });
 
   it("never reads an API token as an OAuth token, or the other way round", async () => {

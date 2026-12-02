@@ -1,5 +1,5 @@
 import { REGISTERED_CLIENT_ID } from "../../shared/oauth";
-import { sha256Hex } from "../auth/crypto";
+import { sha256, sha256Hex } from "../auth/crypto";
 
 /**
  * Codes, tokens, client IDs, and client secrets of the OAuth server (docs/plan-phase-6.md,
@@ -134,6 +134,27 @@ export async function hashSentToken(
     handleHash: await oauthHash(kind === "access" ? "access_handle" : "refresh_handle", handle),
     hash: await oauthHash(kind, text),
   };
+}
+
+/**
+ * The handle of the access token of a grant, from the handle of its refresh token. A refresh
+ * keeps both handles (no indexed column changes), and only the hash of the access handle is
+ * stored, so the access handle must come from the refresh token that the refresh presents. It
+ * is a one-way function of the refresh handle (SHA-256, about 131 bits): an access token never
+ * tells the handle of its refresh token, so a holder of an access token cannot send a refresh
+ * token with the right handle and end the grant as a "reuse". 22 letters and digits, with no
+ * bias (bytes of 248 or more are skipped, and a counter makes more bytes when needed).
+ */
+export async function accessHandleFor(refreshHandle: string): Promise<string> {
+  const size = ALPHABET.length;
+  const limit = 256 - (256 % size);
+  const out: string[] = [];
+  for (let round = 0; out.length < HANDLE; round++) {
+    for (const b of await sha256(`clck-oauth-at-handle-of:${round}:${refreshHandle}`)) {
+      if (b < limit && out.length < HANDLE) out.push(ALPHABET[b % size] as string);
+    }
+  }
+  return out.join("");
 }
 
 /** The handle of a token of a known form (the 22 characters after its prefix). */
