@@ -1,0 +1,651 @@
+import { describe, expect, it } from "vitest";
+import {
+  allowedScopes,
+  appNameProblem,
+  clientIdKind,
+  DEFAULT_SCOPES,
+  grantScopes,
+  isLoopbackRedirect,
+  MAX_REDIRECT_URI_LENGTH,
+  matchRedirectUri,
+  OAUTH_SCOPES,
+  parseResource,
+  parseScope,
+  redirectHost,
+  redirectUriProblem,
+  resourceMetadataUrl,
+  resourceUri,
+  scopeLabel,
+  scopesOfRole,
+  scopeText,
+} from "../../shared/oauth";
+import {
+  authenticateClient,
+  checkClientDocument,
+  clientIdUrlProblem,
+  MAX_DOCUMENT_BYTES,
+  readClientCredentials,
+} from "../../src/oauth/clients";
+import {
+  authorizationRedirect,
+  bearerChallenge,
+  oauthError,
+  safeDescription,
+  tokenAnswer,
+} from "../../src/oauth/errors";
+import { isChallenge, isChallengeMethod, isVerifier, s256, verifyPkce } from "../../src/oauth/pkce";
+import { isSwitchKey, SWITCH_KEYS, SWITCHES } from "../../src/oauth/settings";
+import {
+  ACCESS_TTL_MS,
+  CODE_TTL_MS,
+  GRANT_TTL_MS,
+  handleOf,
+  hashSentToken,
+  makeClientId,
+  makeClientSecret,
+  makeCode,
+  makeHandleToken,
+  oauthHash,
+  REFRESH_TTL_MS,
+  tokenKind,
+} from "../../src/oauth/tokens";
+
+/** The OAuth rules (docs/plan-phase-6.md, Task 3): pure functions, no D1. */
+
+describe("PKCE (RFC 7636, S256 only)", () => {
+  // RFC 7636 appendix B.
+  const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+  const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+  it("computes the example of appendix B", async () => {
+    expect(await s256(VERIFIER)).toBe(CHALLENGE);
+    expect(await verifyPkce(VERIFIER, CHALLENGE)).toBe(true);
+    expect(await verifyPkce(`${VERIFIER.slice(0, -1)}l`, CHALLENGE)).toBe(false);
+  });
+
+  it("serves S256 only: plain and a missing method are refused", () => {
+    expect(isChallengeMethod("S256")).toBe(true);
+    for (const m of ["plain", "s256", "S512", "", null, undefined]) {
+      expect(isChallengeMethod(m), String(m)).toBe(false);
+    }
+    // With plain, the challenge is the verifier; it is not a 43-character S256 value.
+    expect(isChallenge(CHALLENGE)).toBe(true);
+    for (const c of [`${CHALLENGE}A`, CHALLENGE.slice(1), `${CHALLENGE.slice(1)}=`, "", null]) {
+      expect(isChallenge(c), String(c)).toBe(false);
+    }
+  });
+
+  it("refuses a verifier under 43 or over 128 characters, or with other characters", async () => {
+    expect(isVerifier("a".repeat(43))).toBe(true);
+    expect(isVerifier(`${"a".repeat(124)}-._~`)).toBe(true);
+    for (const v of ["a".repeat(42), "a".repeat(129), `${"a".repeat(42)}+`, `${"a".repeat(42)} `]) {
+      expect(isVerifier(v), v).toBe(false);
+      expect(await verifyPkce(v, await s256(v)), v).toBe(false);
+    }
+    expect(await verifyPkce(null, CHALLENGE)).toBe(false);
+  });
+});
+
+describe("redirect URIs (Q157)", () => {
+  const REG = "https://app.example.com/callback";
+
+  it("matches an https URI as an exact string only", () => {
+    expect(matchRedirectUri(REG, [REG])).toBe(REG);
+    for (const other of [
+      "https://app.example.com/other",
+      "https://app.example.com/callback?x=1",
+      "https://app.example.com/callback/",
+      "https://app.example.com/Callback",
+      "https://app.example.com/callback#x",
+      "https://user@app.example.com/callback",
+      "https://APP.example.com/callback",
+      "https://app.example.com:443/callback",
+      "https://app.example.com/./callback",
+      "http://app.example.com/callback",
+      "https://evil.example.com/callback",
+      "",
+      null,
+    ]) {
+      expect(matchRedirectUri(other, [REG]), String(other)).toBeNull();
+    }
+    // A query in a registered URI must match exactly too.
+    const withQuery = "https://app.example.com/cb?tenant=a";
+    expect(matchRedirectUri(withQuery, [withQuery])).toBe(withQuery);
+    expect(matchRedirectUri("https://app.example.com/cb?tenant=b", [withQuery])).toBeNull();
+  });
+
+  it("refuses to register a fragment, user info, a wildcard, http on a public host, and other schemes", () => {
+    expect(redirectUriProblem(REG)).toBeNull();
+    expect(redirectUriProblem("https://claude.ai/api/mcp/auth_callback")).toBeNull();
+    expect(redirectUriProblem("https://chatgpt.com/connector_platform_oauth_redirect")).toBeNull();
+    const cases: [string, string][] = [
+      ["https://app.example.com/cb#x", "fragment"],
+      ["https://user:pw@app.example.com/cb", "user_info"],
+      ["https://user@app.example.com/cb", "user_info"],
+      ["https://*.example.com/cb", "wildcard"],
+      ["https://app.example.com/*", "wildcard"],
+      ["http://app.example.com/cb", "scheme"],
+      ["com.example.app:/cb", "scheme"],
+      ["myapp://cb", "scheme"],
+      ["javascript:alert(1)", "scheme"],
+      ["data:text/html,hi", "scheme"],
+      ["ftp://app.example.com/cb", "scheme"],
+      ["https://203.0.113.5/cb", "host"],
+      ["https://[2001:db8::1]/cb", "host"],
+      ["https://localhost/cb", "host"],
+      ["https://app.example.com", "no_path"],
+      ["https://app.example.com?x=1", "no_path"],
+      ["https://APP.example.com/cb", "not_canonical"],
+      ["https://app.example.com:443/cb", "not_canonical"],
+      ["https://app.example.com/a/../cb", "not_canonical"],
+      ["https://app.example.com/a b", "not_canonical"],
+      ["HTTPS://app.example.com/cb", "not_canonical"],
+      [`https://app.example.com/${"a".repeat(MAX_REDIRECT_URI_LENGTH)}`, "too_long"],
+      ["not a url", "not_url"],
+    ];
+    for (const [uri, problem] of cases) expect(redirectUriProblem(uri), uri).toBe(problem);
+  });
+
+  it("allows any port of a loopback URI, and nothing else", () => {
+    for (const reg of [
+      "http://127.0.0.1/callback",
+      "http://[::1]/callback",
+      "http://localhost/callback",
+      "http://localhost:3000/callback",
+    ]) {
+      expect(redirectUriProblem(reg), reg).toBeNull();
+      expect(isLoopbackRedirect(reg)).toBe(true);
+      const host = new URL(reg).hostname;
+      for (const port of ["", ":1", ":53682", ":65535"]) {
+        const asked = `http://${host}${port}/callback`;
+        expect(matchRedirectUri(asked, [reg]), `${asked} for ${reg}`).toBe(asked);
+      }
+      for (const asked of [
+        `http://${host}:8080/other`,
+        `http://${host}:8080/callback/`,
+        `http://${host}:8080/callback?x=1`,
+        `https://${host}:8080/callback`,
+        `http://${host}:8080/callback#x`,
+        `http://user@${host}:8080/callback`,
+        ...(host === "localhost" ? ["http://LOCALHOST:8080/callback"] : []),
+      ]) {
+        expect(matchRedirectUri(asked, [reg]), `${asked} for ${reg}`).toBeNull();
+      }
+    }
+    // The hosts are not the same: localhost never matches 127.0.0.1.
+    expect(
+      matchRedirectUri("http://127.0.0.1:5/callback", ["http://localhost/callback"]),
+    ).toBeNull();
+    expect(matchRedirectUri("http://localhost:5/callback", ["http://[::1]/callback"])).toBeNull();
+    expect(isLoopbackRedirect(REG)).toBe(false);
+    expect(redirectHost(REG)).toBe("app.example.com");
+    expect(redirectHost("http://[::1]:9/cb")).toBe("[::1]");
+  });
+});
+
+describe("resources (Q160, RFC 8707)", () => {
+  it("parses the exact forms, with the host and the scheme in any case", () => {
+    expect(parseResource("https://clck.io/api/mcp")).toEqual({ hostname: "clck.io", kind: "mcp" });
+    expect(parseResource("https://clck.io/api/v1")).toEqual({ hostname: "clck.io", kind: "api" });
+    expect(parseResource("https://CLCK.IO/api/mcp")).toEqual({ hostname: "clck.io", kind: "mcp" });
+    expect(parseResource("HTTPS://Two.Example.NET/api/v1")).toEqual({
+      hostname: "two.example.net",
+      kind: "api",
+    });
+  });
+
+  it("refuses every other form", () => {
+    for (const value of [
+      "https://clck.io/api/mcp/",
+      "https://clck.io/api/mcp?x=1",
+      "https://clck.io/api/mcp#x",
+      "https://clck.io/api/MCP",
+      "https://clck.io/api/v2",
+      "https://clck.io/api",
+      "https://clck.io/",
+      "https://clck.io",
+      "https://clck.io/api/./mcp",
+      "https://clck.io/api/%6Dcp",
+      "https://clck.io:443/api/mcp",
+      "https://user@clck.io/api/mcp",
+      "https://clck.io./api/mcp",
+      "https://clck..io/api/mcp",
+      "http://clck.io/api/mcp",
+      "http://localhost:8787/api/mcp",
+      "ftp://clck.io/api/mcp",
+      " https://clck.io/api/mcp",
+      "",
+      null,
+      undefined,
+    ]) {
+      expect(parseResource(value), String(value)).toBeNull();
+    }
+  });
+
+  it("allows http and a port for a local host in local mode only", () => {
+    expect(parseResource("http://localhost:8787/api/mcp", { local: true })).toEqual({
+      hostname: "localhost",
+      kind: "mcp",
+    });
+    expect(parseResource("http://two.localhost:8787/api/v1", { local: true })).toEqual({
+      hostname: "two.localhost",
+      kind: "api",
+    });
+    expect(parseResource("http://clck.io/api/mcp", { local: true })).toBeNull();
+    expect(parseResource("http://localhost:99999/api/mcp", { local: true })).toBeNull();
+  });
+
+  it("makes the resource URI and its metadata URL (RFC 9728 section 3.1)", () => {
+    expect(resourceUri("https://clck.io", "mcp")).toBe("https://clck.io/api/mcp");
+    expect(resourceMetadataUrl("https://clck.io", "api")).toBe(
+      "https://clck.io/.well-known/oauth-protected-resource/api/v1",
+    );
+    // A made URI parses back to its own domain and kind.
+    for (const kind of ["mcp", "api"] as const) {
+      expect(parseResource(resourceUri("https://links.example.com", kind))).toEqual({
+        hostname: "links.example.com",
+        kind,
+      });
+    }
+  });
+});
+
+describe("scopes (Q164)", () => {
+  it("never give links:write to a viewer", () => {
+    expect(scopesOfRole("viewer")).not.toContain("links:write");
+    expect(allowedScopes(OAUTH_SCOPES, "viewer")).toEqual(["links:read", "stats:read"]);
+    expect(allowedScopes(["links:write"], "viewer")).toEqual([]);
+    expect(scopesOfRole("editor")).toContain("links:write");
+    expect(scopesOfRole("owner")).toContain("links:write");
+    expect(allowedScopes(["links:write", "links:read"], "editor")).toEqual([
+      "links:read",
+      "links:write",
+    ]);
+  });
+
+  it("parses a scope parameter strictly, with the default for none", () => {
+    expect(parseScope(null)).toEqual([...DEFAULT_SCOPES]);
+    expect(parseScope("")).toEqual([...DEFAULT_SCOPES]);
+    expect(parseScope("links:write links:read")).toEqual(["links:read", "links:write"]);
+    expect(parseScope("stats:read stats:read")).toEqual(["stats:read"]);
+    for (const bad of [
+      "links:read  stats:read",
+      " links:read",
+      "links:read ",
+      "links:read\tstats:read",
+      "links:admin",
+      "openid",
+      "links:read,stats:read",
+      "LINKS:READ",
+      "a".repeat(201),
+    ]) {
+      expect(parseScope(bad), bad).toBeNull();
+    }
+    expect(scopeText(["links:write", "links:read"])).toBe("links:read links:write");
+    expect(grantScopes("links:read other stats:read")).toEqual(["links:read", "stats:read"]);
+  });
+
+  it("has the labels of the approval screen", () => {
+    expect(scopeLabel("links:write", "mcp")).toBe("Make links, and change titles, notes, and tags");
+    expect(scopeLabel("links:write", "api")).toBe("Make, change, and delete links");
+    expect(scopeLabel("links:read", "api")).toBe("Read links and UTM templates");
+    expect(scopeLabel("stats:read", "mcp")).toBe("Read click numbers");
+  });
+});
+
+describe("codes and tokens (Q158)", () => {
+  it("has the formats and lifetimes of the plan", async () => {
+    const { code, hash } = await makeCode();
+    expect(code).toMatch(/^clck_ac_[A-Za-z0-9]{43}$/);
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    const access = await makeHandleToken("access");
+    expect(access.token).toMatch(/^clck_at_[A-Za-z0-9]{62}$/);
+    expect(handleOf(access.token)).toBe(access.handle);
+    const refresh = await makeHandleToken("refresh");
+    expect(refresh.token).toMatch(/^clck_rt_[A-Za-z0-9]{62}$/);
+    expect(makeClientId()).toMatch(/^clck_app_[A-Za-z0-9]{22}$/);
+    expect((await makeClientSecret()).secret).toMatch(/^clck_cs_[A-Za-z0-9]{40}$/);
+    expect([CODE_TTL_MS, ACCESS_TTL_MS, REFRESH_TTL_MS, GRANT_TTL_MS]).toEqual([
+      60_000,
+      3_600_000,
+      30 * 86_400_000,
+      90 * 86_400_000,
+    ]);
+    // Each is new.
+    expect((await makeCode()).code).not.toBe(code);
+  });
+
+  it("keeps the handle of a grant at a refresh, with a new secret part", async () => {
+    const first = await makeHandleToken("refresh");
+    const next = await makeHandleToken("refresh", first.handle);
+    expect(next.handleHash).toBe(first.handleHash);
+    expect(next.hash).not.toBe(first.hash);
+    expect(next.token.slice(0, 30)).toBe(first.token.slice(0, 30));
+    expect(await hashSentToken("refresh", next.token)).toEqual({
+      handleHash: next.handleHash,
+      hash: next.hash,
+    });
+  });
+
+  it("never reads an API token as an OAuth token, or the other way round", async () => {
+    // The form of an API token (src/auth/api-tokens.ts; test/worker/oauth-db.test.ts checks a
+    // made one).
+    const api = `clck_${"aB3".repeat(13)}x`;
+    expect(tokenKind(api)).toBe("api");
+    const access = (await makeHandleToken("access")).token;
+    const refresh = (await makeHandleToken("refresh")).token;
+    const { code } = await makeCode();
+    const { secret } = await makeClientSecret();
+    const id = makeClientId();
+    expect([access, refresh, code, secret, id].map(tokenKind)).toEqual([
+      "access",
+      "refresh",
+      "code",
+      "client_secret",
+      "client_id",
+    ]);
+    // No OAuth text has the form of an API token, which has no `_` after `clck_`.
+    for (const t of [access, refresh, code, secret, id])
+      expect(/^clck_[A-Za-z0-9]{40}$/.test(t)).toBe(false);
+    expect(await hashSentToken("access", api)).toBeNull();
+    expect(await hashSentToken("access", refresh)).toBeNull();
+    expect(await hashSentToken("refresh", access)).toBeNull();
+    for (const bad of ["", "clck_at_", `${access}x`, access.slice(0, -1), `x${access}`]) {
+      expect(tokenKind(bad), bad).not.toBe("access");
+    }
+  });
+
+  it("hashes each kind with its own text: the same input gives another hash", async () => {
+    const text = "clck_same_text";
+    const hashes = await Promise.all([
+      oauthHash("code", text),
+      oauthHash("access", text),
+      oauthHash("access_handle", text),
+      oauthHash("refresh", text),
+      oauthHash("refresh_handle", text),
+      oauthHash("client_secret", text),
+    ]);
+    expect(new Set(hashes).size).toBe(hashes.length);
+  });
+});
+
+describe("client ID URLs and metadata documents (Q154, Q155)", () => {
+  const URL_ = "https://client.example.com/oauth/client.json";
+  const install = ["links.example.com", "two.example.net"];
+
+  it("allows an https URL with a path, a public host, and nothing else", () => {
+    expect(clientIdUrlProblem(URL_, install)).toBeNull();
+    expect(
+      clientIdUrlProblem("https://claude.ai/oauth/claude-code-client-metadata", install),
+    ).toBeNull();
+    const cases: [string, string][] = [
+      ["http://client.example.com/c.json", "scheme"],
+      ["ftp://client.example.com/c.json", "scheme"],
+      ["client.example.com/c.json", "not_url"],
+      ["https://client.example.com", "path"],
+      ["https://client.example.com/", "path"],
+      ["https://client.example.com/a/../c.json", "dot_segment"],
+      ["https://client.example.com/./c.json", "dot_segment"],
+      ["https://client.example.com/%2e%2e/c.json", "dot_segment"],
+      ["https://client.example.com/c.json?x=1", "query"],
+      ["https://client.example.com/c.json#x", "fragment"],
+      ["https://user@client.example.com/c.json", "user_info"],
+      ["https://client.example.com:8443/c.json", "port"],
+      ["https://client.example.com:443/c.json", "port"],
+      ["https://Client.example.com/c.json", "not_canonical"],
+      ["https://client.example.com/a b", "not_canonical"],
+      ["https://203.0.113.9/c.json", "host"],
+      ["https://[::1]/c.json", "host"],
+      ["https://localhost/c.json", "host"],
+      ["https://intranet.corp/c.json", "host"],
+      ["https://links.example.com/c.json", "host"],
+      ["https://TWO.example.net/c.json", "not_canonical"],
+      ["https://two.example.net/c.json", "host"],
+    ];
+    for (const [url, problem] of cases) expect(clientIdUrlProblem(url, install), url).toBe(problem);
+    expect(clientIdKind(URL_)).toBe("document");
+    expect(clientIdKind(makeClientId())).toBe("registered");
+    expect(clientIdKind("clck_app_short")).toBeNull();
+    expect(clientIdKind("http://client.example.com/c.json")).toBeNull();
+  });
+
+  const doc = (over: Record<string, unknown> = {}) =>
+    new TextEncoder().encode(
+      JSON.stringify({
+        client_id: URL_,
+        client_name: "Example Client",
+        redirect_uris: ["https://client.example.com/callback", "http://localhost/callback"],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        logo_uri: "https://client.example.com/logo.png",
+        ...over,
+      }),
+    );
+
+  it("keeps only the name and the redirect URIs of a good document", () => {
+    expect(checkClientDocument(doc(), URL_)).toEqual({
+      ok: true,
+      document: {
+        name: "Example Client",
+        redirectUris: ["https://client.example.com/callback", "http://localhost/callback"],
+      },
+    });
+    // No method is `none` (the draft: a missing method means none).
+    expect(checkClientDocument(doc({ token_endpoint_auth_method: undefined }), URL_).ok).toBe(true);
+  });
+
+  it("refuses a secret, another client_id, no redirect URI, a size over 5 KB, and the rest", () => {
+    const refused: [Uint8Array, string][] = [
+      [doc({ client_secret: "s3cret" }), "client_secret"],
+      [doc({ client_secret_expires_at: 0 }), "client_secret"],
+      [doc({ client_id: "https://client.example.com/other.json" }), "client_id"],
+      [doc({ client_id: `${URL_}/` }), "client_id"],
+      [doc({ redirect_uris: [] }), "redirect_uris"],
+      [doc({ redirect_uris: undefined }), "redirect_uris"],
+      [doc({ redirect_uris: ["myapp://cb"] }), "redirect_uris"],
+      [
+        doc({ redirect_uris: ["https://a.example.com/cb", "https://a.example.com/cb"] }),
+        "redirect_uris",
+      ],
+      [
+        doc({ redirect_uris: Array.from({ length: 11 }, (_, i) => `https://a.example.com/${i}`) }),
+        "redirect_uris",
+      ],
+      [doc({ token_endpoint_auth_method: "client_secret_basic" }), "auth_method"],
+      [doc({ token_endpoint_auth_method: "client_secret_post" }), "auth_method"],
+      [doc({ token_endpoint_auth_method: "private_key_jwt" }), "auth_method"],
+      [doc({ grant_types: ["client_credentials"] }), "grant_types"],
+      [doc({ response_types: ["token"] }), "response_types"],
+      [doc({ client_name: "" }), "client_name"],
+      [doc({ client_name: "Claude‮" }), "client_name"],
+      [doc({ client_name: "x".repeat(101) }), "client_name"],
+      [doc({ padding: "x".repeat(MAX_DOCUMENT_BYTES) }), "too_large"],
+      [new TextEncoder().encode("[1]"), "not_json"],
+      [new TextEncoder().encode("not json"), "not_json"],
+      [new Uint8Array([0x7b, 0xff, 0x7d]), "not_json"],
+    ];
+    for (const [bytes, problem] of refused) {
+      expect(checkClientDocument(bytes, URL_), problem).toEqual({ ok: false, problem });
+    }
+    expect(appNameProblem("  Claude  ")).toBeNull();
+    expect(appNameProblem("a​b")).toBe("hidden");
+  });
+});
+
+describe("client authentication at the token endpoint (RFC 6749 section 2.3.1)", () => {
+  const form = (fields: Record<string, string | string[]>) => {
+    const f = new URLSearchParams();
+    for (const [k, v] of Object.entries(fields)) for (const x of [v].flat()) f.append(k, x);
+    return f;
+  };
+  const basic = (id: string, secret: string) =>
+    `Basic ${btoa(`${encodeURIComponent(id)}:${encodeURIComponent(secret)}`)}`;
+
+  it("reads a public app, HTTP Basic, and client_secret_post", () => {
+    expect(readClientCredentials(null, form({ client_id: "clck_app_x" }))).toEqual({
+      ok: true,
+      clientId: "clck_app_x",
+      secret: null,
+      method: "none",
+    });
+    expect(readClientCredentials(basic("clck_app_x", "s:e+c r/t"), form({}))).toEqual({
+      ok: true,
+      clientId: "clck_app_x",
+      secret: "s:e+c r/t",
+      method: "basic",
+    });
+    // The form encoding of RFC 6749 appendix B: `+` is a space.
+    expect(readClientCredentials(`Basic ${btoa("a+b:c+d")}`, form({}))).toMatchObject({
+      clientId: "a b",
+      secret: "c d",
+    });
+    expect(
+      readClientCredentials(null, form({ client_id: "clck_app_x", client_secret: "s" })),
+    ).toEqual({ ok: true, clientId: "clck_app_x", secret: "s", method: "post" });
+    // The same client ID in the body as in Basic is allowed.
+    expect(
+      readClientCredentials(basic("clck_app_x", "s"), form({ client_id: "clck_app_x" })).ok,
+    ).toBe(true);
+  });
+
+  it("refuses Basic and a body secret at the same time, and every other mix", () => {
+    const cases: [string | null, Record<string, string | string[]>, string, boolean][] = [
+      [basic("clck_app_x", "s"), { client_secret: "s" }, "invalid_request", true],
+      [basic("clck_app_x", "s"), { client_id: "clck_app_y" }, "invalid_request", true],
+      ["Bearer abc", { client_id: "clck_app_x" }, "invalid_request", false],
+      ["Basic ***", {}, "invalid_client", true],
+      [`Basic ${btoa("no-colon")}`, {}, "invalid_client", true],
+      [`Basic ${btoa(":secret")}`, {}, "invalid_client", true],
+      [`Basic ${btoa("id:")}`, {}, "invalid_client", true],
+      [null, {}, "invalid_client", false],
+      [null, { client_secret: "s" }, "invalid_client", false],
+      [null, { client_id: ["a", "b"] }, "invalid_request", false],
+      [null, { client_id: "a", client_secret: ["s", "t"] }, "invalid_request", false],
+    ];
+    for (const [auth, fields, error, isBasic] of cases) {
+      expect(
+        readClientCredentials(auth, form(fields)),
+        `${auth} ${JSON.stringify(fields)}`,
+      ).toMatchObject({
+        ok: false,
+        error,
+        basic: isBasic,
+      });
+    }
+  });
+
+  it("authenticates a public app without a secret and a confidential app with its secret", async () => {
+    const { secret, hash } = await makeClientSecret();
+    expect(await authenticateClient({ secret_hash: null }, { secret: null })).toBe(true);
+    expect(await authenticateClient({ secret_hash: null }, { secret })).toBe(false);
+    expect(await authenticateClient({ secret_hash: hash }, { secret })).toBe(true);
+    expect(await authenticateClient({ secret_hash: hash }, { secret: null })).toBe(false);
+    expect(await authenticateClient({ secret_hash: hash }, { secret: `${secret}x` })).toBe(false);
+    // The hash of the secret is never accepted as the secret.
+    expect(await authenticateClient({ secret_hash: hash }, { secret: hash })).toBe(false);
+  });
+});
+
+describe("answers (RFC 6749 section 5, RFC 6750 section 3)", () => {
+  it("are JSON that no cache stores, in the OAuth form", async () => {
+    const res = oauthError("invalid_grant", "The code is not valid.");
+    expect(res.status).toBe(400);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(res.headers.get("Pragma")).toBe("no-cache");
+    expect(res.headers.get("Content-Type")).toBe("application/json; charset=utf-8");
+    expect(await res.json()).toEqual({
+      error: "invalid_grant",
+      error_description: "The code is not valid.",
+    });
+    const client = oauthError("invalid_client", "No.", { basic: true });
+    expect(client.status).toBe(401);
+    expect(client.headers.get("WWW-Authenticate")).toBe('Basic realm="clck", charset="UTF-8"');
+    expect(oauthError("invalid_client", "No.").headers.get("WWW-Authenticate")).toBeNull();
+    const limit = oauthError("invalid_request", "Too many.", { status: 429, retryAfter: 12.2 });
+    expect([limit.status, limit.headers.get("Retry-After")]).toEqual([429, "13"]);
+    const token = tokenAnswer({
+      accessToken: "a",
+      expiresIn: 3600,
+      refreshToken: "r",
+      scope: "links:read",
+    });
+    expect(token.headers.get("Cache-Control")).toBe("no-store");
+    expect(await token.json()).toEqual({
+      access_token: "a",
+      token_type: "Bearer",
+      expires_in: 3600,
+      refresh_token: "r",
+      scope: "links:read",
+    });
+  });
+
+  it("keep error_description in the characters of RFC 6749", () => {
+    expect(safeDescription('a "b" \\ cé\n')).toBe("a  b    c  ");
+  });
+
+  it("send the app back with code, state, and iss, each encoded", () => {
+    const state = "a&b=c#d e/é";
+    const url = authorizationRedirect("https://app.example.com/cb", {
+      code: "clck_ac_x",
+      state,
+      iss: "https://links.example.com",
+    });
+    const parsed = new URL(url);
+    expect(parsed.hash).toBe("");
+    expect(parsed.searchParams.get("state")).toBe(state);
+    expect(parsed.searchParams.get("iss")).toBe("https://links.example.com");
+    expect(parsed.origin + parsed.pathname).toBe("https://app.example.com/cb");
+    // A registered query stays, and a missing state is left out.
+    const withQuery = authorizationRedirect("https://app.example.com/cb?tenant=a", {
+      error: "access_denied",
+      state: undefined,
+      iss: "https://links.example.com",
+    });
+    expect(withQuery).toBe(
+      "https://app.example.com/cb?tenant=a&error=access_denied&iss=https%3A%2F%2Flinks.example.com",
+    );
+  });
+
+  it("build the Bearer challenges of the REST API and the MCP endpoint", () => {
+    expect(
+      bearerChallenge({
+        realm: "clck",
+        resourceMetadata: "https://clck.io/.well-known/oauth-protected-resource/api/v1",
+      }),
+    ).toBe(
+      'Bearer realm="clck", resource_metadata="https://clck.io/.well-known/oauth-protected-resource/api/v1"',
+    );
+    expect(
+      bearerChallenge({
+        resourceMetadata: "https://clck.io/.well-known/oauth-protected-resource/api/mcp",
+        error: "invalid_token",
+        scope: "links:read stats:read",
+      }),
+    ).toBe(
+      'Bearer resource_metadata="https://clck.io/.well-known/oauth-protected-resource/api/mcp", error="invalid_token", scope="links:read stats:read"',
+    );
+    expect(bearerChallenge({ error: "insufficient_scope", description: 'say "hi"' })).toBe(
+      'Bearer error="insufficient_scope", error_description="say  hi "',
+    );
+  });
+});
+
+describe("switches (Q153)", () => {
+  it("names four switches, one of the install and three of a domain, each with its audit types", () => {
+    expect(SWITCH_KEYS).toEqual(["oauth", "mcp", "mcp_create", "mcp_update"]);
+    expect(Object.values(SWITCHES).map((s) => s.scope)).toEqual([
+      "install",
+      "domain",
+      "domain",
+      "domain",
+    ]);
+    for (const key of SWITCH_KEYS) {
+      expect(SWITCHES[key].on).toBe(`${key}_turned_on`);
+      expect(SWITCHES[key].off).toBe(`${key}_turned_off`);
+    }
+    expect(SWITCHES.mcp_create.text).toContain("not health-checked until a person saves it");
+    expect(isSwitchKey("mcp")).toBe(true);
+    expect(isSwitchKey("rollup_day")).toBe(false);
+  });
+});

@@ -1,3 +1,4 @@
+import type { SwitchKey } from "../../shared/oauth";
 import type { AuthEventType } from "../auth/events";
 import { all, first, type Param } from "./query";
 import type { MemberRole, OAuthClientKind, OAuthGrantRow, OAuthResource, Role } from "./types";
@@ -41,8 +42,7 @@ function numbered(db: D1Database, sql: string, values: readonly Param[]): D1Prep
   return db.prepare(sql).bind(...values.slice(0, max));
 }
 
-/** The keys of the owner's switches in `settings` (Q153). */
-export type SwitchKey = "oauth" | "mcp" | "mcp_create" | "mcp_update";
+export type { SwitchKey };
 
 /**
  * SQL: true when the switch `key` is on for the domain `domain` (an SQL expression; `0` is the

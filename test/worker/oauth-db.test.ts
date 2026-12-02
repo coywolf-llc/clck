@@ -1,6 +1,8 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { dayOf } from "../../shared/day";
+import { OAUTH_SCOPES } from "../../shared/oauth";
+import { generateToken, SCOPES, tokenHash } from "../../src/auth/api-tokens";
 import { deleteDomainStatements, findDomainById } from "../../src/db/domains";
 import {
   clientAuditStatement,
@@ -38,6 +40,7 @@ import {
   callLimits,
   countCall,
 } from "../../src/db/oauth-usage";
+import { oauthHash, tokenKind } from "../../src/oauth/tokens";
 import { resetDb, seedDomain } from "./helpers/db";
 import {
   DAY_MS,
@@ -857,6 +860,16 @@ describe("a domain with grants (section 2)", () => {
     await env.DB.batch(deleteDomainStatements(env.DB, d2, actor));
     expect(await findDomainById(env.DB, d2)).toBeNull();
     expect(await count("oauth_usage", `domain_id = ${d2}`)).toBe(0);
+  });
+});
+
+describe("API tokens and OAuth tokens (Task 3)", () => {
+  it("have the same scopes, and a made API token is never an OAuth token", async () => {
+    expect([...OAUTH_SCOPES].sort()).toEqual([...SCOPES].sort());
+    for (let i = 0; i < 20; i++) expect(tokenKind(generateToken())).toBe("api");
+    const text = "clck_same_text";
+    expect(await tokenHash(text)).not.toBe(await oauthHash("access", text));
+    expect(await tokenHash(text)).not.toBe(await oauthHash("client_secret", text));
   });
 });
 
