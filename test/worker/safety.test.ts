@@ -400,6 +400,107 @@ describe("the check before a write (Q115)", () => {
     }
   });
 
+  it("refuses a change of a flagged link with 503 when the check fails, and writes nothing (review S3)", async () => {
+    const id = await seedLink(domainId, "bad", EVIL);
+    const now = Date.now();
+    await setSafety(id, "flagged", now - HOUR, "MALWARE", now + HOUR);
+    const before = await env.DB.prepare("SELECT * FROM links WHERE id = ?").bind(id).first();
+    const history = () =>
+      env.DB.prepare("SELECT COUNT(*) AS n FROM destination_history").first<number>("n");
+    const historyBefore = await history();
+    reply = () => new Response("unavailable", { status: 503 });
+    const changes: Record<string, unknown>[] = [
+      { targeting: { rules: [{ id: "r1", countries: ["ZZ"], destination: GOOD }] } },
+      { destination: GOOD },
+    ];
+    for (const body of changes) {
+      const res = await api(`/domains/${domainId}/links/${id}`, {
+        method: "PATCH",
+        cookie: owner.cookie,
+        body,
+        env: WITH_KEY,
+      });
+      expect(res.status, JSON.stringify(body)).toBe(503);
+      expect(res.headers.get("Retry-After")).toBe("60");
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+        "safety_unavailable",
+      );
+    }
+    // The REST API too.
+    const tok = await token(domainId);
+    const r = rest(tok, `/links/${id}`, "PATCH", { destination: GOOD });
+    const viaRest = await call(r.url, r.init);
+    expect(viaRest.status).toBe(503);
+    // Nothing was written: the link is still flagged, and the visitor still gets the warning.
+    expect(await env.DB.prepare("SELECT * FROM links WHERE id = ?").bind(id).first()).toEqual(
+      before,
+    );
+    expect(await history()).toBe(historyBefore);
+    const open = await call(`${PRIMARY}/bad`, { headers: PERSON });
+    expect(open.status).toBe(200);
+    expect(open.headers.get("Location")).toBeNull();
+    expect(await open.text()).toContain("This link may be unsafe");
+    // A change that needs no check (the title) is not refused.
+    const title = await api(`/domains/${domainId}/links/${id}`, {
+      method: "PATCH",
+      cookie: owner.cookie,
+      body: { title: "Renamed" },
+      env: WITH_KEY,
+    });
+    expect(title.status).toBe(200);
+    // When Google answers again with no match, the change goes through and the flag ends.
+    reply = (c) => google(c, []);
+    const fixed = await api(`/domains/${domainId}/links/${id}`, {
+      method: "PATCH",
+      cookie: owner.cookie,
+      body: { destination: GOOD },
+      env: WITH_KEY,
+    });
+    expect(fixed.status).toBe(200);
+    expect(await safety(id)).toMatchObject({ destination: GOOD, safety_status: "ok" });
+  });
+
+  it("refuses a destination change of a group with a flagged link when the check fails (review S3)", async () => {
+    await seedChannels(domainId, [{ key: "a", suffix: "a", source: "one" }]);
+    const made = await create({ destination: GOOD, slug: "grp", channels: ["a"] });
+    expect(made.status).toBe(201);
+    const links = (await made.json()) as { links: { id: number; channel: string | null }[] };
+    const main = links.links.find((l) => l.channel === null)?.id as number;
+    const channel = links.links.find((l) => l.channel === "a")?.id as number;
+    // The channel link was flagged by its own targeting in the checks run.
+    const now = Date.now();
+    await setSafety(channel, "flagged", now - HOUR, "MALWARE", now + HOUR);
+    reply = () => "timeout";
+    const res = await api(`/domains/${domainId}/links/${main}`, {
+      method: "PATCH",
+      cookie: owner.cookie,
+      body: { destination: "https://next.example/" },
+      env: WITH_KEY,
+    });
+    expect(res.status).toBe(503);
+    expect(await safety(main)).toMatchObject({ destination: GOOD, safety_status: "ok" });
+    expect(await safety(channel)).toMatchObject({ destination: GOOD, safety_status: "flagged" });
+  });
+
+  it("refuses the change in the batch when the link was flagged after the read (review S3)", async () => {
+    const id = await seedLink(domainId, "race", GOOD);
+    await setSafety(id, "ok", Date.now() - HOUR);
+    // Google fails, and the checks run flags the link while the request waits for it.
+    reply = async () => {
+      const now = Date.now();
+      await setSafety(id, "flagged", now, "MALWARE", now + HOUR);
+      return new Response("unavailable", { status: 503 });
+    };
+    const res = await api(`/domains/${domainId}/links/${id}`, {
+      method: "PATCH",
+      cookie: owner.cookie,
+      body: { destination: "https://next.example/" },
+      env: WITH_KEY,
+    });
+    expect(res.status).toBe(503);
+    expect(await safety(id)).toMatchObject({ destination: GOOD, safety_status: "flagged" });
+  });
+
   it("sends no request without a key: new and changed links have no result", async () => {
     vi.spyOn(outboundRuntime, "fetch").mockImplementation(noRequests().fetch);
     const res = await create({ destination: EVIL, slug: "nokey" }, {});

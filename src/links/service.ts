@@ -44,6 +44,7 @@ import { groupLinks } from "../db/groups";
 import { yourlsReservation } from "../db/import-runs";
 import {
   type ChannelListMode,
+  changeHitsFlag,
   type DeletedLink,
   findLinkByExternalKey,
   findLinkById,
@@ -437,6 +438,20 @@ export function checkDestination(destination: string): string {
   } catch (e) {
     throw ruleError(e);
   }
+}
+
+/**
+ * The 503 answer for a change of a flagged link whose Safe Browsing check failed (Phase 4
+ * review, S3), as the bio save does: nothing is written, so the flag stays until Google answers.
+ */
+export function safetyUnavailable(): ServiceError {
+  return new ServiceError(
+    503,
+    "safety_unavailable",
+    "Google Safe Browsing did not answer, so the new destinations were not checked. Safe Browsing flagged this link before, so nothing was saved. Try again in a minute.",
+    undefined,
+    { "Retry-After": "60" },
+  );
 }
 
 /** The 400 answer for a link whose final URL would be too long (Phase 4 review, D3). */
@@ -1068,12 +1083,18 @@ export async function changeLink(
     const destination = changes.destination ?? before.destination;
     const targeting = changes.targeting !== undefined ? changes.targeting : before.targeting;
     const checked = await checkBeforeWrite(safety, linkTargets(destination, targeting), now);
+    // Review S3: a failed check never ends a flag. A flagged link that the change would make
+    // `pending` (or a flagged link of its group, for a destination change) is refused, and the
+    // batch checks it again (`keepFlags`), for a flag that the checks run set meanwhile.
+    const failed = safety.key !== null && checked.safety_status === "pending";
+    if (failed && before.safety_status === "flagged") throw safetyUnavailable();
     const write: SafetyWrite = {
       status: checked.safety_status,
       other: safety.key === null ? null : "pending",
       checkedAt: checked.safety_checked_at,
       destination,
       targeting,
+      keepFlags: failed,
     };
     changes.safety = write;
   }
@@ -1089,18 +1110,34 @@ export async function changeLink(
     audit = passwordAudit("link_password_removed", actor, domain);
   }
 
-  const { link, outbox } = await updateLinkWithEvent(
-    db,
-    domain.id,
-    { id: before.id },
-    changes,
-    tags,
-    actor.userId,
-    actor.source,
-    now,
-    { id: newEventId(), others: changedFields(before, changes, beforeTags, tags) },
-    audit,
-  );
+  let updated: Awaited<ReturnType<typeof updateLinkWithEvent>>;
+  try {
+    updated = await updateLinkWithEvent(
+      db,
+      domain.id,
+      { id: before.id },
+      changes,
+      tags,
+      actor.userId,
+      actor.source,
+      now,
+      { id: newEventId(), others: changedFields(before, changes, beforeTags, tags) },
+      audit,
+    );
+  } catch (e) {
+    // The gate of a failed check (review S3) refused the batch: a link became flagged.
+    const group = changes.destination !== undefined;
+    if (
+      changes.safety?.keepFlags &&
+      e instanceof Error &&
+      /constraint failed/i.test(e.message) &&
+      (await changeHitsFlag(db, domain.id, before.id, group))
+    ) {
+      throw safetyUnavailable();
+    }
+    throw e;
+  }
+  const { link, outbox } = updated;
   if (!link) throw new ServiceError(404, "not_found", "There is no such link on this domain.");
   const finalTags = tags ?? (await tagsForLinks(db, domain.id, [id])).get(id) ?? [];
   return { link, tags: finalTags, outbox };

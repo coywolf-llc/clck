@@ -866,6 +866,11 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             "404": { description: "Not found" },
             "422": unsafe,
             ...errors,
+            "503": {
+              description:
+                "safety_unavailable: the Safe Browsing check of a new destination or targeting failed, and the link (or a link of its group) is flagged, so nothing was changed. Retry-After gives the seconds to wait.",
+              content: { "application/json": { schema: error } },
+            },
           },
         },
         delete: {

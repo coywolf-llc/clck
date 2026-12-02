@@ -1,3 +1,4 @@
+import { dayOf } from "../../shared/day";
 import type { HealthFilter, HealthStatus } from "../../shared/health";
 import type { AuthEventType } from "../auth/events";
 import type { ClickLimits } from "../budget";
@@ -304,6 +305,12 @@ export interface LinkChanges {
  * `other` is `pending` with a key and NULL without one. `checkedAt` is the time of the check,
  * or of `pending`, or NULL without a key. `safety_threat` becomes NULL: a flagged destination
  * is never written.
+ *
+ * `keepFlags` (Phase 4 review, S3): the check failed. A failed check must never end a flag, or
+ * an editor could retry until Google does not answer and the flagged destination redirects
+ * for 24 hours. So the batch starts with a gate that fails it, and nothing is written, when a
+ * link that the change would give a new result is flagged when the batch runs
+ * (`flaggedGateStatement()`). The caller answers `503`.
  */
 export interface SafetyWrite {
   status: "ok" | "pending" | null;
@@ -311,6 +318,7 @@ export interface SafetyWrite {
   checkedAt: number | null;
   destination: string;
   targeting: string | null;
+  keepFlags?: boolean;
 }
 
 const CHANGE_COLUMNS = [
@@ -367,6 +375,52 @@ const GROUP_OF_LINK = `
   SELECT l.id FROM links g CROSS JOIN links l
   WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL
     AND l.domain_id = ?1 AND l.group_id = g.group_id`;
+
+/**
+ * The gate of a change whose Safe Browsing check failed (`SafetyWrite.keepFlags`, review S3): it
+ * writes nothing while no link that the change gives a new result is flagged. Else it tries to
+ * write `clicks_stopped = 2`, which the CHECK of that column (or the key of the day's row)
+ * refuses, so D1 rolls back the whole batch. The links are the link `?2`, and with `group` (a
+ * destination change, which moves the group, Q77) every link of its group that is not deleted.
+ */
+export function flaggedGateStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  day: number,
+  group: boolean,
+): D1PreparedStatement {
+  const ids = group ? GROUP_OF_LINK : "SELECT ?2";
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, clicks_stopped)
+     SELECT ?3, 2
+     WHERE EXISTS (SELECT 1 FROM links
+                   WHERE +domain_id = ?1 AND id IN (${ids})
+                     AND deleted_at IS NULL AND safety_status = 'flagged')`,
+    domainId,
+    linkId,
+    day,
+  );
+}
+
+/** True when a link that a change with a failed check would give a new result is flagged. */
+export async function changeHitsFlag(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  group: boolean,
+): Promise<boolean> {
+  const ids = group ? GROUP_OF_LINK : "SELECT ?2";
+  const row = await first<{ n: number }>(
+    db,
+    `SELECT COUNT(*) AS n FROM links
+     WHERE +domain_id = ?1 AND id IN (${ids}) AND deleted_at IS NULL AND safety_status = 'flagged'`,
+    domainId,
+    linkId,
+  );
+  return (row?.n ?? 0) > 0;
+}
 
 /**
  * Updates a link, its tags (when `tags` is given), and the destination history (when the
@@ -431,6 +485,11 @@ export async function updateLinkWithEvent(
   sets.push("updated_at = ?");
   params.push(now);
   const statements: D1PreparedStatement[] = [];
+  if (changes.safety?.keepFlags) {
+    const group = changes.destination !== undefined;
+    statements.push(flaggedGateStatement(db, domainId, link.id, dayOf(now), group));
+  }
+  const eventIndex = statements.length;
   if (event) {
     statements.push(
       linksUpdatedStatement(
@@ -539,7 +598,7 @@ export async function updateLinkWithEvent(
   const results = await db.batch<LinkRow>(statements);
   return {
     link: results[updateIndex]?.results[0] ?? null,
-    outbox: event ? (results[0]?.meta.changes ?? 0) : 0,
+    outbox: event ? (results[eventIndex]?.meta.changes ?? 0) : 0,
   };
 }
 
