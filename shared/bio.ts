@@ -136,3 +136,48 @@ export function checkBioPage(input: unknown): BioCheck {
     throw e;
   }
 }
+
+/** One item as a visitor sees it: its label and where it goes. */
+export interface BioLinkView {
+  label: string;
+  /** `/<slug>` on the same domain, or an `http` or `https` URL. */
+  href: string;
+  /** True for a URL item: it goes to another site. */
+  external: boolean;
+}
+
+/** An item of a page with the slug of its short link, as the page read gives it. */
+export interface BioItemSource {
+  label: string;
+  /** The slug of a short link that still redirects, or null. */
+  slug: string | null;
+  url: string | null;
+}
+
+/**
+ * The links of a page, in order, as the public page (src/bio/page.ts) and the preview of the
+ * admin show them. One function for both, so the preview has what a visitor gets.
+ *
+ * - A short-link item goes to `/<slug>` on the same domain, so its click is counted like every
+ *   click. A slug is null when the link does not redirect (deleted, expired, at its click
+ *   limit, or flagged by Safe Browsing), and the item is left out.
+ * - A URL item goes straight to its URL. A URL that does not start with `http://` or
+ *   `https://` is left out: the save checks every URL, and this is a second guard.
+ */
+export function bioLinks(items: readonly BioItemSource[]): BioLinkView[] {
+  const out: BioLinkView[] = [];
+  for (const item of items) {
+    if (item.slug !== null && item.slug !== "") {
+      out.push({ label: item.label, href: `/${encodeURIComponent(item.slug)}`, external: false });
+    } else if (item.url !== null && /^https?:\/\//i.test(item.url)) {
+      out.push({ label: item.label, href: item.url, external: true });
+    }
+  }
+  return out;
+}
+
+/** The text of a page as one line, for the description of the page (at most 300 characters). */
+export function bioDescription(intro: string | null): string | null {
+  const text = (intro ?? "").replace(/\s+/g, " ").trim();
+  return text === "" ? null : text;
+}

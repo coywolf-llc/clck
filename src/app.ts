@@ -151,7 +151,7 @@ export async function handleRequest(
   if (!isRead(method)) return methodNotAllowed("GET, HEAD");
 
   // 6. Root of the domain.
-  if (segment === "") return root(env.DB, domain);
+  if (segment === "") return root(env, domain, url);
 
   // Reserved files.
   if (reserved === "robots.txt" && rest === "") return robotsTxt();

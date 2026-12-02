@@ -1,4 +1,4 @@
-import { pageHeaders } from "./security-headers";
+import { pageHeaders, publicPageHeaders } from "./security-headers";
 
 const ESCAPES: Record<string, string> = {
   "&": "&amp;",
@@ -44,6 +44,38 @@ export interface PageOptions {
 }
 
 /**
+ * The HTML document of a server-made page. `head` and `body` must be escaped HTML. `noindex`
+ * adds `<meta name="robots" content="noindex">`.
+ */
+function documentHtml(parts: {
+  title: string;
+  style: string;
+  body: string;
+  head?: string | undefined;
+  noindex: boolean;
+}): string {
+  const head = [
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    ...(parts.noindex ? ['<meta name="robots" content="noindex">'] : []),
+    ...(parts.head ? [parts.head] : []),
+  ].join("\n");
+  return `<!doctype html>
+<html lang="en">
+<head>
+${head}
+<title>${escapeHtml(parts.title)}</title>
+<style>${parts.style}</style>
+</head>
+<body>
+<main>
+${parts.body}
+</main>
+</body>
+</html>`;
+}
+
+/**
  * A small server-made page. `body` must be escaped HTML. No script, and nothing from
  * another host. `X-Robots-Tag: noindex` and `no-store` (`pageHeaders()`).
  */
@@ -53,22 +85,24 @@ export function htmlPage(
   status: number,
   options: PageOptions = {},
 ): Response {
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">${options.head ? `\n${options.head}` : ""}
-<title>${escapeHtml(title)}</title>
-<style>${STYLE}</style>
-</head>
-<body>
-<main>
-${body}
-</main>
-</body>
-</html>`;
+  const html = documentHtml({ title, style: STYLE, body, head: options.head, noindex: true });
   const headers = pageHeaders(options.csp);
   for (const [name, value] of Object.entries(options.headers ?? {})) headers.append(name, value);
   return new Response(html, { status, headers });
+}
+
+/**
+ * A public page that search engines may index (the link-in-bio page, Q123): status `200`, no
+ * `noindex`, and `Cache-Control: public, max-age=60` (`publicPageHeaders()`). `head` and `body`
+ * must be escaped HTML, and `style` must be a constant of the code. No script, nothing from
+ * another host, and no cookie.
+ */
+export function publicPage(parts: {
+  title: string;
+  head: string;
+  style: string;
+  body: string;
+}): Response {
+  const html = documentHtml({ ...parts, noindex: false });
+  return new Response(html, { status: 200, headers: publicPageHeaders() });
 }

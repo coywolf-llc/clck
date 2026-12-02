@@ -3,6 +3,7 @@ import { authRoutes } from "./auth";
 import { inviteRoutes } from "./auth-invite";
 import { passwordRoutes } from "./auth-password";
 import { recoveryRoutes } from "./auth-recovery";
+import { bioRoutes } from "./bio";
 import { cloudflareRoutes } from "./cloudflare";
 import { fathomRoutes } from "./fathom";
 import { importRoutes } from "./import";
@@ -36,3 +37,5 @@ importRoutes(adminApi);
 templateRoutes(adminApi);
 // After manageRoutes(): webhooks are under /domains/:domainId (owner only).
 webhookRoutes(adminApi);
+// After manageRoutes(): the link-in-bio page is under /domains/:domainId (Q124).
+bioRoutes(adminApi);

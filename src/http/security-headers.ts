@@ -30,8 +30,8 @@ export const ADMIN_CSP = [
 ].join("; ");
 
 /**
- * Server-made pages (404, the preview page of a link, "Password correct"): no script at all,
- * inline styles only, nothing from another host.
+ * Server-made pages (404, the preview page of a link, "Password correct", the link-in-bio
+ * page): no script at all, inline styles only, nothing from another host.
  */
 export const PAGE_CSP = [
   "default-src 'none'",
@@ -86,6 +86,24 @@ export function pageHeaders(csp: string = PAGE_CSP): Headers {
     "Content-Security-Policy": csp,
     "Cache-Control": "no-store",
     "X-Robots-Tag": "noindex",
+  });
+}
+
+/** How long a browser may keep the link-in-bio page (Q123). */
+export const BIO_PAGE_MAX_AGE = 60;
+
+/**
+ * Headers of the link-in-bio page (docs/plan-phase-4.md, "Link-in-bio page", Q123): `PAGE_CSP`
+ * (no script, inline styles only, nothing from another host) and the common headers. Unlike the
+ * other server-made pages, it is public: `Cache-Control: public, max-age=60` and no
+ * `X-Robots-Tag`, so search engines may index it. No cookie.
+ */
+export function publicPageHeaders(): Headers {
+  return new Headers({
+    ...COMMON,
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Security-Policy": PAGE_CSP,
+    "Cache-Control": `public, max-age=${BIO_PAGE_MAX_AGE}`,
   });
 }
 

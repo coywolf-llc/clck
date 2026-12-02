@@ -125,6 +125,12 @@ const BODIES: Record<string, unknown> = {
   "PATCH /domains/:domainId/channels/:key": { name: "Changed" },
   "POST /domains/:domainId/utm-templates": { name: "Made" },
   "PATCH /domains/:domainId/utm-templates/:templateId": { name: "Changed" },
+  // The link-in-bio page (Phase 4, Q124): editors save and delete it.
+  "PUT /domains/:domainId/bio": {
+    title: "Links",
+    published: true,
+    items: [{ label: "Site", url: "https://example.com/site" }],
+  },
 };
 
 async function call(
@@ -194,6 +200,10 @@ describe("roles for each domain", () => {
       "POST /domains/:domainId/utm-templates",
       "PATCH /domains/:domainId/utm-templates/:templateId",
       "DELETE /domains/:domainId/utm-templates/:templateId",
+      // The link-in-bio page (Phase 4, Task 13): members read it, editors change it (Q124).
+      "GET /domains/:domainId/bio",
+      "PUT /domains/:domainId/bio",
+      "DELETE /domains/:domainId/bio",
       ...OWNER_ONLY,
       ...WEBHOOK_ROUTES,
     ]) {
@@ -242,6 +252,12 @@ describe("roles for each domain", () => {
     expect(await linkCount(b)).toBe(1);
     expect(await rowCount("channels", b)).toBe(1);
     expect(await rowCount("utm_templates", b)).toBe(1);
+    // A viewer saves no link-in-bio page (Q124).
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM bio_pages WHERE domain_id = ?")
+        .bind(b)
+        .first("n"),
+    ).toBe(0);
     // A viewer sets no rule and no password (Q124).
     expect(
       await env.DB.prepare("SELECT password_hash, max_clicks, targeting FROM links WHERE id = ?")
@@ -322,6 +338,7 @@ describe("roles for each domain", () => {
       `/domains/${b}/utm-values?field=source`,
       `/domains/${b}/channels`,
       `/domains/${b}/utm-templates`,
+      `/domains/${b}/bio`,
     ]) {
       expect((await api(path, { cookie: viewer.cookie })).status, path).toBe(200);
     }

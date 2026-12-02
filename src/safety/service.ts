@@ -193,10 +193,13 @@ export function safetyColumns(kind: "off" | "failed" | "ok" | "later", now: numb
  * Google".
  */
 export function unsafeMessage(threat: ThreatType, field: string): string {
-  const what = field.startsWith("targeting.rules.")
-    ? "The destination of this targeting rule"
-    : field.startsWith("targeting.split.")
-      ? "The destination of this A/B variant"
-      : "This destination";
+  const item = /^items\.(\d+)\.url$/.exec(field);
+  const what = item
+    ? `The URL of item ${Number(item[1]) + 1}`
+    : field.startsWith("targeting.rules.")
+      ? "The destination of this targeting rule"
+      : field.startsWith("targeting.split.")
+        ? "The destination of this A/B variant"
+        : "This destination";
   return `${what} may be unsafe (suspected ${THREAT_TEXT[threat]}). Advisory provided by Google.`;
 }

@@ -134,6 +134,26 @@ export const TemplateCreateSchema = v.strictObject({
 /** A change to a template. Only the fields in the request change. */
 export const TemplatePatchSchema = v.partial(TemplateCreateSchema);
 
+/**
+ * The body of a save of a link-in-bio page (docs/plan-phase-4.md, "Link-in-bio page", Q122). A
+ * strict object, with strict items: a field that the route does not know is refused with
+ * `400 unknown_field`, also inside an item. These schemas only check the types and keep long
+ * texts out. `checkBioPage()` of shared/bio.ts checks the values, so the editor and the
+ * Worker have the same messages.
+ */
+export const BioItemSchema = v.strictObject({
+  label: v.optional(v.nullable(shortText)),
+  link_id: v.optional(v.nullable(v.number())),
+  url: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(DESTINATION_MAX + 100)))),
+});
+
+export const BioPageSchema = v.strictObject({
+  title: v.optional(v.nullable(shortText)),
+  intro: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(2_000)))),
+  published: v.optional(v.boolean()),
+  items: v.optional(v.array(BioItemSchema)),
+});
+
 export type ChannelCreateInput = v.InferOutput<typeof ChannelCreateSchema>;
 export type ChannelPatchInput = v.InferOutput<typeof ChannelPatchSchema>;
 export type TemplateCreateInput = v.InferOutput<typeof TemplateCreateSchema>;

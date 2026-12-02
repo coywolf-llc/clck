@@ -145,6 +145,43 @@ describe("routing", () => {
       const res = await get(`${OTHER}/`);
       expect(res.status).toBe(404);
     });
+
+    it("follows each root mode: redirect, bio, and not_found (Phase 4)", async () => {
+      await resetDb();
+      const id = await seedDomain({
+        hostname: "two.example.net",
+        root_url: "https://example.com/home",
+        root_status: 302,
+        not_found_mode: "redirect_root",
+      });
+      await env.DB.prepare(
+        `INSERT INTO bio_pages (domain_id, title, published, created_at, updated_at)
+         VALUES (?, 'Our links', 1, 1, 1)`,
+      )
+        .bind(id)
+        .run();
+      const mode = (m: string) =>
+        env.DB.prepare("UPDATE domains SET root_mode = ? WHERE id = ?").bind(m, id).run();
+      await mode("redirect");
+      const redirect = await get(`${OTHER}/`);
+      expect(redirect.status).toBe(302);
+      expect(redirect.headers.get("Location")).toBe("https://example.com/home");
+      await mode("bio");
+      const bio = await get(`${OTHER}/`);
+      expect(bio.status).toBe(200);
+      expect(bio.headers.get("Cache-Control")).toBe("public, max-age=60");
+      expect(await bio.text()).toContain('<h1 dir="auto">Our links</h1>');
+      await mode("not_found");
+      const notFound = await get(`${OTHER}/`);
+      expect(notFound.status).toBe(404);
+      expect(notFound.headers.get("Location")).toBeNull();
+      // Without a published page, bio is the 404 page too, never the redirect to the root.
+      await mode("bio");
+      await env.DB.prepare("UPDATE bio_pages SET published = 0 WHERE domain_id = ?").bind(id).run();
+      const unpublished = await get(`${OTHER}/`);
+      expect(unpublished.status).toBe(404);
+      expect(unpublished.headers.get("Location")).toBeNull();
+    });
   });
 
   describe("not found", () => {

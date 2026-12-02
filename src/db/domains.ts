@@ -123,7 +123,12 @@ const SETTING_COLUMNS = [
   "fathom_event",
 ] as const;
 
-/** The `UPDATE … RETURNING *` of the settings that are set, or null when none is. */
+/**
+ * The `UPDATE … RETURNING *` of the settings that are set, or null when none is. The root mode
+ * `bio` needs a published link-in-bio page of the domain (docs/plan-phase-4.md, "Root (step
+ * 6)"): without one, the statement changes no row and returns none, also when the page is
+ * unpublished at the same moment.
+ */
 export function updateDomainStatement(
   db: D1Database,
   id: number,
@@ -138,6 +143,17 @@ export function updateDomainStatement(
     }
   }
   if (sets.length === 0) return null;
+  if (settings.root_mode === "bio") {
+    return stmt(
+      db,
+      `UPDATE domains SET ${sets.join(", ")}
+       WHERE id = ? AND EXISTS (SELECT 1 FROM bio_pages WHERE domain_id = ? AND published = 1)
+       RETURNING *`,
+      ...params,
+      id,
+      id,
+    );
+  }
   return stmt(db, `UPDATE domains SET ${sets.join(", ")} WHERE id = ? RETURNING *`, ...params, id);
 }
 

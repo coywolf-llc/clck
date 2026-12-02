@@ -7,6 +7,7 @@ import { createApiToken, parseScopes } from "../../auth/api-tokens";
 import { logEvent } from "../../auth/events";
 import { readConfig } from "../../config";
 import { deleteApiTokenWithAudit, listApiTokens } from "../../db/api-tokens";
+import { bioPublished } from "../../db/bio";
 import {
   type DomainSettings,
   deleteDomainWithoutLinks,
@@ -159,11 +160,11 @@ function checkUrl(value: unknown): string | null {
 function parseSettings(body: Record<string, unknown>, domain: DomainRow): DomainSettings {
   const s: DomainSettings = {};
   if (body.rootMode !== undefined) {
-    if (body.rootMode !== "redirect" && body.rootMode !== "not_found") {
+    if (body.rootMode !== "redirect" && body.rootMode !== "bio" && body.rootMode !== "not_found") {
       throw new ServiceError(
         400,
         "invalid_root",
-        "The root can be a redirect or not found.",
+        "The root can be a redirect, the link-in-bio page, or not found.",
         "rootMode",
       );
     }
@@ -299,6 +300,16 @@ async function changeFathomSite(
   return (results[results.length - 1]?.results[0] as DomainRow | undefined) ?? domain;
 }
 
+/** The root mode `bio` without a published link-in-bio page of the domain. */
+function bioNotPublished(): ServiceError {
+  return new ServiceError(
+    409,
+    "bio_not_published",
+    "Publish the link-in-bio page of this domain first. Then it can be the root.",
+    "rootMode",
+  );
+}
+
 /** Domains, links, and API tokens (spec section 12). */
 export function manageRoutes(app: AdminApp): void {
   app.use("/domains", requireSession());
@@ -350,6 +361,11 @@ export function manageRoutes(app: AdminApp): void {
   app.patch("/domains/:domainId", requireOwner, async (c) => {
     const domain = c.get("domain");
     const settings = parseSettings(await jsonBody(c.req.raw), domain);
+    // The link-in-bio page as the root (Q122): only with a published page of the domain. The
+    // update has the same condition (`updateDomainStatement()`), for a page that is
+    // unpublished at the same moment.
+    const toBio = settings.root_mode === "bio" && domain.root_mode !== "bio";
+    if (toBio && !(await bioPublished(c.env.DB, domain.id))) throw bioNotPublished();
     if (
       settings.case_sensitive !== undefined &&
       settings.case_sensitive !== domain.case_sensitive &&
@@ -365,9 +381,15 @@ export function manageRoutes(app: AdminApp): void {
       settings.fathom_site_id !== undefined && settings.fathom_site_id !== domain.fathom_site_id;
     const eventChanged =
       settings.fathom_event !== undefined && settings.fathom_event !== domain.fathom_event;
+    const checked = (row: DomainRow | null | undefined): DomainRow => {
+      if (settings.root_mode === "bio" && row?.root_mode !== "bio") throw bioNotPublished();
+      return row ?? domain;
+    };
     if (siteChanged) {
       const actor = { userId: c.get("session").user_id, ua: c.get("ua") };
-      return json({ domain: domainView(await changeFathomSite(c.env, domain, settings, actor)) });
+      return json({
+        domain: domainView(checked(await changeFathomSite(c.env, domain, settings, actor))),
+      });
     }
     if (eventChanged) {
       // A new conversion event: the next checks run reads the last 31 days again, so their
@@ -377,11 +399,10 @@ export function manageRoutes(app: AdminApp): void {
         ...(update ? [update] : []),
         resetFathomStateStatement(c.env.DB, domain.id),
       ]);
-      const updated = (result?.results[0] as DomainRow | undefined) ?? domain;
-      return json({ domain: domainView(updated) });
+      return json({ domain: domainView(checked(result?.results[0] as DomainRow | undefined)) });
     }
     const updated = await updateDomain(c.env.DB, domain.id, settings);
-    return json({ domain: domainView(updated ?? domain) });
+    return json({ domain: domainView(checked(updated)) });
   });
 
   // Removes a domain from CLCK (the D1 row, its API tokens, and its settings). Only a
