@@ -482,6 +482,73 @@ const SEED: Record<string, Row[]> = {
       updated_at: T + 7,
     },
   ],
+
+  // migrations/0007_templates_channels_groups.sql
+  channels: [
+    {
+      domain_id: 1,
+      key: "bluesky",
+      name: "Bluesky",
+      source: "bluesky",
+      medium: "social",
+      suffix: "bs",
+      position: 2,
+      created_at: T + 8,
+    },
+    {
+      domain_id: 2,
+      key: "print-qr",
+      name: "Print / QR",
+      source: "print",
+      medium: null,
+      suffix: "qr",
+      position: 0,
+      created_at: T + 9,
+    },
+  ],
+  utm_templates: [
+    {
+      id: 1,
+      domain_id: 1,
+      name: "Article launch",
+      source: "emdash",
+      medium: "social",
+      campaign: "{slug}",
+      term: "links",
+      content: "footer",
+      extra: '{"utm_id":"{slug}"}',
+      channels: '["bluesky"]',
+      created_by: 1,
+      created_at: T + 10,
+      updated_at: T + 11,
+    },
+    {
+      id: 2,
+      domain_id: 2,
+      name: "Empty",
+      source: null,
+      medium: null,
+      campaign: null,
+      term: null,
+      content: null,
+      extra: null,
+      channels: "[]",
+      created_by: null,
+      created_at: T + 12,
+      updated_at: T + 12,
+    },
+  ],
+  // The group of link 10, which has had group_id 3 since the Phase 1 seed.
+  destination_groups: [
+    {
+      id: 3,
+      domain_id: 1,
+      name: "Launch",
+      destination: "https://example.com/launch?ref=a",
+      created_at: T + 13,
+      updated_at: T + 14,
+    },
+  ],
 };
 
 /**
@@ -665,6 +732,35 @@ describe("migrations over a database with data", () => {
       "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'link_totals_sort'",
     ).first<{ sql: string }>();
     expect(index?.sql).toMatch(/\(domain_id, sort_clicks DESC, link_id DESC\)/);
+
+    // 0007: every old link has no channel. A channel needs a group, and a group has one
+    // main link and one link for each channel.
+    const channels = await env.DB.prepare(
+      "SELECT id, group_id, channel FROM links ORDER BY id",
+    ).all();
+    expect(channels.results).toEqual([
+      { id: 10, group_id: 3, channel: null },
+      { id: 11, group_id: null, channel: null },
+      { id: 12, group_id: null, channel: null },
+    ]);
+    await expect(
+      env.DB.prepare("UPDATE links SET channel = 'bluesky' WHERE id = 11").run(),
+    ).rejects.toThrow(/CHECK constraint failed/);
+    await expect(
+      env.DB.prepare("UPDATE links SET group_id = 3 WHERE id = 11").run(),
+    ).rejects.toThrow(/UNIQUE constraint failed/);
+    await env.DB.prepare("UPDATE links SET group_id = 3, channel = 'bluesky' WHERE id = 11").run();
+    await expect(
+      env.DB.prepare(
+        `INSERT INTO links (id, domain_id, slug, destination, status_code, created_at,
+           updated_at, group_id, channel)
+         VALUES (13, 1, 'launch-bs', 'https://example.com/', 301, 0, 0, 3, 'bluesky')`,
+      ).run(),
+    ).rejects.toThrow(/UNIQUE constraint failed/);
+    // A channel link cannot leave its group.
+    await expect(
+      env.DB.prepare("UPDATE links SET group_id = NULL WHERE id = 11").run(),
+    ).rejects.toThrow(/CHECK constraint failed/);
   });
 
   it("the orphan check finds rows without a link on their own domain", async () => {

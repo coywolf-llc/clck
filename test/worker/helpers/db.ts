@@ -10,6 +10,11 @@ export const TABLES = [
   "daily_domain_stats",
   "link_totals",
   "write_usage",
+  // Phase 3 templates, channels, and groups. They refer to users and domains. No table
+  // refers to them.
+  "utm_templates",
+  "channels",
+  "destination_groups",
   // Phase 2 import runs, roles, and invites. They refer to users and domains.
   "import_runs",
   "invite_domains",

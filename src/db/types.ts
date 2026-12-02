@@ -106,6 +106,11 @@ export interface LinkRow {
   created_at: number;
   updated_at: number;
   deleted_at: number | null;
+  /**
+   * The channel key of a channel link (Phase 3, migrations/0007). NULL for a main link and
+   * for a link without a group. A channel link always has a `group_id`.
+   */
+  channel: string | null;
 }
 
 export interface ApiTokenRow {
@@ -258,6 +263,54 @@ export interface ImportRunRow {
   totals_done: number;
   rows_written: number;
   created_by: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/* Row types for UTM templates, channels, and groups (migrations/0007_templates_channels_groups.sql). */
+
+/** A channel of a domain (Q71). The key never changes. */
+export interface ChannelRow {
+  domain_id: number;
+  key: string;
+  name: string;
+  /** utm_source, lowercase. */
+  source: string;
+  /** utm_medium, lowercase. */
+  medium: string | null;
+  /** The slug ending of a channel link: `<main slug>-<suffix>`. */
+  suffix: string;
+  position: number;
+  created_at: number;
+}
+
+/** A UTM template of a domain. A value can hold `{slug}` (Q75). */
+export interface UtmTemplateRow {
+  id: number;
+  domain_id: number;
+  name: string;
+  source: string | null;
+  medium: string | null;
+  campaign: string | null;
+  term: string | null;
+  content: string | null;
+  /** JSON object of custom parameters, or NULL. */
+  extra: string | null;
+  /** JSON array of channel keys. A key whose channel is gone is dropped when it is read. */
+  channels: string;
+  created_by: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/** A main link and its channel links (Q72). `id` is a random 53-bit number. */
+export interface DestinationGroupRow {
+  id: number;
+  domain_id: number;
+  /** The slug of the main link when the group was made. */
+  name: string;
+  /** The destination of every link of the group. */
+  destination: string;
   created_at: number;
   updated_at: number;
 }

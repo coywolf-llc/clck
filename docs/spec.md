@@ -123,11 +123,12 @@ No table has a column for an IP address. A test checks this.
 | `trusted_browsers` | `id_hash`, `user_id`, `created_at`, `expires_at`, `ua_summary` ("Trust this browser", section 10) |
 | `auth_challenges` | `id_hash`, `kind`, `user_id`, `challenge`, `data`, `created_at`, `expires_at` (one-time WebAuthn challenges and the step between password and second factor) |
 | `auth_events` | `id`, `user_id`, `type`, `created_at`, `ua_summary` (audit log) |
-| `links` | `id`, `domain_id`, `slug`, `destination`, `title`, `status_code`, `query_mode`, `path_passthrough`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_extra` (JSON), `group_id`, `password_hash`, `preview`, `expires_at`, `max_clicks`, `note`, `source` (`admin`, `api`, `emdash`, `yourls-import`, `csv-import`), `external_key`, `imported_click_offset`, `health_status`, `health_checked_at`, `created_by`, `created_at`, `updated_at`, `deleted_at` |
+| `links` | `id`, `domain_id`, `slug`, `destination`, `title`, `status_code`, `query_mode`, `path_passthrough`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_extra` (JSON), `group_id`, `channel` (the channel key of a channel link, NULL for any other link; a link with a channel always has a `group_id`), `password_hash`, `preview`, `expires_at`, `max_clicks`, `note`, `source` (`admin`, `api`, `emdash`, `yourls-import`, `csv-import`), `external_key`, `imported_click_offset`, `health_status`, `health_checked_at`, `created_by`, `created_at`, `updated_at`, `deleted_at` |
 | `link_tags` | `domain_id`, `link_id`, `tag` |
-| `destination_groups` | `id`, `domain_id`, `name`, `destination` (shared destination for channel links) |
+| `destination_groups` | `id` (random 53-bit number), `domain_id`, `name` (the slug of the main link when the group was made), `destination` (the shared destination of the main link and its channel links), `created_at`, `updated_at` |
 | `destination_history` | `id`, `domain_id`, `link_id`, `destination`, `changed_by`, `source`, `changed_at` |
-| `utm_templates` | `id`, `domain_id`, `name`, `source`, `medium`, `campaign`, `term`, `content`, `extra`, `channels` (JSON) |
+| `utm_templates` | `id`, `domain_id`, `name` (unique on the domain, without case), `source`, `medium`, `campaign`, `term`, `content`, `extra` (JSON), `channels` (JSON list of channel keys: the channels that the admin form selects), `created_by`, `created_at`, `updated_at` |
+| `channels` | `domain_id`, `key` (`a-z 0-9 -`, never changes), `name`, `source` (`utm_source`), `medium` (`utm_medium`, nullable), `suffix` (the slug ending of a channel link), `position`, `created_at`. The channels of one domain. |
 | `clicks` | `domain_id`, `day`, `link_id`, `id` (random 53-bit number), `ts`, `referrer`, `referrer_host`, `country`, `device`, `browser`, `os`, `is_bot`, `visitor_hash`. Live clicks only. Imported clicks are daily totals. |
 | `daily_link_stats` | `domain_id`, `link_id`, `day`, `clicks`, `uniques`, `bots` (the daily job), `imported`, `imported_bots` (the importer) |
 | `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks`, `imported` |
@@ -145,6 +146,8 @@ No table has a column for an IP address. A test checks this.
 Indexes:
 - `links (domain_id, slug)` unique. On a case-insensitive domain, store `slug` in lowercase.
 - `links (domain_id, external_key)` unique where `external_key` is not null.
+- `links (domain_id, group_id, ifnull(channel, ''))` unique where `group_id` is not null. A group has one main link and one link for each channel. Deleted links count.
+- `channels (domain_id, suffix)` unique. `utm_templates (domain_id, name COLLATE NOCASE)` unique.
 - `clicks` is a `WITHOUT ROWID` table with the primary key `(domain_id, day, link_id, id)` and no other index. So a click writes one row, and the clicks of one domain and day are one range.
 - `link_totals (domain_id, sort_clicks DESC, link_id DESC)`, for the links list sorted by "Clicks, all time". A sorted page reads about one page of rows. The daily job writes one more row for each link with clicks on the day.
 - Keep indexes on `clicks` to the minimum. Each index adds a written row for each click.
@@ -156,6 +159,15 @@ Slugs:
 - When no slug is given, make a random one: 6 characters from lowercase letters and digits, without look-alikes (`0 o 1 l i`). Try again when it is taken.
 - A deleted link keeps its slug. The slug cannot be used again.
 - `case_sensitive` can change only while the domain has no links.
+
+UTM templates and channels:
+- Each domain has its own channels, for example Bluesky. A channel has a key, a name, a `utm_source`, an optional `utm_medium`, and a slug ending. The list starts empty. The admin offers to add six suggested channels (Bluesky, Mastodon, Newsletter, LinkedIn, Threads, Print / QR). A migration never adds them.
+- A channel link is one more link for one channel, made together with its main link. The main link and its channel links are a group (`destination_groups`).
+- A template's values are copied into a link when the link is made. A later change of the template or the channel changes no link.
+- The request's `utm` values win over the template's values, field by field.
+- A template value can hold `{slug}`. It becomes the slug of the main link, in lowercase, also for a channel link. It is the only text in braces that a template value can have.
+- A channel sets `utm_source`, and `utm_medium` when it has one. It wins over the template and over `utm`.
+- A request without `channels` makes no channel link, also when the template lists channels. The channel list of a template only selects the channels in the admin form.
 
 ## 7. Domain root and not found
 
@@ -177,7 +189,7 @@ This is the hot path. Keep it small.
 3. If `password_hash` is set: show the password form. Verify. Then continue.
 4. If `preview` is on, or the request path ends with `~`: show the preview page.
 5. Build the final URL:
-   - Start with `destination`. If `group_id` is set, use the group's destination.
+   - Start with `destination`. A link in a group has the group's destination in its own `destination` column: every change of a group's destination changes the group row and every link of the group in one batch. So the lookup stays one query, with no join.
    - Add `path_passthrough` path parts if on.
    - Merge the incoming query string if `query_mode` is `pass`. The link's UTM values win.
    - Add the link's UTM values.
