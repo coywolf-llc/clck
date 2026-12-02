@@ -165,6 +165,11 @@ export const requireFresh = createMiddleware<AdminEnv>(async (c, next) => {
  * memory beyond it. Throws a ServiceError (413, `too_large`).
  */
 export async function readLimitedBody(request: Request, max: number): Promise<string> {
+  return new TextDecoder().decode(await readLimitedBytes(request, max));
+}
+
+/** The bytes of a request body of at most `max` bytes. Throws a `413` `ServiceError` past it. */
+export async function readLimitedBytes(request: Request, max: number): Promise<Uint8Array> {
   const tooLarge = () => new ServiceError(413, "too_large", "The request is too large.");
   const declared = request.headers.get("content-length");
   if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared) > max) {
@@ -191,7 +196,7 @@ export async function readLimitedBody(request: Request, max: number): Promise<st
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  return bytes;
 }
 
 /**

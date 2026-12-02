@@ -1,6 +1,7 @@
 import type { SwitchKey } from "../../shared/oauth";
 import { switchOnSql } from "./oauth-grants";
 import { first, stmt } from "./query";
+import type { DomainRow } from "./types";
 
 /*
  * The owner's switches of Phase 6 in `settings` (Q153, src/oauth/settings.ts): a row with the
@@ -43,6 +44,28 @@ export function hostSwitches(db: D1Database, hostname: string): Promise<HostSwit
   return first<HostSwitches>(
     db,
     `SELECT d.id, d.hostname, d.is_primary,
+       ${switchOnSql("0", "oauth")} AS oauth,
+       ${switchOnSql("d.id", "mcp")} AS mcp,
+       ${switchOnSql("d.id", "mcp_create")} AS mcp_create,
+       ${switchOnSql("d.id", "mcp_update")} AS mcp_update
+     FROM domains d WHERE d.hostname = ?1`,
+    hostname,
+  );
+}
+
+/** A domain row with the install's `oauth` switch and the domain's MCP switches. */
+export type McpHost = DomainRow & Pick<HostSwitches, "oauth" | "mcp" | "mcp_create" | "mcp_update">;
+
+/**
+ * The whole domain row of a hostname with the switches, in one statement: the first D1 call of
+ * an `/api/mcp` request (docs/plan-phase-6.md, "Cost of one `tools/call`"). The tools need the
+ * domain row, and the endpoint answers `404` from the switches before it reads a token. Null
+ * for a hostname that is not a domain of the install.
+ */
+export function mcpHost(db: D1Database, hostname: string): Promise<McpHost | null> {
+  return first<McpHost>(
+    db,
+    `SELECT d.*,
        ${switchOnSql("0", "oauth")} AS oauth,
        ${switchOnSql("d.id", "mcp")} AS mcp,
        ${switchOnSql("d.id", "mcp_create")} AS mcp_create,

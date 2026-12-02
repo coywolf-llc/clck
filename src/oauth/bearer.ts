@@ -80,7 +80,12 @@ export interface CallNeeds {
   /** The domain of the host. */
   domainId: number;
   resource: OAuthResource;
-  scope: OAuthScope;
+  /**
+   * The scope of the call. Null only for a call that is not counted and needs no scope (an MCP
+   * request other than `tools/call`): then the scope and the role are not checked, and the
+   * scopes of the answer say what the token can do.
+   */
+  scope: OAuthScope | null;
   /** For a write tool of the MCP endpoint, its switch; else null. */
   writeSwitch: "mcp_create" | "mcp_update" | null;
   /** `D1_WRITE_BUDGET` of the install (`0`: no budget, and the Paid plan limits). */
@@ -120,8 +125,10 @@ export function refusalOf(
   if (needs.resource === "mcp" && g.mcp_on !== 1) return { refusal: "invalid_token" };
   const role = roleOf(g);
   if (role === null) return { refusal: "no_role" };
-  if (!grantScopes(g.scopes).includes(needs.scope)) return { refusal: "missing_scope" };
-  if (!scopesOfRole(role).includes(needs.scope)) return { refusal: "role_too_low" };
+  if (needs.scope !== null) {
+    if (!grantScopes(g.scopes).includes(needs.scope)) return { refusal: "missing_scope" };
+    if (!scopesOfRole(role).includes(needs.scope)) return { refusal: "role_too_low" };
+  }
   if (needs.writeSwitch !== null) {
     const on = needs.writeSwitch === "mcp_create" ? g.mcp_create_on : g.mcp_update_on;
     if (on !== 1) return { refusal: "switch_off" };
@@ -144,16 +151,26 @@ export function refusalOf(
   return { refusal: "retry", retryAfter: 1 };
 }
 
+/**
+ * The scopes of a grant that the role of its user allows now (Q164), or an empty list when the
+ * user may not use the grant. The MCP endpoint lists its tools from them, also for a call that
+ * a limit refused.
+ */
+export function allowedScopes(g: AccessCheck): OAuthScope[] {
+  const role = roleOf(g);
+  if (role === null) return [];
+  const ofRole = scopesOfRole(role);
+  return grantScopes(g.scopes).filter((s) => ofRole.includes(s));
+}
+
 /** The allowed call of a reason row that passed every check. */
 function allowed(g: AccessCheck, counted: boolean): AllowedCall {
-  const role = roleOf(g) as GrantRole;
-  const allowedScopes = scopesOfRole(role);
   return {
     ok: true,
     grant: g,
     userId: g.user_id,
-    role,
-    scopes: grantScopes(g.scopes).filter((s) => allowedScopes.includes(s)),
+    role: roleOf(g) as GrantRole,
+    scopes: allowedScopes(g),
     counted,
   };
 }
@@ -182,6 +199,7 @@ export async function checkAccessToken(
     if (refused || !g) return { ok: false, grant: g, ...(refused ?? { refusal: "invalid_token" }) };
     return allowed(g, false);
   }
+  if (needs.scope === null) throw new Error("A counted call needs its scope.");
   const limits = callLimits(needs.d1WriteBudget, needs.resource);
   const result = await countCall(db, {
     domainId: needs.domainId,

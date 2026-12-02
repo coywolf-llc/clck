@@ -15,6 +15,7 @@ import { requestDomain } from "./http/context";
 import { methodNotAllowed, plainNotFound, redirect } from "./http/errors";
 import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
 import { resolve, resolvePost } from "./links/resolve";
+import { mcpEndpoint } from "./mcp/http";
 import { adminApi } from "./routes/admin-api/app";
 import { adminShell, adminWorkerFile, WORKER_FILES_PREFIX } from "./routes/admin-shell";
 import { apiV1 } from "./routes/api-v1/index";
@@ -137,6 +138,10 @@ export async function handleRequest(
     }
     return linkOrNotFound(info, segment, rest);
   }
+
+  // 5. The MCP endpoint of this domain (Phase 6): its first D1 call reads the domain with the
+  //    switches (src/mcp/http.ts), so it runs before the plain read of the domain.
+  if (reserved === "api" && rest === "mcp") return mcpEndpoint(request, env, ctx, url, hostname);
 
   // Everything below needs a known domain.
   const domain = await findDomainByHostname(env.DB, hostname);
