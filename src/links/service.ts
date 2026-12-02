@@ -60,6 +60,30 @@ export class ServiceError extends Error {
   }
 }
 
+/** The problem of one item of a bulk request (Q78). `index` is its place in the request. */
+export interface ItemError {
+  index: number;
+  status: number;
+  field: string | null;
+  code: string;
+  message: string;
+}
+
+/**
+ * The answer of a bulk request with failed items: all or nothing, so nothing was written,
+ * and `items` lists the problem of each failed item.
+ */
+export class ItemsError extends ServiceError {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    readonly items: ItemError[],
+  ) {
+    super(status, code, message);
+  }
+}
+
 export interface Actor {
   userId: number | null;
   source: LinkSource;

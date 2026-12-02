@@ -6,8 +6,9 @@ import type { ApiTokenRow, DomainRow } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { domainBaseUrl, requestDomain } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
-import { createLinks, type ManyResult } from "../../links/create-many";
+import { createBulk, createLinks, type ManyResult } from "../../links/create-many";
 import {
+  type Actor,
   type BaseUrl,
   changeLink,
   getLink,
@@ -56,6 +57,14 @@ export function createdAnswer(result: ManyResult, base: BaseUrl) {
   } as const;
 }
 
+/** The source of the links of an API request: `emdash` for an EmDash key, else `api`. */
+function apiActor(externalKey: string | null): Actor {
+  return { userId: null, source: externalKey?.startsWith("emdash:") ? "emdash" : "api" };
+}
+
+/** The largest body of `POST /links/bulk` (docs/plan-phase-3.md, section 3). */
+export const BULK_BODY_MAX = 512 * 1024;
+
 function linkId(value: string): number {
   const id = Number(value);
   return Number.isSafeInteger(id) && id > 0 ? id : -1;
@@ -99,17 +108,27 @@ export function createApiV1(): Hono<ApiEnv> {
 
   app.post("/links", requireScope("links:write"), async (c) => {
     const body = await jsonBody(c.req.raw);
-    const key = typeof body.external_key === "string" ? body.external_key : "";
-    const source = key.startsWith("emdash:") ? "emdash" : "api";
-    const result = await createLinks(
-      c.env.DB,
-      c.get("domain"),
-      body,
-      { userId: null, source },
-      { config: readConfig(c.env) },
-    );
+    const key = typeof body.external_key === "string" ? body.external_key : null;
+    const result = await createLinks(c.env.DB, c.get("domain"), body, apiActor(key), {
+      config: readConfig(c.env),
+    });
     const answer = createdAnswer(result, base(c));
     return json(answer.body, answer.status);
+  });
+
+  // Up to 100 links, channel links counted. All or nothing (Q78). The budget of an import
+  // (Q79). The scope is checked before the body is read.
+  app.post("/links/bulk", requireScope("links:write"), async (c) => {
+    const body = await jsonBody(c.req.raw, BULK_BODY_MAX);
+    const result = await createBulk(c.env.DB, c.get("domain"), body, apiActor, {
+      config: readConfig(c.env),
+    });
+    const b = base(c);
+    const answers = result.items.map((item) => createdAnswer(item, b));
+    return json(
+      { items: answers.map((a) => a.body) },
+      answers.some((a) => a.status === 201) ? 201 : 200,
+    );
   });
 
   app.get("/links/:id", requireScope("links:read"), async (c) => {

@@ -1,3 +1,4 @@
+import { type BudgetNumbers, importAllowance } from "../../shared/importers/sql";
 import type { ClickLimits } from "../budget";
 import { run, stmt } from "./query";
 
@@ -101,31 +102,73 @@ export function deleteOldUsage(db: D1Database, beforeDay: number): D1PreparedSta
 }
 
 /**
- * The rows of an API write that counts (Q79): a fixed number, and `perMainTag` rows for each
- * tag that the main link has when the batch runs (a new channel link of a main link that
- * exists copies its tags inside SQL, so the tags are counted there too). The count is an
- * upper bound: exact or a little high, never low.
+ * The rows of an API write that counts (Q79): a fixed number, and the tags that are copied
+ * inside SQL. A new channel link of a main link that exists gets the tags that the main link
+ * has when the batch runs, so each such tag counts `rows` rows (3 for each new channel link
+ * of that main link). The count is an upper bound: exact or a little high, never low.
  */
 export interface ApiRows {
   rows: number;
-  perMainTag: number;
+  /** The main links that exist and get new channel links: their slugs, and the rows for each tag. */
+  copies: { slug: string; rows: number }[];
   domainId: number;
-  /** The main link whose tags count, or null. */
-  mainSlug: string | null;
 }
 
 /**
- * The first statement of a counted API write. It writes nothing while the used rows of the
- * day plus the rows of the write are at most the full `D1_WRITE_BUDGET` (the write may use
- * the reserve). Else it tries to write `clicks_stopped = 2`, which the CHECK of that column
- * refuses, so D1 rolls back the whole batch. No test without a budget (`0`).
+ * SQL: the rows of the copied tags of `ApiRows.copies`. `d` and `c` are the numbers of the
+ * parameters of the domain and of the JSON list.
+ */
+function copiedRows(d: number, c: number): string {
+  return `COALESCE((SELECT SUM(json_extract(j.value, '$.rows')
+                           * (SELECT COUNT(*) FROM link_tags t
+                              WHERE +t.domain_id = ?${d}
+                                AND t.link_id = (SELECT m.id FROM links m
+                                                 WHERE m.domain_id = ?${d}
+                                                   AND m.slug = json_extract(j.value, '$.slug'))))
+                    FROM json_each(?${c}) j), 0)`;
+}
+
+/**
+ * The budget of a counted API write (Q79):
+ *
+ * - `full`: a request with channel links and "Add channel". It may use the reserve, and it
+ *   is refused only at the full `D1_WRITE_BUDGET`.
+ * - `import`: bulk create. It has the budget of an import (docs/plan-phase-2.md, "Write
+ *   budget"): `D1_WRITE_BUDGET` minus the reserve, minus the rows used today, minus the
+ *   clicks that can still come today, and minus the daily job when it has not run today.
+ *   The same SQL as the import gate (`importAllowance()` in shared/importers/sql.ts).
+ *
+ * `0` means no limit in both.
+ */
+export type ApiBudget =
+  | { kind: "full"; budget: number }
+  | { kind: "import"; limits: BudgetNumbers };
+
+/**
+ * The first statement of a counted API write. It writes nothing while the rows of the write
+ * fit in the budget. Else it tries to write `clicks_stopped = 2`, which the CHECK of that
+ * column refuses, so D1 rolls back the whole batch. No insert of the batch has a budget
+ * condition of its own, so the batch is written as a whole or not at all.
  */
 export function apiBudgetGate(
   db: D1Database,
   day: number,
-  budget: number,
+  budget: ApiBudget,
   count: ApiRows,
 ): D1PreparedStatement {
+  const copies = JSON.stringify(count.copies);
+  if (budget.kind === "import") {
+    const scope = { domainId: count.domainId, today: day, limits: budget.limits };
+    const a = importAllowance(scope, count.rows);
+    return stmt(
+      db,
+      `INSERT INTO write_usage (day, clicks_stopped)
+       SELECT ?4, 2
+       WHERE ?3 + ${copiedRows(1, 10)} > ${a.allowed}`,
+      ...a.params,
+      copies,
+    );
+  }
   return stmt(
     db,
     `INSERT INTO write_usage (day, clicks_stopped)
@@ -133,16 +176,12 @@ export function apiBudgetGate(
      WHERE ?2 > 0
        AND COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
                      FROM write_usage u WHERE u.day = ?1), 0)
-         + ?3 + ?4 * (SELECT COUNT(*) FROM link_tags t
-                      WHERE t.domain_id = ?5
-                        AND t.link_id = (SELECT m.id FROM links m
-                                         WHERE m.domain_id = ?5 AND m.slug = ?6)) > ?2`,
+         + ?3 + ${copiedRows(4, 5)} > ?2`,
     day,
-    budget,
+    budget.budget,
     count.rows,
-    count.perMainTag,
     count.domainId,
-    count.mainSlug,
+    copies,
   );
 }
 
@@ -151,16 +190,11 @@ export function addApiRows(db: D1Database, day: number, count: ApiRows): D1Prepa
   return stmt(
     db,
     `INSERT INTO write_usage (day, api_rows)
-     VALUES (?1, CAST(?2 + ?3 * (SELECT COUNT(*) FROM link_tags t
-                                WHERE t.domain_id = ?4
-                                  AND t.link_id = (SELECT m.id FROM links m
-                                                   WHERE m.domain_id = ?4 AND m.slug = ?5))
-                 AS INTEGER))
+     VALUES (?1, CAST(?2 + ${copiedRows(3, 4)} AS INTEGER))
      ON CONFLICT (day) DO UPDATE SET api_rows = api_rows + excluded.api_rows`,
     day,
     count.rows,
-    count.perMainTag,
     count.domainId,
-    count.mainSlug,
+    JSON.stringify(count.copies),
   );
 }

@@ -572,7 +572,7 @@ Other rules:
 - A main link and its channel links cannot have different destinations. A change of the destination of any link of a group changes the whole group.
 - Deleting a main link deletes its channel links too. Deleting a channel link deletes only that link. A deleted channel link is not made again: a publish again names it in `skipped`. Deleted slugs and keys cannot be used again, so a publish again after the main link was deleted gets `409`.
 - `GET /api/v1/links?group=<group_id>` lists the links of a group. `GET /api/v1/links?channel=bluesky` lists the channel links of one channel.
-- A request with channels counts its rows in the daily write budget (see [Plan limits](#plan-limits)). One link without channels does not.
+- A request with channels counts its rows in the daily write budget (see [Plan limits](#plan-limits)). One link without channels does not. To make the links of many posts on one day, use `POST /links/bulk` (below).
 
 The error codes of `POST /links`:
 
@@ -596,6 +596,29 @@ The `stats:read` scope lets the plugin read click numbers:
 - `GET /api/v1/stats`: totals, a daily series, and the previous period for the domain.
 
 Both take `from` and `to` (`YYYY-MM-DD`). Days are UTC days. A range has at most 366 days. The default is the last 30 days. `bots=1` adds bot clicks. Totals of past days update each day at 06:17 UTC. `GET /api/v1/openapi.json` describes every field.
+
+### Old posts: bulk create
+
+To make the links of many posts at once, send up to 100 links in one call to `POST /links/bulk`. Each item of `links` is a body of `POST /links`. The channel links count: 25 posts with three channels each are 100 links.
+
+```sh
+curl -X POST "$CLCK/links/bulk" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"links": [
+        {"destination": "https://example.com/first-post/", "template": 3,
+         "channels": ["bluesky"], "external_key": "emdash:site1:7"},
+        {"destination": "https://example.com/second-post/", "template": 3,
+         "channels": ["bluesky"], "external_key": "emdash:site1:8"}
+      ]}'
+```
+
+The answer is `{ "items": [ { "links": [ … ], "skipped": [ … ] }, … ] }`: one item for each item of the request, in the same order, as `POST /links` answers. The status is `201` when at least one link was made, else `200`.
+
+- **All or nothing.** When one item cannot be made, nothing is made. The error lists each failed item with its place in `links` (from 0), for example `{ "error": { "code": "slug_taken", "message": "1 item of the request cannot be made. Nothing was made.", "items": [ { "index": 3, "status": 409, "field": "slug", "code": "slug_taken", "message": "The slug spring is taken." } ] } }`. The codes are those of `POST /links`. When the items have different codes, the code is `items_failed`. The status is `400` when one of them is a `400`, else `409`. Fix or remove the failed items, and send the call again.
+- **Safe to repeat.** An item whose `external_key` exists returns its links, as `POST /links` does. So a call that got no answer, or `429` or `503`, can be sent again as it is. Give each item an `external_key`: an item without one makes new links each time.
+- **One time each.** Every slug and every key of the call must be there one time, also the slugs and keys of the channel links. For example, a post with the slug `spring` and the channel `bluesky` makes `spring-bs`, so another item cannot have the slug `spring-bs`. Both items get `400` (`duplicate_in_request`).
+- **Limits.** At most 100 links (`400`, `too_many_links`) and a body of at most 512 KB (`413`, `too_large`).
+- **Write budget.** A bulk call has the budget of an import (see [Plan limits](#plan-limits)). When its rows do not fit, it gets `429` (`budget_reached`) with `Retry-After`, and makes nothing. Send it again after 00:00 UTC, or send smaller calls.
 
 ## Use the YOURLS-compatible API
 
@@ -878,9 +901,10 @@ These are the Workers Free plan limits that apply to this app:
 | D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A new link writes 5 or 6 rows, and 3 more for each tag. In a group, a link writes 1 more row. A changed link and a sign-in write a few rows. |
 | D1 storage | 500 MB for one database (5 GB for the account) | A raw click uses about 130 bytes, and up to 1.2 KB with a long referrer. At 7,500 clicks each day, 90 days of raw clicks use about 90 MB. Daily totals are kept permanently: 20 to 230 bytes for each click. The storage guard (`STORAGE_GUARD_MB`) acts at 400 MB. |
 
-The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, imports, and requests that make channel links check it. 5,000 rows of it are kept for the admin and the APIs.
+The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, imports, bulk create, and requests that make channel links check it. 5,000 rows of it are kept for the admin and the APIs.
 
 - A request that makes a link with channel links (`POST /links` with `channels`, or **Add channel** in the admin) counts its rows before it writes. A post with four channels and 2 tags on each link counts about 67 rows. With 10 channels and 20 tags, about 740. It may use the 5,000 rows of the reserve. When its rows would pass the full `D1_WRITE_BUDGET`, it gets `429` and writes nothing. These rows count as used rows, so on a day with many such requests clicks stop earlier. One link without channels is not counted and never refused.
+- A bulk request (`POST /links/bulk`) counts its rows before it writes: up to 7 rows for each link, 3 for each tag of each link, and 1 for each group. 100 links with 2 tags each count about 1,300 rows. It has the budget of an import: it must leave the 5,000 rows of the reserve, the rows of the clicks that can still come today, and the rows of the daily job when the job has not run today. When its rows do not fit, it gets `429` and writes nothing. These rows count as used rows too.
 - When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC.
 - The daily job stops where the budget ends and goes on the next day. It keeps the rows that the clicks of the rest of the day can still need, so the job never takes the place of a click. A domain with a day that does not fit waits, and the other domains go on.
 - If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
@@ -908,7 +932,7 @@ With these values:
 - Every click is recorded.
 - The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 150 domain-days. A longer backlog takes more runs.
 - An import has no daily limit. **Rows to write each day** in the admin, or `--max-rows` on the command line, still sets one.
-- A request that makes channel links is never refused by the budget.
+- A request that makes channel links, and a bulk request, are never refused by the budget.
 - The storage guard acts at 8,000 MB, under the 10 GB of a database.
 - The app still counts its rows in the database, so a change back to the Free plan sees the rows of the day.
 - A click can cost up to 11 rows written (see the table above). 50 million rows each month are about 150,000 clicks each day in the worst case, and more when clicks go to a few links.

@@ -248,7 +248,7 @@ Scopes: `links:read`, `links:write`, `stats:read`.
 |---|---|
 | `GET /links` | List and search. Filters: `q`, `tag`, `source`, `campaign`, `health`, `group` (group ID), `channel` (channel key). Cursor pagination. |
 | `POST /links` | Make a link, and one channel link for each channel. Optional `external_key` makes the call idempotent: the same key returns the existing link with `200` and changes nothing. The key of a deleted link returns `409`. |
-| `POST /links/bulk` | Make up to 100 links |
+| `POST /links/bulk` | Make up to 100 links, channel links counted. Each item as for `POST /links`. All or nothing (see below). |
 | `GET /links/{id}` | One link |
 | `PATCH /links/{id}` | Change a link. A destination change writes `destination_history`. A destination change of a link in a group changes every link of the group and the group, with one history row for each link. |
 | `DELETE /links/{id}` | Soft delete. Deleting a main link also deletes its channel links. Deleting a channel link deletes only that link. |
@@ -271,6 +271,15 @@ A request with `channels`:
 - A main key that belongs to a channel link gets `409` (`external_key_is_channel_link`). A channel key that belongs to a link that is not that channel link of this group gets `409` (`external_key_taken`).
 - The rows of the request count in the daily write budget (`write_usage.api_rows`). It may use the reserve. When the rows would pass the full `D1_WRITE_BUDGET`, the answer is `429` (`budget_reached`) with `Retry-After`. One link without channels is not counted.
 - When another request changes the same links at the same time, the request reads again and tries again, at most 3 rounds, then `503` (`try_again`).
+
+`POST /links/bulk` body is `{ "links": [ … ] }`, each item as for `POST /links`:
+
+- At most 100 links in one request, after the channel links are counted (`400`, `too_many_links`). The body has at most 512 KB (`413`).
+- All or nothing: an item that fails any check fails the request, and nothing is made. The error lists each failed item: `{ "error": { "code", "message", "items": [ { "index", "status", "field", "code", "message" } ] } }`.
+- An item whose key exists returns its links, as `POST /links` does. So a request can be sent again after a failure. The other rules of `POST /links` hold for each item.
+- Every slug and every key of the request, channel slugs and derived keys included, must be there one time (`400`, `duplicate_in_request`, for both items).
+- The response is `{ "items": [ { "links": [ … ], "skipped": [ … ] } ] }`, in the order of the request. `201` when at least one link was made, else `200`.
+- The rows count in `write_usage.api_rows`, with the budget of an import: they must leave room for the reserve, the clicks that can still come today, and the daily job. Else `429` (`budget_reached`) with `Retry-After`. `0` means no limit.
 
 The admin has "Add channel" for a main link that exists: it makes the group when the link has none. A channel link cannot get channels (`400`, `not_a_main_link`). A link cannot leave its group.
 

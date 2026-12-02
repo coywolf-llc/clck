@@ -1,5 +1,6 @@
 import { CHANNELS_PER_REQUEST_MAX } from "../../shared/channels";
 import { dayOf, dayStart } from "../../shared/day";
+import { type RunStateRow, runStateStatement } from "../../shared/importers/sql";
 import { isSequentialKeyword } from "../../shared/importers/yourls/keywords";
 import { channelExternalKey, channelSlug, channelSlugProblem } from "../../shared/link-rules";
 import {
@@ -10,24 +11,30 @@ import {
 } from "../../shared/schemas";
 import { normalizeSlug, SLUG_PROBLEM_TEXT, slugProblem } from "../../shared/slug";
 import type { Utm } from "../../shared/utm";
-import { apiRowsFit, type UsageNumbers } from "../budget";
+import { apiRowsFit, clickLimits, type UsageNumbers } from "../budget";
 import type { Config } from "../config";
 import { channelsByKeyStatement } from "../db/channels";
 import {
   channelLinksGate,
   copyMainTagsStatement,
-  derivedKeyLinksStatement,
+  derivedKeyLinksByIdStatement,
+  type GroupJoin,
   groupChannelLinksStatement,
-  groupForMainStatements,
+  groupForMainsStatements,
   insertChannelLinksStatement,
-  insertGroupStatement,
+  insertGroupsStatement,
+  insertMainLinksStatement,
   insertTagsBySlugStatement,
   insertTotalsBySlugStatement,
+  linksByExternalKeyStatement,
   linksBySlugStatement,
-  type MainRef,
-  mainLinkStatement,
-  mainTagCountStatement,
+  type MainRefs,
+  mainLinksStatement,
+  mainTagCountsStatement,
   type NewChannelLink,
+  type NewGroup,
+  type NewMainLink,
+  type TagSet,
   tagsBySlugStatement,
 } from "../db/groups";
 import {
@@ -36,16 +43,24 @@ import {
   type YourlsReservation,
   yourlsReservationStatement,
 } from "../db/import-runs";
-import { insertLinkStatement, tagsForLinks } from "../db/links";
-import { templateStatement, templateUtm } from "../db/templates";
+import { stmt } from "../db/query";
+import { templatesByIdStatement, templateUtm } from "../db/templates";
 import type { ChannelRow, DomainRow, LinkRow, UtmTemplateRow } from "../db/types";
-import { type ApiRows, addApiRows, apiBudgetGate, readUsage } from "../db/write-usage";
+import {
+  type ApiBudget,
+  type ApiRows,
+  addApiRows,
+  apiBudgetGate,
+  readUsage,
+} from "../db/write-usage";
 import {
   type Actor,
   applyUtm,
   type CreateResult,
   checkDestination,
   createParsedLink,
+  type ItemError,
+  ItemsError,
   keyDeleted,
   keyIsChannelLink,
   normalizeTags,
@@ -61,26 +76,36 @@ import {
 
 /**
  * One code path for a request that makes more than one link (docs/plan-phase-3.md,
- * section 3, "POST /links" and "Groups"): a main link with channel links (Q73), and "Add
- * channel" in the admin. The single-link path of Phase 1 (`createParsedLink()`) stays as it
- * is. Each request runs in rounds:
+ * section 3, "POST /links", "POST /links/bulk", and "Groups"): a main link with channel
+ * links (Q73), "Add channel" in the admin, and bulk create (Q78). The single-link path of
+ * Phase 1 (`createParsedLink()`) stays as it is.
  *
- * 1. Read (one batch): the main link (by its external key or its ID), the channel links of
- *    its group, the links of the derived keys (`<key>:<channel>`), the channels, the
- *    template, today's write usage, and the YOURLS keyword numbers (Q54).
- * 2. Decide what must be made (get or create for each key, Q76). A link that exists is
- *    returned as it is. The kinds of the links that are found are checked: a main key that
- *    finds a channel link and a derived key that another link holds get 409.
- * 3. Check the template, the channels, and the slugs, only for links that must be made. So
- *    a publish again works after its template or a channel was deleted.
- * 4. Write one batch: the budget gate (Q79), the row count, the group, the links, their
- *    `link_totals` rows, and their tags. The group statements of src/db/groups.ts find the
- *    group inside SQL and have gate statements, so two requests at the same time cannot
+ * A request has one or more items. Each item is a main link and its channel links. One
+ * request (`POST /links`, "Add channel") is one item; a bulk request has up to 100 links in
+ * all. Each request runs in rounds:
+ *
+ * 1. Read (one batch): the main links (by their external keys, or one ID), the channel links
+ *    of their groups, the links of the derived keys (`<key>:<channel>`), the channels, the
+ *    templates, today's write budget, and the YOURLS keyword numbers (Q54).
+ * 2. Decide for each item what must be made (get or create for each key, Q76). A link that
+ *    exists is returned as it is. The kinds of the links that are found are checked: a main
+ *    key that finds a channel link and a derived key that another link holds get 409.
+ * 3. Check the template, the channels, and the link rules, only for items that make a link.
+ *    So a publish again works after its template or a channel was deleted.
+ * 4. Plan the slugs of every new link, with one read for all of them. A random slug that is
+ *    taken is made again. Every slug of the request is there one time.
+ * 5. Write one batch: the budget gate (Q79), the row count, the groups, the links, their
+ *    `link_totals` rows, and their tags. The statements take lists, so the batch has the
+ *    same few statements for 1 or 100 links. The group statements of src/db/groups.ts find
+ *    the group inside SQL and have gate statements, so two requests at the same time cannot
  *    split a group.
- * 5. When the batch fails on a constraint (a UNIQUE index or a gate), start the next round:
+ * 6. When the batch fails on a constraint (a UNIQUE index or a gate), start the next round:
  *    its read finds what changed and classifies the failure. It never guesses from the error
  *    text. A random slug and a random group ID are made again in each round. After
  *    `MAX_ROUNDS` rounds: 503.
+ *
+ * One request stops at its first problem. A bulk request is all or nothing: it checks every
+ * item, and when items fail, it lists each of them (`ItemsError`) and writes nothing.
  */
 
 /** Rounds of read and write for one request. */
@@ -88,6 +113,9 @@ export const MAX_ROUNDS = 3;
 
 /** Random slugs to try in one round when a random main slug or its channel slugs are taken. */
 const SLUG_TRIES = 5;
+
+/** The most links of a bulk request, channel links counted (Q78). */
+export const BULK_LINKS_MAX = 100;
 
 /**
  * Written rows, an upper bound (measured on the local D1, docs/plan-phase-3.md, section 6).
@@ -128,6 +156,11 @@ export interface ManyOptions {
   now?: () => number;
 }
 
+/** Bulk create has the budget of an import, which keeps room for the clicks of the day. */
+export interface BulkOptions extends ManyOptions {
+  config: Pick<Config, "d1WriteBudget" | "maxClicksPerDay">;
+}
+
 /** A channel whose link was deleted: it is not made again (Q76). */
 export interface SkippedChannel {
   channel: string;
@@ -140,6 +173,11 @@ export interface ManyResult {
   /** The main link first, then the channel links in the order of the request. */
   links: CreateResult[];
   skipped: SkippedChannel[];
+}
+
+/** The answer of a bulk request: one result for each item, in the order of the request. */
+export interface BulkResult {
+  items: ManyResult[];
 }
 
 /**
@@ -180,18 +218,15 @@ export async function createLinks(
   if (keys.length === 0) {
     return { links: [await createParsedLink(db, domain, input, actor)], skipped: [] };
   }
-  return run(
+  const item = itemOf(0, input, keys, actor);
+  const [result] = await run(
     db,
     domain,
-    {
-      ref: input.external_key ? { key: input.external_key } : null,
-      input,
-      keys,
-      template: input.template ?? null,
-    },
-    actor,
+    { items: [item], bulk: false },
+    fullBudget(options),
     options,
   );
+  return result as ManyResult;
 }
 
 /**
@@ -209,35 +244,131 @@ export async function addChannels(
   const input = parseInput(AddChannelsSchema, rawInput);
   const keys = channelKeys(input.channels);
   if (!Number.isSafeInteger(mainId) || mainId < 1) throw notFound();
-  return run(
+  const item: Item = { index: 0, ref: { id: mainId }, input: null, keys, template: null, actor };
+  const [result] = await run(
     db,
     domain,
-    { ref: { id: mainId }, input: null, keys, template: null },
-    actor,
+    { items: [item], bulk: false },
+    fullBudget(options),
     options,
+  );
+  return result as ManyResult;
+}
+
+/**
+ * `POST /links/bulk` (Q78): `{ "links": [ … ] }`, each item as for `POST /links`. At most
+ * `BULK_LINKS_MAX` links after the channel links are counted. All or nothing: an item that
+ * fails any check fails the request, the error lists every failed item, and nothing is
+ * written. An item whose key exists returns its links, as `POST /links` does, so a request
+ * can run again after a failure. Every slug and every key of the request, channel slugs
+ * and derived keys included, must be there one time (`duplicate_in_request`, for both
+ * items). The rows are counted against the budget of an import (Q79): 429 when they do not
+ * fit. `actorFor` gives the source of the links of an item, from its external key.
+ */
+export async function createBulk(
+  db: D1Database,
+  domain: DomainRow,
+  body: Record<string, unknown>,
+  actorFor: (externalKey: string | null) => Actor,
+  options: BulkOptions,
+): Promise<BulkResult> {
+  const list = body.links;
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new ServiceError(400, "invalid_request", "links must be a list of links.", "links");
+  }
+  if (list.length > BULK_LINKS_MAX) throw tooManyLinks(list.length);
+  const errors = new ItemErrors(true);
+  const items: Item[] = [];
+  list.forEach((raw, index) => {
+    errors.run(index, () => {
+      const input = parseInput(LinkCreateSchema, raw);
+      const keys = channelKeys(input.channels);
+      items.push(itemOf(index, input, keys, actorFor(input.external_key ?? null)));
+    });
+  });
+  const links = items.reduce((n, item) => n + 1 + item.keys.length, 0);
+  if (links > BULK_LINKS_MAX) throw tooManyLinks(links);
+  // Every main key and derived key of the request is there one time. The keys are known
+  // before any read.
+  const keyOwner = new Map<string, number>();
+  for (const item of items) {
+    const key = item.ref && "key" in item.ref ? item.ref.key : null;
+    if (key === null) continue;
+    for (const k of [key, ...item.keys.map((c) => channelExternalKey(key, c))]) {
+      const other = keyOwner.get(k);
+      if (other === undefined) {
+        keyOwner.set(k, item.index);
+      } else if (other !== item.index) {
+        errors.add(other, duplicateKey(k, item.index));
+        errors.add(item.index, duplicateKey(k, other));
+      }
+    }
+  }
+  // The items that passed these checks go on to the read, so that the error lists the
+  // problems of every item.
+  if (items.every((item) => errors.has(item.index))) errors.throwIfAny();
+  const budget: ApiBudget = { kind: "import", limits: clickLimits(options.config) };
+  const req: Request = { items, bulk: true, failed: errors.list };
+  return { items: await run(db, domain, req, budget, options) };
+}
+
+/** The 400 answer for a bulk request with too many links. */
+function tooManyLinks(n: number): ServiceError {
+  return new ServiceError(
+    400,
+    "too_many_links",
+    `A bulk request can make at most ${BULK_LINKS_MAX} links, channel links counted. This one names ${n}.`,
+    "links",
   );
 }
 
-interface ManyRequest {
+/** One item of a request: a main link and its channel links. */
+interface Item {
+  /** The position of the item in a bulk request, for the error list. 0 for one request. */
+  index: number;
   /** How the main link is named. Null: a new main link without an external key. */
-  ref: MainRef | null;
+  ref: { key: string } | { id: number } | null;
   /** The fields of a new main link. Null for "Add channel": the main link exists. */
   input: LinkCreateInput | null;
   keys: string[];
   template: number | null;
+  actor: Actor;
+}
+
+function itemOf(index: number, input: LinkCreateInput, keys: string[], actor: Actor): Item {
+  return {
+    index,
+    ref: input.external_key ? { key: input.external_key } : null,
+    input,
+    keys,
+    template: input.template ?? null,
+    actor,
+  };
+}
+
+interface Request {
+  items: Item[];
+  /** Bulk create: every failed item is listed (`ItemsError`). One request stops at its first problem. */
+  bulk: boolean;
+  /** The problems of items that failed before the read (bulk create). */
+  failed?: ItemError[];
 }
 
 interface State {
-  main: LinkRow | null;
-  /** The channel links of the main link's group, deleted or not. */
+  /** The main links of the items, deleted or not. */
+  mains: LinkRow[];
+  /** The channel links of the groups of the main links, deleted or not. */
   groupLinks: LinkRow[];
   /** The links of the derived keys, deleted or not. */
   keyLinks: LinkRow[];
-  /** The main link's number of tags. */
-  mainTags: number;
+  /** The number of tags of each main link, by ID. */
+  mainTags: Map<number, number>;
   channels: Map<string, ChannelRow>;
-  template: UtmTemplateRow | null;
+  templates: Map<number, UtmTemplateRow>;
+  /** Today's write usage, for the full budget. */
   usage: UsageNumbers | null;
+  /** The rows that the budget of an import allows today, for bulk create. */
+  allowed: number | null;
   reservation: YourlsReservation | null;
 }
 
@@ -253,8 +384,17 @@ interface Decision {
   skipped: SkippedChannel[];
 }
 
-/** One planned write: the slugs and the values of the new links. */
+/** An item that makes links, after its checks: the values of its new links. */
 interface Planned {
+  item: Item;
+  decision: Decision;
+  template: Utm | null;
+  channels: ChannelRow[];
+  destination: string;
+  tags: string[];
+  /** The slug that the client chose, normalized, or null. */
+  fixed: string | null;
+  /** The main slug: of the main link that exists, the fixed slug, or a random one. */
   mainSlug: string;
   channelLinks: NewChannelLink[];
 }
@@ -275,34 +415,159 @@ export function budgetReached(now: number): ServiceError {
   );
 }
 
+function fullBudget(options: ManyOptions): ApiBudget {
+  return { kind: "full", budget: options.config.d1WriteBudget };
+}
+
+/**
+ * The problems of the items of a request. One request (`bulk` false) throws its first
+ * problem at once. A bulk request keeps the first problem of each failed item, and
+ * `throwIfAny()` throws them all as one `ItemsError`.
+ */
+class ItemErrors {
+  readonly list: ItemError[];
+  constructor(
+    private readonly bulk: boolean,
+    failed: readonly ItemError[] = [],
+  ) {
+    this.list = [...failed];
+  }
+
+  /** Runs `fn` for an item. A 400, 404, or 409 fails the item. False when it failed. */
+  run(index: number, fn: () => void): boolean {
+    return (
+      this.value(index, () => {
+        fn();
+        return true;
+      }) === true
+    );
+  }
+
+  /** The value of `fn` for an item, or undefined when the item failed. */
+  value<T>(index: number, fn: () => T): T | undefined {
+    try {
+      return fn();
+    } catch (e) {
+      const error = ruleError(e);
+      if (!(error instanceof ServiceError) || ![400, 404, 409].includes(error.status)) {
+        throw error;
+      }
+      this.add(index, error);
+      return undefined;
+    }
+  }
+
+  /** A problem of an item. The first problem of an item is kept. */
+  add(index: number, error: ServiceError): void {
+    if (!this.bulk) throw error;
+    if (this.has(index)) return;
+    this.list.push({
+      index,
+      status: error.status,
+      field: error.field ?? null,
+      code: error.code,
+      message: error.message,
+    });
+  }
+
+  has(index: number): boolean {
+    return this.list.some((e) => e.index === index);
+  }
+
+  /**
+   * Throws the problems of a bulk request: 400 when one of them is a 400, else 409. The code
+   * is the code of the items when they all have the same one, else `items_failed`.
+   */
+  throwIfAny(): void {
+    if (this.list.length === 0) return;
+    const list = [...this.list].sort((x, y) => x.index - y.index);
+    const status = list.some((e) => e.status !== 409) ? 400 : 409;
+    const codes = new Set(list.map((e) => e.code));
+    const code = codes.size === 1 ? (list[0]?.code ?? "items_failed") : "items_failed";
+    const n = list.length;
+    throw new ItemsError(
+      status,
+      code,
+      `${n} ${n === 1 ? "item" : "items"} of the request cannot be made. Nothing was made.`,
+      list,
+    );
+  }
+}
+
+function duplicateKey(key: string, other: number): ServiceError {
+  return new ServiceError(
+    400,
+    "duplicate_in_request",
+    `Item ${other} of this request has the same external key, ${key}. Each link needs its own key.`,
+    "external_key",
+  );
+}
+
+function duplicateSlug(slug: string, channel: string | null, other: number): ServiceError {
+  const what =
+    channel === null ? `The slug ${slug}` : `The slug ${slug} of the ${channel} channel link`;
+  return new ServiceError(
+    400,
+    "duplicate_in_request",
+    `${what} is also a slug of item ${other} of this request.`,
+    "slug",
+  );
+}
+
+/** The main links of a request, as refs for the reads, or null when no item names one. */
+function mainRefs(items: Item[]): MainRefs | null {
+  const keys: string[] = [];
+  for (const item of items) {
+    if (!item.ref) continue;
+    // "Add channel" names its one main link by ID.
+    if ("id" in item.ref) return { by: "id", id: item.ref.id };
+    keys.push(item.ref.key);
+  }
+  return keys.length > 0 ? { by: "key", keys } : null;
+}
+
 async function run(
   db: D1Database,
   domain: DomainRow,
-  req: ManyRequest,
-  actor: Actor,
+  req: Request,
+  budget: ApiBudget,
   options: ManyOptions,
-): Promise<ManyResult> {
+): Promise<ManyResult[]> {
   const clock = options.now ?? Date.now;
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const now = clock();
-    const state = await readState(db, domain, req, now);
-    const decision = decide(req, state);
-    if (!decision.main || decision.toMake.length > 0) {
-      const result = await makeRound(db, domain, req, state, decision, actor, options, now);
+    const state = await readState(db, domain, req, budget, now);
+    const errors = new ItemErrors(req.bulk, req.failed);
+    const decided: { item: Item; decision: Decision }[] = [];
+    for (const item of req.items) {
+      if (errors.has(item.index)) continue;
+      errors.run(item.index, () => {
+        decided.push({ item, decision: decide(item, mainOf(item, state), state) });
+      });
+    }
+    const writes = decided.some((d) => !d.decision.main || d.decision.toMake.length > 0);
+    if (writes || errors.list.length > 0) {
+      const result = await makeRound(db, domain, state, decided, errors, budget, options, now);
       if (result) return result;
       continue;
     }
     // Every link exists: return them as they are. Nothing is written.
-    const links = [decision.main, ...req.keys.flatMap((k) => decision.found.get(k) ?? [])];
-    const tags = await tagsForLinks(
-      db,
-      domain.id,
-      links.map((l) => l.id),
-    );
-    return {
-      links: links.map((link) => ({ link, tags: tags.get(link.id) ?? [], created: false })),
+    const answers = decided.map(({ item, decision }) => ({
+      links: [decision.main as LinkRow, ...item.keys.flatMap((k) => decision.found.get(k) ?? [])],
       skipped: decision.skipped,
-    };
+    }));
+    const slugs = answers.flatMap((a) => a.links.map((l) => l.slug));
+    const tags = (
+      await tagsBySlugStatement(db, domain.id, slugs).all<{ link_id: number; tag: string }>()
+    ).results;
+    return answers.map((a) => ({
+      links: a.links.map((link) => ({
+        link,
+        tags: tags.filter((t) => t.link_id === link.id).map((t) => t.tag),
+        created: false,
+      })),
+      skipped: a.skipped,
+    }));
   }
   // Random values or a race that did not end in time: the client sends the request again.
   throw new ServiceError(503, "try_again", "The links changed at the same time. Try again.");
@@ -311,47 +576,79 @@ async function run(
 async function readState(
   db: D1Database,
   domain: DomainRow,
-  req: ManyRequest,
+  req: Request,
+  budget: ApiBudget,
   now: number,
 ): Promise<State> {
   const d = domain.id;
+  const today = dayOf(now);
+  let budgetRead: D1PreparedStatement;
+  if (budget.kind === "import") {
+    const s = runStateStatement({ domainId: d, runId: 0, today, limits: budget.limits });
+    budgetRead = stmt(db, s.sql, ...s.params);
+  } else {
+    budgetRead = readUsage(db, today);
+  }
   const statements: D1PreparedStatement[] = [
-    channelsByKeyStatement(db, d, req.keys),
-    readUsage(db, dayOf(now)),
+    channelsByKeyStatement(db, d, [...new Set(req.items.flatMap((i) => i.keys))]),
+    budgetRead,
     yourlsReservationStatement(db, d),
+    templatesByIdStatement(db, d, [...new Set(req.items.flatMap((i) => i.template ?? []))]),
   ];
-  if (req.template !== null) statements.push(templateStatement(db, d, req.template));
-  const refAt = statements.length;
-  if (req.ref) {
+  const refs = mainRefs(req.items);
+  if (refs) {
+    const derived =
+      refs.by === "key"
+        ? linksByExternalKeyStatement(
+            db,
+            d,
+            req.items.flatMap((i) =>
+              i.ref && "key" in i.ref
+                ? i.keys.map((c) => channelExternalKey((i.ref as { key: string }).key, c))
+                : [],
+            ),
+          )
+        : derivedKeyLinksByIdStatement(db, d, refs.id, req.items[0]?.keys ?? []);
     statements.push(
-      mainLinkStatement(db, d, req.ref),
-      groupChannelLinksStatement(db, d, req.ref),
-      derivedKeyLinksStatement(db, d, req.ref, req.keys),
-      mainTagCountStatement(db, d, req.ref),
+      mainLinksStatement(db, d, refs),
+      groupChannelLinksStatement(db, d, refs),
+      derived,
+      mainTagCountsStatement(db, d, refs),
     );
   }
   const results = await db.batch(statements);
   const rows = <T>(i: number) => (results[i]?.results ?? []) as T[];
   return {
     channels: new Map(rows<ChannelRow>(0).map((c) => [c.key, c])),
-    usage: rows<UsageNumbers>(1)[0] ?? null,
+    usage: budget.kind === "full" ? (rows<UsageNumbers>(1)[0] ?? null) : null,
+    allowed: budget.kind === "import" ? (rows<RunStateRow>(1)[0]?.allowed ?? 0) : null,
     reservation: parseReservation(rows<ReservationRow>(2)),
-    template: req.template !== null ? (rows<UtmTemplateRow>(3)[0] ?? null) : null,
-    main: req.ref ? (rows<LinkRow>(refAt)[0] ?? null) : null,
-    groupLinks: req.ref ? rows<LinkRow>(refAt + 1) : [],
-    keyLinks: req.ref ? rows<LinkRow>(refAt + 2) : [],
-    mainTags: req.ref ? (rows<{ n: number }>(refAt + 3)[0]?.n ?? 0) : 0,
+    templates: new Map(rows<UtmTemplateRow>(3).map((t) => [t.id, t])),
+    mains: refs ? rows<LinkRow>(4) : [],
+    groupLinks: refs ? rows<LinkRow>(5) : [],
+    keyLinks: refs ? rows<LinkRow>(6) : [],
+    mainTags: new Map(refs ? rows<{ id: number; n: number }>(7).map((r) => [r.id, r.n]) : []),
   };
 }
 
+/** The main link of an item in the state, deleted or not, or null. */
+function mainOf(item: Item, state: State): LinkRow | null {
+  const ref = item.ref;
+  if (!ref) return null;
+  const found =
+    "key" in ref
+      ? state.mains.find((m) => m.external_key === ref.key)
+      : state.mains.find((m) => m.id === ref.id);
+  return found ?? null;
+}
+
 /** Get or create for the main key and each channel key (Q76), with the kind checks. */
-function decide(req: ManyRequest, state: State): Decision {
-  const main = state.main;
-  if (req.ref && "key" in req.ref && main) {
+function decide(item: Item, main: LinkRow | null, state: State): Decision {
+  if (item.ref && "key" in item.ref && main) {
     if (main.deleted_at !== null) throw keyDeleted();
     if (main.channel !== null) throw keyIsChannelLink();
   }
-  if (req.ref && "id" in req.ref) {
+  if (item.ref && "id" in item.ref) {
     if (!main || main.deleted_at !== null) throw notFound();
     if (main.channel !== null) {
       throw new ServiceError(
@@ -361,11 +658,11 @@ function decide(req: ManyRequest, state: State): Decision {
       );
     }
   }
-  const mainKey = main ? main.external_key : req.ref && "key" in req.ref ? req.ref.key : null;
+  const mainKey = main ? main.external_key : item.ref && "key" in item.ref ? item.ref.key : null;
   const found = new Map<string, LinkRow>();
   const toMake: string[] = [];
   const skipped: SkippedChannel[] = [];
-  for (const c of req.keys) {
+  for (const c of item.keys) {
     const inGroup =
       main && main.group_id !== null
         ? state.groupLinks.find((l) => l.group_id === main.group_id && l.channel === c)
@@ -411,29 +708,16 @@ function slugError(
 }
 
 /**
- * One write round. Returns the result, or null when the round must start again (the batch
- * failed on a constraint, or the slug read found a link that the request itself names).
+ * The checks of an item that makes links, only for the links that it makes (Q76): the
+ * template, the channels, the length of the derived keys, and the rules of a new main link.
  */
-async function makeRound(
-  db: D1Database,
-  domain: DomainRow,
-  req: ManyRequest,
-  state: State,
-  decision: Decision,
-  actor: Actor,
-  options: ManyOptions,
-  now: number,
-): Promise<ManyResult | null> {
-  const d = domain.id;
-  const caseSensitive = domain.case_sensitive === 1;
-  const random = options.random ?? randomValues;
+function checkItem(item: Item, decision: Decision, state: State, caseSensitive: boolean): Planned {
   const { main, mainKey, toMake } = decision;
-
-  // Checks only for links that must be made (Q76).
   let template: Utm | null = null;
-  if (req.template !== null) {
-    if (!state.template) throw unknownTemplate();
-    template = templateUtm(state.template);
+  if (item.template !== null) {
+    const row = state.templates.get(item.template);
+    if (!row) throw unknownTemplate();
+    template = templateUtm(row);
   }
   const channels: ChannelRow[] = [];
   for (const c of toMake) {
@@ -456,7 +740,7 @@ async function makeRound(
     }
     channels.push(row);
   }
-  const input = req.input;
+  const input = item.input;
   let fixed: string | null = null;
   let destination = "";
   let tags: string[] = [];
@@ -478,153 +762,281 @@ async function makeRound(
       fixed = normalizeSlug(input.slug, caseSensitive);
     }
   }
+  return {
+    item,
+    decision,
+    template,
+    channels,
+    destination,
+    tags,
+    fixed,
+    mainSlug: main ? main.slug : (fixed ?? ""),
+    channelLinks: [],
+  };
+}
 
-  // The slugs: a random main slug is made again when it, or a channel slug made from it, is
-  // taken. A slug that the client fixed, or a channel slug made from it or from the slug of
-  // a main link that exists, gets 409.
+/** The slugs of the links that an item makes. */
+function newSlugsOf(p: Planned): string[] {
+  return [...(p.decision.main ? [] : [p.mainSlug]), ...p.channelLinks.map((l) => l.slug)];
+}
+
+/** True when the main slug of an item is random: a new main link without a slug. */
+function isRandom(p: Planned): boolean {
+  return !p.decision.main && p.fixed === null;
+}
+
+/** The channel of a new link of an item, by slug, or null for its main link. */
+function channelOf(p: Planned, slug: string): string | null {
+  return p.channelLinks.find((l) => l.slug === slug)?.channel ?? null;
+}
+
+/**
+ * The slugs of the new links of every item. A random main slug is made again when it, or a
+ * channel slug made from it, is taken, reserved by YOURLS, or used by another item. A slug
+ * that the client fixed, or a channel slug made from it or from the slug of a main link
+ * that exists, fails its item: 409 when a link or YOURLS has it, 400 when another item of
+ * the request has it.
+ *
+ * Returns false when the round must start again: the slug read found a link that the
+ * request itself names (by its key), which another request made after the read.
+ */
+async function planSlugs(
+  db: D1Database,
+  domain: DomainRow,
+  planned: Planned[],
+  state: State,
+  errors: ItemErrors,
+  random: GroupRandom,
+): Promise<boolean> {
+  const caseSensitive = domain.case_sensitive === 1;
   const ownKeys = new Set<string>();
-  if (mainKey !== null) {
-    ownKeys.add(mainKey);
-    for (const c of toMake) ownKeys.add(channelExternalKey(mainKey, c));
+  for (const p of planned) {
+    const key = p.decision.mainKey;
+    if (key === null) continue;
+    ownKeys.add(key);
+    for (const c of p.decision.toMake) ownKeys.add(channelExternalKey(key, c));
   }
-  let planned: Planned | null = null;
-  for (let attempt = 0; attempt < SLUG_TRIES && !planned; attempt++) {
-    const mainSlug = main ? main.slug : (fixed ?? random.slug());
-    const channelLinks: NewChannelLink[] = channels.map((ch) => {
-      const slug = normalizeSlug(channelSlug(mainSlug, ch.suffix), caseSensitive);
-      const problem = channelSlugProblem(slug, ch.key);
-      if (problem) throw ruleError(problem);
-      return {
-        slug,
-        channel: ch.key,
-        external_key: mainKey === null ? null : channelExternalKey(mainKey, ch.key),
-        source: ch.source,
-        medium: ch.medium,
-      };
-    });
-    const newSlugs = [...(main ? [] : [mainSlug]), ...channelLinks.map((l) => l.slug)];
-    // Every slug and every key of the request is there one time. For one main link the
-    // rules already make this so (slug endings are unique on a domain, a channel key counts
-    // one time), so this only guards the rule; bulk create checks it across its items.
-    const keyList = [
-      ...(mainKey === null ? [] : [mainKey]),
-      ...channelLinks.flatMap((l) => l.external_key ?? []),
-    ];
-    if (new Set(newSlugs).size !== newSlugs.length || new Set(keyList).size !== keyList.length) {
-      throw new ServiceError(
-        400,
-        "duplicate_in_request",
-        "Two links of this request have the same slug or the same external key.",
-      );
+  const alive = () => planned.filter((p) => !errors.has(p.item.index));
+  let fresh = new Set(planned.filter(isRandom));
+  for (let attempt = 0; attempt < SLUG_TRIES; attempt++) {
+    for (const p of alive()) if (fresh.has(p)) p.mainSlug = random.slug();
+    fresh = new Set();
+    for (const p of alive()) {
+      errors.run(p.item.index, () => {
+        p.channelLinks = p.channels.map((ch) => {
+          const slug = normalizeSlug(channelSlug(p.mainSlug, ch.suffix), caseSensitive);
+          const problem = channelSlugProblem(slug, ch.key);
+          if (problem) throw problem;
+          const key = p.decision.mainKey;
+          return {
+            slug,
+            channel: ch.key,
+            external_key: key === null ? null : channelExternalKey(key, ch.key),
+            source: ch.source,
+            medium: ch.medium,
+            main: p.mainSlug,
+            link_source: p.item.actor.source,
+            created_by: p.item.actor.userId,
+          };
+        });
+      });
     }
-    const channelOf = (slug: string) => channelLinks.find((l) => l.slug === slug)?.channel ?? null;
-    const yourls = state.reservation;
-    const reserved = yourls
-      ? newSlugs.find((slug) =>
-          isSequentialKeyword(slug, yourls.nextId, yourls.convert, caseSensitive),
-        )
-      : undefined;
-    let problem: ServiceError | null = null;
-    if (reserved !== undefined) {
-      problem = slugError(reserved, "taken_yourls", channelOf(reserved));
-    } else {
-      const taken = (await linksBySlugStatement(db, d, newSlugs).all<LinkRow>()).results;
-      // Another request made a link that this request names (its key) after the read:
-      // start the next round, which returns it.
-      if (taken.some((l) => l.external_key !== null && ownKeys.has(l.external_key))) return null;
-      const first = taken[0];
-      if (first) {
-        problem = slugError(
-          first.slug,
-          first.deleted_at === null ? "taken" : "taken_deleted",
-          channelOf(first.slug),
-        );
+    // Every slug of the request is there one time. Inside one item the rules already make
+    // this so (slug endings are unique on a domain, a channel key counts one time). Across
+    // the items of a bulk request, a random slug is made again and a fixed one fails.
+    const owner = new Map<string, Planned>();
+    for (const p of alive()) {
+      for (const slug of newSlugsOf(p)) {
+        const other = owner.get(slug);
+        if (!other) {
+          owner.set(slug, p);
+        } else if (other === p) {
+          errors.add(
+            p.item.index,
+            new ServiceError(
+              400,
+              "duplicate_in_request",
+              "Two links of this request have the same slug or the same external key.",
+            ),
+          );
+        } else if (isRandom(p)) {
+          fresh.add(p);
+        } else if (isRandom(other)) {
+          fresh.add(other);
+        } else {
+          errors.add(other.item.index, duplicateSlug(slug, channelOf(other, slug), p.item.index));
+          errors.add(p.item.index, duplicateSlug(slug, channelOf(p, slug), other.item.index));
+        }
       }
     }
-    if (!problem) {
-      planned = { mainSlug, channelLinks };
-    } else if (main || fixed !== null) {
-      throw problem;
+    if (fresh.size > 0) continue;
+    // A slug that the YOURLS install of the domain gave out before (Q54).
+    const yourls = state.reservation;
+    if (yourls) {
+      for (const p of alive()) {
+        const reserved = newSlugsOf(p).find((slug) =>
+          isSequentialKeyword(slug, yourls.nextId, yourls.convert, caseSensitive),
+        );
+        if (reserved === undefined) continue;
+        if (isRandom(p)) fresh.add(p);
+        else errors.add(p.item.index, slugError(reserved, "taken_yourls", channelOf(p, reserved)));
+      }
+      if (fresh.size > 0) continue;
     }
+    const slugs = alive().flatMap(newSlugsOf);
+    if (slugs.length === 0) return true;
+    const taken = (await linksBySlugStatement(db, domain.id, slugs).all<LinkRow>()).results;
+    // Another request made a link that this request names (its key) after the read: start
+    // the next round, which returns it.
+    if (taken.some((l) => l.external_key !== null && ownKeys.has(l.external_key))) return false;
+    for (const link of taken) {
+      const p = owner.get(link.slug);
+      if (!p || errors.has(p.item.index)) continue;
+      if (isRandom(p)) {
+        fresh.add(p);
+      } else {
+        const reason = link.deleted_at === null ? "taken" : "taken_deleted";
+        errors.add(p.item.index, slugError(link.slug, reason, channelOf(p, link.slug)));
+      }
+    }
+    if (fresh.size === 0) return true;
   }
-  if (!planned) {
-    throw new ServiceError(503, "no_free_slug", "No free random slug was found. Try again.");
-  }
+  throw new ServiceError(503, "no_free_slug", "No free random slug was found. Try again.");
+}
 
-  // The count (Q79), checked before the write and again by the gate inside the batch.
-  const { mainSlug, channelLinks } = planned;
-  const newLinks = channelLinks.length + (main ? 0 : 1);
-  const count: ApiRows = {
-    rows:
-      API_ROWS.usage +
-      newLinks * (API_ROWS.link + (main ? 0 : API_ROWS.tag * tags.length)) +
-      (main ? (main.group_id === null ? API_ROWS.group + API_ROWS.joinGroup : 0) : API_ROWS.group),
-    perMainTag: main ? API_ROWS.tag * channelLinks.length : 0,
-    domainId: d,
-    mainSlug: main ? main.slug : null,
-  };
-  if (!apiRowsFit(options.config, state.usage, count.rows + count.perMainTag * state.mainTags)) {
-    throw budgetReached(now);
+/**
+ * One write round for the items that make links. Returns the answer for every item, or
+ * null when the round must start again (the batch failed on a constraint, or the slug read
+ * found a link that the request itself names).
+ */
+async function makeRound(
+  db: D1Database,
+  domain: DomainRow,
+  state: State,
+  decided: { item: Item; decision: Decision }[],
+  errors: ItemErrors,
+  budget: ApiBudget,
+  options: ManyOptions,
+  now: number,
+): Promise<ManyResult[] | null> {
+  const d = domain.id;
+  const random = options.random ?? randomValues;
+
+  // Checks only for links that must be made (Q76).
+  const planned: Planned[] = [];
+  for (const { item, decision } of decided) {
+    if (decision.main && decision.toMake.length === 0) continue;
+    errors.run(item.index, () => {
+      planned.push(checkItem(item, decision, state, domain.case_sensitive === 1));
+    });
   }
+  if (!(await planSlugs(db, domain, planned, state, errors, random))) return null;
+
+  // The new rows, and their count (Q79): an upper bound, never lower than the rows written.
+  const groups: NewGroup[] = [];
+  const mains: NewMainLink[] = [];
+  const joins: GroupJoin[] = [];
+  const channelLinks: NewChannelLink[] = [];
+  const tagSets: TagSet[] = [];
+  const copyTo: NewChannelLink[] = [];
+  const groupIds = new Set<number>();
+  const newGroupId = () => {
+    let id = random.groupId();
+    while (groupIds.has(id)) id = random.groupId();
+    groupIds.add(id);
+    return id;
+  };
+  const count: ApiRows = { rows: API_ROWS.usage, copies: [], domainId: d };
+  let copied = 0;
+  for (const p of planned) {
+    if (errors.has(p.item.index)) continue;
+    const main = p.decision.main;
+    const input = p.item.input;
+    if (!main && input) {
+      // `{slug}` in a template value becomes the main slug (Q75). `utm` wins.
+      const utm = errors.value(p.item.index, () => applyUtm(p.template, input.utm, p.mainSlug));
+      if (!utm) continue;
+      const groupId = p.channelLinks.length > 0 ? newGroupId() : null;
+      mains.push({
+        slug: p.mainSlug,
+        destination: p.destination,
+        title: input.title || null,
+        status_code: input.status_code ?? domain.default_status,
+        query_mode: input.query_mode ?? "pass",
+        ...utmColumns(utm),
+        note: input.note || null,
+        source: p.item.actor.source,
+        external_key: p.decision.mainKey,
+        created_by: p.item.actor.userId,
+        group_id: groupId,
+      });
+      if (groupId !== null) {
+        groups.push({ id: groupId, name: p.mainSlug, destination: p.destination });
+        count.rows += API_ROWS.group;
+      }
+      if (p.tags.length > 0) tagSets.push({ slugs: newSlugsOf(p), tags: p.tags });
+      count.rows += (1 + p.channelLinks.length) * (API_ROWS.link + API_ROWS.tag * p.tags.length);
+    } else if (main) {
+      if (main.group_id === null) {
+        // Read before, so the gate fails the batch when another request made a group since.
+        joins.push({ slug: main.slug, group: newGroupId() });
+        count.rows += API_ROWS.group + API_ROWS.joinGroup;
+      }
+      copyTo.push(...p.channelLinks);
+      count.rows += p.channelLinks.length * API_ROWS.link;
+      // The tags of the main link are copied inside SQL, and counted there too.
+      const perTag = API_ROWS.tag * p.channelLinks.length;
+      count.copies.push({ slug: main.slug, rows: perTag });
+      copied += perTag * (state.mainTags.get(main.id) ?? 0);
+    }
+    channelLinks.push(...p.channelLinks);
+  }
+  errors.throwIfAny();
+
+  // The count, checked before the write and again by the gate inside the batch.
+  const rows = count.rows + copied;
+  const fits =
+    budget.kind === "full"
+      ? apiRowsFit(options.config, state.usage, rows)
+      : rows <= (state.allowed ?? 0);
+  if (!fits) throw budgetReached(now);
 
   const day = dayOf(now);
-  const groupId = random.groupId();
-  const channelSlugs = channelLinks.map((l) => l.slug);
   const statements: D1PreparedStatement[] = [
-    apiBudgetGate(db, day, options.config.d1WriteBudget, count),
+    apiBudgetGate(db, day, budget, count),
     addApiRows(db, day, count),
   ];
-  if (!main) {
-    if (!input) throw notFound();
-    statements.push(
-      insertGroupStatement(db, d, groupId, mainSlug, destination, now),
-      insertLinkStatement(
-        db,
-        d,
-        {
-          slug: mainSlug,
-          destination,
-          title: input.title || null,
-          status_code: input.status_code ?? domain.default_status,
-          query_mode: input.query_mode ?? "pass",
-          // `{slug}` in a template value becomes the main slug (Q75). `utm` wins.
-          ...utmColumns(applyUtm(template, input.utm, mainSlug)),
-          note: input.note || null,
-          source: actor.source,
-          external_key: mainKey,
-          created_by: actor.userId,
-        },
-        now,
-        groupId,
-      ),
-    );
-  } else if (main.group_id === null) {
-    // Read before, so the gate fails the batch when another request made a group since.
-    statements.push(...groupForMainStatements(db, d, mainSlug, groupId, day, now));
-  }
+  if (groups.length > 0) statements.push(insertGroupsStatement(db, d, groups, now));
+  if (mains.length > 0) statements.push(insertMainLinksStatement(db, d, mains, now));
+  if (joins.length > 0) statements.push(...groupForMainsStatements(db, d, joins, day, now));
   if (channelLinks.length > 0) {
     statements.push(
-      insertChannelLinksStatement(db, d, mainSlug, channelLinks, actor, now),
-      channelLinksGate(db, d, mainSlug, channelSlugs, day),
+      insertChannelLinksStatement(db, d, channelLinks, now),
+      channelLinksGate(db, d, channelLinks, day),
     );
   }
-  const newSlugs = [...(main ? [] : [mainSlug]), ...channelSlugs];
+  const newSlugs = planned.flatMap(newSlugsOf);
   statements.push(insertTotalsBySlugStatement(db, d, newSlugs));
-  if (!main && tags.length > 0) {
-    statements.push(insertTagsBySlugStatement(db, d, newSlugs, tags));
-  } else if (main && channelSlugs.length > 0) {
-    statements.push(copyMainTagsStatement(db, d, mainSlug, channelSlugs));
-  }
+  if (tagSets.length > 0) statements.push(insertTagsBySlugStatement(db, d, tagSets));
+  if (copyTo.length > 0) statements.push(copyMainTagsStatement(db, d, copyTo));
   // Task 9 adds the `links.created` outbox statement here, in the same batch.
 
-  // The links of the answer, as they are after the write.
-  const slugOf = new Map(channelLinks.map((l) => [l.channel, l.slug]));
-  const answer = [
-    mainSlug,
-    ...req.keys.flatMap((c) => slugOf.get(c) ?? decision.found.get(c)?.slug ?? []),
-  ];
+  // The links of the answer, as they are after the write: every item, in order.
+  const plannedOf = new Map(planned.map((p) => [p.item, p]));
+  const answers = decided.map(({ item, decision }) => {
+    const p = plannedOf.get(item);
+    const slugOf = new Map(p?.channelLinks.map((l) => [l.channel, l.slug]));
+    return [
+      p ? p.mainSlug : (decision.main as LinkRow).slug,
+      ...item.keys.flatMap((c) => slugOf.get(c) ?? decision.found.get(c)?.slug ?? []),
+    ];
+  });
+  const answerSlugs = answers.flat();
   const readAt = statements.length;
-  statements.push(linksBySlugStatement(db, d, answer), tagsBySlugStatement(db, d, answer));
+  statements.push(
+    linksBySlugStatement(db, d, answerSlugs),
+    tagsBySlugStatement(db, d, answerSlugs),
+  );
 
   let results: D1Result[];
   try {
@@ -633,21 +1045,22 @@ async function makeRound(
     if (isConstraintError(e)) return null;
     throw e;
   }
-  const rows = (results[readAt]?.results ?? []) as LinkRow[];
+  const linkRows = (results[readAt]?.results ?? []) as LinkRow[];
   const tagRows = (results[readAt + 1]?.results ?? []) as { link_id: number; tag: string }[];
-  const bySlug = new Map(rows.map((r) => [r.slug, r]));
+  const bySlug = new Map(linkRows.map((r) => [r.slug, r]));
   const made = new Set(newSlugs);
-  const links: CreateResult[] = [];
-  for (const slug of answer) {
-    const link = bySlug.get(slug);
-    if (!link) throw new Error("A link of the answer was not read.");
-    links.push({
-      link,
-      tags: tagRows.filter((t) => t.link_id === link.id).map((t) => t.tag),
-      created: made.has(slug),
-    });
-  }
-  return { links, skipped: decision.skipped };
+  return answers.map((slugs, i) => ({
+    links: slugs.map((slug) => {
+      const link = bySlug.get(slug);
+      if (!link) throw new Error("A link of the answer was not read.");
+      return {
+        link,
+        tags: tagRows.filter((t) => t.link_id === link.id).map((t) => t.tag),
+        created: made.has(slug),
+      };
+    }),
+    skipped: decided[i]?.decision.skipped ?? [],
+  }));
 }
 
 /** True when a D1 error is a constraint failure: a UNIQUE index or a gate statement. */

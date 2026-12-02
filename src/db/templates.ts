@@ -24,13 +24,20 @@ export function findTemplate(
   );
 }
 
-/** The read of `findTemplate()`, for a batch. */
-export function templateStatement(
+/** The templates of a domain with these IDs, for a batch. */
+export function templatesByIdStatement(
   db: D1Database,
   domainId: number,
-  id: number,
+  ids: number[],
 ): D1PreparedStatement {
-  return stmt(db, "SELECT * FROM utm_templates WHERE domain_id = ? AND id = ?", domainId, id);
+  return stmt(
+    db,
+    `SELECT t.* FROM json_each(?2) j
+     CROSS JOIN utm_templates t
+     WHERE t.domain_id = ?1 AND t.id = j.value`,
+    domainId,
+    JSON.stringify(ids),
+  );
 }
 
 /** The UTM values of a template row. A value can hold `{slug}` (Q75). */

@@ -261,10 +261,12 @@ export async function updateLink(
     ),
   );
   if (tags !== undefined) {
+    // `+domain_id` keeps SQLite on the primary key (`link_id`, `tag`). With the index on
+    // (`domain_id`, `tag`) the delete read every tag of the domain (`tagsForLinks()`).
     statements.push(
       stmt(
         db,
-        `DELETE FROM link_tags WHERE domain_id = ? AND link_id = ?
+        `DELETE FROM link_tags WHERE +domain_id = ? AND link_id = ?
            AND EXISTS (SELECT 1 FROM links WHERE domain_id = ? AND id = ? AND deleted_at IS NULL)`,
         domainId,
         link.id,
@@ -342,6 +344,12 @@ export async function softDeleteLink(
   return [...self, ...others];
 }
 
+/**
+ * The tags of links, by link ID. The IDs are one JSON parameter, so a page of 100 links stays
+ * under the 100 bound parameters that D1 allows for one statement. `+t.domain_id` keeps
+ * SQLite on the primary key of `link_tags` (`link_id`, `tag`): with the index on
+ * (`domain_id`, `tag`) it read every tag of the domain (measured: 10,000 rows for 50 links).
+ */
 export async function tagsForLinks(
   db: D1Database,
   domainId: number,
@@ -351,11 +359,12 @@ export async function tagsForLinks(
   if (linkIds.length === 0) return map;
   const rows = await all<{ link_id: number; tag: string }>(
     db,
-    `SELECT link_id, tag FROM link_tags
-     WHERE domain_id = ? AND link_id IN (${linkIds.map(() => "?").join(", ")})
-     ORDER BY tag`,
+    `SELECT t.link_id, t.tag FROM json_each(?2) j
+     CROSS JOIN link_tags t
+     WHERE +t.domain_id = ?1 AND t.link_id = j.value
+     ORDER BY t.tag`,
     domainId,
-    ...linkIds,
+    JSON.stringify(linkIds),
   );
   for (const r of rows) {
     const list = map.get(r.link_id) ?? [];

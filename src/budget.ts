@@ -15,6 +15,9 @@ import type { Config } from "./config";
  *   its rows before the write and adds them to `api_rows` in the same batch. It may use the
  *   reserve, and a gate statement refuses it at the full `D1_WRITE_BUDGET`
  *   (`apiBudgetGate()` in src/db/write-usage.ts).
+ * - Bulk create (`POST /links/bulk`, Q78) counts its rows in `api_rows` too, but it has the
+ *   budget of an import: the gate keeps the reserve, the clicks that can still come today,
+ *   and the daily job (`importAllowance()` in shared/importers/sql.ts).
  * - Clicks stop when `click_rows` reaches the click limit of the day, or when the used rows
  *   reach `D1_WRITE_BUDGET` minus the reserve. Redirects go on. `0` means no limit.
  * - With a budget, the click limit of the day is never above `maxClicksInBudget()`: one

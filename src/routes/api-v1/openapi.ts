@@ -113,6 +113,60 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
     },
   };
+  const bulkInput = {
+    type: "object",
+    required: ["links"],
+    properties: {
+      links: {
+        type: "array",
+        minItems: 1,
+        maxItems: 100,
+        items: { $ref: "#/components/schemas/LinkInput" },
+        description:
+          "Each item as for POST /links. At most 100 links in all, channel links counted. Every slug and every external key of the request, channel slugs and derived keys included, must be there one time.",
+      },
+    },
+  };
+  const bulkMade = {
+    type: "object",
+    properties: {
+      items: {
+        type: "array",
+        description: "One answer for each item, in the order of the request.",
+        items: { $ref: "#/components/schemas/MadeLinks" },
+      },
+    },
+  };
+  const itemsError = {
+    type: "object",
+    properties: {
+      error: {
+        type: "object",
+        properties: {
+          code: {
+            type: "string",
+            description:
+              "The code of the items when they all have the same one, else items_failed.",
+          },
+          message: { type: "string" },
+          items: {
+            type: "array",
+            description: "Each item that cannot be made. Nothing of the request was made.",
+            items: {
+              type: "object",
+              properties: {
+                index: { type: "integer", description: "The place of the item in links, from 0" },
+                status: { type: "integer", description: "400 or 409" },
+                field: { type: ["string", "null"] },
+                code: { type: "string" },
+                message: { type: "string" },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
   const channel = {
     type: "object",
     description:
@@ -295,6 +349,9 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         Link: link,
         LinkInput: linkInput,
         MadeLinks: made,
+        BulkInput: bulkInput,
+        BulkMade: bulkMade,
+        ItemsError: itemsError,
         Error: error,
         Totals: totals,
         Report: report,
@@ -372,6 +429,59 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             "429": {
               description:
                 "budget_reached: the rows of a request with channels do not fit in today's write budget. Retry-After gives the seconds to 00:00 UTC.",
+              content: { "application/json": { schema: error } },
+            },
+            "503": {
+              description: "try_again or no_free_slug: send the same request again",
+              content: { "application/json": { schema: error } },
+            },
+            "401": errors["401"],
+            "403": errors["403"],
+          },
+        },
+      },
+      "/links/bulk": {
+        post: {
+          summary: "Make up to 100 links in one request",
+          description:
+            "Scope: links:write. All or nothing: when an item cannot be made, nothing is made, and the error lists each failed item. An item whose external key exists returns its links, as POST /links does, so a request can be sent again after a failure. The body can have at most 512 KB. The rows count in the daily write budget of the install, with the budget of an import: they must leave room for the clicks that can still come today and for the daily job.",
+          requestBody: {
+            required: true,
+            content: { "application/json": { schema: { $ref: "#/components/schemas/BulkInput" } } },
+          },
+          responses: {
+            "201": {
+              description: "At least one link was made",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/BulkMade" } },
+              },
+            },
+            "200": {
+              description: "Every link exists. Nothing was written.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/BulkMade" } },
+              },
+            },
+            "400": {
+              description:
+                "too_many_links (more than 100 links, channel links counted), invalid_request, or failed items (the codes of POST /links, and duplicate_in_request for a slug or a key that is two times in the request). At least one failed item is a 400.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/ItemsError" } },
+              },
+            },
+            "409": {
+              description: "Every failed item is a 409 of POST /links, for example slug_taken.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/ItemsError" } },
+              },
+            },
+            "413": {
+              description: "too_large: the body has more than 512 KB",
+              content: { "application/json": { schema: error } },
+            },
+            "429": {
+              description:
+                "budget_reached: the rows do not fit in today's write budget. Retry-After gives the seconds to 00:00 UTC.",
               content: { "application/json": { schema: error } },
             },
             "503": {

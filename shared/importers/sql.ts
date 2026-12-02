@@ -163,6 +163,19 @@ const ALLOWED = `MIN(
       THEN ${RUN_MAX} - COALESCE((SELECT u.import_rows FROM write_usage u WHERE u.day = ?4), 0)
       ELSE ${NO_LIMIT} END)`;
 
+/**
+ * The budget of an import as SQL, for bulk create, which has the same budget
+ * (docs/plan-phase-3.md, Q79; `apiBudgetGate()` in src/db/write-usage.ts). `allowed` is the
+ * rows that may still be written today. It uses the parameters ?1 to ?9 of `params`, with
+ * `rows` as ?3. There is no run (?2 is 0), so no run limit applies.
+ */
+export function importAllowance(
+  scope: Omit<RunScope, "runId">,
+  rows: number,
+): { allowed: string; params: SqlParam[] } {
+  return { allowed: ALLOWED, params: scopeParams({ ...scope, runId: 0 }, rows) };
+}
+
 /** The domain's `import_fingerprint`: the import whose numbers are in the `imported` columns. */
 const HOLDER = `(SELECT f.value FROM settings f
     WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint')`;

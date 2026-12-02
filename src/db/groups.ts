@@ -1,4 +1,4 @@
-import { channelExternalKey } from "../../shared/link-rules";
+import type { NewLink } from "./links";
 import { all, stmt } from "./query";
 import type { LinkRow, LinkSource } from "./types";
 
@@ -19,9 +19,15 @@ import type { LinkRow, LinkSource } from "./types";
  * - Lists of links are JSON text read with `json_each`. A statement that joins `json_each`
  *   with `links` uses `CROSS JOIN` with `json_each` as the outer table, so SQLite does not
  *   walk the links of the domain for each item.
+ * - Each write statement takes a list, for any number of main links. So the batch of one
+ *   request, or of a bulk request of 100 links, has the same few statements, and no
+ *   statement binds more than a few parameters (D1 allows 100).
  */
 
-/** A channel link to make: its slug, its channel key, its external key, and its UTM values. */
+/**
+ * A channel link to make: its slug, its channel key, its external key, its UTM values, and
+ * the slug of its main link. `link_source` and `created_by` are those of the request.
+ */
 export interface NewChannelLink {
   slug: string;
   channel: string;
@@ -30,96 +36,149 @@ export interface NewChannelLink {
   source: string;
   /** The channel's `utm_medium`, or null to keep the main link's medium. */
   medium: string | null;
+  /** The slug of the main link. */
+  main: string;
+  link_source: LinkSource;
+  created_by: number | null;
 }
 
-/** A new group for a new main link. The main link is in the same batch. */
-export function insertGroupStatement(
+/** A new main link: the columns of `NewLink`, and its new group or null. */
+export type NewMainLink = NewLink & { group_id: number | null };
+
+/** A new group for a new main link: the main link is in the same batch. */
+export interface NewGroup {
+  id: number;
+  /** The slug of the main link. */
+  name: string;
+  destination: string;
+}
+
+/** New groups for new main links, in one statement. */
+export function insertGroupsStatement(
   db: D1Database,
   domainId: number,
-  groupId: number,
-  name: string,
-  destination: string,
+  groups: NewGroup[],
   now: number,
 ): D1PreparedStatement {
   return stmt(
     db,
     `INSERT INTO destination_groups (id, domain_id, name, destination, created_at, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?5)`,
-    groupId,
+     SELECT json_extract(j.value, '$.id'), ?1, json_extract(j.value, '$.name'),
+       json_extract(j.value, '$.destination'), ?3, ?3
+     FROM json_each(?2) j`,
     domainId,
-    name,
-    destination,
+    JSON.stringify(groups),
     now,
   );
 }
 
 /**
- * A new group for a main link that exists and has no group ("Add channel", or a publish
- * again with channels for a link that has none). Three statements for one batch:
- *
- * 1. The group row, with the slug and the destination of the link row, not of the request.
- *    Only while the link is a main link without a group and is not deleted.
- * 2. The link joins the group, only while it has no group.
- * 3. The gate: the batch fails unless the link now has this group. So when another request
- *    made a group first, or deleted the link, nothing of this batch is written.
+ * New main links, in one statement, in the order of the list. A link with channel links has
+ * the ID of its new group, whose row is in the same batch. Fails on a taken slug or key.
  */
-export function groupForMainStatements(
+export function insertMainLinksStatement(
   db: D1Database,
   domainId: number,
-  mainSlug: string,
-  groupId: number,
+  links: NewMainLink[],
+  now: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
+       utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
+       external_key, created_by, created_at, updated_at, group_id)
+     SELECT ?1, json_extract(j.value, '$.slug'), json_extract(j.value, '$.destination'),
+       json_extract(j.value, '$.title'), json_extract(j.value, '$.status_code'),
+       json_extract(j.value, '$.query_mode'), json_extract(j.value, '$.utm_source'),
+       json_extract(j.value, '$.utm_medium'), json_extract(j.value, '$.utm_campaign'),
+       json_extract(j.value, '$.utm_term'), json_extract(j.value, '$.utm_content'),
+       json_extract(j.value, '$.utm_extra'), json_extract(j.value, '$.note'),
+       json_extract(j.value, '$.source'), json_extract(j.value, '$.external_key'),
+       json_extract(j.value, '$.created_by'), ?3, ?3, json_extract(j.value, '$.group_id')
+     FROM json_each(?2) j`,
+    domainId,
+    JSON.stringify(links),
+    now,
+  );
+}
+
+/** A main link that exists, has no group, and gets one: its slug and the new group ID. */
+export interface GroupJoin {
+  slug: string;
+  group: number;
+}
+
+/**
+ * New groups for main links that exist and have no group ("Add channel", or a publish
+ * again with channels for a link that has none). Three statements for one batch:
+ *
+ * 1. The group rows, with the slug and the destination of each link row, not of the
+ *    request. Only while the link is a main link without a group and is not deleted.
+ * 2. Each link joins its group, only while it has no group.
+ * 3. The gate: the batch fails unless every link now has its group. So when another
+ *    request made a group first, or deleted the link, nothing of this batch is written.
+ */
+export function groupForMainsStatements(
+  db: D1Database,
+  domainId: number,
+  joins: GroupJoin[],
   day: number,
   now: number,
 ): D1PreparedStatement[] {
+  const list = JSON.stringify(joins);
   return [
     stmt(
       db,
       `INSERT INTO destination_groups (id, domain_id, name, destination, created_at, updated_at)
-       SELECT ?3, domain_id, slug, destination, ?4, ?4 FROM links
-       WHERE domain_id = ?1 AND slug = ?2 AND group_id IS NULL AND channel IS NULL
-         AND deleted_at IS NULL`,
+       SELECT json_extract(j.value, '$.group'), l.domain_id, l.slug, l.destination, ?3, ?3
+       FROM json_each(?2) j
+       CROSS JOIN links l
+       WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+         AND l.group_id IS NULL AND l.channel IS NULL AND l.deleted_at IS NULL`,
       domainId,
-      mainSlug,
-      groupId,
+      list,
       now,
     ),
+    // The group of each link comes from a JSON object by slug, not from a sub-select on
+    // `json_each`, which reads the whole list again for each link (measured: 1,475 rows read
+    // for 50 links, and 255,100 with `UPDATE … FROM`; 250 with the object). A slug has only
+    // letters, digits, "-", "_", and ".", so `json_quote(slug)` is a safe JSON path label.
     stmt(
       db,
-      `UPDATE links SET group_id = ?3
-       WHERE domain_id = ?1 AND slug = ?2 AND group_id IS NULL AND channel IS NULL
-         AND deleted_at IS NULL`,
+      `UPDATE links SET group_id = json_extract(?3, '$.' || json_quote(slug))
+       WHERE domain_id = ?1 AND slug IN (SELECT value FROM json_each(?2))
+         AND group_id IS NULL AND channel IS NULL AND deleted_at IS NULL`,
       domainId,
-      mainSlug,
-      groupId,
+      JSON.stringify(joins.map((j) => j.slug)),
+      JSON.stringify(Object.fromEntries(joins.map((j) => [j.slug, j.group]))),
     ),
     stmt(
       db,
       `INSERT INTO write_usage (day, clicks_stopped)
-       SELECT ?4, 2
-       WHERE NOT EXISTS (SELECT 1 FROM links m
-                         WHERE m.domain_id = ?1 AND m.slug = ?2 AND m.group_id = ?3)`,
+       SELECT ?3, 2
+       WHERE (SELECT COUNT(*) FROM json_each(?2) j
+              CROSS JOIN links m
+              WHERE m.domain_id = ?1 AND m.slug = json_extract(j.value, '$.slug')
+                AND m.group_id = json_extract(j.value, '$.group')) <> json_array_length(?2)`,
       domainId,
-      mainSlug,
-      groupId,
+      list,
       day,
     ),
   ];
 }
 
 /**
- * The channel links of one main link, in one statement. Each link takes its group and its
- * destination from the main link row inside the insert, never from the request. Its other
- * values (title, status code, query mode, and the UTM values other than source and medium)
- * are those of the main link. The channel sets `utm_source`, and `utm_medium` when it has
- * one. Inserts nothing unless the main link is a main link in a group and is not deleted:
- * `channelLinksGate` then fails the batch.
+ * Channel links, in one statement, for any number of main links. Each link takes its group
+ * and its destination from its main link row inside the insert, never from the request. Its
+ * other values (title, status code, query mode, and the UTM values other than source and
+ * medium) are those of the main link. The channel sets `utm_source`, and `utm_medium` when
+ * it has one. Inserts nothing for a main link that is not a main link in a group or is
+ * deleted: `channelLinksGate` then fails the batch.
  */
 export function insertChannelLinksStatement(
   db: D1Database,
   domainId: number,
-  mainSlug: string,
   links: NewChannelLink[],
-  actor: { userId: number | null; source: LinkSource },
   now: number,
 ): D1PreparedStatement {
   return stmt(
@@ -130,47 +189,45 @@ export function insertChannelLinksStatement(
      SELECT m.domain_id, json_extract(j.value, '$.slug'), m.destination, m.title,
        m.status_code, m.query_mode, json_extract(j.value, '$.source'),
        COALESCE(json_extract(j.value, '$.medium'), m.utm_medium), m.utm_campaign,
-       m.utm_term, m.utm_content, m.utm_extra, ?4, json_extract(j.value, '$.external_key'),
-       ?5, ?6, ?6, m.group_id, json_extract(j.value, '$.channel')
-     FROM json_each(?3) j
+       m.utm_term, m.utm_content, m.utm_extra, json_extract(j.value, '$.link_source'),
+       json_extract(j.value, '$.external_key'), json_extract(j.value, '$.created_by'), ?3, ?3,
+       m.group_id, json_extract(j.value, '$.channel')
+     FROM json_each(?2) j
      CROSS JOIN links m
-     WHERE m.domain_id = ?1 AND m.slug = ?2 AND m.group_id IS NOT NULL AND m.channel IS NULL
-       AND m.deleted_at IS NULL`,
+     WHERE m.domain_id = ?1 AND m.slug = json_extract(j.value, '$.main')
+       AND m.group_id IS NOT NULL AND m.channel IS NULL AND m.deleted_at IS NULL`,
     domainId,
-    mainSlug,
     JSON.stringify(links),
-    actor.source,
-    actor.userId,
     now,
   );
 }
 
 /**
  * The gate after the channel insert: the batch fails unless every new channel link exists
- * now, in the group of the main link. So an insert that made no row (the main link was
+ * now, in the group of its main link. So an insert that made no row (a main link was
  * deleted, or has no group) rolls back the whole batch.
  */
 export function channelLinksGate(
   db: D1Database,
   domainId: number,
-  mainSlug: string,
-  slugs: string[],
+  links: Pick<NewChannelLink, "slug" | "main">[],
   day: number,
 ): D1PreparedStatement {
   return stmt(
     db,
     `INSERT INTO write_usage (day, clicks_stopped)
-     SELECT ?5, 2
-     WHERE (SELECT COUNT(*) FROM json_each(?3) j
+     SELECT ?3, 2
+     WHERE (SELECT COUNT(*) FROM json_each(?2) j
             CROSS JOIN links c
-            WHERE c.domain_id = ?1 AND c.slug = j.value AND c.channel IS NOT NULL
+            WHERE c.domain_id = ?1 AND c.slug = json_extract(j.value, '$.slug')
+              AND c.channel IS NOT NULL
               AND c.group_id = (SELECT m.group_id FROM links m
-                                WHERE m.domain_id = ?1 AND m.slug = ?2)) <> ?4`,
+                                WHERE m.domain_id = ?1
+                                  AND m.slug = json_extract(j.value, '$.main'))) <> ?4`,
     domainId,
-    mainSlug,
-    JSON.stringify(slugs),
-    slugs.length,
+    JSON.stringify(links.map((l) => ({ slug: l.slug, main: l.main }))),
     day,
+    links.length,
   );
 }
 
@@ -198,50 +255,58 @@ export function insertTotalsBySlugStatement(
   );
 }
 
-/** The same tags on each new link, found by slug. One statement for all links. */
+/** New links that get the same tags: a main link and its channel links. */
+export interface TagSet {
+  slugs: string[];
+  tags: string[];
+}
+
+/**
+ * The tags of new links, found by slug, in one statement for every set. The join order is
+ * fixed (`CROSS JOIN`, the JSON lists outside): without it, SQLite can walk the links of the
+ * domain for each tag (measured: 516,407 rows read for 100 links, docs/plan-phase-3.md).
+ */
 export function insertTagsBySlugStatement(
   db: D1Database,
   domainId: number,
-  slugs: string[],
-  tags: string[],
+  sets: TagSet[],
 ): D1PreparedStatement {
   return stmt(
     db,
     `INSERT INTO link_tags (domain_id, link_id, tag)
      SELECT l.domain_id, l.id, t.value
-     FROM json_each(?2) j
+     FROM json_each(?2) s
+     CROSS JOIN json_each(json_extract(s.value, '$.slugs')) j
      CROSS JOIN links l
-     CROSS JOIN json_each(?3) t
+     CROSS JOIN json_each(json_extract(s.value, '$.tags')) t
      WHERE l.domain_id = ?1 AND l.slug = j.value`,
     domainId,
-    JSON.stringify(slugs),
-    JSON.stringify(tags),
+    JSON.stringify(sets),
   );
 }
 
 /**
- * The tags of the main link, copied to its new channel links, inside SQL. So a channel link
- * gets the tags that the main link has when the batch runs.
+ * The tags of main links that exist, copied to their new channel links, inside SQL. So a
+ * channel link gets the tags that its main link has when the batch runs.
  */
 export function copyMainTagsStatement(
   db: D1Database,
   domainId: number,
-  mainSlug: string,
-  slugs: string[],
+  links: Pick<NewChannelLink, "slug" | "main">[],
 ): D1PreparedStatement {
   return stmt(
     db,
     `INSERT INTO link_tags (domain_id, link_id, tag)
      SELECT l.domain_id, l.id, t.tag
-     FROM json_each(?3) j
+     FROM json_each(?2) j
      CROSS JOIN links l
+     CROSS JOIN links m
      CROSS JOIN link_tags t
-     WHERE l.domain_id = ?1 AND l.slug = j.value
-       AND t.domain_id = ?1
-       AND t.link_id = (SELECT m.id FROM links m WHERE m.domain_id = ?1 AND m.slug = ?2)`,
+     WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+       AND m.domain_id = ?1 AND m.slug = json_extract(j.value, '$.main')
+       AND +t.domain_id = ?1 AND t.link_id = m.id`,
     domainId,
-    mainSlug,
-    JSON.stringify(slugs),
+    JSON.stringify(links.map((l) => ({ slug: l.slug, main: l.main }))),
   );
 }
 
@@ -261,7 +326,12 @@ export function linksBySlugStatement(
   );
 }
 
-/** The tags of links of a domain, found by slug. For the end of a write batch. */
+/**
+ * The tags of links of a domain, found by slug. For the end of a write batch. `+t.domain_id`
+ * keeps SQLite on the primary key of `link_tags` (`link_id`, `tag`): with the index on
+ * (`domain_id`, `tag`) it read every tag of the domain for each link (measured: 20,400 rows
+ * for 100 links).
+ */
 export function tagsBySlugStatement(
   db: D1Database,
   domainId: number,
@@ -272,7 +342,7 @@ export function tagsBySlugStatement(
     `SELECT t.link_id, t.tag FROM json_each(?2) j
      CROSS JOIN links l
      CROSS JOIN link_tags t
-     WHERE l.domain_id = ?1 AND l.slug = j.value AND t.domain_id = ?1 AND t.link_id = l.id
+     WHERE l.domain_id = ?1 AND l.slug = j.value AND +t.domain_id = ?1 AND t.link_id = l.id
      ORDER BY t.tag`,
     domainId,
     JSON.stringify(slugs),
@@ -296,101 +366,106 @@ export function linksByExternalKeyStatement(
 }
 
 /**
- * How a request names its main link: by its external key, or by its ID ("Add channel").
- * `null` for a request that makes a new main link without a key.
+ * How a request names its main links: by their external keys, or by one ID ("Add
+ * channel"). A main link that must be made without a key has no ref.
  */
-export type MainRef = { key: string } | { id: number };
+export type MainRefs = { by: "key"; keys: string[] } | { by: "id"; id: number };
 
-/** The main link of a request, deleted or not. */
-export function mainLinkStatement(
+/** `FROM … WHERE …` of the main links of the refs, as `m`. Binds ?1 (domain) and ?2. */
+function mainsSql(refs: MainRefs): { from: string; param: string | number } {
+  return refs.by === "key"
+    ? {
+        from: `FROM json_each(?2) j
+               CROSS JOIN links m
+               WHERE m.domain_id = ?1 AND m.external_key = j.value`,
+        param: JSON.stringify(refs.keys),
+      }
+    : { from: "FROM links m WHERE m.domain_id = ?1 AND m.id = ?2", param: refs.id };
+}
+
+/** The main links of a request, deleted or not. */
+export function mainLinksStatement(
   db: D1Database,
   domainId: number,
-  ref: MainRef,
+  refs: MainRefs,
 ): D1PreparedStatement {
-  return "key" in ref
-    ? stmt(db, "SELECT * FROM links WHERE domain_id = ?1 AND external_key = ?2", domainId, ref.key)
-    : stmt(db, "SELECT * FROM links WHERE domain_id = ?1 AND id = ?2", domainId, ref.id);
+  const { from, param } = mainsSql(refs);
+  return stmt(db, `SELECT m.* ${from}`, domainId, param);
 }
 
 /**
- * The links that hold the external keys of the channel links of a main link (`<key>:<channel>`),
- * deleted or not. For a main link named by its ID, its key is read inside the statement.
+ * The number of tags of each main link (for the row count of its new channel links): one
+ * row with `id` and `n` for each main link.
  */
-export function derivedKeyLinksStatement(
+export function mainTagCountsStatement(
   db: D1Database,
   domainId: number,
-  ref: MainRef,
-  channels: string[],
+  refs: MainRefs,
 ): D1PreparedStatement {
-  return "key" in ref
-    ? linksByExternalKeyStatement(
-        db,
-        domainId,
-        channels.map((c) => channelExternalKey(ref.key, c)),
-      )
-    : stmt(
-        db,
-        `SELECT l.* FROM json_each(?3) j
-         CROSS JOIN links l
-         WHERE l.domain_id = ?1
-           AND l.external_key = (SELECT m.external_key FROM links m
-                                 WHERE m.domain_id = ?1 AND m.id = ?2) || ':' || j.value`,
-        domainId,
-        ref.id,
-        JSON.stringify(channels),
-      );
-}
-
-/** The number of tags of the main link (for the row count of its new channel links). */
-export function mainTagCountStatement(
-  db: D1Database,
-  domainId: number,
-  ref: MainRef,
-): D1PreparedStatement {
-  return "key" in ref
-    ? stmt(
-        db,
-        `SELECT COUNT(*) AS n FROM link_tags t
-         WHERE t.domain_id = ?1
-           AND t.link_id = (SELECT m.id FROM links m WHERE m.domain_id = ?1 AND m.external_key = ?2)`,
-        domainId,
-        ref.key,
-      )
-    : stmt(
-        db,
-        "SELECT COUNT(*) AS n FROM link_tags t WHERE t.domain_id = ?1 AND t.link_id = ?2",
-        domainId,
-        ref.id,
-      );
+  const { from, param } = mainsSql(refs);
+  return stmt(
+    db,
+    `SELECT m.id, (SELECT COUNT(*) FROM link_tags t
+                   WHERE +t.domain_id = ?1 AND t.link_id = m.id) AS n
+     ${from}`,
+    domainId,
+    param,
+  );
 }
 
 /**
- * The channel links of the group of the main link, deleted or not. Reads the range of
- * `links_group_channel` for the group. No row when the main link has no group.
+ * The channel links of the groups of the main links, deleted or not. Reads the range of
+ * `links_group_channel` for each group. No row for a main link without a group.
  */
 export function groupChannelLinksStatement(
   db: D1Database,
   domainId: number,
-  ref: MainRef,
+  refs: MainRefs,
 ): D1PreparedStatement {
-  return "key" in ref
+  return refs.by === "key"
     ? stmt(
         db,
-        `SELECT * FROM links
-         WHERE domain_id = ?1 AND channel IS NOT NULL
-           AND group_id = (SELECT m.group_id FROM links m
-                           WHERE m.domain_id = ?1 AND m.external_key = ?2)`,
+        `SELECT l.* FROM json_each(?2) j
+         CROSS JOIN links m
+         CROSS JOIN links l
+         WHERE m.domain_id = ?1 AND m.external_key = j.value
+           AND l.domain_id = ?1 AND l.group_id = m.group_id AND l.channel IS NOT NULL`,
         domainId,
-        ref.key,
+        JSON.stringify(refs.keys),
       )
     : stmt(
         db,
-        `SELECT * FROM links
-         WHERE domain_id = ?1 AND channel IS NOT NULL
-           AND group_id = (SELECT m.group_id FROM links m WHERE m.domain_id = ?1 AND m.id = ?2)`,
+        `SELECT l.* FROM links m
+         CROSS JOIN links l
+         WHERE m.domain_id = ?1 AND m.id = ?2
+           AND l.domain_id = ?1 AND l.group_id = m.group_id AND l.channel IS NOT NULL`,
         domainId,
-        ref.id,
+        refs.id,
       );
+}
+
+/**
+ * The links that hold the external keys of the channel links of one main link named by its
+ * ID (`<key>:<channel>`), deleted or not. Its key is read inside the statement. For main
+ * links named by their keys, `linksByExternalKeyStatement` reads the derived keys.
+ */
+export function derivedKeyLinksByIdStatement(
+  db: D1Database,
+  domainId: number,
+  mainId: number,
+  channels: string[],
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT l.* FROM json_each(?3) j
+     CROSS JOIN links l
+     WHERE l.domain_id = ?1
+       AND l.external_key = (SELECT m.external_key FROM links m
+                             WHERE m.domain_id = ?1 AND m.id = ?2) || ':' || j.value`,
+    domainId,
+    mainId,
+    JSON.stringify(channels),
+  );
 }
 
 /**
