@@ -253,6 +253,84 @@ describe("admin API", () => {
     }
   });
 
+  describe("the slug-prefix read of the command palette (Q89)", () => {
+    const make = async (domainId: number, slug: string) => {
+      const res = await api(`/domains/${domainId}/links`, {
+        body: { destination: `https://example.com/${slug}`, slug, title: `Title ${slug}` },
+        cookie: owner.cookie,
+      });
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { link: { id: number } }).link.id;
+    };
+    const jump = async (domainId: number, q: string, cookie = owner.cookie) => {
+      const res = await api(`/domains/${domainId}/links/jump?q=${encodeURIComponent(q)}`, {
+        cookie,
+      });
+      return {
+        status: res.status,
+        body: (await res.json()) as {
+          links: { id: number; slug: string; short_url: string; title: string | null }[];
+        },
+      };
+    };
+
+    it("lists up to 8 links whose slug starts with the text, in slug order", async () => {
+      for (const slug of ["spring-b", "spring-a", "summer", "spr"]) await make(primaryId, slug);
+      for (let i = 0; i < 10; i++) await make(primaryId, `sale-${i}`);
+      const { status, body } = await jump(primaryId, "spr");
+      expect(status).toBe(200);
+      expect(body.links.map((l) => l.slug)).toEqual(["spr", "spring-a", "spring-b"]);
+      expect(body.links[1]).toMatchObject({
+        short_url: "https://links.example.com/spring-a",
+        title: "Title spring-a",
+      });
+      expect(Object.keys(body.links[0] ?? {}).sort()).toEqual(
+        ["channel", "destination", "id", "short_url", "slug", "title"].sort(),
+      );
+      expect((await jump(primaryId, "sale-")).body.links).toHaveLength(8);
+      expect((await jump(primaryId, "x")).body.links).toEqual([]);
+    });
+
+    it("never has a link of another domain or a deleted link", async () => {
+      await make(otherId, "only-two");
+      const gone = await make(primaryId, "only-gone");
+      await make(primaryId, "only-one");
+      expect(
+        (
+          await api(`/domains/${primaryId}/links/${gone}`, {
+            method: "DELETE",
+            cookie: owner.cookie,
+          })
+        ).status,
+      ).toBe(204);
+      expect((await jump(primaryId, "only")).body.links.map((l) => l.slug)).toEqual(["only-one"]);
+      expect((await jump(otherId, "only")).body.links.map((l) => l.slug)).toEqual(["only-two"]);
+    });
+
+    it("makes the text lowercase on a domain that is not case-sensitive", async () => {
+      await make(primaryId, "Launch-Day");
+      expect((await jump(primaryId, "LAUNCH")).body.links.map((l) => l.slug)).toEqual([
+        "launch-day",
+      ]);
+    });
+
+    it("reads nothing for text that no slug starts with, and refuses an empty text", async () => {
+      await make(primaryId, "ab");
+      for (const q of ["a b", "https://example.com/", "%", "a".repeat(101)]) {
+        expect(await jump(primaryId, q)).toEqual({ status: 200, body: { links: [] } });
+      }
+      expect((await jump(primaryId, "")).status).toBe(400);
+    });
+
+    it("answers members of the domain only, viewers too", async () => {
+      await make(primaryId, "team");
+      const viewer = (await memberSession("viewer@example.com", { [primaryId]: "viewer" })).cookie;
+      expect((await jump(primaryId, "te", viewer)).body.links.map((l) => l.slug)).toEqual(["team"]);
+      expect((await jump(otherId, "te", viewer)).status).toBe(404);
+      expect((await api(`/domains/${primaryId}/links/jump?q=te`)).status).toBe(401);
+    });
+  });
+
   it("refuses a link change with slug or external_key", async () => {
     const made = await api(`/domains/${primaryId}/links`, {
       body: { destination: "https://example.com/a", slug: "fixed" },

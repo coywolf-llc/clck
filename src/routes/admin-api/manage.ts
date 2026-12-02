@@ -1,4 +1,5 @@
 import { dayOf } from "../../../shared/day";
+import { canStartSlug, normalizeSlug } from "../../../shared/slug";
 import { UTM_FIELDS, type UtmField } from "../../../shared/utm";
 import { visibleDomains } from "../../auth/access";
 import { createApiToken, parseScopes } from "../../auth/api-tokens";
@@ -14,7 +15,13 @@ import {
   updateDomain,
 } from "../../db/domains";
 import { channelLinkCounts, groupLinks } from "../../db/groups";
-import { type ChannelListMode, listAllDomainLinks, tagsForLinks, utmValues } from "../../db/links";
+import {
+  type ChannelListMode,
+  jumpLinks,
+  listAllDomainLinks,
+  tagsForLinks,
+  utmValues,
+} from "../../db/links";
 import type { DomainRow } from "../../db/types";
 import { memberCounts } from "../../db/user-domains";
 import type { AppEnv } from "../../env";
@@ -368,6 +375,34 @@ export function manageRoutes(app: AdminApp): void {
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, result.outbox);
     return madeLinks(result, base(c, domain));
+  });
+
+  // The command palette (Q89): up to 8 links of the domain whose slug starts with `q`. A
+  // range on the index of the slugs, so a pause in typing reads a few rows, never every
+  // link of the domain (the search of the links list does that). Any member of the domain.
+  // Registered before `/links/:id`, which would take "jump" as an ID.
+  app.get("/domains/:domainId/links/jump", async (c) => {
+    const domain = c.get("domain");
+    const q = c.req.query("q") ?? "";
+    if (q === "") return jsonError(400, "invalid_query", "Type the start of a slug.");
+    // No slug starts with other text, so it reads nothing.
+    if (!canStartSlug(q)) return json({ links: [] });
+    const rows = await jumpLinks(
+      c.env.DB,
+      domain.id,
+      normalizeSlug(q, domain.case_sensitive === 1),
+    );
+    const b = base(c, domain);
+    return json({
+      links: rows.map((r) => ({
+        id: r.id,
+        slug: r.slug,
+        short_url: `${b}/${r.slug}`,
+        title: r.title,
+        destination: r.destination,
+        channel: r.channel,
+      })),
+    });
   });
 
   // One link. A link in a group also has `group`: the group ID and its links that are not

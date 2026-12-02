@@ -20,6 +20,14 @@ export function slugProblem(slug: string): SlugProblem | null {
   return null;
 }
 
+/**
+ * True when a slug can start with `text`: 1 to 100 slug characters. The command palette
+ * (Q89) reads nothing for other text, because no slug starts with it.
+ */
+export function canStartSlug(text: string): boolean {
+  return SLUG_PATTERN.test(text);
+}
+
 /** The slug as it is stored: lowercase on a domain that is not case-sensitive. */
 export function normalizeSlug(slug: string, caseSensitive: boolean): string {
   return caseSensitive ? slug : slug.toLowerCase();

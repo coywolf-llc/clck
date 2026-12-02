@@ -433,6 +433,32 @@ export async function tagsForLinks(
   return map;
 }
 
+/** The most links that one jump read of the command palette returns (Q89). */
+export const JUMP_LIMIT = 8;
+
+export type JumpLink = Pick<LinkRow, "id" | "slug" | "title" | "destination" | "channel">;
+
+/**
+ * The command palette (Q89): the links of a domain whose slug starts with `prefix`, in slug
+ * order, at most `JUMP_LIMIT`. It is a range on the index `links_domain_slug`, so it reads
+ * one row for each link that it returns (and each deleted link in the range), never the
+ * whole domain. `prefix` has only slug characters (ASCII, `canStartSlug`), and `slug` has
+ * the BINARY collation, so the range ends at the prefix with its last character one higher.
+ */
+export function jumpLinks(db: D1Database, domainId: number, prefix: string): Promise<JumpLink[]> {
+  const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+  return all<JumpLink>(
+    db,
+    `SELECT id, slug, title, destination, channel FROM links
+     WHERE domain_id = ? AND slug >= ? AND slug < ? AND deleted_at IS NULL
+     ORDER BY slug LIMIT ?`,
+    domainId,
+    prefix,
+    end,
+    JUMP_LIMIT,
+  );
+}
+
 /**
  * Which links of groups a list shows: `all`, only main links and links without a group
  * (`fold`, the channel links are folded under their main link), or only channel links

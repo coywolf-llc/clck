@@ -3,16 +3,17 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { dayOf, dayStart } from "../../shared/day";
 import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
-import { type ListFilter, listLinksByClicks } from "../../src/db/links";
+import { JUMP_LIMIT, jumpLinks, type ListFilter, listLinksByClicks } from "../../src/db/links";
 import type { AppEnv } from "../../src/env";
 import { resetDb } from "./helpers/db";
 import { type ReadMeter, readMeter, setRollupDay } from "./helpers/reports";
 import { api, type Owner, PRIMARY, setupOwner } from "./helpers/request";
 
 /**
- * The rows-read budget of the reports (docs/plan-phase-2.md, Task 5). The D1 read limit is
- * for the whole account, and at the limit every redirect fails (R10). So each report call
- * must read a bounded number of rows, not the history of a domain.
+ * The rows-read budget of the reports (docs/plan-phase-2.md, Task 5) and of the command
+ * palette (docs/plan-phase-3.md, Task 12). The D1 read limit is for the whole account, and at
+ * the limit every redirect fails (R10). So each call must read a bounded number of rows, not
+ * the history of a domain.
  *
  * The seeded domain: 5,000 links, 90 days of totals (1,000 links with clicks each day,
  * five breakdown rows for each), `link_totals` for every link, the daily job done up to
@@ -51,6 +52,8 @@ const BUDGET = {
   linkAnalytics30: 2_500,
   /** Link analytics of a link in a group of 11 links, with the group part (Task 5). */
   linkGroup30: 3_500,
+  /** One pause in typing in the command palette (Task 12): the session, the domain, 8 links. */
+  jump: 20,
 };
 
 /** The links of the seeded group: the main link and its 10 channel links. */
@@ -285,6 +288,60 @@ describe("rows read by the reports", () => {
     }
     const hours = await measure(`/domains/${domainId}/links/${firstLink}/stats?range=24h`);
     expect(hours.rowsRead).toBeLessThan(BUDGET.linkGroup30);
+  });
+
+  it("the jump read of the command palette (Task 12, Q89)", async () => {
+    const jumpQuery = (log: ReadMeter["log"]) =>
+      log.filter((l) => l.sql.includes("slug >= ? AND slug < ?"));
+    // 111 links start with "link12" (link12, link120 to link129, link1200 to link1299).
+    const { rowsRead, body, log } = await measure(`/domains/${domainId}/links/jump?q=link12`);
+    expect((body as { links: { slug: string }[] }).links.map((l) => l.slug)).toEqual([
+      "link12",
+      "link120",
+      "link1200",
+      "link1201",
+      "link1202",
+      "link1203",
+      "link1204",
+      "link1205",
+    ]);
+    // One read of the index range: one row for each link of the answer.
+    expect(jumpQuery(log)).toHaveLength(1);
+    expect(jumpQuery(log)[0]?.rowsRead).toBeLessThanOrEqual(JUMP_LIMIT + 1);
+    // The whole request, with the session and the domain: under 20 rows (measured: 11).
+    expect(rowsRead).toBeLessThan(BUDGET.jump);
+    // No link starts with the text: one row.
+    const none = await measure(`/domains/${domainId}/links/jump?q=nothing`);
+    expect((none.body as { links: unknown[] }).links).toEqual([]);
+    expect(jumpQuery(none.log)[0]?.rowsRead).toBeLessThanOrEqual(1);
+    expect(none.rowsRead).toBeLessThan(BUDGET.jump);
+  });
+
+  it("the jump read is a search on links_domain_slug, with no temporary B-tree", async () => {
+    // The SQL and the values of jumpLinks(), without running it.
+    let sql = "";
+    let params: unknown[] = [];
+    const capture = {
+      prepare: (text: string) => ({
+        bind: (...args: unknown[]) => ({
+          all: async () => {
+            sql = text;
+            params = args;
+            return { results: [] };
+          },
+        }),
+      }),
+    } as unknown as D1Database;
+    await jumpLinks(capture, domainId, "link12");
+    expect(params).toEqual([domainId, "link12", "link13", JUMP_LIMIT]);
+    const rows = await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .bind(...params)
+      .all<{ detail: string }>();
+    const steps = rows.results.map((r) => r.detail);
+    expect(steps[0], JSON.stringify(steps)).toBe(
+      "SEARCH links USING INDEX links_domain_slug (domain_id=? AND slug>? AND slug<?)",
+    );
+    expect(steps.join("\n")).not.toMatch(/TEMP B-TREE/);
   });
 
   it("the REST stats routes", async () => {

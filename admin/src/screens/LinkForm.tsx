@@ -113,7 +113,7 @@ export function LinkForm(props: { id?: number }) {
 }
 
 function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
-  const { me, toast } = useApp();
+  const { me, toast, handoff, setHandoff } = useApp();
   const { domain } = props;
   const { route } = useLocation();
   const editing = props.id !== undefined;
@@ -164,6 +164,14 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
       })
       .catch((error) => setProblems([{ field: null, message: errorMessage(error) }]));
   }, [editing, domain.id, props.id]);
+
+  // "Shorten https://…" in the command palette: the destination comes in memory, never in
+  // the address bar.
+  useEffect(() => {
+    if (editing || handoff?.kind !== "destination") return;
+    setDestination(handoff.value);
+    setHandoff(null);
+  }, [editing, handoff]);
 
   // New link: the templates and channels of the domain.
   const loadData = async () => {

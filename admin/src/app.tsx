@@ -2,6 +2,7 @@ import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { LocationProvider, useLocation } from "preact-iso";
 import { ApiError, errorMessage } from "./api/client";
+import { Palette, usePaletteShortcut } from "./components/palette";
 import { Sidebar } from "./components/sidebar";
 import { Account } from "./screens/Account";
 import { Cloudflare } from "./screens/Cloudflare";
@@ -47,6 +48,11 @@ function Shell() {
   const [failed, setFailed] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // The command palette: the "Jump to" button of the sidebar, and ⌘K or Ctrl+K.
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const openPalette = useCallback(() => setPaletteOpen(true), []);
+  const closePalette = useCallback(() => setPaletteOpen(false), []);
+  usePaletteShortcut(openPalette, me !== null);
 
   const reload = useCallback(async () => {
     try {
@@ -82,7 +88,7 @@ function Shell() {
     );
   }
   return (
-    <AppProvider me={me} reload={reload} toast={toast}>
+    <AppProvider me={me} reload={reload} toast={toast} openPalette={openPalette}>
       <a class="skip-link" href="#page-title">
         Skip to main content
       </a>
@@ -95,6 +101,7 @@ function Shell() {
       <div class="toast" role="status">
         {message}
       </div>
+      <Palette open={paletteOpen} onClose={closePalette} />
     </AppProvider>
   );
 }

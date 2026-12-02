@@ -395,6 +395,33 @@
   .menu-button[aria-expanded="true"] {
     background: var(--surface-sunk);
   }
+  /* "Jump to" opens the command palette. A full row under the brand, with the key of the
+     platform. At phone width it sits next to "Menu", without the key. */
+  .sidebar-bar {
+    flex-wrap: wrap;
+  }
+  .jump-button {
+    flex: 1 1 100%;
+    justify-content: space-between;
+    color: var(--text-muted);
+  }
+  .jump-button kbd {
+    font-family: var(--font-body);
+    font-size: var(--step--1);
+    color: var(--text-muted);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    padding: 2px 6px;
+  }
+  @media (width < 48rem) {
+    .jump-button {
+      flex: 0 0 auto;
+      margin-inline-start: auto;
+    }
+    .jump-button kbd {
+      display: none;
+    }
+  }
 
   /* Tables */
   .table-wrap {
@@ -998,6 +1025,81 @@
     background: rgb(23 24 28 / 0.45);
     overflow: hidden;
     overscroll-behavior: contain;
+  }
+
+  /* Command palette: near the top, so the list has room above an on-screen keyboard. The
+     list scrolls inside the dialog. The active option has a ring, not only a color. */
+  .palette {
+    inline-size: min(36rem, 100% - 2rem);
+    max-inline-size: none;
+    margin-block: max(1rem, 8dvh) auto;
+    padding: var(--space-4);
+  }
+  .palette[open] {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+  }
+  .palette-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+  .palette-status {
+    min-block-size: 1.25rem;
+  }
+  .palette-list {
+    max-block-size: min(26rem, 55dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin-inline: calc(-1 * var(--space-2));
+    padding: var(--space-1) var(--space-2);
+  }
+  .palette-list:empty {
+    display: none;
+  }
+  .palette-group {
+    padding: var(--space-2) var(--space-3) var(--space-1);
+    font-size: var(--step--1);
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+  .palette-option {
+    display: flex;
+    flex-direction: column;
+    min-block-size: 2.75rem;
+    justify-content: center;
+    padding: var(--space-1) var(--space-3);
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .palette-option:hover {
+    background: var(--surface-sunk);
+  }
+  .palette-option[aria-selected="true"] {
+    background: var(--accent-soft);
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .palette-label,
+  .palette-detail {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .palette-label.code {
+    font-family: var(--font-mono);
+  }
+  .palette-detail {
+    font-size: var(--step--1);
+    color: var(--text-muted);
+  }
+  @media (forced-colors: active) {
+    .palette-option[aria-selected="true"] {
+      outline-color: Highlight;
+    }
   }
 
   /* Skip link: hidden until the keyboard focus is on it, then shown at the top. */

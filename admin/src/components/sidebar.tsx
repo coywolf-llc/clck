@@ -3,6 +3,7 @@ import { useLocation } from "preact-iso";
 import { apiFetch } from "../api/client";
 import { useApp } from "../state";
 import { Brand } from "./page";
+import { isApplePlatform, paletteKey } from "./palette";
 
 const PANEL_ID = "main-menu";
 
@@ -19,19 +20,24 @@ function NavLink(props: { href: string; label: string; match?: (path: string) =>
 }
 
 /**
- * The sidebar (Q61). At phone width (below 48rem) it is one row with the brand and a
- * "Menu" disclosure button. The panel with the domain switcher, the navigation, and
- * "Sign out" is closed at first and hidden with `display: none`, so it is out of the tab
- * order and out of the accessibility tree. `Escape` closes it and moves focus to the
- * button. A route change closes it. At wider widths the CSS hides the button and always
- * shows the panel. No focus trap: the panel pushes the page down and is not a dialog.
+ * The sidebar (Q61). At phone width (below 48rem) it is one row with the brand, the "Jump to"
+ * button of the command palette, and a "Menu" disclosure button. The panel with the domain
+ * switcher, the navigation, and "Sign out" is closed at first and hidden with
+ * `display: none`, so it is out of the tab order and out of the accessibility tree. `Escape`
+ * closes it and moves focus to the button. A route change closes it. At wider widths the
+ * CSS hides the "Menu" button and always shows the panel, and "Jump to" is a row under the
+ * brand. No focus trap: the panel pushes the page down and is not a dialog.
+ *
+ * "Jump to" is outside the panel, so the palette opens with one tap at phone width and
+ * without a keyboard. It shows the key of the platform: ⌘K or Ctrl+K.
  */
 export function Sidebar() {
-  const { me, active, setActive, isOwner } = useApp();
+  const { me, active, setActive, isOwner, openPalette } = useApp();
   const { url, route } = useLocation();
   const [open, setOpen] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const shownUrl = useRef(url);
+  const [key] = useState(() => paletteKey(isApplePlatform()));
 
   // A route change closes the panel. The new page heading then takes the focus.
   useEffect(() => {
@@ -58,6 +64,15 @@ export function Sidebar() {
     <nav class="sidebar" aria-label="Main" onKeyDown={onKeyDown}>
       <div class="sidebar-bar">
         <Brand />
+        <button
+          type="button"
+          class="button small jump-button"
+          aria-haspopup="dialog"
+          onClick={openPalette}
+        >
+          Jump to
+          <kbd>{key}</kbd>
+        </button>
         <button
           ref={button}
           type="button"

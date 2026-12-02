@@ -53,7 +53,7 @@ function channelLinksText(n: number): string {
  * and a 14-day sparkline.
  */
 export function Links() {
-  const { me, active, domain, canEditLinks, toast } = useApp();
+  const { me, active, domain, canEditLinks, toast, handoff, setHandoff } = useApp();
   const [q, setQ] = useState("");
   const [tag, setTag] = useState("");
   const [source, setSource] = useState("");
@@ -116,6 +116,15 @@ export function Links() {
     );
     return () => clearTimeout(timer);
   }, [active, query, tag, source, sort, channelsMode, version]);
+
+  // "Search links for …" in the command palette: the search comes in memory, and the focus
+  // goes to the search box.
+  useEffect(() => {
+    if (handoff?.kind !== "search") return;
+    setQ(handoff.value);
+    setHandoff(null);
+    searchRef.current?.focus();
+  }, [handoff]);
 
   // "/" moves focus to the search box.
   useEffect(() => {

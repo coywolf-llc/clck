@@ -567,6 +567,10 @@ The PNG file needs a current browser (it uses `CompressionStream`). In an older 
 
 The QR code of the authenticator app on the **Account** screen only shows on the screen. It has no download, because it holds the secret of the app.
 
+## Jump to (command palette)
+
+To open the command palette, select **Jump to** at the top of the sidebar, or press ⌘K on a Mac, iPhone, or iPad and Ctrl+K on Windows, Linux, ChromeOS, and Android. (On a Mac, Ctrl+K keeps its own meaning in text fields.) Type the start of a slug to jump to a link of the active domain: from 2 characters, the palette lists up to 8 links whose slug starts with the text, and Enter opens the analytics of the link. **Search links for …** opens **Links** with a full search (slug, destination, title, campaign, and note). Paste a URL that starts with `http://` or `https://` and choose **Shorten** to open **New link** with that destination (editors and the owner only). The palette also switches the domain and opens each screen that you can use. Use the Up and Down arrows (or Home and End) to choose, Enter to run, and Escape or **Close** to close it. The key does nothing while another dialog is open. In **All domains**, the palette lists no links, so choose a domain first. Each pause in typing reads a few rows from D1 (the session, the domain, and at most 8 links), not every link of the domain.
+
 ## Connect EmDash (Coywolf Pack)
 
 1. In the admin, go to **Domains and API** and select **Settings** for the domain.
