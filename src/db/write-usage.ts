@@ -25,7 +25,7 @@ export function addClickRows(
     db,
     `INSERT INTO write_usage (day, click_rows)
      SELECT ?1, ?2
-     WHERE NOT EXISTS (
+     WHERE ?6 = 0 AND NOT EXISTS (
        SELECT 1 FROM write_usage
        WHERE day = ?1
          AND ((?3 > 0 AND click_rows >= ?3)
@@ -37,19 +37,31 @@ export function addClickRows(
     limits.maxClicks,
     limits.budget,
     limits.reserve,
+    limits.off ? 1 : 0,
   );
 }
 
 /**
  * Sets `clicks_stopped` when a limit is reached. Called after a click insert that wrote no
  * row. One write for each day: later calls change nothing. A click that was not written
- * for another reason (an ID that is taken) does not set it.
+ * for another reason (an ID that is taken) does not set it. With `limits.off`, every click
+ * is stopped, so the first one of a day sets it.
  */
 export async function markClicksStopped(
   db: D1Database,
   day: number,
   limits: ClickLimits,
 ): Promise<void> {
+  if (limits.off) {
+    // The budget has no room for a click. The day may have no row yet, so make one.
+    await run(
+      db,
+      `INSERT INTO write_usage (day, clicks_stopped) VALUES (?1, 1)
+       ON CONFLICT (day) DO UPDATE SET clicks_stopped = 1 WHERE clicks_stopped = 0`,
+      day,
+    );
+    return;
+  }
   await run(
     db,
     `UPDATE write_usage SET clicks_stopped = 1

@@ -4,6 +4,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { varProblem } from "./cf.mjs";
 import { parseJsonc } from "./jsonc.mjs";
+import { limitsLine, limitWarnings } from "./lib/limits.mjs";
 
 /**
  * The vars that src/config.ts reads. A value that is not valid does not stop the deploy:
@@ -71,7 +72,17 @@ export function configWarnings(config) {
       );
     }
   }
+  // Limits that do not fit together (src/budget.ts).
+  warnings.push(...limitWarnings(config.vars));
   return warnings;
+}
+
+/**
+ * The limits that this deploy uses, in one line. An update (`git pull`) can add the limit
+ * vars with the Workers Free plan values, so every deploy says which limits are active.
+ */
+export function limitsNote(config) {
+  return limitsLine(config.vars);
 }
 
 /** True when this file is the script that Node.js runs (not an import). */
@@ -91,6 +102,7 @@ function isMain() {
 if (isMain()) {
   const config = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
   for (const w of configWarnings(config)) console.warn(`WARNING: ${w}\n`);
+  console.log(`${limitsNote(config)}\n`);
   const problems = checkConfig(config);
   if (problems.length > 0) {
     console.error("The deploy stopped. Fix wrangler.jsonc first:\n");

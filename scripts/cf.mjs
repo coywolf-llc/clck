@@ -25,6 +25,7 @@ import {
 import { backupAndDeleteRecords, restoreDnsRecords } from "./lib/dns-backup.mjs";
 import { normalizeHostname } from "./lib/hostname.mjs";
 import { createIo } from "./lib/io.mjs";
+import { limitWarnings } from "./lib/limits.mjs";
 import { ADMIN_TOKEN_PERMISSIONS, printPermissions } from "./lib/permissions.mjs";
 import {
   childEnv,
@@ -363,8 +364,14 @@ async function varsCommand(sub, args, flags, deps) {
   if (name === "PRIMARY_DOMAIN" && !sameHost(value, config.vars?.PRIMARY_DOMAIN)) {
     if (!(await typedConfirm(io, flags, name, PRIMARY_DOMAIN_WARNING))) return 1;
   }
-  writeFileSync(deps.configPath, setVar(text, name, value));
+  const next = setVar(text, name, value);
+  writeFileSync(deps.configPath, next);
   io.print(`Changed ${name} in wrangler.jsonc.`);
+  if (name === "D1_WRITE_BUDGET" || name === "MAX_CLICKS_PER_DAY") {
+    // Limits that do not fit together (src/budget.ts). With `--no-deploy`, the next
+    // `vars set` can still fix it, so this only warns.
+    for (const w of limitWarnings(parseJsonc(next).vars)) io.warn(`WARNING: ${w}`);
+  }
   let deploy = Boolean(flags.deploy);
   if (!flags.deploy && !flags["no-deploy"] && io.interactive) {
     deploy = await io.confirm("Deploy now with npm run deploy?", true);

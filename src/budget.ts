@@ -11,11 +11,17 @@ import type { Config } from "./config";
  *   `CLICK_USAGE_SAMPLE` adds `CLICK_USAGE_SAMPLE`.
  * - `ADMIN_RESERVE_ROWS` of the budget are kept for the admin and the APIs. Their writes are
  *   small, are not counted, and are never refused by the budget.
- * - Clicks stop when `click_rows` reaches `MAX_CLICKS_PER_DAY`, or when the used rows reach
- *   `D1_WRITE_BUDGET` minus the reserve. Redirects go on. `0` means no limit.
+ * - Clicks stop when `click_rows` reaches the click limit of the day, or when the used rows
+ *   reach `D1_WRITE_BUDGET` minus the reserve. Redirects go on. `0` means no limit.
+ * - With a budget, the click limit of the day is never above `maxClicksInBudget()`: one
+ *   recorded click costs up to `ROWS_PER_CLICK` rows in all (its own row, its rollup, and
+ *   its delete), so a day of clicks can always be rolled up inside one day's budget. A
+ *   budget with no room for one click (`clicksOff()`) records no click at all.
  * - The daily job checks the budget before each domain-day of the rollup, before pruning,
- *   and before the storage guard deletes (src/cron/). What does not fit waits for the next
- *   day.
+ *   and before the storage guard deletes (src/cron/). It also keeps the rows that today's
+ *   clicks can still need (`jobRowsLeft()`), as the import gate does
+ *   (shared/importers/sql.ts), so the job never takes a click's row. What does not fit
+ *   waits for the next day.
  *
  * The click rule runs inside the click statements (src/db/clicks.ts and
  * src/db/write-usage.ts), with the numbers of `clickLimits()`, so the check and the write
@@ -41,23 +47,61 @@ export const ROLLUP_ROWS_PER_CLICK = 9;
  */
 export const ROLLUP_ROWS_PER_DAY = 3;
 
-/** The numbers that the click statements bind. `0` means no limit. */
+/**
+ * The rows that one recorded click can cost over its life, in the worst case: its own row,
+ * the rows of its rollup, and 1 for the delete of the raw click.
+ */
+export const ROWS_PER_CLICK = 1 + ROLLUP_ROWS_PER_CLICK + 1;
+
+type LimitVars = Pick<Config, "maxClicksPerDay" | "d1WriteBudget">;
+
+/**
+ * The most clicks of one day that a budget can pay for: the budget minus the reserve,
+ * divided by `ROWS_PER_CLICK`. `Infinity` when there is no budget.
+ */
+export function maxClicksInBudget(config: Pick<Config, "d1WriteBudget">): number {
+  if (config.d1WriteBudget === 0) return Number.POSITIVE_INFINITY;
+  return Math.max(0, Math.floor((config.d1WriteBudget - ADMIN_RESERVE_ROWS) / ROWS_PER_CLICK));
+}
+
+/**
+ * True when the budget has no room for one click: `D1_WRITE_BUDGET` is set and is not more
+ * than the reserve plus `ROWS_PER_CLICK`. No click is recorded then. Redirects go on.
+ */
+export function clicksOff(config: Pick<Config, "d1WriteBudget">): boolean {
+  return maxClicksInBudget(config) < 1;
+}
+
+/**
+ * The click limit of one day: `MAX_CLICKS_PER_DAY`, and with a budget never more than
+ * `maxClicksInBudget()`. So the rollup of one day of clicks always fits in the budget of
+ * one day, also with a low `D1_WRITE_BUDGET` and every click on another link. `0` means
+ * no limit (only without a budget), and also when clicks are off (see `clicksOff()`).
+ */
+export function effectiveMaxClicks(config: LimitVars): number {
+  const fit = maxClicksInBudget(config);
+  if (fit === Number.POSITIVE_INFINITY) return config.maxClicksPerDay;
+  return config.maxClicksPerDay === 0 ? fit : Math.min(config.maxClicksPerDay, fit);
+}
+
+/** The numbers that the click statements and the import gate bind. `0` means no limit. */
 export interface ClickLimits {
-  /** `MAX_CLICKS_PER_DAY`. */
+  /** The click limit of the day (`effectiveMaxClicks()`). */
   maxClicks: number;
   /** `D1_WRITE_BUDGET`. */
   budget: number;
   /** The rows kept for the admin and the APIs. */
   reserve: number;
+  /** True when no click is recorded (`clicksOff()`). */
+  off: boolean;
 }
 
-export function clickLimits(
-  config: Pick<Config, "maxClicksPerDay" | "d1WriteBudget">,
-): ClickLimits {
+export function clickLimits(config: LimitVars): ClickLimits {
   return {
-    maxClicks: config.maxClicksPerDay,
+    maxClicks: effectiveMaxClicks(config),
     budget: config.d1WriteBudget,
     reserve: ADMIN_RESERVE_ROWS,
+    off: clicksOff(config),
   };
 }
 
@@ -81,6 +125,22 @@ export function usedRows(usage: UsageNumbers | null | undefined): number {
 export function rowsLeft(config: Pick<Config, "d1WriteBudget">, used: number): number {
   if (config.d1WriteBudget === 0) return Number.POSITIVE_INFINITY;
   return Math.max(0, config.d1WriteBudget - ADMIN_RESERVE_ROWS - used);
+}
+
+/**
+ * The rows that the daily job may still write today: `rowsLeft()` minus the rows that
+ * today's clicks can still need (the click limit minus the clicks counted so far). The
+ * click insert stops at the same line as the job, so without this room every row that the
+ * job takes is a click that is lost later that day.
+ */
+export function jobRowsLeft(
+  config: LimitVars,
+  usage: UsageNumbers | null | undefined,
+  more = 0,
+): number {
+  if (config.d1WriteBudget === 0) return Number.POSITIVE_INFINITY;
+  const room = Math.max(0, effectiveMaxClicks(config) - (usage?.click_rows ?? 0));
+  return Math.max(0, rowsLeft(config, usedRows(usage) + more) - room);
 }
 
 /** The rows that the rollup of one domain-day may write, from its number of raw clicks. */

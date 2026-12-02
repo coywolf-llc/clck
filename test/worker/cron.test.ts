@@ -17,7 +17,15 @@ import { DOMAIN_TABLES } from "../../src/db/query";
 import { exactRollupRows, rollupStatements } from "../../src/db/stats";
 import type { AppEnv } from "../../src/env";
 import worker from "../../src/index";
-import { blobBytes, hex, writeUsage } from "./helpers/clicks";
+import {
+  blobBytes,
+  CHROME_UA,
+  fixedSource,
+  hex,
+  isolate,
+  openLink,
+  writeUsage,
+} from "./helpers/clicks";
 import {
   orphanRows,
   resetDb,
@@ -568,6 +576,76 @@ describe("daily job: budget and calls", () => {
     expect((await rawDays(domainId))[0]).toBe(day - 30);
   });
 
+  it("keeps the rows that today's clicks still need: a prune backlog loses no click (R1)", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const linkId = await seedLink(domainId, "one", "https://e.org/");
+    for (let d = T - 90; d < T; d++) await addManyClicks(domainId, linkId, d, 100);
+    await runJob(T, { D1_WRITE_BUDGET: "0" });
+    // The Free plan at 1/75: 1,140 rows after the reserve, and 100 clicks a day. Retention
+    // goes from 90 to 30 days, so 6,000 raw clicks wait for the delete.
+    const vars = {
+      RAW_CLICK_RETENTION_DAYS: "30",
+      D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 1140),
+      MAX_CLICKS_PER_DAY: "100",
+    };
+    for (let day = T + 1; day <= T + 3; day++) {
+      // 26 clicks before the job at 06:17, and 74 clicks after it.
+      const source = fixedSource({ now: dayStart(day) + 3_600_000, sample: "counter" });
+      const recorder = isolate(source);
+      const open = () =>
+        openLink("https://links.example.com/one", {
+          recorder,
+          headers: { "User-Agent": CHROME_UA },
+          env: vars,
+        });
+      for (let i = 0; i < 26; i++) await open();
+      const before = (await rawDays(domainId)).length;
+      await runJob(day, vars);
+      // The job did prune a part of the backlog.
+      expect((await cronStatus())?.steps.prune).toBe("budget");
+      expect((await rawDays(domainId)).length).toBeLessThan(before);
+      source.time = dayStart(day) + 8 * 3_600_000;
+      for (let i = 0; i < 74; i++) await open();
+      // Every click of the day is recorded, and the day stays inside the budget.
+      const n = await rows<{ n: number }>("SELECT COUNT(*) AS n FROM clicks WHERE day = ?", day);
+      expect(n[0]?.n).toBe(100);
+      const usage = await writeUsage(day);
+      expect(usage?.clicks_stopped).toBe(0);
+      expect(
+        (usage?.click_rows ?? 0) + (usage?.cron_rows ?? 0) + (usage?.import_rows ?? 0),
+      ).toBeLessThanOrEqual(1140);
+    }
+  });
+
+  it("skips a domain whose day does not fit, and rolls up the other domains (R2)", async () => {
+    const d1 = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const d2 = await seedDomain({ hostname: "two.example.com" });
+    const d3 = await seedDomain({ hostname: "three.example.com" });
+    const l1 = await seedLink(d1, "one", "https://e.org/");
+    const l2 = await seedLink(d2, "two", "https://e.org/");
+    const l3 = await seedLink(d3, "three", "https://e.org/");
+    // Domain 1 has the oldest day, and it is too large for the budget: 400 hash clears.
+    await addManyClicks(d1, l1, T - 2, 400);
+    await addManyClicks(d1, l1, T - 1, 1);
+    await addManyClicks(d2, l2, T - 1, 2);
+    await addManyClicks(d3, l3, T - 2, 1);
+    await addManyClicks(d3, l3, T - 1, 1);
+    const vars = { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 200) };
+    await runJob(T, vars);
+    expect((await cronStatus())?.steps.rollup).toBe("budget");
+    // Domain 1 waits, with its later day too: the days of a domain go in order.
+    expect(await setting(d1, "rollup_day")).toBeNull();
+    expect(await setting(d2, "rollup_day")).toBe(String(T - 1));
+    expect(await setting(d3, "rollup_day")).toBe(String(T - 1));
+    expect((await writeUsage(T))?.cron_rows).toBeLessThanOrEqual(200);
+    // Nothing of domain 1 is deleted or cleared while it waits.
+    expect(await rawDays(d1)).toEqual([T - 2, T - 1]);
+    // With a budget that fits the day, the next run rolls it up.
+    await runJob(T + 1, { D1_WRITE_BUDGET: "0" });
+    expect(await setting(d1, "rollup_day")).toBe(String(T - 1));
+    expect((await cronStatus())?.steps).toEqual(ALL_OK);
+  });
+
   it("writes ROLLUP_ROWS_PER_CLICK rows for a click in the worst case, as D1 counts them", async () => {
     const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
     const links: number[] = [];
@@ -883,6 +961,59 @@ describe("daily job: salts, housekeeping, status, errors", () => {
       (await rows<{ day: number }>("SELECT day FROM write_usage ORDER BY day")).map((r) => r.day),
     ).toEqual([T - 35, T]);
     expect(domainId).toBeGreaterThan(0);
+  });
+
+  it("gives a link_totals row to a new link that has none, on its own domain, within the budget (K1)", async () => {
+    const d1 = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const d2 = await seedDomain({ hostname: "two.example.com" });
+    // Links as the Worker of the older release makes them: with no link_totals row.
+    const bare = async (domainId: number, slug: string, createdAt: number, offset = 0) => {
+      const row = await env.DB.prepare(
+        `INSERT INTO links (domain_id, slug, destination, status_code, query_mode, source,
+           imported_click_offset, created_at, updated_at)
+         VALUES (?, ?, 'https://e.org/', 301, 'pass', 'api', ?, ?, ?) RETURNING id`,
+      )
+        .bind(domainId, slug, offset, createdAt, createdAt)
+        .first<{ id: number }>();
+      return row?.id as number;
+    };
+    const fresh = await bare(d1, "fresh", at(T) - 3_600_000, 7);
+    const other = await bare(d2, "other", at(T) - 2 * DAY_MS);
+    const old = await bare(d1, "old", at(T) - 4 * DAY_MS);
+    // A link with its row keeps its numbers.
+    const kept = await seedLink(d1, "kept", "https://e.org/");
+    await env.DB.batch([setLinkTotals(d1, kept, { clicks: 5 })]);
+    const before = await rows("SELECT * FROM link_totals WHERE link_id = ?", kept);
+
+    // With no room in the budget, nothing is added.
+    await env.DB.prepare("INSERT INTO write_usage (day, import_rows) VALUES (?, 600)")
+      .bind(T)
+      .run();
+    await runJob(T, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 500) });
+    expect(
+      await rows("SELECT link_id FROM link_totals WHERE link_id IN (?, ?)", fresh, other),
+    ).toEqual([]);
+    await env.DB.prepare("DELETE FROM write_usage").run();
+
+    await runJob(T);
+    expect(
+      await rows(
+        "SELECT domain_id, link_id, clicks, sort_clicks FROM link_totals WHERE link_id <> ? ORDER BY link_id",
+        kept,
+      ),
+    ).toEqual([
+      { domain_id: d1, link_id: fresh, clicks: 0, sort_clicks: 7 },
+      { domain_id: d2, link_id: other, clicks: 0, sort_clicks: 0 },
+    ]);
+    expect(await rows("SELECT * FROM link_totals WHERE link_id = ?", kept)).toEqual(before);
+    // Older than 3 days: not read.
+    expect(await rows("SELECT link_id FROM link_totals WHERE link_id = ?", old)).toEqual([]);
+    expect(await sortClicksErrors()).toHaveLength(1);
+    expect((await cronStatus())?.steps).toEqual(ALL_OK);
+    // The rows are counted, and a second run writes nothing more for them.
+    const totals = await rows("SELECT * FROM link_totals ORDER BY domain_id, link_id");
+    await runJob(T);
+    expect(await rows("SELECT * FROM link_totals ORDER BY domain_id, link_id")).toEqual(totals);
   });
 
   it("deletes invites 30 days after they expired, open or not, and keeps the audit events", async () => {

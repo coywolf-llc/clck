@@ -51,7 +51,7 @@ import {
   usageStatement,
 } from "../../shared/importers/sql.ts";
 import type { DayTotal, DimTotal, LinkWriteResult } from "../../shared/importers/types.ts";
-import { ADMIN_RESERVE_ROWS } from "../budget.ts";
+import { clickLimits } from "../budget.ts";
 import type { Config } from "../config.ts";
 import type { ImportRunRow } from "../db/types.ts";
 
@@ -104,11 +104,8 @@ function scopeOf(ctx: StepContext): RunScope {
     domainId: ctx.domainId,
     runId: ctx.runId,
     today: dayOf(ctx.now),
-    limits: {
-      budget: ctx.config.d1WriteBudget,
-      reserve: ADMIN_RESERVE_ROWS,
-      maxClicks: ctx.config.maxClicksPerDay,
-    },
+    // The same numbers as the click statements and the daily job (src/budget.ts).
+    limits: clickLimits(ctx.config),
   };
 }
 

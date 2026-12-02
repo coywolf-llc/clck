@@ -1,4 +1,4 @@
-import { rowsLeft, type UsageNumbers, usedRows } from "../budget";
+import { jobRowsLeft, type UsageNumbers } from "../budget";
 import type { Config } from "../config";
 import { addCronRows } from "../db/write-usage";
 
@@ -31,7 +31,7 @@ export class Job {
   /** Rows of the last call. */
   private lastRows = 0;
   /** Used rows of today from the last `write_usage` read, and the rows this run wrote since. */
-  private usageRead = 0;
+  private usageRead: UsageNumbers | null = null;
   private sinceRead = 0;
 
   constructor(
@@ -78,12 +78,15 @@ export class Job {
    * ran after the count of earlier calls, so only the rows of the last call are not in it.
    */
   setUsage(usage: UsageNumbers | null | undefined): void {
-    this.usageRead = usedRows(usage);
+    this.usageRead = usage ?? null;
     this.sinceRead = this.lastRows;
   }
 
-  /** The rows that the job may still write today. `Infinity` when there is no budget. */
+  /**
+   * The rows that the job may still write today, after the room for today's clicks
+   * (`jobRowsLeft()` in src/budget.ts). `Infinity` when there is no budget.
+   */
   rowsLeft(): number {
-    return rowsLeft(this.config, this.usageRead + this.sinceRead);
+    return jobRowsLeft(this.config, this.usageRead, this.sinceRead);
   }
 }

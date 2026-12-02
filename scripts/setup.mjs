@@ -43,6 +43,7 @@ import {
 import { backupAndDeleteRecords, restoreDnsRecords } from "./lib/dns-backup.mjs";
 import { normalizeHostname } from "./lib/hostname.mjs";
 import { createIo } from "./lib/io.mjs";
+import { PLAN_NAMES, PLAN_VARS, planCommands, planOf } from "./lib/limits.mjs";
 import {
   ADMIN_TOKEN_PERMISSIONS,
   printPermissions,
@@ -56,6 +57,8 @@ import {
   setTopLevelString,
   setVar,
 } from "./lib/wrangler-config.mjs";
+
+export { PLAN_VARS, planCommands, planOf };
 
 const PLACEHOLDER_DOMAIN = "links.example.com";
 
@@ -337,42 +340,6 @@ export async function stepRateLimit(ctx) {
     if (error.kind === "permission")
       io.print("The setup token needs Zone > Zone WAF > Edit for it.");
   }
-}
-
-/**
- * The daily limits for each Workers plan (docs/setup.md, "Plan limits"). On the Free plan,
- * the D1 limits are for the whole account, and at a limit every redirect fails, so the app
- * stops its own writes before that. On the Paid plan, `0` means no limit.
- */
-export const PLAN_VARS = {
-  free: { D1_WRITE_BUDGET: "90000", MAX_CLICKS_PER_DAY: "7500", STORAGE_GUARD_MB: "400" },
-  paid: { D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0", STORAGE_GUARD_MB: "8000" },
-};
-
-const PLAN_NAMES = { free: "Workers Free plan", paid: "Workers Paid plan" };
-
-/**
- * `free` or `paid` when the three limit vars have the values of that plan, else `custom`.
- * A missing var has its Free plan default, as in src/config.ts.
- */
-export function planOf(vars = {}) {
-  for (const [plan, values] of Object.entries(PLAN_VARS)) {
-    const same = Object.entries(values).every(
-      ([name, value]) => String(vars?.[name] ?? PLAN_VARS.free[name]).trim() === value,
-    );
-    if (same) return plan;
-  }
-  return "custom";
-}
-
-/** The commands that set the limits of `plan`. */
-export function planCommands(plan) {
-  return [
-    ...Object.entries(PLAN_VARS[plan]).map(
-      ([name, value]) => `npm run cf -- vars set ${name} ${value} --no-deploy`,
-    ),
-    "npm run deploy",
-  ];
 }
 
 /**

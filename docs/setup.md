@@ -164,8 +164,8 @@ These limits have defaults that fit the Workers Free plan. Change them only when
 
 | Key | Default | Use |
 |---|---|---|
-| `vars.D1_WRITE_BUDGET` | `90000` | Rows that this install may write to D1 in one UTC day. Clicks, the daily job, and imports stop before it. The D1 limits are for the whole account, so lower this value when other D1 databases in the account write too. `0` means no budget (Workers Paid plan). |
-| `vars.MAX_CLICKS_PER_DAY` | `7500` | Clicks recorded in one UTC day. After it, redirects still work, but clicks are not recorded until 00:00 UTC. `0` means no limit (Workers Paid plan). |
+| `vars.D1_WRITE_BUDGET` | `90000` | Rows that this install may write to D1 in one UTC day. Clicks, the daily job, and imports stop before it. The D1 limits are for the whole account, so lower this value when other D1 databases in the account write too. A lower budget also lowers the clicks of a day (see [Plan limits](#plan-limits)). `0` means no budget (Workers Paid plan). |
+| `vars.MAX_CLICKS_PER_DAY` | `7500` | Clicks recorded in one UTC day. After it, redirects still work, but clicks are not recorded until 00:00 UTC. With a budget, the app never records more clicks than the budget pays for: `D1_WRITE_BUDGET` minus 5,000, divided by 11. `0` means no limit of its own (Workers Paid plan). |
 | `vars.STORAGE_GUARD_MB` | `400` | Database size in MB. Above it, the daily job shows a warning in the admin and deletes the oldest raw clicks that are already in the daily totals, never the last 7 days. If that is not enough, it deletes the oldest breakdown rows (referrer, country, device, browser, OS). Link and domain totals are never deleted. `0` turns it off. The Free plan allows 500 MB. |
 
 Each value is a whole number. Any other value means the default. `npm run deploy` warns about a value that is not valid. A var that is missing from `wrangler.jsonc` also has its default.
@@ -484,7 +484,7 @@ These changes need you to type the name first (or `--confirm <NAME>` without a t
 
 `secrets set` checks the length: `ENCRYPTION_KEY` and `SESSION_SECRET` need at least 32 characters, and `SETUP_TOKEN` needs at least 16. The value that you type is hidden. If your terminal cannot hide it, the command stops. Then pipe the value in through stdin, for example `npm run cf -- secrets set <NAME> --confirm <NAME> < file-with-the-value`. Delete the file after that.
 
-`vars set` checks the value: `UNIQUE_VISITORS` is `on` or `off`, `RAW_CLICK_RETENTION_DAYS` is a whole number of days from 2 to 3650, and `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` are whole numbers (`0` means no limit). A deploy writes the variables from `wrangler.jsonc`, so change them there (or with `vars set`), not in the dashboard. Secrets are not in `wrangler.jsonc`. A deploy keeps them.
+`vars set` checks the value: `UNIQUE_VISITORS` is `on` or `off`, `RAW_CLICK_RETENTION_DAYS` is a whole number of days from 2 to 3650, and `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` are whole numbers (`0` means no limit). It warns when `D1_WRITE_BUDGET` does not pay for `MAX_CLICKS_PER_DAY`, and when it leaves no room for clicks. `npm run deploy` prints the same warnings. A deploy writes the variables from `wrangler.jsonc`, so change them there (or with `vars set`), not in the dashboard. Secrets are not in `wrangler.jsonc`. A deploy keeps them.
 
 Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 
@@ -768,8 +768,10 @@ These are the Workers Free plan limits that apply to this app:
 The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, and imports check it. 5,000 rows of it are kept for the admin and the APIs.
 
 - When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC.
-- The daily job stops where the budget ends and goes on the next day.
+- The daily job stops where the budget ends and goes on the next day. It keeps the rows that the clicks of the rest of the day can still need, so the job never takes the place of a click. A domain with a day that does not fit waits, and the other domains go on.
 - If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
+- The budget also limits the clicks of a day, so that the daily job can always roll up one day of clicks inside one day's budget. The app records at most (`D1_WRITE_BUDGET` minus 5,000) divided by 11 clicks each day, also when `MAX_CLICKS_PER_DAY` is higher or `0`. With `50000`, that is 4,090 clicks. With the default `90000`, it is 7,727, so the default `MAX_CLICKS_PER_DAY` of 7,500 applies. `npm run deploy` and `npm run cf -- vars set` warn when the budget sets the limit.
+- A `D1_WRITE_BUDGET` from `1` to `5010` leaves no room for a click. The app then records no click. Redirects still work.
 - 7,500 clicks each day fit in every case. When most clicks go to a few links, the daily job writes fewer rows, and about 18,000 clicks each day fit. If you raise `MAX_CLICKS_PER_DAY`, check the daily job (see [Troubleshooting](#the-daily-job)). A domain that falls behind more each day needs a lower limit.
 
 ### Workers Paid plan
@@ -857,7 +859,19 @@ The value has these fields. Times are milliseconds since 1970-01-01 UTC.
 | Code | Meaning | Fix |
 |---|---|---|
 | `ok` | The step finished. | None. |
-| `budget` | The step stopped at the write budget. The rest waits for the next day. | None, if `lag_days` goes down in the next days. If it grows, lower `MAX_CLICKS_PER_DAY`, or use the Workers Paid plan. |
+| `budget` | The step stopped at the write budget. The rest waits for the next day. In the rollup, a domain with a day that does not fit waits, and the other domains go on. | None, if `lag_days` goes down in the next days. If it grows, see [A day that does not fit in the budget](#a-day-that-does-not-fit-in-the-budget). |
 | `calls` | The step stopped at the limit of 40 D1 calls for each run. The rest waits for the next day. | None. This happens after a long pause, or with many domains. |
 | `d1_error` | D1 refused a query. The other steps still ran. Pruning and the storage guard never delete raw clicks that are not in the daily totals. | Wait for the next run. If the code stays for several days, check the [Cloudflare status page](https://www.cloudflarestatus.com/) and open an issue. |
+
+#### A day that does not fit in the budget
+
+The app records only as many clicks in a day as the budget pays for, so this does not happen with settings that stay the same. It can happen after you lower `D1_WRITE_BUDGET`: a day that was recorded with the higher budget can need more rows than the new budget allows. Then `rollup` has the code `budget` every day and `lag_days` grows for that domain. A lower `MAX_CLICKS_PER_DAY` does not help, because the day is already recorded.
+
+Raise the budget for one run of the daily job. The day needs 5,000 rows plus 10 rows for each of its clicks. For a day with 7,500 clicks, that is `80000`:
+
+```sh
+npm run cf -- vars set D1_WRITE_BUDGET 80000 --deploy
+```
+
+Wait for the next run of the daily job (06:17 UTC), and check that `lag_days` went down. Then set your own value again with the same command. The D1 limit of 100,000 rows each day is for the whole account, so on that day the other D1 databases in the account must write less. Raw clicks of a day that is not rolled up are never deleted.
 

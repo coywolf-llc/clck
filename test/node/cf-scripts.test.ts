@@ -555,6 +555,31 @@ describe("npm run cf", () => {
     ]);
   });
 
+  it("warns when the write budget does not pay for the click limit (R2, R3)", async () => {
+    const { spawn } = fakeSpawn();
+    const set = async (name: string, value: string) => {
+      const io = fakeIo();
+      expect(
+        await runCf(["vars", "set", name, value, "--no-deploy"], deps({ spawn, io: io.io })),
+      ).toBe(0);
+      return io.out.join("\n");
+    };
+    // 50,000 - 5,000 reserved pay for 4,090 clicks at 11 rows. MAX_CLICKS_PER_DAY is 7,500.
+    const low = await set("D1_WRITE_BUDGET", "50000");
+    expect(low).toMatch(/WARNING: .*D1_WRITE_BUDGET \(50000\) pays for 4090 clicks a day/);
+    expect(low).toContain("records at most 4090 clicks a day");
+    // A click limit that the budget pays for: no warning.
+    expect(await set("MAX_CLICKS_PER_DAY", "4000")).not.toContain("WARNING");
+    // No click limit with a budget: the budget sets one.
+    expect(await set("MAX_CLICKS_PER_DAY", "0")).toMatch(/MAX_CLICKS_PER_DAY is 0 \(no limit\)/);
+    // A budget at or under the reserve: no click is recorded.
+    expect(await set("D1_WRITE_BUDGET", "1000")).toMatch(/WARNING: .*The Worker records no click/);
+    // The Paid plan values and the Free plan values: no warning.
+    expect(await set("D1_WRITE_BUDGET", "0")).not.toContain("WARNING");
+    expect(await set("D1_WRITE_BUDGET", "90000")).toContain("WARNING");
+    expect(await set("MAX_CLICKS_PER_DAY", "7500")).not.toContain("WARNING");
+  });
+
   it("needs the name typed to change PRIMARY_DOMAIN", async () => {
     writeFileSync(configPath, wc.addCustomDomainRoute(read(), "go.example.org"));
     const { spawn } = fakeSpawn();

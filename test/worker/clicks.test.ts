@@ -879,6 +879,47 @@ describe("recording clicks", () => {
       expect(await storedClicks()).toHaveLength(1);
     });
 
+    it("a budget at or under the reserve records no click, also on a day with no usage row (R3)", async () => {
+      // 1,000 is under the reserve. 5,010 leaves 10 rows: less than the 11 of one click.
+      for (const budget of ["1000", "5000", "5010"]) {
+        await env.DB.prepare("DELETE FROM write_usage").run();
+        const recorder = isolate(fixedSource({ now: NOW, sample: "never" }));
+        for (let i = 0; i < 3; i++) {
+          const res = await openLink(`${TWO}/a`, {
+            headers: PERSON,
+            env: { D1_WRITE_BUDGET: budget },
+            recorder,
+          });
+          expect(res.status).toBe(301);
+        }
+        expect(await storedClicks()).toEqual([]);
+        // The admin shows that clicks are stopped, and no click was counted.
+        expect(await writeUsage(D)).toMatchObject({ click_rows: 0, clicks_stopped: 1 });
+      }
+      // A sampled click adds nothing either.
+      const sampled = isolate(fixedSource({ now: NOW, sample: "always" }));
+      await openLink(`${TWO}/a`, {
+        headers: PERSON,
+        env: { D1_WRITE_BUDGET: "1000" },
+        recorder: sampled,
+      });
+      expect(await storedClicks()).toEqual([]);
+      expect(await writeUsage(D)).toMatchObject({ click_rows: 0, clicks_stopped: 1 });
+    });
+
+    it("a low budget caps the clicks of a day, so the day can always be rolled up (R2)", async () => {
+      // 1,100 rows after the reserve pay for 100 clicks at 11 rows each. MAX_CLICKS_PER_DAY
+      // allows 7,500, and the budget alone would allow 1,100 clicks.
+      const vars = { D1_WRITE_BUDGET: String(5_000 + 1_100), MAX_CLICKS_PER_DAY: "7500" };
+      const recorder = isolate(fixedSource({ now: NOW, sample: "counter" }));
+      for (let i = 0; i < 130; i++) {
+        await openLink(`${TWO}/a`, { headers: PERSON, env: vars, recorder });
+      }
+      // click_rows moves in steps of 16: it passes 100 at the 112th click.
+      expect(await storedClicks()).toHaveLength(112);
+      expect(await writeUsage(D)).toMatchObject({ click_rows: 112, clicks_stopped: 1 });
+    });
+
     it("0 means no limit", async () => {
       await seedUsage({ day: D, click_rows: 1e6, import_rows: 1e6, cron_rows: 1e6 });
       const recorder = isolate(fixedSource({ now: NOW, sample: "always" }));

@@ -338,6 +338,38 @@ export function listLinks(db: D1Database, domainId: number, f: ListFilter): Prom
 }
 
 /**
+ * Inserts the `link_totals` row of links that have none, for links made at or after
+ * `since`, at most `limit` links. Every link gets its row with the link (see
+ * `insertLink`). Only a Worker from before `link_totals_sort` (migration 0004) makes a
+ * link without one: during an update, the old Worker still runs between the migration and
+ * the deploy. Such a link is missing from the order "Clicks, all time" until this runs.
+ *
+ * For each domain it walks `links_domain_created` from the newest link down to `since`.
+ * A new row starts at the YOURLS offset of the link: a link with no row has no rolled-up
+ * clicks, because the rollup makes the row. Each insert writes 2 rows (the row and its
+ * index row).
+ */
+export function insertMissingLinkTotals(
+  db: D1Database,
+  since: number,
+  limit: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO link_totals (domain_id, link_id, sort_clicks)
+     SELECT l.domain_id, l.id, l.imported_click_offset
+     FROM domains d
+     JOIN links l ON l.domain_id = d.id AND l.created_at >= ?1
+     WHERE NOT EXISTS (SELECT 1 FROM link_totals t
+                       WHERE t.domain_id = l.domain_id AND t.link_id = l.id)
+     LIMIT ?2
+     ON CONFLICT (domain_id, link_id) DO NOTHING`,
+    since,
+    limit,
+  );
+}
+
+/**
  * `link_totals.sort_clicks` is the all-time clicks of a link for the order "Clicks, all
  * time" (Q52): the YOURLS offset and the live and imported clicks up to the last rollup.
  * Clicks of the days that are not rolled up yet (today) are not in the order.

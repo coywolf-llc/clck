@@ -22,7 +22,8 @@ import {
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { handleRequest } from "../../src/app";
 import { createSession } from "../../src/auth/sessions";
-import { ADMIN_RESERVE_ROWS, ROLLUP_ROWS_PER_CLICK } from "../../src/budget";
+import { ADMIN_RESERVE_ROWS, clickLimits, ROLLUP_ROWS_PER_CLICK } from "../../src/budget";
+import { readConfig } from "../../src/config";
 import { runDailyJob } from "../../src/cron/index";
 import type { AppEnv } from "../../src/env";
 import { ADMIN_CSP } from "../../src/http/security-headers";
@@ -1282,9 +1283,12 @@ describe("YOURLS import through the admin API", () => {
     const budget = async () =>
       (await client.ok<{ budget: { allowed: number | null; resetsAt: string } }>("GET", "/runs"))
         .budget;
-    // 6,000 - 5,000 reserved - 42 used today - 68 clicks that can still come today
+    // The click limit of the day is the one of the click statements (src/budget.ts): 100,
+    // but a budget of 1,000 rows after the reserve pays for 90 clicks at 11 rows each.
+    expect(clickLimits(readConfig(limits)).maxClicks).toBe(90);
+    // 6,000 - 5,000 reserved - 42 used today - 58 clicks that can still come today
     // - 9 rows for each of the 16 clicks of yesterday (the daily job has not run today).
-    const expected = 6000 - ADMIN_RESERVE_ROWS - 42 - (100 - 32) - CRON_ROWS_PER_CLICK * 16;
+    const expected = 6000 - ADMIN_RESERVE_ROWS - 42 - (90 - 32) - CRON_ROWS_PER_CLICK * 16;
     expect(await budget()).toEqual({
       allowed: expected,
       resetsAt: new Date(dayStart(today + 1)).toISOString(),
