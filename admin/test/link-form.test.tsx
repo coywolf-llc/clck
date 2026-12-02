@@ -4,8 +4,8 @@ import { normalizeUtm } from "../../shared/utm";
 import { CASE_CHANNELS, CHANNEL_LINK_CASES } from "../../test/fixtures/channel-links";
 import { ApiError, clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
-import { budgetText, previewLinks } from "../src/links";
-import { goTo, ME, mockApi } from "./helpers";
+import { budgetText, healthBadge, previewLinks, safetyBadge } from "../src/links";
+import { goTo, liveRegionText, ME, mockApi } from "./helpers";
 
 const NOW = "2026-12-01T00:00:00.000Z";
 const CHANNELS = CASE_CHANNELS.map((c, i) => ({ ...c, position: i, created_at: NOW }));
@@ -883,3 +883,277 @@ function localInput(iso: string): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
+
+describe("destination checks: link health and Safe Browsing (Task 10)", () => {
+  const AT = "2026-12-01T06:47:00.000Z";
+  const HOUR = 60 * 60_000;
+  const KEY_ME = { ...ME, linkHealth: true, safeBrowsing: true };
+  const CHECKED = link(10, "launch", {
+    expires_at: null,
+    max_clicks: null,
+    counted_clicks: 0,
+    has_password: false,
+    preview: false,
+    path_passthrough: false,
+    targeting: null,
+    active: true,
+    inactive_reason: null,
+    health: { status: "ok", code: 200, hops: 0, reason: null, checked_at: AT },
+    safety: { status: "ok", threat: null, checked_at: AT },
+  });
+
+  function editRoutes(me: unknown, linkValue: Record<string, unknown>, extra = {}) {
+    return {
+      "GET /me": () => ({ body: me }),
+      "GET /domains/1/links/10": () => ({
+        body: { link: linkValue, group: null, password_lock: null },
+      }),
+      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
+      ...extra,
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("words every health status and every Safe Browsing result, never with a color alone", () => {
+    const h = (o: Record<string, unknown>) =>
+      healthBadge({
+        status: null,
+        code: null,
+        hops: null,
+        reason: null,
+        checked_at: null,
+        ...o,
+      } as never);
+    expect(h({})).toEqual({ text: "Link health: not checked yet", tone: "neutral" });
+    expect(h({ status: "ok", code: 200, hops: 0 })).toEqual({
+      text: "200 OK · no redirect chain",
+      tone: "ok",
+    });
+    expect(h({ status: "ok", code: 204, hops: 2 }).text).toBe("204 No Content · 2 redirects");
+    expect(h({ status: "ok", code: 200, hops: 1 }).text).toBe("200 OK · 1 redirect");
+    expect(h({ status: "failing", code: 404, hops: 0 })).toEqual({
+      text: "Failing: 404 Not Found (one failed check)",
+      tone: "warn",
+    });
+    expect(h({ status: "broken", code: 410 })).toEqual({ text: "Broken: 410 Gone", tone: "warn" });
+    expect(h({ status: "broken", reason: "timeout" }).text).toBe(
+      "Broken: no answer within 5 seconds",
+    );
+    expect(h({ status: "unknown", code: 403 }).text).toBe("Health unknown: 403 Forbidden");
+    expect(h({ status: "unknown", reason: "own_host" }).text).toBe(
+      "Health unknown: a host of this install",
+    );
+    expect(h({ status: "unknown", code: 599 }).text).toBe("Health unknown: 599");
+
+    const now = Date.parse(AT);
+    const sb = (o: Record<string, unknown>) =>
+      safetyBadge({ status: null, threat: null, checked_at: null, ...o } as never, now);
+    expect(sb({})).toEqual({ text: "Safe Browsing: not checked yet", tone: "neutral" });
+    expect(sb({ status: "ok", checked_at: AT })).toEqual({
+      text: "Safe Browsing: no match",
+      tone: "ok",
+    });
+    expect(sb({ status: "flagged", threat: "SOCIAL_ENGINEERING" })).toEqual({
+      text: "Safe Browsing: may be unsafe (suspected phishing (social engineering))",
+      tone: "danger",
+    });
+    const young = new Date(now - 23 * HOUR).toISOString();
+    const old = new Date(now - 25 * HOUR).toISOString();
+    expect(sb({ status: "pending", checked_at: young }).text).toBe(
+      "Safe Browsing: not checked yet",
+    );
+    expect(sb({ status: "pending", checked_at: old })).toEqual({
+      text: "Safe Browsing: not checked for more than 24 hours",
+      tone: "warn",
+    });
+    // Never "safe" or "clean".
+    for (const b of [sb({ status: "ok" }), sb({})]) expect(b.text).not.toMatch(/clean|: safe/i);
+  });
+
+  it("shows the stored results under the destination, with their times, and queues a check", async () => {
+    goTo("/admin/links/10");
+    const { calls } = mockApi(
+      editRoutes(KEY_ME, CHECKED, {
+        "POST /domains/1/links/10/check": () => ({
+          body: { queued: true, health: true, safety: true },
+        }),
+      }),
+    );
+    render(<App />);
+    const list = await screen.findByRole("list", { name: "Destination checks" });
+    expect([...list.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "200 OK · no redirect chain",
+      "Safe Browsing: no match",
+    ]);
+    expect(
+      screen.getByText(
+        "Link health checked Dec 1, 06:47 UTC. Safe Browsing checked Dec 1, 06:47 UTC.",
+      ),
+    ).toBeTruthy();
+    // Nothing is asked when the field loses focus.
+    const field = screen.getByLabelText("Long URL");
+    fireEvent.blur(field);
+    expect(calls.some((c) => c.path.includes("/check"))).toBe(false);
+    // The status region is in the page before the result.
+    const status = list
+      .closest(".destination-check")
+      ?.querySelector('[role="status"]') as HTMLElement;
+    expect(status.textContent).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Check on the next run" }));
+    await waitFor(() => expect(status.textContent).toBe("Queued for the next run (06:47 UTC)."));
+    const sent = calls.filter((c) => c.path === "/domains/1/links/10/check");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.method).toBe("POST");
+    expect(liveRegionText()).toContain("Queued for the next run (06:47 UTC).");
+    // A queue is not a save.
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    // A new destination in the field: the results are for the saved one.
+    fireEvent.input(field, { target: { value: "https://example.com/new" } });
+    expect(screen.getByText(/These results are for the saved destination\./)).toBeTruthy();
+  });
+
+  it("shows no health badge and no button with LINK_HEALTH off and no key", async () => {
+    goTo("/admin/links/10");
+    mockApi(editRoutes({ ...ME, linkHealth: false, safeBrowsing: false }, CHECKED));
+    render(<App />);
+    await screen.findByLabelText("Long URL");
+    expect(screen.queryByRole("list", { name: "Destination checks" })).toBeNull();
+    expect(screen.queryByText("200 OK · no redirect chain")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Check on the next run" })).toBeNull();
+  });
+
+  it("shows only Safe Browsing with LINK_HEALTH off and a key", async () => {
+    goTo("/admin/links/10");
+    mockApi(editRoutes({ ...ME, linkHealth: false, safeBrowsing: true }, CHECKED));
+    render(<App />);
+    const list = await screen.findByRole("list", { name: "Destination checks" });
+    expect([...list.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "Safe Browsing: no match",
+    ]);
+    expect(screen.getByRole("button", { name: "Check on the next run" })).toBeTruthy();
+  });
+
+  it("shows the red warning with Google's line for a flagged link", async () => {
+    goTo("/admin/links/10");
+    mockApi(
+      editRoutes(KEY_ME, {
+        ...CHECKED,
+        safety: { status: "flagged", threat: "MALWARE", checked_at: AT },
+      }),
+    );
+    render(<App />);
+    expect(await screen.findByText("This link may be unsafe.")).toBeTruthy();
+    expect(screen.getByText(/as suspected malware\./)).toBeTruthy();
+    expect(screen.getByText("Safe Browsing: may be unsafe (suspected malware)").className).toBe(
+      "badge danger",
+    );
+    expect(
+      screen.getByRole("link", { name: "Advisory provided by Google" }).getAttribute("href"),
+    ).toBe("https://developers.google.com/safe-browsing/v4/advisory");
+    expect(
+      screen.getByRole("link", { name: "Learn more about malware" }).getAttribute("href"),
+    ).toBe("https://developers.google.com/search/docs/monitor-debug/security/malware");
+  });
+
+  it("says when a new link is checked, and asks nothing while the URL is typed", async () => {
+    goTo("/admin/links/new");
+    const { calls } = mockApi(routes({ "GET /me": () => ({ body: KEY_ME }) }));
+    render(<App />);
+    expect(
+      await screen.findByText(
+        "Safe Browsing checks the destination when you save. Link health checks it in the next checks run (06:47 UTC).",
+      ),
+    ).toBeTruthy();
+    const field = screen.getByLabelText("Long URL");
+    fireEvent.input(field, { target: { value: "https://example.com/post" } });
+    fireEvent.blur(field);
+    expect(calls.some((c) => c.path.includes("check") && !c.path.includes("slug-check"))).toBe(
+      false,
+    );
+    expect(screen.queryByRole("button", { name: "Check on the next run" })).toBeNull();
+  });
+
+  it("says Checked in the next checks run for a new link without a key", async () => {
+    goTo("/admin/links/new");
+    mockApi(routes({ "GET /me": () => ({ body: { ...ME, linkHealth: true } }) }));
+    render(<App />);
+    expect(await screen.findByText("Checked in the next checks run (06:47 UTC).")).toBeTruthy();
+  });
+
+  it("shows a refused save (422) at the destination field, with Google's links", async () => {
+    goTo("/admin/links/new");
+    mockApi(
+      routes({
+        "GET /me": () => ({ body: KEY_ME }),
+        "POST /domains/1/links": () => ({
+          status: 422,
+          body: {
+            error: {
+              code: "unsafe_destination",
+              message:
+                "This destination may be unsafe (suspected malware). Advisory provided by Google.",
+              field: "destination",
+              threat: "MALWARE",
+            },
+          },
+        }),
+      }),
+    );
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    const field = screen.getByLabelText("Long URL");
+    await waitFor(() => expect(field.getAttribute("aria-invalid")).toBe("true"));
+    const errorId = (field.getAttribute("aria-describedby") ?? "")
+      .split(" ")
+      .find((id) => id.endsWith("-error")) as string;
+    expect(document.getElementById(errorId)?.textContent).toBe(
+      "Error: This destination may be unsafe (suspected malware).",
+    );
+    expect(screen.getByText(/Not saved\./)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Advisory provided by Google" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Learn more about malware" })).toBeTruthy();
+    // The error summary names the problem and links to the field.
+    expect(
+      screen.getByRole("link", { name: "This destination may be unsafe (suspected malware)." }),
+    ).toBeTruthy();
+  });
+
+  it("shows a refused destination of a targeting rule at the rule's field", async () => {
+    goTo("/admin/links/new");
+    mockApi(
+      routes({
+        "GET /me": () => ({ body: KEY_ME }),
+        "POST /domains/1/links": () => ({
+          status: 422,
+          body: {
+            error: {
+              code: "unsafe_destination",
+              message:
+                "The destination of this targeting rule may be unsafe (suspected phishing (social engineering)). Advisory provided by Google.",
+              field: "targeting.rules.0.destination",
+              threat: "SOCIAL_ENGINEERING",
+            },
+          },
+        }),
+      }),
+    );
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    expect(
+      await screen.findByRole("link", {
+        name: /The destination of this targeting rule may be unsafe/,
+      }),
+    ).toBeTruthy();
+    expect(screen.getByRole("link", { name: /Learn more about phishing/ })).toBeTruthy();
+  });
+});

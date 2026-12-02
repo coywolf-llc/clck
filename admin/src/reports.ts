@@ -102,7 +102,33 @@ export interface UsageNotes {
     thresholds_capped?: number | null;
   } | null;
   rollup_day: string | null;
+  /** The status of the last checks run (Phase 4), or null before the first run. */
+  checks_status?: {
+    started_at: string | null;
+    ended_at: string | null;
+    last_ok_at: string | null;
+    steps: Partial<Record<CheckStepName, CheckCode>>;
+    health_share: number | null;
+    safety_share: number | null;
+    counts: Partial<Record<string, number>>;
+  } | null;
+  /** Why the checks run needs the owner's attention. */
+  checks_warnings?: ChecksWarning[];
 }
+
+export type CheckStepName = "fathom" | "safety" | "health" | "fathom_old";
+export type CheckCode =
+  | "ok"
+  | "off"
+  | "budget"
+  | "calls"
+  | "late"
+  | "limit"
+  | "auth"
+  | "rate"
+  | "error"
+  | "d1_error";
+export type ChecksWarning = "never_ran" | "no_end" | "late" | "step_failed";
 
 /** `GET /domains/:domainId/stats`. `usage` is for the owner only. */
 export interface DomainStats extends DayReport {

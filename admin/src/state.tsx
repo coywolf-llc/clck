@@ -34,6 +34,10 @@ export interface Me {
    * form then shows the note on the CPU time of a link password. Missing means true.
    */
   freePlanValues?: boolean;
+  /** `LINK_HEALTH` is on: the checks run sends health checks. Missing means on. */
+  linkHealth?: boolean;
+  /** A Safe Browsing key is set (never the key). Missing means no key. */
+  safeBrowsing?: boolean;
 }
 
 /** The active domain: a domain ID, or "all" for the read-only "All domains" view. */

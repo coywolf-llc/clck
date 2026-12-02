@@ -622,7 +622,9 @@ describe("the redirect (Q116)", () => {
     expect(html).toContain(
       `<a href="${ADVISORY_URL}" rel="noopener noreferrer">Advisory provided by Google</a>`,
     );
-    expect(html).toContain(`href="${THREAT_LEARN_MORE.MALWARE}"`);
+    expect(html).toContain(
+      `<a href="${THREAT_LEARN_MORE.MALWARE}" rel="noopener noreferrer">Learn more about malware</a>`,
+    );
     expect(html).toContain(">Continue anyway</a>");
     // The final URL with its UTM values, escaped, as text and as the one link.
     const shown = "https://bad.example/a?b=%3Cc%3E&amp;d=%22e%22&amp;utm_source=news";

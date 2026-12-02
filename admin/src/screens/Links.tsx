@@ -5,6 +5,7 @@ import { SLUG_PROBLEM_TEXT, slugProblem } from "../../../shared/slug";
 import { ApiError, apiFetch, apiReport, errorMessage } from "../api/client";
 import { Sparkline, type Stat, StatCards, sparklineLabel } from "../components/charts";
 import { CopyButton, copyWhenReady } from "../components/copy";
+import { GoogleAdvisory } from "../components/destination-check";
 import { ConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
@@ -12,6 +13,10 @@ import { QrDialog, type QrTarget } from "../components/qr";
 import { TableWrap } from "../components/table";
 import { focusSoon } from "../focus";
 import {
+  CHECKS_RUN_TIME,
+  type ChecksOn,
+  checkNotes,
+  checksOn,
   type LinkItem,
   type MadeLinks,
   makeLinksMessage,
@@ -19,6 +24,8 @@ import {
   SOURCE_LABELS,
 } from "../links";
 import {
+  type CheckCode,
+  type CheckStepName,
   changeText,
   type DomainStats,
   dateTime,
@@ -52,9 +59,23 @@ type ChannelsMode = "fold" | "only" | "all";
 /** The `state` filter (Phase 4): every link, or the links that redirect, expired, or used up. */
 type StateFilter = "" | "active" | "expired" | "limit_reached";
 
+/** The destination filters of Main.dc.html: broken destinations, or flagged by Safe Browsing. */
+type DestinationFilter = "" | "broken" | "flagged";
+
+/** The counts of the destination filters, from the list answer (index reads, Phase 4). */
+interface FilterCounts {
+  broken: number;
+  flagged: number;
+}
+
 /** "4 channel links". */
 function channelLinksText(n: number): string {
   return `${n} channel ${n === 1 ? "link" : "links"}`;
+}
+
+/** "3 broken destinations". */
+function brokenText(n: number): string {
+  return `${formatNumber(n)} broken ${n === 1 ? "destination" : "destinations"}`;
 }
 
 /**
@@ -70,6 +91,8 @@ export function Links() {
   const [sort, setSort] = useState<Sort>("newest");
   const [channelsMode, setChannelsMode] = useState<ChannelsMode>("fold");
   const [state, setState] = useState<StateFilter>("");
+  const [dest, setDest] = useState<DestinationFilter>("");
+  const [counts, setCounts] = useState<FilterCounts>({ broken: 0, flagged: 0 });
   // Goes up when a link is made here, so the list reads again.
   const [version, setVersion] = useState(0);
   const [items, setItems] = useState<LinkItem[]>([]);
@@ -97,6 +120,8 @@ export function Links() {
     if (!all && sort !== "newest") params.set("sort", sort);
     if (!all && channelsMode !== "fold") params.set("channels", channelsMode);
     if (!all && state) params.set("state", state);
+    if (!all && dest === "broken") params.set("health", "broken");
+    if (!all && dest === "flagged") params.set("safety", "flagged");
     if (cursor) params.set("cursor", cursor);
     if (all) return `/links?scope=all${params.size ? `&${params}` : ""}`;
     return `/domains/${active}/links${params.size ? `?${params}` : ""}`;
@@ -113,10 +138,16 @@ export function Links() {
       async () => {
         setLoading(true);
         try {
-          const res = await apiFetch<{ links: LinkItem[]; nextCursor: string | null }>(pathFor());
+          const res = await apiFetch<{
+            links: LinkItem[];
+            nextCursor: string | null;
+            broken?: number;
+            flagged?: number;
+          }>(pathFor());
           if (!current()) return;
           setItems(res.links);
           setNext(res.nextCursor);
+          setCounts({ broken: res.broken ?? 0, flagged: res.flagged ?? 0 });
           setFailed(null);
         } catch (error) {
           if (current()) setFailed(errorMessage(error));
@@ -127,7 +158,7 @@ export function Links() {
       query ? 250 : 0,
     );
     return () => clearTimeout(timer);
-  }, [active, query, tag, source, sort, channelsMode, state, version]);
+  }, [active, query, tag, source, sort, channelsMode, state, dest, version]);
 
   // "Search links for …" in the command palette: the search comes in memory, and the focus
   // goes to the search box.
@@ -188,6 +219,22 @@ export function Links() {
       toast(errorMessage(error));
     }
   };
+
+  const on = checksOn(me);
+  // A filter button shows while its links exist, and while it is pressed.
+  const toggleDest = (value: Exclude<DestinationFilter, "">) =>
+    setDest((d) => (d === value ? "" : value));
+  const chips: { value: Exclude<DestinationFilter, "">; text: string; tone: string }[] = [];
+  if (!all && (counts.broken > 0 || dest === "broken")) {
+    chips.push({ value: "broken", text: brokenText(counts.broken), tone: "warn" });
+  }
+  if (!all && (counts.flagged > 0 || dest === "flagged")) {
+    chips.push({
+      value: "flagged",
+      text: `${formatNumber(counts.flagged)} flagged`,
+      tone: "danger",
+    });
+  }
 
   const subtitle = all
     ? "All domains · read only"
@@ -326,6 +373,37 @@ export function Links() {
         </form>
       </search>
 
+      {chips.length > 0 ? (
+        <fieldset class="filter-chips">
+          <legend class="visually-hidden">Destination filters</legend>
+          {chips.map((c) => (
+            <button
+              key={c.value}
+              id={`filter-${c.value}`}
+              type="button"
+              class={`filter-chip ${c.tone}`}
+              aria-pressed={dest === c.value ? "true" : "false"}
+              onClick={() => toggleDest(c.value)}
+            >
+              {c.text}
+            </button>
+          ))}
+        </fieldset>
+      ) : null}
+
+      {!all && counts.flagged > 0 ? (
+        <FlaggedLinksNote
+          count={counts.flagged}
+          keySet={on.safety}
+          shown={dest === "flagged"}
+          onShow={() => {
+            setDest("flagged");
+            // The button goes away: the focus goes to the pressed filter button.
+            focusSoon("filter-flagged");
+          }}
+        />
+      ) : null}
+
       {failed ? (
         <p class="error-text" role="alert">
           {failed}
@@ -334,7 +412,7 @@ export function Links() {
 
       {!loading && items.length === 0 && !failed ? (
         <div class="card stack">
-          <p>{query || tag || source || state ? "No links match." : "No links yet."}</p>
+          <p>{query || tag || source || state || dest ? "No links match." : "No links yet."}</p>
           {canEditLinks && !query ? (
             <p>
               <a href="/admin/links/new">Make your first link</a>
@@ -397,7 +475,7 @@ export function Links() {
                       {link.channel ? (
                         <span class="small muted">Channel link: {link.channel}</span>
                       ) : null}
-                      <RuleNotes link={link} />
+                      <RuleNotes link={link} on={all ? null : on} />
                       {!all && !link.channel && (link.channel_links ?? 0) > 0 ? (
                         // Its channel links and their clicks are in its analytics (Q92).
                         <a class="small" href={`/admin/links/${link.id}/stats`}>
@@ -656,19 +734,64 @@ function QuickShorten(props: { domain: DomainInfo; onMade: (link: LinkItem) => v
 /**
  * The notes of a row for the rules of the link (Main.dc.html): "Expired", "Click limit
  * reached", "Expires …", "37 of 100 clicks", "Password protected", "Targeting", "A/B test",
- * "Preview page", and "Path passthrough". Words, never a color alone.
+ * "Preview page", and "Path passthrough". Then the notes of its destination checks:
+ * "Destination returns 404", "Flagged by Safe Browsing", "Not checked by Safe Browsing".
+ * Words, never a color alone.
  */
-function RuleNotes(props: { link: LinkItem }) {
-  const notes = ruleNotes(props.link);
+function RuleNotes(props: { link: LinkItem; on: ChecksOn | null }) {
+  const notes = ruleNotes(props.link).map((n) => ({
+    text: n.text,
+    cls: n.warn ? "badge warn" : "badge",
+  }));
+  if (props.on) {
+    for (const n of checkNotes(props.link, props.on)) {
+      notes.push({ text: n.text, cls: n.tone === "danger" ? "badge danger" : "badge warn" });
+    }
+  }
   if (notes.length === 0) return null;
   return (
     <ul class="tags">
       {notes.map((n) => (
-        <li key={n.text} class={n.warn ? "badge warn" : "badge"}>
+        <li key={n.text} class={n.cls}>
           {n.text}
         </li>
       ))}
     </ul>
+  );
+}
+
+/**
+ * The red warning of the links list for flagged links (Q116), for every member of the domain,
+ * with Google's line. It never says that a destination is unsafe without "may".
+ */
+function FlaggedLinksNote(props: {
+  count: number;
+  keySet: boolean;
+  shown: boolean;
+  onShow: () => void;
+}) {
+  const n = props.count;
+  return (
+    <div class="note danger stack-sm">
+      <p>
+        <strong>
+          {formatNumber(n)} {n === 1 ? "link may have" : "links may have"} an unsafe destination.
+        </strong>{" "}
+        Google Safe Browsing lists {n === 1 ? "a destination of it" : "their destinations"} as
+        suspected malware, phishing, or unwanted software.{" "}
+        {props.keySet
+          ? "Visitors see a warning page before the destination."
+          : "No Safe Browsing key is set now, so visitors are redirected as before."}
+      </p>
+      {props.shown ? null : (
+        <p>
+          <button type="button" class="button small" onClick={props.onShow}>
+            Show flagged links
+          </button>
+        </p>
+      )}
+      <GoogleAdvisory threat={null} />
+    </div>
   );
 }
 
@@ -826,12 +949,80 @@ export function jobProblems(
   return out;
 }
 
-/** The notes for the owner: clicks stopped today, the storage warning, and the daily job. */
+/** The steps of the checks run, in words. */
+const CHECK_STEP_TEXT: Record<CheckStepName, string> = {
+  fathom: "Fathom",
+  safety: "Safe Browsing",
+  health: "Link health",
+  fathom_old: "Fathom, older days",
+};
+
+/** The codes of a step that failed, in words (docs/setup.md, "The checks run"). */
+const CHECK_CODE_TEXT: Partial<Record<CheckCode, string>> = {
+  auth: "the service refused the key or the token",
+  error: "the service failed or did not answer",
+  d1_error: "the database refused a query",
+};
+
+/**
+ * Why the checks run (the second Cron Trigger, Phase 4) needs the owner's attention, from the
+ * fixed codes of `checks_warnings` and the numbers of the last run, or an empty list:
+ * - `never_ran`: no run yet while a step is on (the second Cron Trigger may be missing),
+ * - `no_end`: the last run did not end (Cloudflare ended it),
+ * - `late`: the last run started more than 36 hours ago,
+ * - `step_failed`: a step ended with `auth`, `error`, or `d1_error`,
+ * - and links that wait for Safe Browsing for more than 24 hours (they get a page).
+ */
+export function checksProblems(usage: UsageNotes): string[] {
+  const out: string[] = [];
+  const warnings = usage.checks_warnings ?? [];
+  const status = usage.checks_status ?? null;
+  if (warnings.includes("never_ran")) {
+    out.push(
+      `It has not run yet. It runs each day at ${CHECKS_RUN_TIME} with the second Cron Trigger. If it does not run tomorrow, check that wrangler.jsonc has both cron expressions, then deploy again.`,
+    );
+  }
+  if (warnings.includes("no_end")) {
+    const when = status?.started_at ? ` (started ${dateTime(status.started_at)})` : "";
+    out.push(
+      `Its last run${when} did not end: Cloudflare ended it, for example at the CPU limit. The next run checks fewer links.`,
+    );
+  }
+  if (warnings.includes("late")) {
+    out.push(
+      status?.started_at
+        ? `Its last run started ${dateTime(status.started_at)}, more than 36 hours ago.`
+        : "It has not started for more than 36 hours.",
+    );
+  }
+  if (warnings.includes("step_failed") && status) {
+    const failed = (Object.entries(status.steps) as [CheckStepName, CheckCode][])
+      .filter(([, code]) => CHECK_CODE_TEXT[code])
+      .map(
+        ([step, code]) => `${CHECK_STEP_TEXT[step] ?? step}: ${code} (${CHECK_CODE_TEXT[code]})`,
+      );
+    if (failed.length > 0) out.push(`In its last run, these steps failed: ${failed.join("; ")}.`);
+  }
+  const old = status?.counts.pending_old ?? 0;
+  if (old > 0) {
+    const more = (status?.counts.pending_old_more ?? 0) > 0 ? " or more" : "";
+    out.push(
+      `${formatNumber(old)}${more} ${old === 1 && !more ? "link was" : "links were"} not checked by Safe Browsing for more than 24 hours. Visitors see a "not checked yet" page before their destinations until the checks run reaches them.`,
+    );
+  }
+  return out;
+}
+
+/**
+ * The notes for the owner: clicks stopped today, the storage warning, the daily job, and the
+ * checks run.
+ */
 function OwnerNotes(props: { usage: UsageNotes; today: string; series: SeriesDay[] }) {
   const { usage } = props;
   const job = jobProblems(usage, Date.now(), props.today, props.series);
+  const checks = checksProblems(usage);
   const storage = usage.storage_warning;
-  if (!usage.clicks_stopped && !storage && job.length === 0) return null;
+  if (!usage.clicks_stopped && !storage && job.length === 0 && checks.length === 0) return null;
   return (
     <div class="stack-sm">
       {usage.clicks_stopped ? (
@@ -875,6 +1066,20 @@ function OwnerNotes(props: { usage: UsageNotes; today: string; series: SeriesDay
             Reports still include the clicks of days that are not rolled up. See "The daily job" in
             docs/setup.md for what each code means and what to do.
           </p>
+        </div>
+      ) : null}
+      {checks.length > 0 ? (
+        <div class="note warn stack-sm">
+          <p>
+            <strong>The checks run needs your attention.</strong> It checks link health and Safe
+            Browsing each day at {CHECKS_RUN_TIME}.
+          </p>
+          <ul class="note-list">
+            {checks.map((text) => (
+              <li key={text}>{text}</li>
+            ))}
+          </ul>
+          <p>See "The checks run" in docs/setup.md for what each code means and what to do.</p>
         </div>
       ) : null}
     </div>

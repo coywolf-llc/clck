@@ -885,6 +885,64 @@
     font-weight: 600;
   }
 
+  .badge.danger {
+    background: var(--danger-soft);
+    border-color: transparent;
+    color: var(--danger);
+    font-weight: 600;
+  }
+
+  /* Quick filters of the links list (Main.dc.html): toggle buttons with their counts. The
+     pressed state has its own border and weight, not only another color. */
+  .filter-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: 0;
+    margin: 0;
+    border: 0;
+    min-inline-size: 0;
+  }
+  .filter-chip {
+    min-block-size: 2.25rem;
+    padding-inline: 0.875rem;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  .filter-chip.warn {
+    border-color: var(--warn);
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-weight: 600;
+  }
+  .filter-chip.danger {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-weight: 600;
+  }
+  .filter-chip[aria-pressed="true"] {
+    border-width: 2px;
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--surface);
+    font-weight: 700;
+  }
+  @media (hover: hover) {
+    .filter-chip:hover:not([aria-pressed="true"]) {
+      background: var(--surface-sunk);
+    }
+  }
+
+  /* The checks of a destination under its field (Create.dc.html). */
+  .destination-check .tags {
+    margin: 0;
+  }
+
   /* "Redirect rules" of the link form (Create.dc.html): the three check boxes in a row when
      there is room, one under the other at phone width. */
   .status-hint {

@@ -1,5 +1,6 @@
 import { buildDestination, type QueryMode } from "../../shared/build-url";
 import { channelSlug, channelSlugProblem, checkDestination } from "../../shared/link-rules";
+import { THREAT_TEXT, type ThreatType, UNCHECKED_AFTER_MS } from "../../shared/safe-browsing";
 import { normalizeSlug, SLUG_PROBLEM_TEXT, slugProblem } from "../../shared/slug";
 import type { Targeting } from "../../shared/targeting";
 import { applyChannel, applyTemplate } from "../../shared/templates";
@@ -57,6 +58,33 @@ export interface LinkItem {
   /** False when the link no longer redirects: `inactive_reason` says why. */
   active: boolean;
   inactive_reason: InactiveReason | null;
+  /** The stored result of the last health check of the destination (Q111). */
+  health?: HealthResult;
+  /** The stored Safe Browsing result of the destinations of the link (Q116). */
+  safety?: SafetyResult;
+}
+
+/** The last health check of a link, as the checks run stored it. All null before the first. */
+export interface HealthResult {
+  status: "ok" | "failing" | "broken" | "unknown" | null;
+  /** The HTTP status of the last answer. */
+  code: number | null;
+  /** The redirects that the check followed. */
+  hops: number | null;
+  /** A fixed reason when the check had no HTTP status. */
+  reason: string | null;
+  checked_at: string | null;
+}
+
+/**
+ * The Safe Browsing result of a link: `ok` (no match at the time), `flagged` (a match, with the
+ * threat type), `pending` (not checked yet: `checked_at` is when it got this status), or null
+ * (never checked: made without a key, or imported).
+ */
+export interface SafetyResult {
+  status: "ok" | "pending" | "flagged" | null;
+  threat: ThreatType | null;
+  checked_at: string | null;
 }
 
 /** Why a link no longer redirects. */
@@ -121,6 +149,174 @@ export function ruleNotes(link: Partial<RuleFields>): RuleNote[] {
   }
   if (link.preview) notes.push({ text: "Preview page", warn: false });
   if (link.path_passthrough) notes.push({ text: "Path passthrough", warn: false });
+  return notes;
+}
+
+/**
+ * The time of the daily checks run (the second Cron Trigger, `47 6 * * *` in wrangler.jsonc),
+ * which checks link health and Safe Browsing.
+ */
+export const CHECKS_RUN_TIME = "06:47 UTC";
+
+/** Reason phrases of the HTTP statuses that a check meets most. */
+const STATUS_TEXT: Record<number, string> = {
+  200: "OK",
+  201: "Created",
+  202: "Accepted",
+  203: "Non-Authoritative Information",
+  204: "No Content",
+  206: "Partial Content",
+  300: "Multiple Choices",
+  301: "Moved Permanently",
+  302: "Found",
+  303: "See Other",
+  304: "Not Modified",
+  307: "Temporary Redirect",
+  308: "Permanent Redirect",
+  400: "Bad Request",
+  401: "Unauthorized",
+  402: "Payment Required",
+  403: "Forbidden",
+  404: "Not Found",
+  405: "Method Not Allowed",
+  406: "Not Acceptable",
+  408: "Request Timeout",
+  409: "Conflict",
+  410: "Gone",
+  418: "I'm a Teapot",
+  429: "Too Many Requests",
+  451: "Unavailable For Legal Reasons",
+  500: "Internal Server Error",
+  501: "Not Implemented",
+  502: "Bad Gateway",
+  503: "Service Unavailable",
+  504: "Gateway Timeout",
+};
+
+/** "404 Not Found", or the number alone for a status without a known phrase. */
+export function httpStatusText(code: number): string {
+  const phrase = STATUS_TEXT[code];
+  return phrase ? `${code} ${phrase}` : String(code);
+}
+
+/** Why a check has no HTTP status, in words (the reasons of shared/health.ts). */
+const HEALTH_REASON_TEXT: Record<string, string> = {
+  network: "no answer (DNS, connection, or TLS)",
+  timeout: "no answer within 5 seconds",
+  redirects: "too many redirects, or a redirect without a usable address",
+  invalid: "not a valid URL",
+  scheme: "not http or https",
+  user_info: "a user name or password in the URL",
+  port: "a port other than 80 or 443",
+  too_long: "the URL is too long",
+  not_public: "not a public host name",
+  own_host: "a host of this install",
+};
+
+function redirectsText(hops: number | null): string {
+  if (!hops) return "no redirect chain";
+  return `${formatNumber(hops)} ${hops === 1 ? "redirect" : "redirects"}`;
+}
+
+/** The answer of a check: "404 Not Found", or the reason in words. */
+function answerText(health: HealthResult): string {
+  if (health.code !== null) return httpStatusText(health.code);
+  return HEALTH_REASON_TEXT[health.reason ?? ""] ?? "no answer";
+}
+
+/**
+ * A badge of a stored check: its words (never the color alone) and its tone. `neutral` for a
+ * result that needs nothing, `ok` for a good one, `warn` for one to look at, `danger` for one
+ * that visitors see.
+ */
+export interface CheckBadge {
+  text: string;
+  tone: "neutral" | "ok" | "warn" | "danger";
+}
+
+/**
+ * The badge of the last health check (Create.dc.html): "200 OK · no redirect chain",
+ * "200 OK · 2 redirects", "Failing: 404 Not Found", "Broken: 404 Not Found", "Unknown: 403
+ * Forbidden", or "Link health: not checked yet".
+ */
+export function healthBadge(health: HealthResult | undefined): CheckBadge {
+  if (!health || health.status === null) {
+    return { text: "Link health: not checked yet", tone: "neutral" };
+  }
+  if (health.status === "ok") {
+    return {
+      text: `${health.code === null ? "OK" : httpStatusText(health.code)} · ${redirectsText(health.hops)}`,
+      tone: "ok",
+    };
+  }
+  if (health.status === "failing") {
+    return { text: `Failing: ${answerText(health)} (one failed check)`, tone: "warn" };
+  }
+  if (health.status === "broken") return { text: `Broken: ${answerText(health)}`, tone: "warn" };
+  return { text: `Health unknown: ${answerText(health)}`, tone: "neutral" };
+}
+
+/** True when a `pending` link waits for longer than 24 hours (the "not checked yet" page). */
+export function pendingTooLong(safety: SafetyResult | undefined, now = Date.now()): boolean {
+  if (safety?.status !== "pending") return false;
+  if (safety.checked_at === null) return true;
+  return now - Date.parse(safety.checked_at) > UNCHECKED_AFTER_MS;
+}
+
+/**
+ * The badge of the Safe Browsing result. By Google's rules it never says that a destination is
+ * safe: "Safe Browsing: no match", "Safe Browsing: may be unsafe (suspected malware)",
+ * "Safe Browsing: not checked yet".
+ */
+export function safetyBadge(safety: SafetyResult | undefined, now = Date.now()): CheckBadge {
+  if (safety?.status === "ok") return { text: "Safe Browsing: no match", tone: "ok" };
+  if (safety?.status === "flagged") {
+    const words = safety.threat ? THREAT_TEXT[safety.threat] : "harmful";
+    return { text: `Safe Browsing: may be unsafe (suspected ${words})`, tone: "danger" };
+  }
+  if (pendingTooLong(safety, now)) {
+    return { text: "Safe Browsing: not checked for more than 24 hours", tone: "warn" };
+  }
+  return { text: "Safe Browsing: not checked yet", tone: "neutral" };
+}
+
+/** What the install checks: `LINK_HEALTH` and a Safe Browsing key (from `/me`). */
+export interface ChecksOn {
+  health: boolean;
+  safety: boolean;
+}
+
+/** The checks that are on, from `/me`. An older answer without the fields: health on, no key. */
+export function checksOn(me: Pick<Me, "linkHealth" | "safeBrowsing">): ChecksOn {
+  return { health: me.linkHealth !== false, safety: me.safeBrowsing === true };
+}
+
+/**
+ * The notes of a row for its destination checks (Main.dc.html): "Destination returns 404" for a
+ * broken destination, "Flagged by Safe Browsing" for a flagged one, and "Not checked by Safe
+ * Browsing" for a link that waits for more than 24 hours. Words, never a color alone.
+ */
+export function checkNotes(
+  link: Pick<LinkItem, "health" | "safety">,
+  on: ChecksOn,
+  now = Date.now(),
+): CheckBadge[] {
+  const notes: CheckBadge[] = [];
+  const health = link.health;
+  if (on.health && health?.status === "broken") {
+    notes.push({
+      text:
+        health.code !== null
+          ? `Destination returns ${health.code}`
+          : `Destination broken: ${answerText(health)}`,
+      tone: "warn",
+    });
+  }
+  if (link.safety?.status === "flagged") {
+    notes.push({ text: "Flagged by Safe Browsing", tone: "danger" });
+  } else if (on.safety && pendingTooLong(link.safety, now)) {
+    notes.push({ text: "Not checked by Safe Browsing", tone: "warn" });
+  }
   return notes;
 }
 

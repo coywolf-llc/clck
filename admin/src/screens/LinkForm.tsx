@@ -7,6 +7,12 @@ import { applyTemplate, checkTemplate } from "../../../shared/templates";
 import { UTM_FIELDS, type Utm } from "../../../shared/utm";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { ChannelPicker, channelBoxId } from "../components/channel-picker";
+import {
+  DestinationCheck,
+  FlaggedWarning,
+  refusalText,
+  SafetyRefusal,
+} from "../components/destination-check";
 import { FormDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
@@ -31,6 +37,7 @@ import {
   useUtmSuggestions,
 } from "../components/utm-fields";
 import {
+  checksOn,
   type LinkItem,
   type MadeLinks,
   makeLinksMessage,
@@ -83,6 +90,8 @@ function fieldFor(
   if (code === "invalid_tag") return "tags";
   if (code === "unknown_template") return "template";
   if (code === "unknown_channel") return ctx.firstChannel;
+  // Safe Browsing refused the destination (Q115). A rule or a variant has its own field.
+  if (code === "unsafe_destination") return "destination";
   return null;
 }
 
@@ -153,6 +162,10 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  // The link as it is saved, for its stored checks (health and Safe Browsing).
+  const [saved, setSaved] = useState<LinkItem | null>(null);
+  // A save that Safe Browsing refused (422): the threat type, or "" without one.
+  const [refused, setRefused] = useState<string | null>(null);
   const checkTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const suggestions = useUtmSuggestions(domain.id, utmMode === "manual");
 
@@ -165,6 +178,7 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
       password_lock?: PasswordLock | null;
     }>(`/domains/${domain.id}/links/${props.id}`)
       .then(({ link, group: g, password_lock }) => {
+        setSaved(link);
         setDestination(link.destination);
         setSlug(link.slug);
         setTitle(link.title ?? "");
@@ -356,6 +370,7 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
     if (customSlug) body.slug = slug.trim();
     setBusy(true);
     setProblems([]);
+    setRefused(null);
     try {
       if (editing) {
         const res = await apiFetch<{ link: LinkItem }>(`/domains/${domain.id}/links/${props.id}`, {
@@ -374,13 +389,19 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
       }
       route("/admin/links");
     } catch (error) {
+      // Safe Browsing refused a destination (422): the message at its field, and a note with
+      // Google's links in the Destination card.
+      const unsafe = error instanceof ApiError && error.code === "unsafe_destination";
+      if (unsafe) setRefused(error.threat ?? "");
       // A rule error names its place (`targeting.rules.2.countries`): it shows at its field.
       const rule = error instanceof ApiError ? rulesErrorProblem(error, rules) : null;
       if (rule) {
-        fail([rule]);
+        fail([unsafe ? { ...rule, message: refusalText(rule.message) } : rule]);
         return;
       }
-      const message = makeLinksMessage(error, errorMessage);
+      const message = unsafe
+        ? refusalText((error as ApiError).message)
+        : makeLinksMessage(error, errorMessage);
       const field =
         error instanceof ApiError
           ? fieldFor(error.code, { customSlug, utmMode, firstChannel })
@@ -506,6 +527,17 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
                 />
               )}
             </Field>
+            {refused !== null ? <SafetyRefusal threat={refused || null} /> : null}
+            {editing && saved ? (
+              <FlaggedWarning safety={saved.safety} keySet={me.safeBrowsing === true} />
+            ) : null}
+            <DestinationCheck
+              link={editing ? saved : null}
+              domainId={domain.id}
+              on={checksOn(me)}
+              canQueue={editing}
+              changed={editing && saved !== null && destination.trim() !== saved.destination}
+            />
             <Field id="title" label="Title (optional)">
               {(aria) => (
                 <input

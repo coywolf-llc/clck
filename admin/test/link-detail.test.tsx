@@ -805,3 +805,95 @@ describe("channel links card (Q93)", () => {
     expect(screen.queryByRole("region", { name: "Channel links" })).toBeNull();
   });
 });
+
+describe("link analytics: destination checks (Task 10)", () => {
+  const AT = "2026-12-01T06:47:00.000Z";
+  const KEY_ME = { ...ME, linkHealth: true, safeBrowsing: true };
+  const CHECKED = {
+    ...LINK,
+    health: { status: "broken", code: 404, hops: 1, reason: null, checked_at: AT },
+    safety: { status: "flagged", threat: "UNWANTED_SOFTWARE", checked_at: AT },
+  };
+  const withLink = (me: unknown, link: unknown, extra = {}) => ({
+    "GET /me": () => ({ body: me }),
+    "GET /domains/1/links/7/stats": () => ({
+      body: dayReport({ link, from: "2026-11-02", to: "2026-12-01", days: 30 }),
+    }),
+    ...extra,
+  });
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    goTo("/admin/links/7/stats");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the health and Safe Browsing lines, the red warning, and queues a check", async () => {
+    const { calls } = mockApi(
+      withLink(KEY_ME, CHECKED, {
+        "POST /domains/1/links/7/check": () => ({
+          body: { queued: true, health: true, safety: true },
+        }),
+      }),
+    );
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Destination checks" });
+    expect([...card.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "Broken: 404 Not Found",
+      "Safe Browsing: may be unsafe (suspected unwanted software)",
+    ]);
+    expect(within(card).getByText(/Link health checked Dec 1, 06:47 UTC\./)).toBeTruthy();
+    // The red warning, with Google's line and the page on the threat.
+    expect(screen.getByText("This link may be unsafe.")).toBeTruthy();
+    expect(screen.getByText(/Visitors see a warning page before the destination/)).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "Learn more about unwanted software" }).getAttribute("href"),
+    ).toBe("https://www.google.com/about/company/unwanted-software-policy.html");
+    expect(screen.getByRole("link", { name: "Advisory provided by Google" })).toBeTruthy();
+    fireEvent.click(within(card).getByRole("button", { name: "Check on the next run" }));
+    const status = card.querySelector('[role="status"]') as HTMLElement;
+    await waitFor(() => expect(status.textContent).toBe("Queued for the next run (06:47 UTC)."));
+    expect(calls.filter((c) => c.path === "/domains/1/links/7/check")).toHaveLength(1);
+  });
+
+  it("shows a viewer the results and the warning, without the button", async () => {
+    mockApi(withLink({ ...memberMe({ 1: "viewer" }), safeBrowsing: true }, CHECKED));
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Destination checks" });
+    expect(within(card).queryByRole("button")).toBeNull();
+    expect(screen.getByText("This link may be unsafe.")).toBeTruthy();
+  });
+
+  it("says why a queue failed, in the status region", async () => {
+    mockApi(
+      withLink(KEY_ME, CHECKED, {
+        "POST /domains/1/links/7/check": () => ({
+          status: 409,
+          body: { error: { code: "health_off", message: "Link health is off on this install." } },
+        }),
+      }),
+    );
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Destination checks" });
+    fireEvent.click(within(card).getByRole("button", { name: "Check on the next run" }));
+    const status = card.querySelector('[role="status"]') as HTMLElement;
+    await waitFor(() =>
+      expect(status.textContent).toBe("Not queued. Link health is off on this install."),
+    );
+  });
+
+  it("has no checks card when both checks are off", async () => {
+    mockApi(withLink({ ...ME, linkHealth: false, safeBrowsing: false }, { ...LINK }));
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
+    expect(screen.queryByRole("region", { name: "Destination checks" })).toBeNull();
+    expect(screen.queryByText("This link may be unsafe.")).toBeNull();
+  });
+});

@@ -13,6 +13,7 @@ import {
 } from "../components/charts";
 import { CopyButton } from "../components/copy";
 import { DateRange, presetRange, type RangeChoice } from "../components/date-range";
+import { DestinationCheck, FlaggedWarning } from "../components/destination-check";
 import { FormDialog } from "../components/dialog";
 import { ErrorSummary, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
@@ -20,6 +21,7 @@ import { QrDialog, type QrTarget } from "../components/qr";
 import { PasswordLockNote } from "../components/redirect-rules";
 import { TableWrap } from "../components/table";
 import {
+  checksOn,
   type LinkItem,
   type MadeLinks,
   makeLinksMessage,
@@ -151,7 +153,8 @@ function hostOf(url: string): string {
  * Days are UTC days (Q62).
  */
 export function LinkDetail(props: { id: number }) {
-  const { active, canEditLinks, toast } = useApp();
+  const { me, active, canEditLinks, toast } = useApp();
+  const on = checksOn(me);
   const today = dayOf(Date.now());
   const [choice, setChoice] = useState<RangeChoice>("30d");
   const [custom, setCustom] = useState(() => presetRange("30d", today));
@@ -223,6 +226,15 @@ export function LinkDetail(props: { id: number }) {
           canEdit={canEditLinks}
           onUnlocked={(lock) => setLockNow({ path: path ?? "", lock })}
         />
+      ) : null}
+      {report ? <FlaggedWarning safety={report.link.safety} keySet={on.safety} /> : null}
+      {report && typeof active === "number" && (on.health || on.safety) ? (
+        // The stored checks of the destination (Q111, Q116), and "Check on the next run" for
+        // editors. Nothing is asked from the destination or from Google here.
+        <section class="card stack-sm" aria-labelledby="checks-title">
+          <h2 id="checks-title">Destination checks</h2>
+          <DestinationCheck link={report.link} domainId={active} on={on} canQueue={canEditLinks} />
+        </section>
       ) : null}
 
       {failed ? (

@@ -696,6 +696,29 @@ export function urlThreat(full: readonly string[], answer: SearchAnswer): Threat
   return THREAT_NAMES.find((t) => found.has(t)) ?? null;
 }
 
+/** The words of a threat type in a sentence: "suspected <words>". */
+export const THREAT_TEXT: Record<ThreatType, string> = {
+  MALWARE: "malware",
+  SOCIAL_ENGINEERING: "phishing (social engineering)",
+  UNWANTED_SOFTWARE: "unwanted software",
+  POTENTIALLY_HARMFUL_APPLICATION: "a harmful application",
+};
+
+/**
+ * Google's pages to learn more about each threat type, as Google's rules for warnings ask
+ * (https://developers.google.com/safe-browsing/v4/usage-limits, "User warnings").
+ */
+export const THREAT_LEARN_MORE: Record<ThreatType, string> = {
+  MALWARE: "https://developers.google.com/search/docs/monitor-debug/security/malware",
+  SOCIAL_ENGINEERING: "https://support.google.com/webmasters/answer/6350487",
+  UNWANTED_SOFTWARE: "https://www.google.com/about/company/unwanted-software-policy.html",
+  POTENTIALLY_HARMFUL_APPLICATION:
+    "https://developers.google.com/android/play-protect/potentially-harmful-applications",
+};
+
+/** The Safe Browsing Advisory, the link of the line "Advisory provided by Google". */
+export const ADVISORY_URL = "https://developers.google.com/safe-browsing/v4/advisory";
+
 /** A stored threat name, or null when it is not a known name. */
 export function threatName(value: unknown): ThreatType | null {
   return (THREAT_NAMES as readonly unknown[]).includes(value) ? (value as ThreatType) : null;

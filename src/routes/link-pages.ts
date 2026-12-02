@@ -254,7 +254,9 @@ export function unsafePage(location: string, storedThreat: string | null): Respo
     ? `Google Safe Browsing lists the destination as suspected ${escapeHtml(THREAT_TEXT[threat])}.`
     : "Google Safe Browsing lists the destination as suspected harmful.";
   const notes = [`${externalLink(ADVISORY_URL, "Advisory provided by Google")}`];
-  if (threat) notes.push(externalLink(THREAT_LEARN_MORE[threat], "Learn more about this threat"));
+  if (threat) {
+    notes.push(externalLink(THREAT_LEARN_MORE[threat], `Learn more about ${THREAT_TEXT[threat]}`));
+  }
   notes.push("Safe Browsing can be wrong. Continue only if you trust the destination.");
   return destinationPage({
     heading: "This link may be unsafe",

@@ -1,6 +1,9 @@
 import {
+  ADVISORY_URL,
   expressionHashes,
   type SearchAnswer,
+  THREAT_LEARN_MORE,
+  THREAT_TEXT,
   type ThreatType,
   type UrlHashes,
   urlExpressions,
@@ -10,6 +13,9 @@ import { parseTargeting } from "../../shared/targeting";
 import type { AppEnv } from "../env";
 import { type OutboundRuntime, outboundRuntime } from "../outbound/fetch";
 import { PREFIXES_PER_REQUEST, type SearchFailure, searchHashes } from "./safe-browsing";
+
+/** The words and Google's pages for a warning are shared with the admin. */
+export { ADVISORY_URL, THREAT_LEARN_MORE, THREAT_TEXT };
 
 /**
  * The Safe Browsing check before a write (docs/plan-phase-4.md, section 3, "Safe Browsing",
@@ -180,29 +186,6 @@ export function safetyColumns(kind: "off" | "failed" | "ok" | "later", now: numb
   if (kind === "off") return NO_RESULT;
   return { safety_status: kind === "ok" ? "ok" : "pending", safety_checked_at: now };
 }
-
-/** The words of a threat type in a sentence: "suspected <words>". */
-export const THREAT_TEXT: Record<ThreatType, string> = {
-  MALWARE: "malware",
-  SOCIAL_ENGINEERING: "phishing (social engineering)",
-  UNWANTED_SOFTWARE: "unwanted software",
-  POTENTIALLY_HARMFUL_APPLICATION: "a harmful application",
-};
-
-/**
- * Google's pages to learn more about each threat type, as Google's rules for warnings ask
- * (https://developers.google.com/safe-browsing/v4/usage-limits, "User warnings").
- */
-export const THREAT_LEARN_MORE: Record<ThreatType, string> = {
-  MALWARE: "https://developers.google.com/search/docs/monitor-debug/security/malware",
-  SOCIAL_ENGINEERING: "https://support.google.com/webmasters/answer/6350487",
-  UNWANTED_SOFTWARE: "https://www.google.com/about/company/unwanted-software-policy.html",
-  POTENTIALLY_HARMFUL_APPLICATION:
-    "https://developers.google.com/android/play-protect/potentially-harmful-applications",
-};
-
-/** The Safe Browsing Advisory, the link of the line "Advisory provided by Google". */
-export const ADVISORY_URL = "https://developers.google.com/safe-browsing/v4/advisory";
 
 /**
  * The message of a refused write. By Google's rules it never says that a page is unsafe
