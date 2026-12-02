@@ -77,14 +77,16 @@ export interface ReadMeter {
   db: D1Database;
   /** The sum of `meta.rows_read` since the last `reset()`. */
   rowsRead: number;
-  /** Each statement that ran, with its rows read. */
-  log: { sql: string; rowsRead: number }[];
+  /** The sum of `meta.rows_written` since the last `reset()`. */
+  rowsWritten: number;
+  /** Each statement that ran, with its rows read and written. */
+  log: { sql: string; rowsRead: number; rowsWritten: number }[];
   reset(): void;
 }
 
 /**
- * A D1 binding that adds up `meta.rows_read` of every statement and batch. `first()` runs
- * as `all()`, so its rows are counted too.
+ * A D1 binding that adds up `meta.rows_read` and `meta.rows_written` of every statement and
+ * batch. `first()` runs as `all()`, so its rows are counted too.
  */
 export function readMeter(db: D1Database = env.DB): ReadMeter {
   const real = new WeakMap<object, D1PreparedStatement>();
@@ -92,16 +94,24 @@ export function readMeter(db: D1Database = env.DB): ReadMeter {
   const meter: ReadMeter = {
     db,
     rowsRead: 0,
+    rowsWritten: 0,
     log: [],
     reset() {
       meter.rowsRead = 0;
+      meter.rowsWritten = 0;
       meter.log = [];
     },
   };
   const count = (sql: string, result: D1Result | undefined) => {
     const n = result?.meta?.rows_read ?? 0;
+    const w = result?.meta?.rows_written ?? 0;
     meter.rowsRead += n;
-    meter.log.push({ sql: sql.replace(/\s+/g, " ").trim().slice(0, 160), rowsRead: n });
+    meter.rowsWritten += w;
+    meter.log.push({
+      sql: sql.replace(/\s+/g, " ").trim().slice(0, 160),
+      rowsRead: n,
+      rowsWritten: w,
+    });
   };
 
   const wrap = (s: D1PreparedStatement, sql: string): D1PreparedStatement => {

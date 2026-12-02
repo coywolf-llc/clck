@@ -173,6 +173,34 @@ describe("routing", () => {
       expect(res.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
     });
 
+    it("does not suggest a link that no longer redirects, or the requested slug itself (Q125)", async () => {
+      const { domainId } = await domainIds();
+      const now = Date.now();
+      await seedLink(domainId, "launch", "https://example.com/a", { expires_at: now - 1 });
+      await seedLink(domainId, "launcj", "https://example.com/b", {
+        max_clicks: 5,
+        counted_clicks: 5,
+      });
+      await seedLink(domainId, "launck", "https://example.com/c", { expires_at: now + 3_600_000 });
+      await seedLink(domainId, "launcl", "https://example.com/d", {
+        max_clicks: 5,
+        counted_clicks: 4,
+      });
+      // The expired link itself gets the not-found behavior, and is not suggested.
+      const html = await (await get(`${OTHER}/launch`)).text();
+      expect(html).toContain('<a href="/launck">/launck</a>');
+      expect(html).toContain('<a href="/launcl">/launcl</a>');
+      expect(html).not.toContain('href="/launch"');
+      expect(html).not.toContain("launcj");
+      // A link that is there but does not redirect for this request does not point to itself:
+      // a bot gets the not-found behavior for a limited link.
+      const bot = await get(`${OTHER}/launcl`, { headers: { "User-Agent": "curl/8.7.1" } });
+      expect(bot.status).toBe(404);
+      const page = await bot.text();
+      expect(page).toContain('<a href="/launck">/launck</a>');
+      expect(page).not.toContain('href="/launcl"');
+    });
+
     it("does not list slugs that only share a prefix", async () => {
       const { domainId } = await domainIds();
       await seedLink(domainId, "launch-2026", "https://example.com/a");

@@ -33,7 +33,10 @@ import type { Config } from "./config";
  *
  * The click rule runs inside the click statements (src/db/clicks.ts and
  * src/db/write-usage.ts), with the numbers of `clickLimits()`, so the check and the write
- * are one step.
+ * are one step. The counter of a limited link (src/db/links.ts) has the same rule, and its
+ * rows are paid for by the weight of the click (`clickWeight()`, Q110). The redirect of a
+ * limited link runs the same rule in JavaScript (`clicksStopped()`) on the usage that its
+ * lookup reads, and fails closed (Q127).
  */
 
 export const ADMIN_RESERVE_ROWS = 5_000;
@@ -111,6 +114,59 @@ export function clickLimits(config: LimitVars): ClickLimits {
     reserve: ADMIN_RESERVE_ROWS,
     off: clicksOff(config),
   };
+}
+
+/**
+ * Today's `write_usage` numbers that the stop test reads. The redirect lookup of a limited
+ * link reads them in its one query (src/routes/redirect.ts, Q127). Null when the day has no
+ * row yet.
+ */
+export interface DayUsage {
+  /** `click_rows`. */
+  clickRows: number;
+  /** `click_rows + import_rows + cron_rows + api_rows`. */
+  usedRows: number;
+  /** `clicks_stopped` is 1: the admin already shows that clicks are stopped. */
+  marked: boolean;
+}
+
+/**
+ * True when today's clicks are stopped: the click limit of the day is reached, the used rows
+ * reached `D1_WRITE_BUDGET` minus the reserve, or the budget has no room for a click
+ * (`clicksOff()`). This is the stop test of the click statements (`clicksGoOnSql()` in
+ * src/db/write-usage.ts) in JavaScript, with the same numbers. A limited link gets the
+ * not-found behavior while it is true (Q127, it fails closed), because its counter cannot
+ * count. `0` means no limit.
+ */
+export function clicksStopped(limits: ClickLimits, usage: DayUsage | null): boolean {
+  if (limits.off) return true;
+  if (!usage) return false;
+  if (limits.maxClicks > 0 && usage.clickRows >= limits.maxClicks) return true;
+  return limits.budget > 0 && usage.usedRows >= limits.budget - limits.reserve;
+}
+
+/**
+ * True when clicks can stop at all, so the lookup of a limited link must read today's usage.
+ * False with the Workers Paid plan values (`D1_WRITE_BUDGET=0` and `MAX_CLICKS_PER_DAY=0`):
+ * clicks never stop, and the lookup reads one row less.
+ */
+export function clicksCanStop(limits: ClickLimits): boolean {
+  return limits.off || limits.maxClicks > 0 || limits.budget > 0;
+}
+
+/**
+ * What a click on a link with a click limit (Phase 4, Q110), or with a targeting variant,
+ * counts toward `MAX_CLICKS_PER_DAY`: 2, not 1. Such a click can cost 13 rows over its life:
+ * the 11 of `ROWS_PER_CLICK`, 1 for the counter of a limited link, and 1 for the variant row
+ * of the rollup. Two clicks pay for 22, so these rows are inside `click_rows` and the write
+ * budget holds for them. Other clicks keep the weight 1, so installs that do not use these
+ * rules lose nothing.
+ */
+export const RULE_CLICK_WEIGHT = 2;
+
+/** The weight of one click toward `MAX_CLICKS_PER_DAY` (see `RULE_CLICK_WEIGHT`). */
+export function clickWeight(click: { limited: boolean; variant?: string | null }): number {
+  return click.limited || (click.variant ?? null) !== null ? RULE_CLICK_WEIGHT : 1;
 }
 
 /** Today's `write_usage` numbers. A day with no row counts as 0. */

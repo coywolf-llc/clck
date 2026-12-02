@@ -1,4 +1,4 @@
-import { createExecutionContext, env } from "cloudflare:test";
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { dayOf, dayStart } from "../../shared/day";
 import { handleRequest } from "../../src/app";
@@ -342,6 +342,77 @@ describe("rows read by the reports", () => {
       "SEARCH links USING INDEX links_domain_slug (domain_id=? AND slug>? AND slug<?)",
     );
     expect(steps.join("\n")).not.toMatch(/TEMP B-TREE/);
+  });
+
+  it("the redirect lookup on a domain of 5,000 links: one query, 2 rows, 3 for a limited link (Phase 4, Task 3)", async () => {
+    const db = env.DB;
+    const link = (n: number) => firstLink + n - 1;
+    // link2 has a limit, link3 has expired, and link1 is a plain link. Today has a usage row.
+    await db.batch([
+      db.prepare("UPDATE links SET max_clicks = 1000 WHERE id = ?").bind(link(2)),
+      db.prepare("UPDATE links SET expires_at = ? WHERE id = ?").bind(NOW - 1, link(3)),
+      db
+        .prepare(
+          `INSERT INTO write_usage (day, click_rows) VALUES (?, 100)
+           ON CONFLICT (day) DO UPDATE SET click_rows = 100`,
+        )
+        .bind(T),
+    ]);
+    // No click is written, so the report tests do not change.
+    const noClicks = { now: () => Date.now(), record: async () => {} };
+    const open = async (slug: string) => {
+      const meter = readMeter();
+      const ctx = createExecutionContext();
+      const res = await handleRequest(
+        new Request(`${PRIMARY}/${slug}`, { headers: { "User-Agent": "Mozilla/5.0 Chrome/143" } }),
+        { ...env, DB: meter.db } as AppEnv,
+        ctx,
+        noClicks,
+      );
+      await waitOnExecutionContext(ctx);
+      await res.arrayBuffer();
+      const lookups = meter.log.filter((l) => l.sql.startsWith("SELECT d.id AS d_id"));
+      expect(lookups).toHaveLength(1);
+      return { status: res.status, lookup: lookups[0]?.rowsRead, total: meter.rowsRead };
+    };
+    try {
+      expect(await open("link1")).toEqual({ status: 301, lookup: 2, total: 2 });
+      expect(await open("link2")).toEqual({ status: 301, lookup: 3, total: 3 });
+      // The expired link: the lookup, then the 404 page reads at most 50 slugs to suggest.
+      const expired = await open("link3");
+      expect(expired).toMatchObject({ status: 404, lookup: 2 });
+      expect(expired.total).toBeLessThanOrEqual(2 + 50);
+      // A slug that is not a link: 1 row, then the suggestions.
+      expect(await open("nothing")).toMatchObject({ status: 404, lookup: 1 });
+
+      // The suggestions read stops after 50 slugs of the prefix, also when they no longer
+      // redirect: 1,110 expired links start with "link1" (and every link with "lin").
+      await db
+        .prepare(
+          `UPDATE links SET expires_at = ?2
+           WHERE domain_id = ?1 AND slug >= 'link10' AND slug < 'link1~'`,
+        )
+        .bind(domainId, NOW - 1)
+        .run();
+      const meter = readMeter();
+      const res = await handleRequest(
+        new Request(`${PRIMARY}/link1x`),
+        { ...env, DB: meter.db } as AppEnv,
+        createExecutionContext(),
+        noClicks,
+      );
+      expect(res.status).toBe(404);
+      const suggest = meter.log.filter((l) => l.sql.startsWith("SELECT slug FROM ("));
+      expect(suggest).toHaveLength(1);
+      expect(suggest[0]?.rowsRead).toBeLessThanOrEqual(50);
+    } finally {
+      await db.batch([
+        db
+          .prepare("UPDATE links SET max_clicks = NULL, expires_at = NULL WHERE domain_id = ?")
+          .bind(domainId),
+        db.prepare("DELETE FROM write_usage WHERE day = ?").bind(T),
+      ]);
+    }
   });
 
   it("the REST stats routes", async () => {

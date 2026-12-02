@@ -1,17 +1,23 @@
+import { dayOf } from "../shared/day";
 import { reservedSegment } from "../shared/reserved";
 import { slugProblem } from "../shared/slug";
+import { clickLimits, clicksCanStop } from "./budget";
+import { isBotClick } from "./clicks/bot";
 import { type ClickRecorder, clickRecorder } from "./clicks/record";
+import { readConfig } from "./config";
 import { findDomainByHostname } from "./db/domains";
+import { markClicksStopped } from "./db/write-usage";
 import type { AppEnv } from "./env";
 import { requestDomain } from "./http/context";
 import { methodNotAllowed, plainNotFound, redirect } from "./http/errors";
 import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
+import { resolve } from "./links/resolve";
 import { adminApi } from "./routes/admin-api/app";
 import { adminShell, adminWorkerFile, WORKER_FILES_PREFIX } from "./routes/admin-shell";
 import { apiV1 } from "./routes/api-v1/index";
 import { health } from "./routes/health";
 import { notFound } from "./routes/not-found";
-import { lookupRedirect } from "./routes/redirect";
+import { lookupRedirect, redirectResponse } from "./routes/redirect";
 import { favicon, robotsTxt } from "./routes/reserved-files";
 import { root } from "./routes/root";
 import { yourlsApi } from "./routes/yourls";
@@ -26,7 +32,11 @@ export interface RequestInfo {
   clicks: ClickRecorder;
 }
 
-/** The first path segment (decoded) and the rest of the path. */
+/**
+ * The first path segment (decoded) and the rest of the path. Every leading `/` is removed, so
+ * `//evil.example/x` has the segment `evil.example` and the rest `x`. The rest is still encoded
+ * as it was sent: path passthrough checks it with `restProblem()` (shared/build-url.ts).
+ */
 export function splitPath(pathname: string): { segment: string; rest: string; raw: string } {
   const trimmed = pathname.replace(/^\/+/, "");
   const slash = trimmed.indexOf("/");
@@ -93,7 +103,7 @@ export async function handleRequest(
         ? methodNotAllowed("GET, HEAD")
         : plainNotFound();
     }
-    return linkOrNotFound(info, segment);
+    return linkOrNotFound(info, segment, rest);
   }
 
   // Everything below needs a known domain.
@@ -139,29 +149,55 @@ async function admin(info: RequestInfo, reserved: string, rest: string): Promise
   return adminShell(env, url, request.method);
 }
 
-async function linkOrNotFound(info: RequestInfo, segment: string): Promise<Response> {
+async function linkOrNotFound(info: RequestInfo, segment: string, rest: string): Promise<Response> {
   const { request, env, ctx, hostname, url, clicks } = info;
   // A segment that breaks the slug rules is never a link: skip the link lookup.
   if (slugProblem(segment) !== null) {
     const domain = await findDomainByHostname(env.DB, hostname);
     return domain ? notFound(env.DB, domain, null) : plainNotFound();
   }
-  const found = await lookupRedirect(env.DB, hostname, segment, url.search);
+  // One clock for the lookup and the click: the expiry and the day of the usage row.
+  const now = clicks.now();
+  const day = dayOf(now);
+  const limits = clickLimits(readConfig(env));
+  const found = await lookupRedirect(env.DB, hostname, segment, day, clicksCanStop(limits));
   if (found.kind === "unknown_host") return plainNotFound();
-  if (found.kind === "link") {
-    // Step 7: record the click after the response is made. The response needs only the
-    // lookup query. The click function starts in a later microtask, never throws, and
-    // never logs. HEAD records no click (Q50).
-    if (request.method === "GET") {
-      const target = { domainId: found.domain.id, linkId: found.linkId };
+  // 8. No link: the not-found behavior of the domain.
+  if (found.kind === "not_found") return notFound(env.DB, found.domain, segment, now);
+
+  const result = resolve(found.link, {
+    now,
+    method: request.method,
+    rest,
+    search: url.search,
+    limits,
+    usage: found.usage,
+    isBot: () => isBotClick(request.headers.get("User-Agent"), request.headers),
+  });
+  if (result.kind === "not_found") {
+    // A limited link on a day when clicks are stopped (Q127). No click insert runs for it, so
+    // set `clicks_stopped` here, after the response, for the note in the admin. One write a
+    // day at most: the statement writes only while the flag is 0 and a limit is reached.
+    if (result.reason === "clicks_stopped" && !found.usage?.marked) {
       ctx.waitUntil(
         Promise.resolve()
-          .then(() => clicks.record(request, env, target))
+          .then(() => markClicksStopped(env.DB, day, limits))
           .catch(() => {}),
       );
     }
-    return found.response;
+    return notFound(env.DB, found.domain, segment, now);
   }
-  // 8. The not-found behavior of the domain.
-  return notFound(env.DB, found.domain, segment);
+
+  // Step 7: record the click after the response is made. The response needs only the
+  // lookup query. The click function starts in a later microtask, never throws, and
+  // never logs. HEAD records no click (Q50).
+  if (request.method === "GET") {
+    const target = { domainId: found.domain.id, linkId: found.link.id, limited: result.limited };
+    ctx.waitUntil(
+      Promise.resolve()
+        .then(() => clicks.record(request, env, target))
+        .catch(() => {}),
+    );
+  }
+  return redirectResponse(result.location, result.status);
 }

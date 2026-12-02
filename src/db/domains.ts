@@ -14,27 +14,40 @@ export function listDomains(db: D1Database): Promise<DomainRow[]> {
 }
 
 /**
- * Up to `limit` slugs on the domain that start with `prefix`. These are the candidates
- * for the 404 page, which shows only the near matches. Never show this list as it is:
- * it would let anyone list slugs by prefix.
+ * The slugs that still redirect among the first `limit` slugs on the domain that start with
+ * `prefix`. These are the candidates for the 404 page, which shows only the near matches.
+ * Never show this list as it is: it would let anyone list slugs by prefix.
+ *
+ * A deleted link, an expired link (`expires_at <= now`), and a link at its click limit are
+ * left out (Phase 4, Q125): they no longer redirect. The inner `LIMIT` comes first, so the
+ * read stops after `limit` slugs of the prefix (spec section 7), also when many of them are
+ * deleted or expired.
  */
 export async function slugsWithPrefix(
   db: D1Database,
   domainId: number,
   prefix: string,
   limit: number,
+  now: number = Date.now(),
 ): Promise<string[]> {
   // Slugs are ASCII letters, digits, "-", "_", and ".". "~" sorts after all of them,
   // so this is a range read on the (domain_id, slug) index.
   const rows = await all<{ slug: string }>(
     db,
-    `SELECT slug FROM links
-     WHERE domain_id = ? AND slug >= ? AND slug < ? AND deleted_at IS NULL
-     ORDER BY slug LIMIT ?`,
+    `SELECT slug FROM (
+       SELECT slug, deleted_at, expires_at, max_clicks, counted_clicks FROM links
+       WHERE domain_id = ?1 AND slug >= ?2 AND slug < ?3
+       ORDER BY slug LIMIT ?4
+     )
+     WHERE deleted_at IS NULL
+       AND (expires_at IS NULL OR expires_at > ?5)
+       AND (max_clicks IS NULL OR counted_clicks < max_clicks)
+     ORDER BY slug`,
     domainId,
     prefix,
     `${prefix}~`,
     limit,
+    now,
   );
   return rows.map((r) => r.slug);
 }

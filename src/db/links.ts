@@ -1,4 +1,5 @@
 import type { AuthEventType } from "../auth/events";
+import type { ClickLimits } from "../budget";
 import {
   type EventField,
   linksCreatedStatement,
@@ -7,6 +8,7 @@ import {
 } from "../webhooks/events";
 import { all, first, type Param, stmt } from "./query";
 import type { LinkRow, LinkSource, QueryMode, StatusCode } from "./types";
+import { clicksGoOnSql } from "./write-usage";
 
 export interface NewLink {
   slug: string;
@@ -552,6 +554,40 @@ export async function softDeleteLink(
     (x.channel ?? "").localeCompare(y.channel ?? ""),
   );
   return { links: [...self, ...others], outbox: outbox?.meta.changes ?? 0 };
+}
+
+/**
+ * The counter of a limited link (Phase 4, Q100, Q101): adds 1 to `counted_clicks`. It runs in
+ * the batch of the click write (src/clicks/record.ts), in `ctx.waitUntil()`, never before the
+ * redirect, and only for a click that is not a bot click. It writes only while the link has a
+ * limit that is not reached and is not deleted, and while today's clicks are not stopped: the
+ * stop test of the click insert, with the same numbers (`clicksGoOnSql()`). So it never writes
+ * on a day when clicks are stopped, and on such a day the link does not redirect (Q127). Its
+ * row is paid for by the weight of the click (`clickWeight()` in src/budget.ts, Q110).
+ * Measured on the local D1: 1 row written, and 0 when clicks are stopped or the link has no
+ * limit. `updated_at` does not change: a click is not a change of the link.
+ */
+export function countClickStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  day: number,
+  limits: ClickLimits,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE links SET counted_clicks = counted_clicks + 1
+     WHERE domain_id = ?1 AND id = ?2 AND max_clicks IS NOT NULL
+       AND counted_clicks < max_clicks AND deleted_at IS NULL
+       AND ${clicksGoOnSql({ day: 3, maxClicks: 4, budget: 5, reserve: 6, off: 7 })}`,
+    domainId,
+    linkId,
+    day,
+    limits.maxClicks,
+    limits.budget,
+    limits.reserve,
+    limits.off ? 1 : 0,
+  );
 }
 
 /**

@@ -3,10 +3,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DAY_MS, dayOf } from "../../shared/day";
 import { createSession } from "../../src/auth/sessions";
 import { uaSummary } from "../../src/auth/ua-summary";
+import { type ClickLimits, clickLimits, clicksStopped, type DayUsage } from "../../src/budget";
 import { isBotClick } from "../../src/clicks/bot";
 import { type ClickRequest, readClickInput, readVisitor } from "../../src/clicks/input";
 import { REFERRER_MAX, readReferrer } from "../../src/clicks/referrer";
 import { parseUserAgent, type UaInfo } from "../../src/clicks/ua";
+import { countClickStatement } from "../../src/db/links";
+import { clicksGoOnSql } from "../../src/db/write-usage";
 import type { AppEnv } from "../../src/env";
 import {
   CHROME_UA,
@@ -820,7 +823,11 @@ describe("recording clicks", () => {
       headers: { ...PERSON, Cookie: "__Host-clck_session=forged.value" },
     });
     await expect(
-      recorder.record(request, { ...env, DB: db } as AppEnv, { domainId, linkId: linkA }),
+      recorder.record(request, { ...env, DB: db } as AppEnv, {
+        domainId,
+        linkId: linkA,
+        limited: false,
+      }),
     ).resolves.toBeUndefined();
     expect(await storedClicks()).toEqual([]);
   });
@@ -930,6 +937,92 @@ describe("recording clicks", () => {
       await openLink(`${TWO}/a`, { headers: PERSON, env: none, recorder });
       expect(await storedClicks()).toHaveLength(1);
       expect(await writeUsage(D)).toMatchObject({ click_rows: 1e6 + 16, clicks_stopped: 0 });
+    });
+
+    it("a click on a limited link adds 2 x 16 to click_rows when it is sampled (Q110)", async () => {
+      const limited = await seedLink(domainId, "lim", "https://example.com/lim", {
+        max_clicks: 10,
+      });
+      const recorder = isolate(fixedSource({ now: NOW, sample: "always" }));
+      await openLink(`${TWO}/lim`, { headers: PERSON, recorder });
+      expect(await writeUsage(D)).toMatchObject({ click_rows: 32 });
+      // A click on a link without a limit keeps the weight 1.
+      await openLink(`${TWO}/a`, { headers: PERSON, recorder });
+      expect(await writeUsage(D)).toMatchObject({ click_rows: 48 });
+      const counted = await env.DB.prepare("SELECT counted_clicks FROM links WHERE id = ?")
+        .bind(limited)
+        .first<number>("counted_clicks");
+      expect(counted).toBe(1);
+      expect(await storedClicks()).toHaveLength(2);
+    });
+
+    it("the counter writes 1 row, and none at the limit, without a limit, for a deleted link, or when clicks are stopped", async () => {
+      const lim = await seedLink(domainId, "lim", "https://example.com/lim", { max_clicks: 2 });
+      const free = await seedLink(domainId, "free", "https://example.com/free");
+      const gone = await seedLink(domainId, "gone", "https://example.com/gone", {
+        max_clicks: 2,
+        deleted_at: NOW,
+      });
+      const limits = clickLimits({ d1WriteBudget: 90_000, maxClicksPerDay: 3 });
+      const count = (id: number, l: ClickLimits = limits, on = domainId) =>
+        countClickStatement(env.DB, on, id, D, l).run();
+      const one = await count(lim);
+      expect([one.meta.changes, one.meta.rows_written]).toEqual([1, 1]);
+      // The rows read: the link, and the usage row of the stop test (measured: 2).
+      expect(one.meta.rows_read).toBeLessThanOrEqual(2);
+      for (const result of [
+        await count(free),
+        await count(gone),
+        await count(lim, limits, primaryId),
+      ]) {
+        expect([result.meta.changes, result.meta.rows_written]).toEqual([0, 0]);
+      }
+      await count(lim);
+      const atLimit = await count(lim);
+      expect([atLimit.meta.changes, atLimit.meta.rows_written]).toEqual([0, 0]);
+      await env.DB.prepare("UPDATE links SET max_clicks = 10 WHERE id = ?").bind(lim).run();
+      await seedUsage({ day: D, click_rows: 3 });
+      const stopped = await count(lim);
+      expect([stopped.meta.changes, stopped.meta.rows_written]).toEqual([0, 0]);
+      const off = await count(lim, clickLimits({ d1WriteBudget: 5_010, maxClicksPerDay: 7_500 }));
+      expect(off.meta.changes).toBe(0);
+    });
+
+    it("the stop test of the redirect (clicksStopped) and of the click statements (SQL) agree", async () => {
+      const cases: [ClickLimits, { click_rows: number; import_rows: number } | null][] = [];
+      const limitsList = [
+        clickLimits({ d1WriteBudget: 90_000, maxClicksPerDay: 7_500 }),
+        clickLimits({ d1WriteBudget: 90_000, maxClicksPerDay: 0 }),
+        clickLimits({ d1WriteBudget: 0, maxClicksPerDay: 100 }),
+        clickLimits({ d1WriteBudget: 0, maxClicksPerDay: 0 }),
+        clickLimits({ d1WriteBudget: 5_010, maxClicksPerDay: 7_500 }),
+        clickLimits({ d1WriteBudget: 6_000, maxClicksPerDay: 50 }),
+      ];
+      for (const limits of limitsList) {
+        cases.push([limits, null]);
+        for (const click_rows of [0, 49, 50, 99, 100, 7_499, 7_500, 7_727, 8_000]) {
+          for (const import_rows of [0, 900, 950, 990, 1_000, 84_999 - click_rows, 85_000]) {
+            cases.push([limits, { click_rows, import_rows: Math.max(0, import_rows) }]);
+          }
+        }
+      }
+      const sql = `SELECT ${clicksGoOnSql({ day: 1, maxClicks: 2, budget: 3, reserve: 4, off: 5 })} AS go`;
+      for (const [limits, row] of cases) {
+        await env.DB.prepare("DELETE FROM write_usage").run();
+        let usage: DayUsage | null = null;
+        if (row) {
+          await seedUsage({ day: D, ...row });
+          usage = {
+            clickRows: row.click_rows,
+            usedRows: row.click_rows + row.import_rows,
+            marked: false,
+          };
+        }
+        const go = await env.DB.prepare(sql)
+          .bind(D, limits.maxClicks, limits.budget, limits.reserve, limits.off ? 1 : 0)
+          .first<number>("go");
+        expect(go === 0, JSON.stringify({ limits, row })).toBe(clicksStopped(limits, usage));
+      }
     });
 
     it("exactly every 16th click of the fixed source adds 16 to click_rows", async () => {

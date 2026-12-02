@@ -1,0 +1,277 @@
+import { describe, expect, it, vi } from "vitest";
+import { FINAL_URL_MAX } from "../../shared/build-url";
+import { normalizeUtm } from "../../shared/utm";
+import {
+  ADMIN_RESERVE_ROWS,
+  type ClickLimits,
+  clickLimits,
+  clicksCanStop,
+  clicksStopped,
+  clickWeight,
+  type DayUsage,
+  RULE_CLICK_WEIGHT,
+} from "../../src/budget";
+import { type ResolveInput, type ResolveLink, resolve } from "../../src/links/resolve";
+import { PATH_DESTINATION, PATH_REST_CASES } from "../fixtures/path-rest";
+
+/**
+ * The rules of the redirect in Node.js (docs/plan-phase-4.md, Task 3): expiry, click limit,
+ * the fail-closed rule of a limited link (Q127), and path passthrough (Q107). The router
+ * tests are in test/worker/redirect.test.ts.
+ */
+
+const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
+/** The Free plan values of wrangler.jsonc. */
+const FREE = clickLimits({ d1WriteBudget: 90_000, maxClicksPerDay: 7_500 });
+/** The Paid plan values: no limit. */
+const PAID = clickLimits({ d1WriteBudget: 0, maxClicksPerDay: 0 });
+
+function link(extra: Partial<ResolveLink> = {}): ResolveLink {
+  return {
+    id: 1,
+    destination: PATH_DESTINATION,
+    status_code: 301,
+    query_mode: "pass",
+    deleted_at: null,
+    path_passthrough: 0,
+    password_hash: null,
+    preview: 0,
+    expires_at: null,
+    max_clicks: null,
+    counted_clicks: 0,
+    targeting: null,
+    safety_status: null,
+    safety_checked_at: null,
+    safety_threat: null,
+    utm: normalizeUtm(null),
+    ...extra,
+  };
+}
+
+function input(extra: Partial<ResolveInput> = {}): ResolveInput {
+  return {
+    now: NOW,
+    method: "GET",
+    rest: "",
+    search: "",
+    limits: FREE,
+    usage: null,
+    isBot: () => false,
+    ...extra,
+  };
+}
+
+const usage = (clickRows: number, usedRows = clickRows): DayUsage => ({
+  clickRows,
+  usedRows,
+  marked: false,
+});
+
+describe("resolve: expiry and the click limit (Q125)", () => {
+  it("redirects a link without rules, with its status, query, and UTM values", () => {
+    const utm = normalizeUtm({ source: "news" });
+    expect(resolve(link({ status_code: 302, utm }), input({ search: "?x=1" }))).toEqual({
+      kind: "redirect",
+      location: `${PATH_DESTINATION}?x=1&utm_source=news`,
+      status: 302,
+      limited: false,
+    });
+  });
+
+  it("gives the not-found behavior to a deleted link", () => {
+    expect(resolve(link({ deleted_at: NOW - 1 }), input())).toEqual({
+      kind: "not_found",
+      reason: "deleted",
+    });
+  });
+
+  it("an expiry at the time of the request or before it is expired; one minute later still redirects", () => {
+    for (const at of [NOW, NOW - 1, 0]) {
+      expect(resolve(link({ expires_at: at }), input())).toEqual({
+        kind: "not_found",
+        reason: "expired",
+      });
+    }
+    for (const at of [NOW + 1, NOW + 60_000]) {
+      expect(resolve(link({ expires_at: at }), input()).kind).toBe("redirect");
+    }
+  });
+
+  it("a link at its click limit gets the not-found behavior; under it, the redirect counts it", () => {
+    expect(resolve(link({ max_clicks: 3, counted_clicks: 3 }), input())).toEqual({
+      kind: "not_found",
+      reason: "limit_reached",
+    });
+    expect(resolve(link({ max_clicks: 3, counted_clicks: 7 }), input()).kind).toBe("not_found");
+    expect(resolve(link({ max_clicks: 3, counted_clicks: 2 }), input())).toMatchObject({
+      kind: "redirect",
+      limited: true,
+    });
+  });
+
+  it("an expiry comes before the click limit", () => {
+    const both = link({ expires_at: NOW, max_clicks: 1, counted_clicks: 1 });
+    expect(resolve(both, input())).toEqual({ kind: "not_found", reason: "expired" });
+  });
+});
+
+describe("resolve: a limited link fails closed (Q100, Q127)", () => {
+  const limited = link({ max_clicks: 100, counted_clicks: 5 });
+  const free = FREE.budget - ADMIN_RESERVE_ROWS;
+
+  it("gets the not-found behavior on a day when clicks are stopped; a link without a limit redirects", () => {
+    const stopped: [string, ClickLimits, DayUsage | null][] = [
+      ["click_rows at the click limit of the day", FREE, usage(FREE.maxClicks)],
+      ["the used rows at the budget minus the reserve", FREE, usage(0, free)],
+      [
+        "a budget with no room for a click",
+        clickLimits({ d1WriteBudget: 5_010, maxClicksPerDay: 7_500 }),
+        null,
+      ],
+    ];
+    for (const [name, limits, today] of stopped) {
+      expect(resolve(limited, input({ limits, usage: today })), name).toEqual({
+        kind: "not_found",
+        reason: "clicks_stopped",
+      });
+      expect(resolve(link(), input({ limits, usage: today })).kind, name).toBe("redirect");
+    }
+  });
+
+  it("redirects one click and one row under each limit", () => {
+    for (const today of [usage(FREE.maxClicks - 1), usage(0, free - 1), null]) {
+      expect(resolve(limited, input({ usage: today })).kind).toBe("redirect");
+    }
+  });
+
+  it("redirects with the Paid plan values, whatever the usage", () => {
+    expect(clicksCanStop(PAID)).toBe(false);
+    const huge = usage(1e9, 1e9);
+    expect(resolve(limited, input({ limits: PAID, usage: huge })).kind).toBe("redirect");
+  });
+
+  it("gives the not-found behavior to HEAD and to a bot; other links redirect them", () => {
+    expect(resolve(limited, input({ method: "HEAD" }))).toEqual({
+      kind: "not_found",
+      reason: "head",
+    });
+    expect(resolve(limited, input({ isBot: () => true }))).toEqual({
+      kind: "not_found",
+      reason: "bot",
+    });
+    expect(resolve(link(), input({ method: "HEAD" })).kind).toBe("redirect");
+    expect(resolve(link(), input({ isBot: () => true })).kind).toBe("redirect");
+  });
+
+  it("runs the bot test for a limited link only", () => {
+    const isBot = vi.fn(() => false);
+    resolve(link(), input({ isBot }));
+    expect(isBot).not.toHaveBeenCalled();
+    resolve(limited, input({ isBot }));
+    expect(isBot).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("resolve: a link with a password", () => {
+  it("fails closed until the password form of Task 4", () => {
+    expect(resolve(link({ password_hash: "pbkdf2-sha256$x" }), input())).toEqual({
+      kind: "not_found",
+      reason: "password",
+    });
+  });
+});
+
+describe("resolve: path passthrough (Q107)", () => {
+  const on = link({ path_passthrough: 1 });
+  const off = link();
+
+  it.each(PATH_REST_CASES)("$name", ({ rest, final }) => {
+    const result = resolve(on, input({ rest }));
+    if (final === null) {
+      expect(result).toEqual({ kind: "not_found", reason: "path" });
+    } else {
+      expect(result).toMatchObject({ kind: "redirect", location: final });
+    }
+    // With path passthrough off, every rest is ignored.
+    expect(resolve(off, input({ rest }))).toMatchObject({
+      kind: "redirect",
+      location: PATH_DESTINATION,
+    });
+  });
+
+  it("refuses dot segments and backslashes that only a direct call can send (the URL parser removes them)", () => {
+    for (const rest of ["../x", "./x", "a/../b", "a/./b", "..", ".", "a\\b", "\\evil.example"]) {
+      expect(resolve(on, input({ rest })), rest).toEqual({ kind: "not_found", reason: "path" });
+    }
+  });
+
+  it("never sends a request path to another host (review finding 14)", () => {
+    // `/gh//evil.example/x`: the rest starts with an empty segment.
+    expect(resolve(on, input({ rest: "/evil.example/x" }))).toEqual({
+      kind: "not_found",
+      reason: "path",
+    });
+    const tries = [
+      "@evil.example",
+      "%40evil.example",
+      ":443@evil.example/x",
+      "evil.example",
+      "x?@evil.example",
+      "x#@evil.example",
+      "%3A%2F%2Fevil.example",
+      "https:%2F%2Fevil.example",
+      ...PATH_REST_CASES.map((c) => c.rest),
+    ];
+    for (const rest of tries) {
+      const result = resolve(on, input({ rest }));
+      if (result.kind === "redirect") {
+        expect(new URL(result.location).host, rest).toBe("github.com");
+        expect(result.location.startsWith(`${PATH_DESTINATION}/`) || rest === "", rest).toBe(true);
+      }
+    }
+  });
+
+  it("refuses a final URL of more than 8,192 characters", () => {
+    const fits = "a".repeat(FINAL_URL_MAX - PATH_DESTINATION.length - 1);
+    const over = `${fits}b`;
+    const ok = resolve(on, input({ rest: fits }));
+    expect(ok.kind === "redirect" && ok.location.length).toBe(FINAL_URL_MAX);
+    expect(resolve(on, input({ rest: over }))).toEqual({ kind: "not_found", reason: "path" });
+    // The query of the request counts too, also without path passthrough.
+    expect(resolve(off, input({ search: `?q=${"x".repeat(FINAL_URL_MAX)}` }))).toEqual({
+      kind: "not_found",
+      reason: "path",
+    });
+  });
+});
+
+describe("the stop test and the click weight (src/budget.ts)", () => {
+  it("clicksStopped(): each limit, with 0 as no limit", () => {
+    const free = FREE.budget - FREE.reserve;
+    expect(clicksStopped(FREE, null)).toBe(false);
+    expect(clicksStopped(FREE, usage(FREE.maxClicks - 1, free - 1))).toBe(false);
+    expect(clicksStopped(FREE, usage(FREE.maxClicks, 0))).toBe(true);
+    expect(clicksStopped(FREE, usage(0, free))).toBe(true);
+    const noDailyLimit = clickLimits({ d1WriteBudget: 90_000, maxClicksPerDay: 0 });
+    // The budget still caps the clicks of a day (maxClicksInBudget).
+    expect(noDailyLimit.maxClicks).toBeGreaterThan(0);
+    const noBudget = clickLimits({ d1WriteBudget: 0, maxClicksPerDay: 100 });
+    expect(clicksStopped(noBudget, usage(99, 1e9))).toBe(false);
+    expect(clicksStopped(noBudget, usage(100, 0))).toBe(true);
+    expect(clicksStopped(PAID, usage(1e9, 1e9))).toBe(false);
+    const off = clickLimits({ d1WriteBudget: 5_010, maxClicksPerDay: 7_500 });
+    expect(off.off).toBe(true);
+    expect(clicksStopped(off, null)).toBe(true);
+    expect(clicksCanStop(off)).toBe(true);
+    expect(clicksCanStop(noBudget)).toBe(true);
+  });
+
+  it("a click on a limited link, or with a variant, weighs 2 (Q110)", () => {
+    expect(RULE_CLICK_WEIGHT).toBe(2);
+    expect(clickWeight({ limited: false })).toBe(1);
+    expect(clickWeight({ limited: false, variant: null })).toBe(1);
+    expect(clickWeight({ limited: true })).toBe(2);
+    expect(clickWeight({ limited: false, variant: "s:a" })).toBe(2);
+    expect(clickWeight({ limited: true, variant: "r:r1" })).toBe(2);
+  });
+});

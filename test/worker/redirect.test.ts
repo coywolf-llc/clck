@@ -1,15 +1,31 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { buildDestination } from "../../shared/build-url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildDestination, FINAL_URL_MAX } from "../../shared/build-url";
+import { dayOf } from "../../shared/day";
+import { checkTargeting } from "../../shared/targeting";
 import { handleRequest } from "../../src/app";
+import { createSession } from "../../src/auth/sessions";
+import { clickLimits } from "../../src/budget";
+import { readConfig } from "../../src/config";
 import { findDomainById } from "../../src/db/domains";
+import { countClickStatement } from "../../src/db/links";
 import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
 import { createLinks } from "../../src/links/create-many";
 import { changeLink } from "../../src/links/service";
-import { CHROME_UA, fixedSource, isolate, openLink, wrapDb } from "./helpers/clicks";
-import { groupErrors, resetDb, seedDomain, seedLink } from "./helpers/db";
+import { PATH_DESTINATION } from "../fixtures/path-rest";
+import {
+  CHROME_UA,
+  fixedSource,
+  isolate,
+  openLink,
+  storedClicks,
+  wrapDb,
+  writeUsage,
+} from "./helpers/clicks";
+import { groupErrors, orphanRows, resetDb, seedDomain, seedLink } from "./helpers/db";
+import { readMeter } from "./helpers/reports";
 
 const HOST = "https://two.example.net";
 const get = (path: string, init?: RequestInit) =>
@@ -58,13 +74,52 @@ async function seedGroup(
   return made.links.map((l) => l.link.id);
 }
 
-/** The slug that a hot-path test opens: a link without a group, or a channel link (Q72). */
+/**
+ * Targeting JSON of almost 16 KB that passes `checkTargeting()`: 8 rules with long
+ * destinations. The redirect lookup reads it with the link row (Phase 4).
+ */
+function bigTargeting(): string {
+  for (let n = 2_000; n > 0; n -= 10) {
+    const r = checkTargeting({
+      rules: Array.from({ length: 8 }, (_, i) => ({
+        id: `r${i}`,
+        countries: ["DE"],
+        destination: `https://example.com/${"p".repeat(n)}${i}`,
+      })),
+    });
+    if (r.ok && r.json) return r.json;
+  }
+  throw new Error("no targeting fits");
+}
+const BIG_TARGETING = bigTargeting();
+
+/**
+ * The path that a hot-path test opens: a link without a group, a channel link (Q72), and a
+ * link with every rule of Phase 4 Task 3 (an expiry, a limit, path passthrough, and 16 KB of
+ * targeting), opened with a rest of the path. The last value is true for a limited link.
+ */
 const KINDS = [
   [
     "a link without a group",
     (slug: string, to: string) => seedLink(domainId, slug, to).then(() => slug),
+    false,
   ],
-  ["a channel link", (slug: string, to: string) => seedGroup(slug, to).then(() => `${slug}-bs`)],
+  [
+    "a channel link",
+    (slug: string, to: string) => seedGroup(slug, to).then(() => `${slug}-bs`),
+    false,
+  ],
+  [
+    "a link with an expiry, a limit, path passthrough, and 16 KB of targeting",
+    (slug: string, to: string) =>
+      seedLink(domainId, slug, to, {
+        expires_at: Date.now() + 3_600_000,
+        max_clicks: 1_000,
+        path_passthrough: 1,
+        targeting: BIG_TARGETING,
+      }).then(() => `${slug}/a/b`),
+    true,
+  ],
 ] as const;
 
 describe("redirect path", () => {
@@ -218,7 +273,7 @@ describe("redirect path", () => {
 
   it.each(KINDS)(
     "the response needs one query, and every other statement runs inside waitUntil, for %s",
-    async (_name, seed) => {
+    async (_name, seed, limited) => {
       const path = await seed("hot", "https://example.com/hot");
       const log: string[] = [];
       const db = wrapDb(env.DB, {
@@ -252,6 +307,9 @@ describe("redirect path", () => {
       }
       expect(later.some((l) => l.startsWith("prepare: INSERT OR IGNORE INTO clicks"))).toBe(true);
       expect(later).toContain("batch");
+      // The counter of a limited link is a click statement in the same batch (Q100).
+      const counter = later.filter((l) => l.startsWith("prepare: UPDATE links SET counted_clicks"));
+      expect(counter).toHaveLength(limited ? 1 : 0);
     },
   );
 
@@ -361,6 +419,399 @@ describe("redirect path", () => {
     await seedLink(domainId, "case", "https://example.com/c", { utm_source: "new" });
     const res = await get("/case?UTM_SOURCE=evil&x=1");
     expect(res.headers.get("Location")).toBe("https://example.com/c?x=1&utm_source=new");
+  });
+});
+
+/* Phase 4, Task 3: expiry, click limit, and path passthrough on the redirect path. */
+
+const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
+const D = dayOf(NOW);
+const DAY_MS = 86_400_000;
+const PERSON = { "User-Agent": CHROME_UA };
+const BOT = { "User-Agent": "curl/8.7.1" };
+
+/** The `counted_clicks` of a link. */
+async function counted(id: number): Promise<number> {
+  return (await env.DB.prepare("SELECT counted_clicks FROM links WHERE id = ?")
+    .bind(id)
+    .first<number>("counted_clicks")) as number;
+}
+
+async function seedUsage(row: {
+  day: number;
+  click_rows?: number;
+  import_rows?: number;
+  api_rows?: number;
+}): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO write_usage (day, click_rows, import_rows, api_rows) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT (day) DO UPDATE SET click_rows = excluded.click_rows,
+       import_rows = excluded.import_rows, api_rows = excluded.api_rows, clicks_stopped = 0`,
+  )
+    .bind(row.day, row.click_rows ?? 0, row.import_rows ?? 0, row.api_rows ?? 0)
+    .run();
+}
+
+describe("link rules on the redirect path (Phase 4, Task 3)", () => {
+  let thirdId: number;
+
+  beforeEach(async () => {
+    await resetDb();
+    await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    domainId = await seedDomain({ hostname: "two.example.net" });
+    thirdId = await seedDomain({ hostname: "three.example.net", not_found_mode: "redirect_root" });
+  });
+
+  afterEach(async () => {
+    expect(await orphanRows()).toEqual([]);
+  });
+
+  const open = (
+    path: string,
+    o: { at?: number; method?: string; headers?: Record<string, string>; env?: object } = {},
+  ) =>
+    openLink(`${HOST}${path}`, {
+      method: o.method ?? "GET",
+      headers: o.headers ?? PERSON,
+      env: o.env ?? {},
+      recorder: isolate(fixedSource({ now: o.at ?? NOW })),
+    });
+
+  it("adds Cache-Control: private, max-age=90 to 301 and 308 links with every rule (spec section 17)", async () => {
+    for (const status of [301, 302, 307, 308]) {
+      await seedLink(domainId, `r${status}`, PATH_DESTINATION, {
+        status_code: status,
+        expires_at: NOW + 60_000,
+        max_clicks: 10,
+        path_passthrough: 1,
+        targeting: BIG_TARGETING,
+      });
+      const res = await open(`/r${status}/clck/issues`);
+      expect(res.status).toBe(status);
+      expect(res.headers.get("Location")).toBe(`${PATH_DESTINATION}/clck/issues`);
+      const expected = status === 301 || status === 308 ? "private, max-age=90" : null;
+      expect(res.headers.get("Cache-Control")).toBe(expected);
+      expect(res.headers.get("Referrer-Policy")).toBeNull();
+    }
+  });
+
+  it("an expired link and a link at its limit get the 404 page, or the 302 to the root (Q125)", async () => {
+    for (const id of [domainId, thirdId]) {
+      await seedLink(id, "old", "https://example.com/old", { expires_at: NOW - 1 });
+      await seedLink(id, "used", "https://example.com/used", { max_clicks: 2, counted_clicks: 2 });
+      await seedLink(id, "soon", "https://example.com/soon", { expires_at: NOW + 60_000 });
+    }
+    for (const path of ["/old", "/used"]) {
+      const page = await open(path);
+      expect(page.status).toBe(404);
+      expect(await page.text()).toContain("Link not found");
+      const root = await openLink(`https://three.example.net${path}`, {
+        headers: PERSON,
+        recorder: isolate(fixedSource({ now: NOW })),
+      });
+      expect(root.status).toBe(302);
+      expect(root.headers.get("Location")).toBe("/");
+    }
+    // A link that expires in one minute still redirects, and stops at its time.
+    expect((await open("/soon")).headers.get("Location")).toBe("https://example.com/soon");
+    expect((await open("/soon", { at: NOW + 59_999 })).status).toBe(301);
+    expect((await open("/soon", { at: NOW + 60_000 })).status).toBe(404);
+    // Only the redirects recorded a click.
+    expect(await storedClicks()).toHaveLength(2);
+  });
+
+  it("a limit of 3: three clicks one after the other redirect, the fourth does not", async () => {
+    const id = await seedLink(domainId, "three", "https://example.com/3", { max_clicks: 3 });
+    const recorder = isolate(fixedSource({ now: NOW }));
+    const statuses: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const res = await openLink(`${HOST}/three`, { headers: PERSON, recorder });
+      statuses.push(res.status);
+    }
+    expect(statuses).toEqual([301, 301, 301, 404]);
+    expect(await counted(id)).toBe(3);
+    expect(await storedClicks()).toHaveLength(3);
+  });
+
+  it("a click with an admin session redirects and does not count", async () => {
+    const primaryId = (await env.DB.prepare(
+      "SELECT id FROM domains WHERE hostname = 'links.example.com'",
+    ).first<number>("id")) as number;
+    const id = await seedLink(primaryId, "mine", "https://example.com/mine", { max_clicks: 1 });
+    const user = await env.DB.prepare(
+      "INSERT INTO users (email, webauthn_user_id, role, created_at) VALUES (?, ?, 'owner', ?) RETURNING id",
+    )
+      .bind("owner@example.com", "user-handle-1", Date.now())
+      .first<{ id: number }>();
+    const { setCookie } = await createSession(env as AppEnv, user?.id ?? 0, null);
+    const cookie = setCookie.split(";")[0] as string;
+    const recorder = isolate(fixedSource({ now: Date.now() }));
+    for (let i = 0; i < 2; i++) {
+      const res = await openLink("https://links.example.com/mine", {
+        headers: { ...PERSON, Cookie: cookie },
+        recorder,
+      });
+      expect(res.status).toBe(301);
+    }
+    expect(await counted(id)).toBe(0);
+    expect(await storedClicks()).toEqual([]);
+  });
+
+  it("redirects when the counter write fails, and logs nothing", async () => {
+    const id = await seedLink(domainId, "fail", "https://example.com/fail", { max_clicks: 5 });
+    const db = wrapDb(env.DB, {
+      replaceInBatch: (sql) =>
+        sql.startsWith("UPDATE links SET counted_clicks")
+          ? env.DB.prepare("INSERT INTO no_such_table (x) VALUES (1)")
+          : null,
+    });
+    const spies = (["log", "info", "warn", "error", "debug", "trace"] as const).map((name) =>
+      vi.spyOn(console, name),
+    );
+    try {
+      const res = await open("/fail", { env: { DB: db } });
+      expect(res.status).toBe(301);
+      expect(res.headers.get("Location")).toBe("https://example.com/fail");
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    // The batch failed as a whole: no click and no count.
+    expect(await counted(id)).toBe(0);
+    expect(await storedClicks()).toEqual([]);
+  });
+
+  it("a limited link gives the not-found behavior to HEAD and to bots, and counts nothing (Q100)", async () => {
+    const lim = await seedLink(domainId, "lim", "https://example.com/lim", { max_clicks: 100 });
+    await seedLink(domainId, "free", "https://example.com/free");
+    const bots = [BOT, { ...PERSON, "Sec-Purpose": "prefetch" }, {}];
+    expect((await open("/lim", { method: "HEAD" })).status).toBe(404);
+    for (const headers of bots) expect((await open("/lim", { headers })).status).toBe(404);
+    expect(await counted(lim)).toBe(0);
+    expect(await storedClicks()).toEqual([]);
+    // The same requests on a link without a limit get the redirect. Bots are recorded as bots.
+    const head = await open("/free", { method: "HEAD" });
+    expect(head.status).toBe(301);
+    expect(head.headers.get("Location")).toBe("https://example.com/free");
+    for (const headers of bots) expect((await open("/free", { headers })).status).toBe(301);
+    expect((await storedClicks()).map((c) => c.is_bot)).toEqual([1, 1, 1]);
+  });
+
+  describe("a limited link fails closed when clicks are stopped (Q127)", () => {
+    let lim: number;
+    beforeEach(async () => {
+      lim = await seedLink(domainId, "lim", "https://example.com/lim", { max_clicks: 100 });
+      await seedLink(domainId, "free", "https://example.com/free");
+    });
+
+    const STOPPED: [string, Record<string, string>, () => Promise<void>][] = [
+      [
+        "click_rows at the click limit of the day",
+        { MAX_CLICKS_PER_DAY: "3" },
+        () => seedUsage({ day: D, click_rows: 3 }),
+      ],
+      [
+        "the used rows at the budget minus the reserve",
+        { D1_WRITE_BUDGET: "90000" },
+        () => seedUsage({ day: D, import_rows: 80_000, api_rows: 5_000 }),
+      ],
+      ["a budget with no room for a click", { D1_WRITE_BUDGET: "5010" }, async () => {}],
+    ];
+
+    it.each(STOPPED)("%s", async (_name, vars, seed) => {
+      await seed();
+      const res = await open("/lim", { env: vars });
+      expect(res.status).toBe(404);
+      expect(await counted(lim)).toBe(0);
+      // The counter statement writes no row on such a day.
+      const limits = clickLimits(readConfig({ ...env, ...vars } as AppEnv));
+      const result = await countClickStatement(env.DB, domainId, lim, D, limits).run();
+      expect(result.meta.changes).toBe(0);
+      expect(result.meta.rows_written).toBe(0);
+      // The admin shows that clicks are stopped.
+      expect((await writeUsage(D))?.clicks_stopped).toBe(1);
+      // A link without a limit redirects. Its click is not recorded.
+      const free = await open("/free", { env: vars });
+      expect(free.status).toBe(301);
+      expect(free.headers.get("Location")).toBe("https://example.com/free");
+      expect(await storedClicks()).toEqual([]);
+      // On the next UTC day the limited link redirects again (the budget with no room for a
+      // click never lets it count).
+      const next = await open("/lim", { env: vars, at: NOW + DAY_MS });
+      expect(next.status).toBe(vars.D1_WRITE_BUDGET === "5010" ? 404 : 301);
+    });
+
+    it("redirects with the Paid plan values, and counts", async () => {
+      await seedUsage({ day: D, click_rows: 1e6, import_rows: 1e6 });
+      const paid = { D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0" };
+      const res = await open("/lim", { env: paid });
+      expect(res.status).toBe(301);
+      expect(await counted(lim)).toBe(1);
+      expect(await storedClicks()).toHaveLength(1);
+    });
+
+    it("sets clicks_stopped one time, and only when it is 0", async () => {
+      await seedUsage({ day: D, click_rows: 3 });
+      const vars = { MAX_CLICKS_PER_DAY: "3" };
+      const meter = readMeter();
+      for (let i = 0; i < 3; i++) {
+        expect((await open("/lim", { env: { ...vars, DB: meter.db } })).status).toBe(404);
+      }
+      const marks = meter.log.filter((l) =>
+        l.sql.startsWith("UPDATE write_usage SET clicks_stopped"),
+      );
+      expect(marks).toHaveLength(1);
+      expect(marks[0]?.rowsWritten).toBe(1);
+      expect((await writeUsage(D))?.clicks_stopped).toBe(1);
+    });
+  });
+
+  it("a crowd on a limited link writes no more rows than write_usage counts, plus one sample", async () => {
+    const id = await seedLink(domainId, "crowd", "https://example.com/crowd", {
+      max_clicks: 1_000_000,
+    });
+    // 10 rows of the budget are left: 90,000 - 5,000 - 84,990.
+    await seedUsage({ day: D, import_rows: 84_990 });
+    const meter = readMeter();
+    const recorder = isolate(fixedSource({ now: NOW, sample: "counter" }));
+    let redirects = 0;
+    for (let i = 0; i < 200; i++) {
+      const res = await openLink(`${HOST}/crowd`, {
+        headers: PERSON,
+        env: { DB: meter.db, D1_WRITE_BUDGET: "90000" },
+        recorder,
+      });
+      if (res.status === 301) redirects += 1;
+    }
+    const usage = await writeUsage(D);
+    // The 16th click is sampled and adds 2 x 16: then clicks stop, and the link with them.
+    expect(redirects).toBe(16);
+    expect(usage?.click_rows).toBe(32);
+    expect(await counted(id)).toBe(16);
+    expect(meter.rowsWritten).toBeLessThanOrEqual((usage?.click_rows ?? 0) + 2 * 16);
+  });
+
+  it("the lookup is one query: 2 rows read for a link, 3 for a limited link", async () => {
+    await seedLink(domainId, "plain", "https://example.com/p", { targeting: BIG_TARGETING });
+    await seedLink(domainId, "lim", "https://example.com/l", { max_clicks: 9 });
+    await seedLink(domainId, "gone", "https://example.com/g", { expires_at: NOW - 1 });
+    await seedUsage({ day: D, click_rows: 10 });
+    const rows = async (path: string) => {
+      const meter = readMeter();
+      const res = await open(path, { env: { DB: meter.db } });
+      const lookups = meter.log.filter((l) => l.sql.startsWith("SELECT d.id AS d_id"));
+      expect(lookups).toHaveLength(1);
+      return { status: res.status, lookup: lookups[0]?.rowsRead, log: meter.log };
+    };
+    expect(await rows("/plain")).toMatchObject({ status: 301, lookup: 2 });
+    expect(await rows("/lim")).toMatchObject({ status: 301, lookup: 3 });
+    // The expired link: the lookup, then the 404 suggestions.
+    const gone = await rows("/gone");
+    expect(gone).toMatchObject({ status: 404, lookup: 2 });
+    // With the Paid plan values, a limited link does not read the usage row.
+    const meter = readMeter();
+    await open("/lim", { env: { DB: meter.db, D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0" } });
+    expect(meter.log[0]?.rowsRead).toBe(2);
+  });
+
+  describe("path passthrough (Q107)", () => {
+    beforeEach(async () => {
+      await seedLink(domainId, "gh", PATH_DESTINATION, { path_passthrough: 1 });
+      await seedLink(domainId, "ghoff", PATH_DESTINATION);
+    });
+
+    const CASES: [string, string | null][] = [
+      ["/gh", PATH_DESTINATION],
+      ["/gh/", PATH_DESTINATION],
+      ["/gh/clck/issues", `${PATH_DESTINATION}/clck/issues`],
+      ["/gh/clck/", `${PATH_DESTINATION}/clck/`],
+      ["/gh/a%20b", `${PATH_DESTINATION}/a%20b`],
+      ["/gh/clck?x=1", `${PATH_DESTINATION}/clck?x=1`],
+      ["/gh//evil.example/x", null],
+      ["/gh/a//b", null],
+      ["/gh/a%2fb", null],
+      ["/gh/a%2Fb", null],
+      ["/gh/a%5cb", null],
+      ["/gh/%252e%252e/x", null],
+      ["/gh/a%252fb", null],
+      ["/gh/%zz", null],
+      // The URL parser removes dot segments before the Worker sees the path: /gh/x and /x.
+      ["/gh/./x", `${PATH_DESTINATION}/x`],
+      ["/gh/../x", null],
+      ["/gh/%2e%2e/x", null],
+      // The URL parser turns a backslash into a slash: /gh/a/b.
+      ["/gh/a\\b", `${PATH_DESTINATION}/a/b`],
+    ];
+
+    it.each(CASES)("%s", async (path, final) => {
+      const res = await open(path);
+      if (final === null) {
+        expect(res.status).toBe(404);
+        expect(res.headers.get("Location")).toBeNull();
+      } else {
+        expect(res.status).toBe(301);
+        expect(res.headers.get("Location")).toBe(final);
+      }
+    });
+
+    it("ignores the rest with path passthrough off", async () => {
+      for (const path of [
+        "/ghoff/clck/issues",
+        "/ghoff//evil.example/x",
+        "/ghoff/a%2fb",
+        "/ghoff/%zz",
+        "/ghoff/a\\b",
+      ]) {
+        const res = await open(path);
+        expect(res.status, path).toBe(301);
+        expect(res.headers.get("Location"), path).toBe(PATH_DESTINATION);
+      }
+    });
+
+    it("gives the not-found behavior to a final URL of more than 8,192 characters", async () => {
+      const fits = "a".repeat(FINAL_URL_MAX - PATH_DESTINATION.length - 1);
+      const ok = await open(`/gh/${fits}`);
+      expect(ok.headers.get("Location")?.length).toBe(FINAL_URL_MAX);
+      expect((await open(`/gh/${fits}b`)).status).toBe(404);
+    });
+  });
+
+  it("no request path ever becomes a redirect to another host (review finding 14)", async () => {
+    await seedLink(domainId, "evil.example", "https://example.com/safe");
+    await seedLink(domainId, "gh", PATH_DESTINATION, { path_passthrough: 1 });
+    await seedLink(thirdId, "gh", PATH_DESTINATION, { path_passthrough: 1 });
+    const paths = [
+      "//evil.example/x",
+      "///evil.example",
+      "/\\evil.example",
+      "/gh//evil.example/x",
+      "/gh/%2f%2fevil.example",
+      "/gh/@evil.example",
+      "/gh/%40evil.example",
+      "//Admin//evil.example/x",
+      "/nothing//evil.example",
+    ];
+    for (const host of [HOST, "https://three.example.net"]) {
+      for (const path of paths) {
+        const res = await openLink(`${host}${path}`, {
+          headers: PERSON,
+          recorder: isolate(fixedSource({ now: NOW })),
+        });
+        const location = res.headers.get("Location");
+        if (location === null) continue;
+        const to = new URL(location, host).host;
+        expect(["github.com", "example.com", new URL(host).host], `${host}${path}`).toContain(to);
+      }
+    }
+    // `//evil.example/x` is the link `evil.example` (leading slashes are removed).
+    const res = await open("//evil.example/x");
+    expect(res.headers.get("Location")).toBe("https://example.com/safe");
+    // On a domain with redirect_root, a missing link goes to `/` exactly.
+    const root = await openLink("https://three.example.net//nothing.example/x", {
+      headers: PERSON,
+      recorder: isolate(fixedSource({ now: NOW })),
+    });
+    expect(root.headers.get("Location")).toBe("/");
   });
 });
 
