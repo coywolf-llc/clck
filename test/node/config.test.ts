@@ -227,6 +227,54 @@ describe("check-config as a script", () => {
     expect(run.stderr).toContain("WARNING: vars.PRIMARY_DOMAIN");
   });
 
+  it("warns, and does not stop, when a var of src/config.ts is not valid", () => {
+    const mine = structuredClone(config);
+    mine.vars.PRIMARY_DOMAIN = "go.example.org";
+    mine.routes = [{ pattern: "go.example.org", custom_domain: true }];
+    expect(configWarnings(mine)).toEqual([]);
+    // An install whose wrangler.jsonc has no limit vars gets the defaults, with no warning.
+    for (const name of Object.keys(CONFIG_DEFAULTS)) delete mine.vars[name];
+    expect(configWarnings(mine)).toEqual([]);
+    // Values that the Worker reads as they are.
+    Object.assign(mine.vars, {
+      UNIQUE_VISITORS: " ON ",
+      D1_WRITE_BUDGET: 0,
+      MAX_CLICKS_PER_DAY: "0",
+      STORAGE_GUARD_MB: " 8000 ",
+    });
+    expect(configWarnings(mine)).toEqual([]);
+    expect(readConfig(mine.vars)).toMatchObject({
+      uniqueVisitors: true,
+      d1WriteBudget: 0,
+      maxClicksPerDay: 0,
+      storageGuardMb: 8000,
+    });
+    // Values that the Worker replaces with the default.
+    Object.assign(mine.vars, {
+      UNIQUE_VISITORS: "yes",
+      RAW_CLICK_RETENTION_DAYS: "1",
+      D1_WRITE_BUDGET: "90,000",
+    });
+    expect(configWarnings(mine)).toEqual([
+      expect.stringMatching(/UNIQUE_VISITORS.*uses off/),
+      expect.stringMatching(/RAW_CLICK_RETENTION_DAYS.*uses its default/),
+      expect.stringMatching(/D1_WRITE_BUDGET.*uses its default/),
+    ]);
+    expect(
+      checkConfig({
+        ...mine,
+        d1_databases: [
+          { ...mine.d1_databases[0], database_id: "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b" },
+        ],
+      }),
+    ).toEqual([]);
+    expect(readConfig(mine.vars)).toMatchObject({
+      uniqueVisitors: false,
+      rawClickRetentionDays: 90,
+      d1WriteBudget: 90_000,
+    });
+  });
+
   it("warns when PRIMARY_DOMAIN is not one of the routes", () => {
     const mine = structuredClone(config);
     mine.vars.PRIMARY_DOMAIN = "go.example.org";

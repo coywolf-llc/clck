@@ -2,7 +2,20 @@
 // wrangler.jsonc still has a placeholder value that would make the deploy fail.
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { varProblem } from "./cf.mjs";
 import { parseJsonc } from "./jsonc.mjs";
+
+/**
+ * The vars that src/config.ts reads. A value that is not valid does not stop the deploy:
+ * the Worker then uses the default (for UNIQUE_VISITORS: off).
+ */
+const CHECKED_VARS = [
+  "UNIQUE_VISITORS",
+  "RAW_CLICK_RETENTION_DAYS",
+  "D1_WRITE_BUDGET",
+  "MAX_CLICKS_PER_DAY",
+  "STORAGE_GUARD_MB",
+];
 
 export function checkConfig(config) {
   const problems = [];
@@ -39,6 +52,24 @@ export function configWarnings(config) {
     warnings.push(
       `vars.WORKER_NAME (${workerName}) is not the Worker name (${config.name}). The Cloudflare screen in the admin uses WORKER_NAME. Set it to ${config.name}.`,
     );
+  }
+  for (const name of CHECKED_VARS) {
+    const value = config.vars?.[name];
+    // A missing var has its default, which fits the Workers Free plan.
+    if (value === undefined) continue;
+    // The Worker trims the values, and reads UNIQUE_VISITORS without case.
+    const text = String(value).trim();
+    const problem = varProblem(
+      name,
+      name === "UNIQUE_VISITORS" ? text.toLowerCase() : text,
+      config,
+    );
+    if (problem) {
+      const fallback = name === "UNIQUE_VISITORS" ? "off" : "its default";
+      warnings.push(
+        `vars.${name} (${JSON.stringify(value)}) is not valid, so the Worker uses ${fallback}. ${problem}`,
+      );
+    }
   }
   return warnings;
 }
