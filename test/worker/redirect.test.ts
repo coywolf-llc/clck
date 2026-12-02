@@ -754,6 +754,14 @@ describe("link rules on the redirect path (Phase 4, Task 3)", () => {
       ["/gh/%2e%2e/x", null],
       // The URL parser turns a backslash into a slash: /gh/a/b.
       ["/gh/a\\b", `${PATH_DESTINATION}/a/b`],
+      // Phase 4 review (D1): the URL parser keeps these, and a server can read them as `..`.
+      ["/gh/..;/admin/users", null],
+      ["/gh/%2e%2e%3b/admin", null],
+      ["/gh/%EF%BC%8E%EF%BC%8E/admin", null],
+      ["/gh/%E2%80%A5/admin", null],
+      ["/gh/..%00/admin", null],
+      ["/gh/..%20/admin", null],
+      ["/gh/a;b/c", `${PATH_DESTINATION}/a;b/c`],
     ];
 
     it.each(CASES)("%s", async (path, final) => {

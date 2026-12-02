@@ -80,6 +80,7 @@ import {
   type CheckedRules,
   type CreateResult,
   checkDestination,
+  checkFinalUrls,
   checkRules,
   createParsedLink,
   type HashPassword,
@@ -99,6 +100,7 @@ import {
   UnsafeDestinationError,
   unknownTemplate,
   utmColumns,
+  utmOf,
   YOURLS_KEYWORD_TEXT,
 } from "./service";
 
@@ -804,6 +806,21 @@ function slugError(
 }
 
 /**
+ * The final URL of each destination of a channel link (review D3): the destinations of its main
+ * link, with the UTM values of the main link and the channel's `utm_source` and `utm_medium`.
+ * 400 (`final_url_too_long`, field `channels`) when one is too long.
+ */
+function checkChannelUrls(
+  destination: string,
+  mainUtm: Utm,
+  targeting: string | null,
+  l: Pick<NewChannelLink, "channel" | "source" | "medium">,
+): void {
+  const utm: Utm = { ...mainUtm, source: l.source, medium: l.medium ?? mainUtm.medium };
+  checkFinalUrls(destination, utm, targeting, { field: "channels", channel: l.channel });
+}
+
+/**
  * The checks of an item that makes links, only for the links that it makes (Q76): the
  * template, the channels, the length of the derived keys, and the rules of a new main link.
  */
@@ -1091,8 +1108,15 @@ async function makeRound(
     const main = p.decision.main;
     const input = p.item.input;
     if (!main && input) {
-      // `{slug}` in a template value becomes the main slug (Q75). `utm` wins.
-      const utm = errors.value(p.item.index, () => applyUtm(p.template, input.utm, p.mainSlug));
+      // `{slug}` in a template value becomes the main slug (Q75). `utm` wins. The final URL of
+      // each destination of the main link and of each channel link must fit (review D3).
+      const targeting = newLinkRules(p.rules).targeting ?? null;
+      const utm = errors.value(p.item.index, () => {
+        const u = applyUtm(p.template, input.utm, p.mainSlug);
+        checkFinalUrls(p.destination, u, targeting);
+        for (const l of p.channelLinks) checkChannelUrls(p.destination, u, targeting, l);
+        return u;
+      });
       if (!utm) continue;
       const groupId = p.channelLinks.length > 0 ? newGroupId() : null;
       const password = p.rules.password ?? null;
@@ -1145,6 +1169,13 @@ async function makeRound(
         (1 + p.channelLinks.length) * (API_ROWS.link + API_ROWS.tag * p.tags.length) +
         p.channelLinks.length * API_ROWS.channel;
     } else if (main) {
+      // The final URL of each new channel link of a main link that exists (review D3).
+      const fits = errors.run(p.item.index, () => {
+        for (const l of p.channelLinks) {
+          checkChannelUrls(main.destination, utmOf(main), main.targeting, l);
+        }
+      });
+      if (!fits) continue;
       if (main.group_id === null) {
         // Read before, so the gate fails the batch when another request made a group since.
         joins.push({ slug: main.slug, group: newGroupId() });

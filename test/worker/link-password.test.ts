@@ -314,6 +314,29 @@ describe("the POST of the form: requests that are refused before the check", () 
     const missing = await post("/locked", { body: "other=1" });
     expect(missing.status).toBe(401);
   });
+
+  it("tells nothing of the destination: the length and the query names give the same answer (review S4)", async () => {
+    // A link whose destination has a query name and a UTM value. A POST without a body never
+    // reaches the check, so its status must not depend on the final URL.
+    const other = await seedLink(
+      domainId,
+      "probe",
+      "https://docs.example.com/d/abcdefghijklmnop/edit?invite=xyz",
+      { password_hash: HASH, utm_campaign: "spring" },
+    );
+    const big = "a".repeat(8_150);
+    const statuses = new Set<number>();
+    for (const key of ["invite", "token", "utm_campaign", "utm_source"]) {
+      const res = await post(`/probe?${key}=${big}`, { headers: { "Content-Type": null } });
+      statuses.add(res.status);
+    }
+    for (const n of [1, 100, 8_000, 8_150, 8_192]) {
+      const res = await post(`/probe?z=${"b".repeat(n)}`, { headers: { "Content-Type": null } });
+      statuses.add(res.status);
+    }
+    expect([...statuses]).toEqual([415]);
+    expect(await lockOf(other)).toMatchObject({ password_pending: 0 });
+  });
 });
 
 describe("the POST of the form: the check and the lock (Q103)", () => {

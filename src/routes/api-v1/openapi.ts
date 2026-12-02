@@ -759,7 +759,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             },
             "400": {
               description:
-                "Not valid: invalid_request, invalid_destination, invalid_utm, invalid_tag, slug_invalid, slug_reserved, unknown_template, unknown_channel, external_key_too_long, invalid_expiry, invalid_max_clicks, invalid_password, invalid_targeting (field names the place of the problem)",
+                "Not valid: invalid_request, invalid_destination, invalid_utm, invalid_tag, slug_invalid, slug_reserved, unknown_template, unknown_channel, external_key_too_long, invalid_expiry, invalid_max_clicks, invalid_password, invalid_targeting (field names the place of the problem), final_url_too_long (the address that the link sends, with its UTM values, would have more than 8,192 characters)",
               content: { "application/json": { schema: error } },
             },
             "409": {

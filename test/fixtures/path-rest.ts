@@ -46,4 +46,43 @@ export const PATH_REST_CASES: PathRestCase[] = [
   { name: "a rest of %2e%2e/x", rest: "%2e%2e/x", final: null },
   { name: "a rest of %2E/x", rest: "%2E/x", final: null },
   { name: "a rest with a backslash", rest: "a\\b", final: null },
+  // Phase 4 review (D1): a server can read these as `..` after the check.
+  { name: "/gh/..;/admin (Tomcat path parameters)", rest: "..;/admin/users", final: null },
+  { name: "/gh/%2e%2e%3b/admin (..; encoded)", rest: "%2e%2e%3b/admin", final: null },
+  { name: "/gh/.;x/admin (.; with a parameter)", rest: ".;x/admin", final: null },
+  { name: "/gh/x/;/admin (a segment that is only a parameter)", rest: "x/;/admin", final: null },
+  {
+    name: "/gh/%EF%BC%8E%EF%BC%8E/admin (U+FF0E, NFKC ..)",
+    rest: "%EF%BC%8E%EF%BC%8E/admin",
+    final: null,
+  },
+  { name: "/gh/%E2%80%A5/admin (U+2025, NFKC ..)", rest: "%E2%80%A5/admin", final: null },
+  { name: "/gh/%E2%80%A4/admin (U+2024, NFKC .)", rest: "%E2%80%A4/admin", final: null },
+  {
+    name: "/gh/a%EF%BC%8F..%EF%BC%8Fadmin (U+FF0F, NFKC /)",
+    rest: "a%EF%BC%8F..%EF%BC%8Fadmin",
+    final: null,
+  },
+  { name: "/gh/a%EF%BC%BCb (U+FF3C, NFKC backslash)", rest: "a%EF%BC%BCb", final: null },
+  { name: "/gh/..%00/admin (a NUL after the dots)", rest: "..%00/admin", final: null },
+  { name: "/gh/a%09b (a tab)", rest: "a%09b", final: null },
+  { name: "/gh/a%7fb (DEL)", rest: "a%7fb", final: null },
+  { name: "/gh/a%C2%85b (a C1 control character)", rest: "a%C2%85b", final: null },
+  { name: "/gh/..%20/admin (Windows drops a trailing space)", rest: "..%20/admin", final: null },
+  { name: "/gh/.../admin (only dots)", rest: ".../admin", final: null },
+  {
+    name: "/gh/a;b/c (a parameter in a segment)",
+    rest: "a;b/c",
+    final: "https://github.com/coywolf/a;b/c",
+  },
+  {
+    name: "/gh/caf%C3%A9 (a letter that is not ASCII)",
+    rest: "caf%C3%A9",
+    final: "https://github.com/coywolf/caf%C3%A9",
+  },
+  {
+    name: "/gh/v1.2/x (dots inside a segment)",
+    rest: "v1.2/x",
+    final: "https://github.com/coywolf/v1.2/x",
+  },
 ];

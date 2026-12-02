@@ -290,13 +290,7 @@ async function linkPost(info: RequestInfo, segment: string, rest: string): Promi
   const found = await lookupRedirect(env.DB, hostname, slug, dayOf(now), clicksCanStop(limits));
   if (found.kind === "unknown_host") return plainNotFound();
   if (found.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
-  const post = resolvePost(found.link, {
-    now,
-    rest,
-    search: url.search,
-    limits,
-    usage: found.usage,
-  });
+  const post = resolvePost(found.link, { now, rest, limits, usage: found.usage });
   if (post.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
   if (post.kind === "no_password") return methodNotAllowed("GET, HEAD");
   const path: LinkPath = { slug, tilde, rest, search: url.search };

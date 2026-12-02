@@ -373,7 +373,7 @@ describe("resolve: the Safe Browsing pages (Q116)", () => {
 
 describe("resolvePost: the password form", () => {
   const post = (l: ResolveLink, extra: Partial<ResolveInput> = {}) =>
-    resolvePost(l, { now: NOW, rest: "", search: "", limits: FREE, usage: null, ...extra });
+    resolvePost(l, { now: NOW, rest: "", limits: FREE, usage: null, ...extra });
   const locked = link({ password_hash: "pbkdf2-sha256$x" });
 
   it("checks a link with a password", () => {
@@ -400,6 +400,25 @@ describe("resolvePost: the password form", () => {
     expect(post(link({ ...locked, path_passthrough: 1 }), { rest: "a%2fb" })).toMatchObject({
       reason: "path",
     });
+  });
+
+  it("tells nothing of the destination before the check: no length and no query names (review S4)", () => {
+    // The final URL of these requests is longer than 8,192 characters, or not: the POST answer
+    // is the same. Only the GET after "Continue" builds the final URL.
+    const withUtm = link({ ...locked, utm: normalizeUtm({ campaign: "spring" }) });
+    for (const search of [
+      `?z=${"b".repeat(FINAL_URL_MAX)}`,
+      `?utm_campaign=${"a".repeat(FINAL_URL_MAX)}`,
+      "?x=1",
+    ]) {
+      expect(post(withUtm, { search }), search.slice(0, 20)).toEqual({ kind: "check" });
+    }
+    const passthrough = link({ ...locked, path_passthrough: 1 });
+    expect(post(passthrough, { rest: "a".repeat(FINAL_URL_MAX) })).toEqual({ kind: "check" });
+    // A rest that restProblem() refuses is still refused: it says nothing of the destination.
+    expect(post(passthrough, { rest: "..;/admin" })).toMatchObject({ reason: "path" });
+    // With path passthrough off, the rest is ignored.
+    expect(post(locked, { rest: "a%2fb" })).toEqual({ kind: "check" });
   });
 });
 

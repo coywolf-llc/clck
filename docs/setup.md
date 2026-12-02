@@ -550,7 +550,7 @@ The status code of a link can be `301`, `302`, `307`, or `308` in the APIs and i
 
 In the admin, the link form has these rules in the **Redirect rules** card. You choose the expiry in the time zone of your browser, and the form shows it in UTC and saves it in UTC. **Expires** has one choice: **Never**, **On a date**, or **After a number of clicks**. A link from the API with both a date and a click limit shows both. The password is never shown again after the save: the form says "A password is set", with **Change password** and **Remove password**. The links list shows the rules of each link in words ("Expires Jan 31, 2027", "37 of 100 clicks", "Password protected", "Expired", "Click limit reached"), and its **State** filter lists the active links, the expired links, or the links at their click limit.
 
-A redirect whose final URL has more than 8,192 characters (with the query of the request and the UTM values) gets the not-found behavior of the domain, with or without rules.
+A redirect whose final URL has more than 8,192 characters (with the query of the request and the UTM values) gets the not-found behavior of the domain, with or without rules. A link that could never redirect is refused when you save it: when the destination with the UTM values of the link (or the destination of a targeting rule or an A/B variant, or a channel link with its own `utm_source`) has more than 8,192 characters, the save gets `400` (`final_url_too_long`) and nothing is written. Letters that are not ASCII take 3 to 12 characters each in an address, so long UTM values in Chinese, Japanese, or Korean can pass the limit.
 
 **Expiry.** A save that sends the expiry that the link has is no change, also after that time has passed. So you can change the title of an expired link with a form that sends every field.
 
@@ -582,7 +582,7 @@ A new `SESSION_SECRET` ends every cookie: visitors type the password again. A ne
 
 **Preview page.** With `preview` on, visitors see a page with the destination first: the host in bold, the full address with the query and the UTM values, and a **Continue** link straight to the destination. The click is counted when the page is shown. Add `~` to the end of the slug to see this page for any link: `https://clck.io/launch~`, or with path passthrough `https://clck.io/gh~/clck/issues`. The page has no script and sets no cookie. A link with a password shows the password form first, then the preview page.
 
-**Path passthrough.** With the destination `https://github.com/coywolf` and the short link `/gh`, a request for `/gh/clck/issues` goes to `https://github.com/coywolf/clck/issues`. The query of the destination stays. A rest of the path with an encoded `/` or `\`, a `.` or `..` part, or an empty part (`//`) gets the not-found behavior, and so does a final URL of more than 8,192 characters. The rest of the path never changes the host of the destination. Without path passthrough, the rest of the path is ignored.
+**Path passthrough.** With the destination `https://github.com/coywolf` and the short link `/gh`, a request for `/gh/clck/issues` goes to `https://github.com/coywolf/clck/issues`. The query of the destination stays. A rest of the path with an encoded `/` or `\`, a backslash, a control character (such as `%00`), a part that is `.`, `..`, or only dots and spaces, or an empty part (`//`) gets the not-found behavior, and so does a final URL of more than 8,192 characters. The test also reads each part up to its first `;` (some servers read `..;` as `..`), and the Unicode form that some servers use (`．．` is read as `..`). The rest of the path never changes the host of the destination. Without path passthrough, the rest of the path is ignored.
 
 **Active or not.** Each link in an answer has `active` and `inactive_reason`: `expired`, `limit_reached`, or `null`. `GET /api/v1/links?state=active` lists the links that redirect, `state=expired` the expired links, and `state=limit_reached` the links at their click limit. The admin API takes the same filter.
 
@@ -595,6 +595,7 @@ An error of a rule has the code and the field, for example `{ "error": { "code":
 | `invalid_password` | `password` |
 | `invalid_targeting` | The place of the problem in `targeting` |
 | `password_in_bulk` | `password`, in an item of `POST /links/bulk` |
+| `final_url_too_long` | `utm`, the place of a rule or a variant in `targeting`, `destination` (a group change), or `channels` (a channel link) |
 
 ## Targeting and A/B tests
 

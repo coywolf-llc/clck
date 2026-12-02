@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import { FINAL_URL_MAX, finalUrl } from "../../shared/build-url";
 import {
   HEALTH_FILTERS,
   HEALTH_REASONS,
@@ -38,6 +39,7 @@ import { checkTargeting, parseTargeting, type Targeting } from "../../shared/tar
 import { applyTemplate } from "../../shared/templates";
 import { UTM_FIELDS, type Utm, UtmError, type UtmInput } from "../../shared/utm";
 import { hashPassword } from "../auth/password";
+import { groupLinks } from "../db/groups";
 import { yourlsReservation } from "../db/import-runs";
 import {
   type ChannelListMode,
@@ -398,6 +400,43 @@ export function checkDestination(destination: string): string {
   }
 }
 
+/** The 400 answer for a link whose final URL would be too long (Phase 4 review, D3). */
+export function finalUrlTooLong(field: string, channel: string | null = null): ServiceError {
+  const what = channel === null ? "This link" : `The ${channel} channel link`;
+  return new ServiceError(
+    400,
+    "final_url_too_long",
+    `${what} would send an address of more than ${FINAL_URL_MAX.toLocaleString("en-US")} characters with its UTM values, so it would never redirect. Use shorter UTM values or a shorter destination.`,
+    field,
+  );
+}
+
+/**
+ * Throws 400 (`final_url_too_long`) when a destination of a link, with the link's UTM values,
+ * makes a final URL of more than `FINAL_URL_MAX` characters (Phase 4 review, D3). The redirect
+ * gives such a link the not-found behavior on every request, so a create or a change that makes
+ * one is refused. Each destination is checked: the link's own, and the one of each targeting
+ * rule and A/B variant (`linkTargets()`). A value that is not ASCII is 3 to 12 characters long
+ * when encoded, so 5 UTM values of 200 characters can pass the limit. The check has no query of
+ * a request and no rest of a path: the redirect checks those when they come.
+ *
+ * `field` names the field of the answer: the UTM values for the link's own destination (it is at
+ * most 2,048 characters, so its UTM values make the address long), or the field of a rule or a
+ * variant. `override` names another field for every destination (a channel link, or a group).
+ */
+export function checkFinalUrls(
+  destination: string,
+  utm: Utm,
+  targeting: string | null,
+  override: { field: string; channel: string | null } | null = null,
+): void {
+  for (const target of linkTargets(destination, targeting)) {
+    if (finalUrl(target.url, "drop", utm, "", "") !== null) continue;
+    if (override) throw finalUrlTooLong(override.field, override.channel);
+    throw finalUrlTooLong(target.field === "destination" ? "utm" : target.field);
+  }
+}
+
 export function normalizeTags(tags: string[] | undefined): string[] | undefined {
   if (tags === undefined) return undefined;
   const out = new Set<string>();
@@ -736,6 +775,13 @@ export async function createParsedLink(
     }
   }
 
+  // The final URL of each destination (review D3), with the UTM values that the link will
+  // have. `{slug}` of a template is filled with the slug that is asked for, or with a random
+  // slug: every random slug has the same length, and a slug needs no encoding.
+  const probeSlug =
+    wanted !== null ? normalizeSlug(wanted, domain.case_sensitive === 1) : randomSlug();
+  checkFinalUrls(destination, applyUtm(template, input.utm, probeSlug), rules.targeting ?? null);
+
   // Safe Browsing (Q115), after every other check: a match refuses the link (422), a failed
   // check makes it `pending`. The URL never leaves the Worker, only hash prefixes.
   const checked = await checkBeforeWrite(
@@ -924,9 +970,8 @@ export async function changeLink(
   if (patch.note !== undefined) changes.note = patch.note || null;
   if (patch.status_code !== undefined) changes.status_code = patch.status_code;
   if (patch.query_mode !== undefined) changes.query_mode = patch.query_mode;
-  if (patch.utm !== undefined) {
-    Object.assign(changes, utmColumns(mergeUtm(utmOf(before), patch.utm)));
-  }
+  const utmAfter = patch.utm !== undefined ? mergeUtm(utmOf(before), patch.utm) : utmOf(before);
+  if (patch.utm !== undefined) Object.assign(changes, utmColumns(utmAfter));
   // The expiry that the link has is no change, also when it has passed: the admin form
   // sends it with every save.
   const sameExpiry =
@@ -954,6 +999,28 @@ export async function changeLink(
   const tags = normalizeTags(patch.tags);
   const beforeTags =
     tags === undefined ? [] : ((await tagsForLinks(db, domain.id, [id])).get(id) ?? []);
+
+  // The final URL of each destination of the link as it will be (review D3). A destination
+  // change of a group moves every link of the group (Q77), so each of them is checked with its
+  // own UTM values: a channel link has its own utm_source.
+  if (
+    changes.destination !== undefined ||
+    patch.utm !== undefined ||
+    changes.targeting !== undefined
+  ) {
+    const destination = changes.destination ?? before.destination;
+    const targeting = changes.targeting !== undefined ? changes.targeting : before.targeting;
+    checkFinalUrls(destination, utmAfter, targeting);
+    if (changes.destination !== undefined && before.group_id !== null) {
+      for (const other of await groupLinks(db, domain.id, before.group_id)) {
+        if (other.id === before.id || other.deleted_at !== null) continue;
+        checkFinalUrls(destination, utmOf(other), null, {
+          field: "destination",
+          channel: other.channel,
+        });
+      }
+    }
+  }
 
   // Safe Browsing (Q115): a change of the destination or of the targeting checks every
   // destination of the link as it will be. A match refuses the change (422). Without a key the

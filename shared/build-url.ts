@@ -67,15 +67,52 @@ export function buildDestination(
 export const FINAL_URL_MAX = 8192;
 
 /**
+ * A control character (the Unicode category Cc): C0 (U+0000 to U+001F), DEL (U+007F), and C1
+ * (U+0080 to U+009F).
+ */
+const CONTROL_CHARACTER = /\p{Cc}/u;
+
+/** A value that was encoded two times: `%2e`, `%2f`, or `%5c` after one decoding. */
+const ENCODED_AGAIN = /%2e|%2f|%5c/i;
+
+/**
+ * True when decoded text has a character or a segment that a server can read as a step out
+ * of the destination's path:
+ *
+ * - a control character (`..%00` is `..` for a server that ends a name at a NUL), or a
+ *   backslash, or `%2e`, `%2f`, or `%5c`;
+ * - a segment that is empty (other than the last one), `.`, `..`, or only dots and spaces
+ *   (Windows drops the dots and spaces at the end of a name, so `...` and `.. ` can be `..`).
+ *   Each segment is cut at its first `;` before this test: Tomcat and other servlet containers
+ *   read the rest of a segment as path parameters, so `..;x` is `..` for them.
+ */
+function hasStepOut(text: string): boolean {
+  if (CONTROL_CHARACTER.test(text) || text.includes("\\") || ENCODED_AGAIN.test(text)) return true;
+  const segments = text.split("/");
+  for (let i = 0; i < segments.length; i++) {
+    const s = (segments[i] as string).split(";", 1)[0] as string;
+    if (s === "") {
+      if (i < segments.length - 1) return true;
+      continue;
+    }
+    if (/^[\s.]+$/u.test(s)) return true;
+  }
+  return false;
+}
+
+/**
  * Why the rest of a request path cannot be passed on, or null. The rest is the text after
  * the `/` that ends the slug segment, still encoded as it was sent: `clck/issues` for
  * `/gh/clck/issues`. It is decoded one time, for this check only. A rest is refused when:
  *
  * - it has `%2f` or `%5c` (an encoded `/` or `\`), in any case;
  * - the decoding fails;
- * - the decoded text has a `.` or `..` segment, a backslash, or an empty segment other than
- *   the last one (`a//b`, and `/evil.example/x` from a request for `/gh//evil.example/x`);
- * - the decoded text still has `%2e`, `%2f`, or `%5c` (a value that was encoded two times).
+ * - the decoded text has a step out of the path (`hasStepOut()`): a control character, a
+ *   backslash, a segment that is `.`, `..`, only dots and spaces, or empty other than the last
+ *   one (`a//b`, and `/evil.example/x` from a request for `/gh//evil.example/x`), each segment
+ *   cut at its first `;`, or still has `%2e`, `%2f`, or `%5c` (a value encoded two times);
+ * - the NFKC form of the decoded text has one (Phase 4 review, D1). A server that normalizes
+ *   Unicode reads `．．` (U+FF0E), `‥` (U+2025), and `／` (U+FF0F) as `..`, `..`, and `/`.
  */
 export function restProblem(rest: string): "encoded_slash" | "decode" | "segment" | null {
   if (/%2f|%5c/i.test(rest)) return "encoded_slash";
@@ -85,13 +122,9 @@ export function restProblem(rest: string): "encoded_slash" | "decode" | "segment
   } catch {
     return "decode";
   }
-  if (decoded.includes("\\") || /%2e|%2f|%5c/i.test(decoded)) return "segment";
-  const segments = decoded.split("/");
-  for (let i = 0; i < segments.length; i++) {
-    const s = segments[i];
-    if (s === "." || s === "..") return "segment";
-    if (s === "" && i < segments.length - 1) return "segment";
-  }
+  if (hasStepOut(decoded)) return "segment";
+  const folded = decoded.normalize("NFKC");
+  if (folded !== decoded && hasStepOut(folded)) return "segment";
   return null;
 }
 
