@@ -840,7 +840,10 @@ async function planSlugs(
   for (const p of planned) {
     const key = p.decision.mainKey;
     if (key === null) continue;
-    ownKeys.add(key);
+    // The key of a main link that the read found is not in the set: a slug that this link
+    // has is a plain conflict, in every round. With it, the round started again until the
+    // answer was 503 (review finding G3).
+    if (!p.decision.main) ownKeys.add(key);
     for (const c of p.decision.toMake) ownKeys.add(channelExternalKey(key, c));
   }
   const alive = () => planned.filter((p) => !errors.has(p.item.index));

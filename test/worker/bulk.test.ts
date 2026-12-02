@@ -288,6 +288,60 @@ describe("bulk create (Q78)", () => {
     expect(await linkTableCounts(a.id)).toEqual(before);
   });
 
+  it("answers 409 slug_taken, not 503, for the slug of a main link that another item names by its key", async () => {
+    // Review finding G3 / C1. The slug read finds a link whose key the request names. That
+    // is "another request made it after the read" only for a main link that this request
+    // must make. A main link that the first read already found is a plain conflict.
+    await bulk([
+      {
+        destination: "https://example.com/1",
+        slug: "spring",
+        external_key: "k:1",
+        channels: ["bluesky"],
+      },
+      { destination: "https://example.com/2", slug: "post", external_key: "k:2" },
+      { destination: "https://example.com/3", slug: "post-bs", external_key: "k:3" },
+    ]);
+    const before = await linkTableCounts(a.id);
+
+    // Item 1 wants the slug of the main link of item 0.
+    const counted = countingDb();
+    let e = (await failure(
+      bulk(
+        [
+          {
+            destination: "https://example.com/1",
+            external_key: "k:1",
+            channels: ["bluesky", "mastodon"],
+          },
+          { destination: "https://example.com/q", slug: "spring" },
+        ],
+        noBudget,
+        counted.db,
+      ),
+    )) as ItemsError;
+    expect([e.status, e.code]).toEqual([409, "slug_taken"]);
+    expect(e.items).toEqual([expect.objectContaining({ index: 1, code: "slug_taken" })]);
+    // One round: the read and the slug check. No restart.
+    expect(counted.calls()).toBe(2);
+
+    // A new channel link of item 0 (`post-bs`) needs the slug of the main link of item 1.
+    const two = [
+      { destination: "https://example.com/2", external_key: "k:2", channels: ["bluesky"] },
+      { destination: "https://example.com/3", external_key: "k:3", channels: ["mastodon"] },
+    ];
+    e = (await failure(bulk(two))) as ItemsError;
+    expect([e.status, e.code]).toEqual([409, "slug_taken"]);
+    expect(e.items).toEqual([
+      expect.objectContaining({ index: 0, code: "slug_taken", field: "slug" }),
+    ]);
+    // Item 0 alone gets the same answer.
+    const alone = await failure(bulk(two.slice(0, 1)));
+    expect([alone.status, alone.code]).toEqual([409, "slug_taken"]);
+    expect(await linkTableCounts(a.id)).toEqual(before);
+    expect(await groupErrors()).toEqual([]);
+  });
+
   it("returns the same links for a second run of the same body, and writes nothing (spec section 17)", async () => {
     const list = items(30, "r", { channels: ["bluesky", "mastodon"] });
     const first = await bulk(list);
