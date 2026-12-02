@@ -46,6 +46,8 @@ export interface NewLink {
    */
   safety_status?: "ok" | "pending" | null;
   safety_checked_at?: number | null;
+  /** 1: an app made the link (Q182). The checks run sends no request to it. */
+  app_hold?: 1 | null;
 }
 
 /** The redirect rules of a new link without rules. */
@@ -130,8 +132,9 @@ export function insertLinkStatement(
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
        external_key, created_by, created_at, updated_at, group_id, expires_at, max_clicks,
-       password_hash, preview, path_passthrough, targeting, safety_status, safety_checked_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       password_hash, preview, path_passthrough, targeting, safety_status, safety_checked_at,
+       app_hold)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      RETURNING *`,
     domainId,
     link.slug,
@@ -160,6 +163,7 @@ export function insertLinkStatement(
     link.targeting,
     link.safety_status ?? null,
     link.safety_checked_at ?? null,
+    link.app_hold ?? null,
   );
 }
 
@@ -285,6 +289,12 @@ export interface LinkChanges {
   path_passthrough?: 0 | 1;
   targeting?: string | null;
   /**
+   * `app_hold` (Q182): 1 when an app changes the destination, null for a save of a person in
+   * the admin. With a destination change, the links of the group get it too: their
+   * destination moves with the link.
+   */
+  app_hold?: 1 | null;
+  /**
    * The Safe Browsing result of a change of the destination or of the targeting (Q115). Set
    * whenever one of them changes: without a key it clears the result (NULL), so a result never
    * describes a destination that it was not made for.
@@ -340,6 +350,7 @@ const CHANGE_COLUMNS = [
   "preview",
   "path_passthrough",
   "targeting",
+  "app_hold",
 ] as const;
 
 /**
@@ -530,7 +541,8 @@ export async function updateLinkWithEvent(
         db,
         `UPDATE links SET destination = ?3, updated_at = ?4, ${CLEAR_HEALTH},
            safety_status = CASE WHEN targeting IS ?5 THEN ?6 ELSE ?7 END,
-           safety_checked_at = ?8, safety_threat = NULL
+           safety_checked_at = ?8, safety_threat = NULL,
+           app_hold = CASE ?9 WHEN 'hold' THEN 1 WHEN 'clear' THEN NULL ELSE app_hold END
          WHERE +domain_id = ?1 AND destination <> ?3
            AND id IN (${GROUP_OF_LINK})`,
         domainId,
@@ -541,6 +553,7 @@ export async function updateLinkWithEvent(
         changes.safety?.status ?? null,
         changes.safety?.other ?? null,
         changes.safety?.checkedAt ?? null,
+        changes.app_hold === 1 ? "hold" : changes.app_hold === null ? "clear" : "keep",
       ),
       stmt(
         db,
@@ -1395,7 +1408,9 @@ export interface HealthLink {
 }
 
 /**
- * The links of the health step, for the whole install: not deleted and not expired. Never
+ * The links of the health step, for the whole install: not deleted, not expired, and not held
+ * for a person (`app_hold`, Q182: a link that an app made, or whose destination an app
+ * changed, gets no request until a person saves it in the admin). Never
  * checked (or queued by "Check on the next run") first, then the links with the status
  * `failing`, then the oldest `health_checked_at`. There is no index for this order, so the
  * statement reads every link of the install and sorts (measured: about 2 rows for each link).
@@ -1411,6 +1426,7 @@ export function healthListStatement(
     `SELECT l.domain_id, l.id, l.destination, l.health_status, l.health_fails FROM links l
      WHERE l.domain_id IN (SELECT d.id FROM domains d)
        AND l.deleted_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > ?1)
+       AND l.app_hold IS NULL
      ORDER BY l.health_checked_at IS NOT NULL, l.health_status IS NOT 'failing',
        l.health_checked_at, l.id
      LIMIT ?2`,
@@ -1466,7 +1482,8 @@ export function healthResultStatement(db: D1Database, r: HealthResultRow): D1Pre
  * "Check on the next run" (Q113): the link is first in the next checks run. It sends no
  * request. 1 row written. Null when the link is not on the domain or is deleted.
  *
- * - `health`: `health_checked_at` becomes NULL.
+ * - `health`: `health_checked_at` becomes NULL, and `app_hold` too (Q182): a person asked for
+ *   the check of the destination that an app chose.
  * - `safety`: `safety_checked_at` becomes NULL and the status stays, so the link is in front of
  *   the Safe Browsing list. A `pending` link keeps its time: it is first in that list already,
  *   and the 24 hours of the "not checked yet" page count from that time (Q116).
@@ -1481,6 +1498,7 @@ export async function queueLinkCheck(
     db,
     `UPDATE links SET
        health_checked_at = CASE WHEN ?3 = 1 THEN NULL ELSE health_checked_at END,
+       app_hold = CASE WHEN ?3 = 1 THEN NULL ELSE app_hold END,
        safety_checked_at = CASE WHEN ?4 = 1 AND safety_status IS NOT 'pending' THEN NULL
                                 ELSE safety_checked_at END
      WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL RETURNING id`,

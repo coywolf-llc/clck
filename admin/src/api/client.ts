@@ -25,6 +25,27 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+/** The most requests of one change that the server does in steps (`apiSteps()`). */
+export const STEPS_MAX = 50;
+
+/**
+ * Sends the same request again while the server answers `202 { done: false }`: a removal of a
+ * user, a role, or a domain ends its app grants in counted steps (Phase 6), at most 100 grants
+ * in one request. Returns the last answer. After `STEPS_MAX` requests it stops with an error,
+ * and the same action goes on from where it stopped.
+ */
+export async function apiSteps<T>(path: string, options: RequestOptions): Promise<T> {
+  for (let step = 0; step < STEPS_MAX; step++) {
+    const answer = await apiFetch<T>(path, options);
+    if ((answer as { done?: unknown } | undefined)?.done !== false) return answer;
+  }
+  throw new ApiError(
+    409,
+    "steps_left",
+    "Part of the change is done, and app approvals are left to end. Do it again to go on.",
+  );
+}
+
 export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const method = options.method ?? (options.body === undefined ? "GET" : "POST");
   // A change can change a report (a new link, a new destination, a removed domain).

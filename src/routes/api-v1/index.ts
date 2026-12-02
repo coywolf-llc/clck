@@ -1,8 +1,12 @@
+import type { Context } from "hono";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
+import { resourceMetadataUrl } from "../../../shared/oauth";
 import { bearerToken, checkToken, type Scope } from "../../auth/api-tokens";
 import { uaSummary } from "../../auth/ua-summary";
 import { readConfig } from "../../config";
+import { meterReads } from "../../db/meter";
+import { oauthSwitchOn } from "../../db/oauth-settings";
 import type { ApiTokenRow, DomainRow } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { domainBaseUrl, requestDomain } from "../../http/context";
@@ -19,30 +23,185 @@ import {
   toView,
 } from "../../links/service";
 import { templatesAndChannels } from "../../links/templates";
+import {
+  type AllowedCall,
+  afterCount,
+  checkAccessToken,
+  type RefusedCall,
+} from "../../oauth/bearer";
+import { bearerChallenge } from "../../oauth/errors";
 import { requestSafety } from "../../safety/service";
 import { deliverAfterResponse } from "../../webhooks/deliver";
 import { errorResponse, jsonBody } from "../admin-api/index";
 import { openApiDocument } from "./openapi";
 import { statsRoutes } from "./stats";
 
-export type ApiEnv = { Bindings: AppEnv; Variables: { domain: DomainRow; token: ApiTokenRow } };
+/**
+ * Who calls the REST API: an API token of the domain (spec section 11), or an OAuth access token
+ * of the domain's REST resource (docs/plan-phase-6.md, "Tokens everywhere"), with the user of its
+ * grant and that user's role now.
+ */
+export type Caller =
+  | { kind: "api_token"; token: ApiTokenRow }
+  | { kind: "oauth"; call: AllowedCall };
 
-/** Needs a token of this domain with this scope (spec section 11). */
+export type ApiEnv = { Bindings: AppEnv; Variables: { domain: DomainRow; caller: Caller } };
+
+type ApiContext = Context<ApiEnv>;
+
+/**
+ * A text in the form of an OAuth token, code, client ID, or secret (`clck_xx_…`). An API token
+ * is `clck_` and 40 letters and digits with no `_` after the prefix, so such a text is never
+ * an API token, and it never reaches `checkToken()`.
+ */
+const OAUTH_FORM = /^clck_[A-Za-z0-9]*_/;
+
+/** The URL of the protected resource metadata of this domain's REST resource (RFC 9728). */
+const metadataUrl = (c: ApiContext) =>
+  resourceMetadataUrl(domainBaseUrl(c.env, new URL(c.req.url), c.get("domain")), "api");
+
+/**
+ * The `WWW-Authenticate` value of a `401`: `Bearer realm="clck"`, and `resource_metadata` while
+ * `oauth` is on (RFC 9728 section 5.1), so an app can find the authorization server. An OAuth
+ * token that is not valid also gets `error="invalid_token"` (RFC 6750 section 3.1).
+ */
+function challenge(c: ApiContext, oauthOn: boolean, invalidToken: boolean): string {
+  return bearerChallenge({
+    realm: "clck",
+    resourceMetadata: oauthOn ? metadataUrl(c) : undefined,
+    error: invalidToken ? "invalid_token" : undefined,
+  });
+}
+
+/** The answer of the REST API to an OAuth call that a check refused (section 3, the table). */
+async function refusedAnswer(c: ApiContext, call: RefusedCall, scope: Scope): Promise<Response> {
+  const limitHeaders = { "Retry-After": String(Math.max(1, call.retryAfter ?? 1)) };
+  switch (call.refusal) {
+    case "invalid_token":
+    case "no_role":
+    case "switch_off": {
+      const on = call.grant ? call.grant.oauth_on === 1 : await oauthSwitchOn(c.env.DB);
+      return jsonError(401, "unauthorized", "Send a valid access token.", {
+        "WWW-Authenticate": challenge(c, on, true),
+      });
+    }
+    case "wrong_domain":
+      return jsonError(403, "wrong_domain", "This access token belongs to another domain.");
+    case "wrong_resource":
+      return jsonError(
+        403,
+        "wrong_resource",
+        "This access token is for the AI tools endpoint (MCP) of this domain, not for the REST API.",
+      );
+    case "missing_scope":
+      return jsonError(
+        403,
+        "missing_scope",
+        `This access token does not have the ${scope} scope.`,
+        {
+          "WWW-Authenticate": bearerChallenge({
+            error: "insufficient_scope",
+            scope,
+            resourceMetadata: metadataUrl(c),
+          }),
+        },
+      );
+    case "role_too_low":
+      // A new approval would not help: no `WWW-Authenticate`.
+      return jsonError(403, "forbidden", "Your role on this domain does not allow this.");
+    case "minute_limit":
+      return jsonError(
+        429,
+        "call_limit",
+        "This app made too many requests in this minute for this user and domain.",
+        limitHeaders,
+      );
+    case "day_limit":
+      return jsonError(
+        429,
+        "call_limit",
+        "This app used the requests of today for this user and domain. Try again after 00:00 UTC.",
+        limitHeaders,
+      );
+    case "install_limit":
+      return jsonError(
+        429,
+        "install_limit",
+        "The apps of this install used the requests of today. Try again after 00:00 UTC.",
+        limitHeaders,
+      );
+    case "budget":
+      return jsonError(
+        429,
+        "budget_reached",
+        "Today's write budget is used up. Try again after 00:00 UTC.",
+        limitHeaders,
+      );
+    case "retry":
+      return jsonError(429, "try_again", "Try again in a second.", limitHeaders);
+  }
+}
+
+/**
+ * An OAuth access token on the REST API: one D1 batch checks the token, the domain, the
+ * resource, the role, the scope, and the limits, and counts the call. The call's own statements
+ * run on a metered binding, so the rows that they read add units after the call (Q167).
+ */
+async function oauthCall(
+  c: ApiContext,
+  next: () => Promise<void>,
+  token: string,
+  scope: Scope,
+): Promise<Response | undefined> {
+  const domain = c.get("domain");
+  const now = Date.now();
+  const db = c.env.DB;
+  const call = await checkAccessToken(
+    db,
+    token,
+    {
+      domainId: domain.id,
+      resource: "api",
+      scope,
+      writeSwitch: null,
+      d1WriteBudget: readConfig(c.env).d1WriteBudget,
+      now,
+    },
+    { count: true },
+  );
+  if (!call.ok) return refusedAnswer(c, call, scope);
+  c.set("caller", { kind: "oauth", call });
+  const meter = meterReads(db);
+  c.env = { ...c.env, DB: meter.db };
+  try {
+    await next();
+  } finally {
+    await afterCount(
+      db,
+      { domainId: domain.id, userId: call.userId, resource: "api", now },
+      meter.rowsRead(),
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Needs a token of this domain with this scope (spec section 11): an API token, as before, or
+ * an OAuth access token of this domain's REST resource (Phase 6).
+ */
 const requireScope = (scope: Scope) =>
   createMiddleware<ApiEnv>(async (c, next) => {
-    const result = await checkToken(
-      c.env.DB,
-      bearerToken(c.req.raw),
-      c.get("domain"),
-      scope,
-      c.executionCtx,
-    );
+    const token = bearerToken(c.req.raw);
+    if (token !== null && OAUTH_FORM.test(token)) return oauthCall(c, next, token, scope);
+    const result = await checkToken(c.env.DB, token, c.get("domain"), scope, c.executionCtx);
     if (!result.ok) {
       const headers: Record<string, string> =
-        result.status === 401 ? { "WWW-Authenticate": 'Bearer realm="clck"' } : {};
+        result.status === 401
+          ? { "WWW-Authenticate": challenge(c, await oauthSwitchOn(c.env.DB), false) }
+          : {};
       return jsonError(result.status, result.code, result.message, headers);
     }
-    c.set("token", result.token);
+    c.set("caller", { kind: "api_token", token: result.token });
     await next();
   });
 
@@ -64,6 +223,16 @@ export function createdAnswer(result: ItemResult, base: BaseUrl) {
 /** The source of the links of an API request: `emdash` for an EmDash key, else `api`. */
 function apiActor(externalKey: string | null, ua: string | null = null): Actor {
   return { userId: null, source: externalKey?.startsWith("emdash:") ? "emdash" : "api", ua };
+}
+
+/**
+ * The actor of a write: for an OAuth token, the user of its grant (`created_by`, Q175) and
+ * `app` (Q182: the link is held from the checks run until a person saves it).
+ */
+function actorOf(c: ApiContext, externalKey: string | null): Actor {
+  const actor = apiActor(externalKey, requestUa(c.req));
+  const caller = c.get("caller");
+  return caller.kind === "oauth" ? { ...actor, userId: caller.call.userId, app: true } : actor;
 }
 
 /** The browser and OS of a request, for an audit row (never the full user agent). */
@@ -120,17 +289,11 @@ export function createApiV1(): Hono<ApiEnv> {
   app.post("/links", requireScope("links:write"), async (c) => {
     const body = await jsonBody(c.req.raw);
     const key = typeof body.external_key === "string" ? body.external_key : null;
-    const result = await createLinks(
-      c.env.DB,
-      c.get("domain"),
-      body,
-      apiActor(key, requestUa(c.req)),
-      {
-        config: readConfig(c.env),
-        hash: linkPasswordHasher(c.env),
-        safety: requestSafety(c.env),
-      },
-    );
+    const result = await createLinks(c.env.DB, c.get("domain"), body, actorOf(c, key), {
+      config: readConfig(c.env),
+      hash: linkPasswordHasher(c.env),
+      safety: requestSafety(c.env),
+    });
     deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, result.outbox);
     const answer = createdAnswer(result, base(c));
     return json(answer.body, answer.status);
@@ -142,7 +305,7 @@ export function createApiV1(): Hono<ApiEnv> {
     const body = await jsonBody(c.req.raw, BULK_BODY_MAX);
     // Safe Browsing (Q115): checked in the request with the Paid plan values, `pending` for
     // the checks run with the Free plan values.
-    const result = await createBulk(c.env.DB, c.get("domain"), body, apiActor, {
+    const result = await createBulk(c.env.DB, c.get("domain"), body, (key) => actorOf(c, key), {
       config: readConfig(c.env),
       safety: requestSafety(c.env),
     });
@@ -168,7 +331,7 @@ export function createApiV1(): Hono<ApiEnv> {
       c.get("domain"),
       linkId(c.req.param("id")),
       body,
-      { userId: null, source: "api", ua: requestUa(c.req) },
+      { ...actorOf(c, null), source: "api" },
       linkPasswordHasher(c.env),
       requestSafety(c.env),
     );

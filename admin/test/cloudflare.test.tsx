@@ -438,4 +438,28 @@ describe("Domains screen with Cloudflare", () => {
       }),
     );
   });
+
+  it("repeats the removal of a domain while its app approvals are left to end (Phase 6, 202)", async () => {
+    let left = 2;
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/2/tokens": () => ({ body: { tokens: [] } }),
+      "DELETE /domains/2": () => {
+        if (left === 0) return { status: 204 };
+        left -= 1;
+        return { status: 202, body: { done: false, grantsLeft: left * 100 } };
+      },
+    });
+    localStorage.setItem("clck.activeDomain", "2");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove domain two.example.net" }));
+    const dialog = (
+      await screen.findByRole("heading", { name: "Remove two.example.net from CLCK?" })
+    ).closest("dialog") as HTMLElement;
+    fireEvent.input(within(dialog).getByLabelText(/To confirm, type/), {
+      target: { value: "two.example.net" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove domain" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(3));
+  });
 });

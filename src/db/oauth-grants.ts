@@ -818,6 +818,21 @@ export function domainsWithClientGrants(
 }
 
 /**
+ * The domains that have grants of a user, each with its count, in the order of their IDs. One
+ * read of the domains and of the user's own grants (the index `oauth_grants_domain_user`). At
+ * most `GRANTS_PER_USER_DOMAIN` grants on each domain.
+ */
+export function domainsWithUserGrants(db: D1Database, userId: number): Promise<DomainGrantCount[]> {
+  return all<DomainGrantCount>(
+    db,
+    `SELECT d.id AS domain_id, d.hostname, COUNT(g.id) AS n
+     FROM domains d JOIN oauth_grants g ON g.domain_id = d.id AND g.user_id = ?1
+     GROUP BY d.id ORDER BY d.id`,
+    userId,
+  );
+}
+
+/**
  * The ID and the redirect URI of each grant of an app on one domain (the removal of a redirect
  * URI: the code matches each with the loopback rule of `matchRedirectUri()`). Never shown.
  */

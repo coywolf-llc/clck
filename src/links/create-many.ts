@@ -962,6 +962,7 @@ async function planSlugs(
             main: p.mainSlug,
             link_source: p.item.actor.source,
             created_by: p.item.actor.userId,
+            app_hold: p.item.actor.app ? 1 : null,
           };
         });
       });
@@ -1146,6 +1147,7 @@ async function makeRound(
         source: p.item.actor.source,
         external_key: p.decision.mainKey,
         created_by: p.item.actor.userId,
+        app_hold: p.item.actor.app ? 1 : null,
         group_id: groupId,
         ...newLinkRules(p.rules),
         password_hash: null,

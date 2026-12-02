@@ -445,6 +445,12 @@ export async function yourlsApi(
   const name = p.get("action") ?? "";
   const action = Object.hasOwn(ACTIONS, name) ? ACTIONS[name] : undefined;
   const signature = p.get("signature");
+  // Q165: never an OAuth token (`clck_at_`, `clck_rt_`, or any other `clck_xx_` form). A token
+  // in a URL or a form is in logs and in browser history. No D1 call for it.
+  if (signature !== null && /^clck_[A-Za-z0-9]*_/.test(signature)) {
+    const message = "Invalid username or password";
+    return output(format, { simple: message, message, errorCode: 403 });
+  }
   const check = await checkToken(env.DB, signature, domain, action?.scopes ?? null, ctx);
   if (!check.ok) {
     const message = signature ? "Invalid username or password" : "Please log in";

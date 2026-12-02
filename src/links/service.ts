@@ -155,6 +155,23 @@ export interface Actor {
   source: LinkSource;
   /** The browser and OS of the request (`uaSummary()`), for an audit row. Never the full agent. */
   ua?: string | null;
+  /**
+   * True for a write of an app with an OAuth access token (docs/plan-phase-6.md, Q182). A link
+   * that it makes, and a link whose destination it changes, gets `app_hold`: the checks run
+   * sends no request to it until a person saves it in the admin.
+   */
+  app?: boolean;
+}
+
+/**
+ * The `app_hold` of a write (Q182): `1` for a link that an app makes or whose destination an
+ * app changes; `null` (cleared) for a save of a person in the admin; `undefined` (unchanged)
+ * for every other write: a write of an API token or an import, and a change of an app that
+ * keeps the destination.
+ */
+function holdOf(actor: Actor, destinationChanges: boolean): 1 | null | undefined {
+  if (actor.app) return destinationChanges ? 1 : undefined;
+  return actor.source === "admin" ? null : undefined;
 }
 
 /**
@@ -819,6 +836,7 @@ export async function createParsedLink(
     source: actor.source,
     external_key: input.external_key ?? null,
     created_by: actor.userId,
+    app_hold: actor.app ? (1 as const) : null,
   };
 
   const wanted = input.slug ? input.slug : null;
@@ -1118,6 +1136,11 @@ export async function changeLink(
     changes.password_hash = null;
     audit = passwordAudit("link_password_removed", actor, domain);
   }
+
+  // Q182: an app that changes the destination holds the link (and its group, whose
+  // destination moves with it); a save of a person in the admin clears the hold.
+  const hold = holdOf(actor, changes.destination !== undefined);
+  if (hold !== undefined) changes.app_hold = hold;
 
   let updated: Awaited<ReturnType<typeof updateLinkWithEvent>>;
   try {

@@ -1,7 +1,9 @@
 import { env } from "cloudflare:test";
+import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
-import { resetDb, seedDomain } from "./helpers/db";
-import { authorizeQuery, CHALLENGE, seedClient, setSwitch } from "./helpers/oauth";
+import { apiV1 } from "../../src/routes/api-v1/index";
+import { resetDb, seedDomain, seedLink } from "./helpers/db";
+import { authorizeQuery, CHALLENGE, seedClient, seedTokenGrant, setSwitch } from "./helpers/oauth";
 import {
   api,
   type Member,
@@ -151,5 +153,101 @@ describe("who may approve", () => {
     }
     expect((await approve(q(), ["links:read"], owner.cookie)).status).toBe(200);
     expect(await grants()).toEqual([{ user_id: owner.userId, scopes: "links:read" }]);
+  });
+});
+
+describe("each REST route asks for the role that the admin asks for the same data (Task 8)", () => {
+  /**
+   * Each REST route with its scope, and the admin route of the same data with the role that the
+   * admin asks for it. A new REST route without a row here fails the first test.
+   */
+  const ROUTES: {
+    method: string;
+    rest: string;
+    admin: string;
+    role: "viewer" | "editor";
+    body?: unknown;
+  }[] = [
+    { method: "GET", rest: "/links", admin: "/links", role: "viewer" },
+    {
+      method: "POST",
+      rest: "/links",
+      admin: "/links",
+      role: "editor",
+      body: { destination: "https://example.com/n" },
+    },
+    {
+      method: "POST",
+      rest: "/links/bulk",
+      admin: "/links",
+      role: "editor",
+      body: { links: [{ destination: "https://example.com/b" }] },
+    },
+    { method: "GET", rest: "/links/:id", admin: "/links/:id", role: "viewer" },
+    {
+      method: "PATCH",
+      rest: "/links/:id",
+      admin: "/links/:id",
+      role: "editor",
+      body: { title: "t" },
+    },
+    { method: "DELETE", rest: "/links/:id", admin: "/links/:id", role: "editor" },
+    { method: "GET", rest: "/utm-templates", admin: "/utm-templates", role: "viewer" },
+    { method: "GET", rest: "/links/:id/stats", admin: "/links/:id/stats", role: "viewer" },
+    { method: "GET", rest: "/stats", admin: "/stats", role: "viewer" },
+  ];
+
+  it("has a row for every REST route that needs a token", () => {
+    const routes = new Set<string>();
+    for (const r of apiV1.routes) {
+      if (r.method === "ALL") continue;
+      const path = r.path.replace(/^\/api\/v1/, "");
+      if (path === "/openapi.json") continue;
+      routes.add(`${r.method} ${path}`);
+    }
+    expect([...routes].sort()).toEqual(ROUTES.map((r) => `${r.method} ${r.rest}`).sort());
+  });
+
+  it("gives a viewer's app token no more than the viewer gets in the admin", async () => {
+    // A grant with all three scopes, of a user who is a viewer now (an editor before).
+    const grant = await seedTokenGrant({
+      domainId: primaryId,
+      userId: viewer.userId,
+      clientId: appId,
+    });
+    for (const r of ROUTES) {
+      const id = await seedLink(
+        primaryId,
+        `l${Math.random().toString(36).slice(2, 8)}`,
+        "https://example.com/",
+      );
+      const restRes = await exports.default.fetch(
+        `${PRIMARY}/api/v1${r.rest.replace(":id", String(id))}`,
+        {
+          method: r.method,
+          headers: {
+            Authorization: `Bearer ${grant.accessToken}`,
+            ...(r.body ? { "Content-Type": "application/json" } : {}),
+          },
+          body: r.body ? JSON.stringify(r.body) : undefined,
+        },
+      );
+      const adminRes = await api(`/domains/${primaryId}${r.admin.replace(":id", String(id))}`, {
+        method: r.method,
+        body: r.body,
+        cookie: viewer.cookie,
+      });
+      const label = `${r.method} ${r.rest}`;
+      if (r.role === "viewer") {
+        expect(restRes.status, label).toBeLessThan(300);
+        expect(adminRes.status, label).toBeLessThan(300);
+      } else {
+        expect(restRes.status, label).toBe(403);
+        expect(((await restRes.json()) as { error: { code: string } }).error.code, label).toBe(
+          "forbidden",
+        );
+        expect(adminRes.status, label).toBe(403);
+      }
+    }
   });
 });

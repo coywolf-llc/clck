@@ -10,9 +10,10 @@ import { deleteApiTokenWithAudit, listApiTokens } from "../../db/api-tokens";
 import { bioPublished } from "../../db/bio";
 import {
   type DomainSettings,
-  deleteDomainWithoutLinks,
+  deleteDomainStatements,
   domainHasLinks,
   findDomainByHostname,
+  findDomainById,
   insertDomain,
   updateDomain,
   updateDomainStatement,
@@ -37,6 +38,7 @@ import {
   tagsForLinks,
   utmValues,
 } from "../../db/links";
+import { countGrantSet, endGrantSetStatements, GRANT_DELETE_STEP } from "../../db/oauth-grants";
 import { fathomStates } from "../../db/reports";
 import type { DomainRow } from "../../db/types";
 import { memberCounts } from "../../db/user-domains";
@@ -64,6 +66,7 @@ import {
   searchLinks,
   toView,
 } from "../../links/service";
+import { runGated } from "../../oauth/grants";
 import { listStatsPart, runParts } from "../../reports/service";
 import { requestSafety, safetyKey } from "../../safety/service";
 import { deliverAfterResponse } from "../../webhooks/deliver";
@@ -418,13 +421,41 @@ export function manageRoutes(app: AdminApp): void {
       return jsonError(400, "confirm_mismatch", `To confirm, type ${domain.hostname} exactly.`);
     }
     const actor = { userId: c.get("session").user_id, now: Date.now(), ua: c.get("ua") };
-    if (!(await deleteDomainWithoutLinks(c.env.DB, domain.id, actor))) {
-      return jsonError(
+    const hasLinks = () =>
+      jsonError(
         409,
         "has_links",
         "This domain has links, also deleted ones, so it cannot be removed.",
       );
+    // A domain with links stays: its app grants are never ended for nothing.
+    if (await domainHasLinks(c.env.DB, domain.id)) return hasLinks();
+    // Phase 6, "Deletes of many grants": the app grants of the domain end first, at most 100
+    // in one request, in a counted step behind the budget gate (`429` and no change when the
+    // rows do not fit). While grants are left, the answer is `202` and the same request goes
+    // on. The last step and the removal are one batch.
+    const grants = await countGrantSet(c.env.DB, domain.id, { kind: "domain" });
+    const take = Math.min(grants, GRANT_DELETE_STEP);
+    const steps =
+      take === 0
+        ? []
+        : endGrantSetStatements(
+            c.env.DB,
+            domain.id,
+            { kind: "domain" },
+            take,
+            { day: dayOf(actor.now), d1WriteBudget: readConfig(c.env).d1WriteBudget },
+            { ...actor, target: domain.hostname },
+          );
+    if (grants > take) {
+      await runGated(c.env.DB, steps, actor.now);
+      return json({ done: false, grantsLeft: grants - take }, 202);
     }
+    await runGated(
+      c.env.DB,
+      [...steps, ...deleteDomainStatements(c.env.DB, domain.id, actor)],
+      actor.now,
+    );
+    if (await findDomainById(c.env.DB, domain.id)) return hasLinks();
     await logEvent(
       c.env.DB,
       c.get("session").user_id,
@@ -482,6 +513,8 @@ export function manageRoutes(app: AdminApp): void {
     ]);
     const links = page.links.map((l) => ({
       ...toView(l.link, l.tags, b),
+      // Q182: an app made the link or changed its destination, and no person saved it since.
+      app_hold: l.link.app_hold === 1,
       channel_links:
         l.link.group_id !== null && l.link.channel === null
           ? (counts.get(l.link.group_id) ?? 0)
@@ -583,7 +616,8 @@ export function manageRoutes(app: AdminApp): void {
     const found = await getLink(c.env.DB, domain.id, Number(c.req.param("id")));
     if (!found) return jsonError(404, "not_found", "There is no such link on this domain.");
     const b = base(c, domain);
-    const link = toView(found.link, found.tags, b);
+    // `app_hold` (Q182): the form shows "Made by an app. Not checked until you save it."
+    const link = { ...toView(found.link, found.tags, b), app_hold: found.link.app_hold === 1 };
     const lock = await passwordLockFor(c.env.DB, domain.id, found.link);
     if (found.link.group_id === null) return json({ link, group: null, password_lock: lock });
     const rows = await groupLinks(c.env.DB, domain.id, found.link.group_id);
@@ -614,7 +648,12 @@ export function manageRoutes(app: AdminApp): void {
       requestSafety(c.env),
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, changed.outbox);
-    return json({ link: toView(changed.link, changed.tags, base(c, domain)) });
+    return json({
+      link: {
+        ...toView(changed.link, changed.tags, base(c, domain)),
+        app_hold: changed.link.app_hold === 1,
+      },
+    });
   });
 
   // "Unlock now" (Q103): clears the lock of a link password, its count of wrong passwords, and

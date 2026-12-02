@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
-import { ApiError, apiFetch, errorMessage } from "../api/client";
+import { ApiError, apiFetch, apiSteps, errorMessage } from "../api/client";
 import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
@@ -244,7 +244,7 @@ export function Users() {
           onSave={async (domains) => {
             const ok = await run(
               () =>
-                apiFetch(`/users/${editing.id}`, { method: "PATCH", body: { domains } }).then(
+                apiSteps(`/users/${editing.id}`, { method: "PATCH", body: { domains } }).then(
                   () => undefined,
                 ),
               `Saved the roles of ${editing.email}.`,
@@ -345,7 +345,7 @@ export function Users() {
           if (editing?.id === user.id) setEditing(null);
           void run(
             () =>
-              apiFetch(`/users/${user.id}`, { method: "DELETE", body: { confirm: typed } }).then(
+              apiSteps(`/users/${user.id}`, { method: "DELETE", body: { confirm: typed } }).then(
                 () => undefined,
               ),
             `Removed ${user.email}.`,
@@ -353,8 +353,8 @@ export function Users() {
         }}
       >
         <p>
-          The user is signed out at once. Their passkeys, recovery codes, and roles are deleted.
-          Their links stay. This cannot be undone.
+          The user is signed out at once. Their passkeys, recovery codes, roles, and app approvals
+          are deleted. Their links stay. This cannot be undone.
         </p>
       </TypedConfirmDialog>
     </section>

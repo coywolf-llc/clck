@@ -5,19 +5,44 @@ import { HEALTH_FILTERS, HEALTH_REASONS } from "../../shared/health";
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { createApiToken, type Scope } from "../../src/auth/api-tokens";
 import { resetDb, seedDomain } from "./helpers/db";
+import { seedClient, seedOwner, seedTokenGrant, setSwitch } from "./helpers/oauth";
 
 const A = "https://a.example.net";
 const B = "https://b.example.net";
 let aId: number;
 let bId: number;
 
+/**
+ * Every test of the REST API runs two times (docs/plan-phase-6.md, Task 8): with an API token,
+ * as before, and with an OAuth access token of the domain's REST resource, whose grant has the
+ * same scopes and whose user is the owner.
+ */
+let mode: "api" | "oauth" = "api";
+let ownerId: number;
+let appId: number;
+
 async function token(
   domainId: number,
   scopes: Scope[],
   expiresAt: number | null = null,
 ): Promise<string> {
-  return (await createApiToken(env.DB, domainId, { name: "t", scopes, expiresAt, createdBy: null }))
-    .token;
+  if (mode === "api") {
+    return (
+      await createApiToken(env.DB, domainId, { name: "t", scopes, expiresAt, createdBy: null })
+    ).token;
+  }
+  const grant = await seedTokenGrant({
+    domainId,
+    userId: ownerId,
+    clientId: appId,
+    scopes: scopes.join(" "),
+  });
+  if (expiresAt !== null) {
+    await env.DB.prepare("UPDATE oauth_grants SET access_expires_at = ? WHERE id = ?")
+      .bind(expiresAt, grant.id)
+      .run();
+  }
+  return grant.accessToken;
 }
 
 function call(
@@ -35,11 +60,17 @@ function call(
 const post = (base: string, tok: string, body: unknown) =>
   call(base, "/links", tok, { method: "POST", body: JSON.stringify(body) });
 
-describe("REST API", () => {
+describe.each(["api", "oauth"] as const)("REST API with an %s token", (kind) => {
   beforeEach(async () => {
+    mode = kind;
     await resetDb();
     aId = await seedDomain({ hostname: "a.example.net" });
     bId = await seedDomain({ hostname: "b.example.net" });
+    if (kind === "oauth") {
+      ownerId = await seedOwner();
+      appId = await seedClient({ name: "App", members: 1 });
+      await setSwitch(0, "oauth", true);
+    }
   });
 
   it("gives 403 to a token of another domain (spec section 17)", async () => {

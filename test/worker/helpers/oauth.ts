@@ -1,5 +1,6 @@
 import { env } from "cloudflare:test";
 import type { OAuthResource } from "../../../src/db/types";
+import { accessHandleFor, makeHandleToken } from "../../../src/oauth/tokens";
 
 /**
  * Rows for the Phase 6 tests: apps, switches, and grants written straight to D1, with made-up
@@ -223,4 +224,70 @@ export interface TokenBody {
   expires_in: number;
   refresh_token: string;
   scope: string;
+}
+
+/** A grant with real tokens, written straight to D1 (as an approval and an exchange make it). */
+export interface TokenGrant {
+  id: number;
+  accessToken: string;
+  refreshToken: string;
+}
+
+/**
+ * Inserts an exchanged grant with real token hashes (src/oauth/tokens.ts), and the usage row of
+ * its user, domain, and resource. The access token ends in an hour.
+ */
+export async function seedTokenGrant(g: {
+  domainId: number;
+  userId: number;
+  clientId: number;
+  resource?: OAuthResource;
+  scopes?: string;
+  now?: number;
+}): Promise<TokenGrant> {
+  const now = g.now ?? Date.now();
+  const refresh = await makeHandleToken("refresh");
+  const access = await makeHandleToken("access", await accessHandleFor(refresh.handle));
+  const resource = g.resource ?? "api";
+  const row = await env.DB.prepare(
+    `INSERT INTO oauth_grants (domain_id, user_id, client_id, resource, scopes, redirect_uri,
+       code_used_at, access_handle_hash, access_hash, access_expires_at, refresh_handle_hash,
+       refresh_hash, refresh_expires_at, created_at, expires_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, 'https://app.example/callback', ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+       ?6, ?13)
+     RETURNING id`,
+  )
+    .bind(
+      g.domainId,
+      g.userId,
+      g.clientId,
+      resource,
+      g.scopes ?? "links:read stats:read links:write",
+      now,
+      access.handleHash,
+      access.hash,
+      now + 3_600_000,
+      refresh.handleHash,
+      refresh.hash,
+      now + 30 * DAY_MS,
+      now + 90 * DAY_MS,
+    )
+    .first<{ id: number }>();
+  if (!row) throw new Error("seedTokenGrant failed");
+  await env.DB.prepare(
+    `INSERT INTO oauth_usage (domain_id, user_id, resource) VALUES (?, ?, ?)
+     ON CONFLICT DO NOTHING`,
+  )
+    .bind(g.domainId, g.userId, resource)
+    .run();
+  return { id: row.id, accessToken: access.token, refreshToken: refresh.token };
+}
+
+/**
+ * Waits until at least `ms` are left in the current minute, so a test of one minute holds. It
+ * can wait up to `ms`: give the test a longer timeout.
+ */
+export async function awayFromMinuteEnd(ms = 15_000): Promise<void> {
+  const left = 60_000 - (Date.now() % 60_000);
+  if (left < ms) await new Promise((r) => setTimeout(r, left + 50));
 }

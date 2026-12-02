@@ -10,6 +10,7 @@ import {
   updateClientStatement,
 } from "../db/oauth-clients";
 import {
+  type DomainGrantCount,
   domainsWithClientGrants,
   endGrantSetStatements,
   GRANT_DELETE_STEP,
@@ -36,7 +37,7 @@ import { budgetReached } from "../links/create-many";
 export type StepResult<T> = { done: true; value: T } | { done: false; left: number };
 
 /** Runs a batch whose first statement may be the budget gate: a refused gate is `429`. */
-async function runGated(
+export async function runGated(
   db: D1Database,
   statements: D1PreparedStatement[],
   now: number,
@@ -212,4 +213,50 @@ export async function changeAppStep(
   const results = await db.batch(statements);
   const row = (results[results.length - 1]?.results[0] as OAuthClientListRow | undefined) ?? null;
   return { done: true, value: row };
+}
+
+/** One request of a step that ends the grants of a user on some domains. */
+export interface UserGrantStep {
+  /** The counted steps, each with its budget gate, for the caller's batch. */
+  statements: D1PreparedStatement[];
+  /** The grants that the statements end, and the grants that are left for the next request. */
+  ended: number;
+  left: number;
+}
+
+/**
+ * The statements that end the grants of a user on the domains of `pending` (from
+ * `domainsWithUserGrants()`), one domain after the other, at most `GRANT_DELETE_STEP` grants in
+ * one request ("Deletes of many grants"): the removal of a user, and the removal of the user's
+ * role on a domain. Each domain is one counted step (`endGrantSetStatements()`: the budget gate,
+ * one `oauth_grants_ended` row with the user's email address and the hostname, the delete, and
+ * the rows in `api_rows`). A domain has at most `GRANTS_PER_USER_DOMAIN` grants of a user, so a
+ * request takes whole domains. The caller runs them with `runGated()`.
+ */
+export function userGrantSteps(
+  db: D1Database,
+  pending: readonly DomainGrantCount[],
+  user: { id: number; email: string },
+  d1WriteBudget: number,
+  audit: AppAudit,
+): UserGrantStep {
+  const statements: D1PreparedStatement[] = [];
+  let ended = 0;
+  const total = pending.reduce((sum, d) => sum + d.n, 0);
+  for (const domain of pending) {
+    const n = Math.min(domain.n, GRANT_DELETE_STEP);
+    if (ended > 0 && ended + n > GRANT_DELETE_STEP) break;
+    statements.push(
+      ...endGrantSetStatements(
+        db,
+        domain.domain_id,
+        { kind: "user", userId: user.id },
+        n,
+        { day: dayOf(audit.now), d1WriteBudget },
+        { ...audit, target: `${user.email} on ${domain.hostname}` },
+      ),
+    );
+    ended += n;
+  }
+  return { statements, ended, left: Math.max(0, total - ended) };
 }

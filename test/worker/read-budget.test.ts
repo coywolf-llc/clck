@@ -23,7 +23,14 @@ import { afterCountStatements, callLimits, countCall } from "../../src/db/oauth-
 import type { AppEnv } from "../../src/env";
 import { groupErrors, resetDb, seedDomain, sortClicksErrors } from "./helpers/db";
 import { seedChannels, seedTemplate } from "./helpers/groups";
-import { seedClient, seedGrant, seedMember, seedOwner, setSwitch } from "./helpers/oauth";
+import {
+  seedClient,
+  seedGrant,
+  seedMember,
+  seedOwner,
+  seedTokenGrant,
+  setSwitch,
+} from "./helpers/oauth";
 import { type ReadMeter, readMeter } from "./helpers/reports";
 import { type Owner, PRIMARY, setupOwner } from "./helpers/request";
 import { apiToken, fakeRouteFetch, makeWebhook, receiver } from "./helpers/webhooks";
@@ -220,6 +227,29 @@ describe("rows read on a domain with many links", () => {
     });
     expect(await groupErrors()).toEqual([]);
     expect(await sortClicksErrors()).toEqual([]);
+  });
+
+  it("an app call for one link reads a few rows more than an API token call (Phase 6, Task 8)", async () => {
+    const made = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
+      destination: "https://example.com/app",
+      slug: "app-read",
+    });
+    const id = (made.links[0] as Made).id;
+    const byToken = await call("GET", `/api/v1/links/${id}`);
+    expect(byToken.res.status).toBe(200);
+    await setSwitch(0, "oauth", true);
+    const app = await seedClient({ name: "App", members: 1 });
+    const grant = await seedTokenGrant({ domainId, userId: owner.userId, clientId: app });
+    const saved = token;
+    token = grant.accessToken;
+    try {
+      // The check and the count of the call: one batch, through indexes.
+      await within(200, "GET", `/api/v1/links/${id}`);
+      const byApp = await call("GET", `/api/v1/links/${id}`);
+      expect(byApp.rows - byToken.rows, `${byToken.log}\n${byApp.log}`).toBeLessThan(40);
+    } finally {
+      token = saved;
+    }
   });
 
   it("the links of a group read a few rows (G2)", async () => {

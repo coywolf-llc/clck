@@ -92,6 +92,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("a link held for a person (Phase 6, Q182)", () => {
+  it("sends no request to a link that an app made, also when it is the oldest, until a person clears it", async () => {
+    const held = await seedLink(domainId, "held", "https://held.example.org/secret");
+    await env.DB.prepare("UPDATE links SET app_hold = 1, created_at = 1 WHERE id = ?")
+      .bind(held)
+      .run();
+    const free = await seedLink(domainId, "free", "https://free.example.org/");
+    const first = await run(() => new Response("ok"));
+    expect(first.calls.map((c) => c.url)).toEqual(["https://free.example.org/"]);
+    expect((await health(held)).health_checked_at).toBeNull();
+    expect((await health(free)).health_status).toBe("ok");
+    // A person clears the hold ("Check on the next run" or a save): the next run checks it.
+    await env.DB.prepare("UPDATE links SET app_hold = NULL WHERE id = ?").bind(held).run();
+    const second = await run(() => new Response("ok"));
+    expect(second.calls.map((c) => c.url)).toContain("https://held.example.org/secret");
+  });
+});
+
 describe("the check of one destination", () => {
   it("stores ok and the status of a 2xx answer, with no redirect", async () => {
     const id = await seedLink(domainId, "ok", "https://dest.example.org/page");

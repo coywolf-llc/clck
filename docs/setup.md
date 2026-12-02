@@ -408,7 +408,7 @@ Each domain must use Cloudflare DNS in the same account.
 3. In the admin, go to **Domains and API**. Add the domain. With the admin token, **Add a custom domain** shows the four checks first: zone found, no blocking DNS record, attached to the CLCK Worker, and TLS certificate issued.
 4. Set the root of the domain. See [Set the root of each domain](#10-set-the-root-of-each-domain).
 
-To detach a domain: `npm run cf -- domains remove example.net`. To remove a domain from CLCK, go to **Domains and API**, select **Settings** for the domain, and select **Remove domain**. You can remove a domain only if it never had links. You type the domain name to confirm.
+To detach a domain: `npm run cf -- domains remove example.net`. To remove a domain from CLCK, go to **Domains and API**, select **Settings** for the domain, and select **Remove domain**. You can remove a domain only if it never had links. You type the domain name to confirm. The app approvals (OAuth) of the domain end first, counted in the day's write budget.
 
 **Method B: in `wrangler.jsonc`**
 
@@ -471,7 +471,7 @@ In **Users**:
 
 **Domains and API** shows the number of members of each domain, you included.
 
-To make an invite, change roles, or remove a user, you must have signed in in the last 15 minutes. A role change applies to the user's next request. When you remove a user, their sessions end at once, and their passkeys and roles are deleted. Their links stay.
+To make an invite, change roles, or remove a user, you must have signed in in the last 15 minutes. A role change applies to the user's next request. When you remove a user, their sessions end at once, and their passkeys and roles are deleted. Their links stay. A user's app approvals (OAuth) end with the user, and a role that you remove ends the user's app approvals for that domain. These steps count in the day's write budget: when the budget has no room, the change is refused (`429`) and nothing changes. A user, a role, or a domain with more than 100 app approvals takes a few requests, and the admin sends them for you.
 
 An invite gives a role on at least one domain. When you remove a domain from CLCK, an open invite for only that domain is revoked, and the audit log gets a row for it. Make a new invite for another domain.
 
@@ -569,6 +569,18 @@ npm run deploy
 Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 
 To make a token, you must have signed in in the last 15 minutes. When your sign-in is older, the card says "For your security, sign in again to make this change." Select **Sign in again**. To revoke a token, you do not need a new sign-in. CLCK writes each new token and each revoked token to its audit log (`auth_events`), with the name of the token and its domain, never the token.
+
+**Apps with OAuth.** An app can also get an access token for the API of one domain with OAuth, after a user approves the app on CLCK's approval screen, so nobody copies a token. It is off after an update: the owner turns on **Apps (OAuth)** in the admin and registers or allows each app. The app asks for the resource `https://<domain>/api/v1`. Its token works on that domain and that resource only, with the scopes that the user approved, and only as far as the user's role on the domain allows at the time of each request: an app of a viewer can read links and clicks, and never write. A token for another domain gets `403` (`wrong_domain`), and a token for the AI tools endpoint of the domain gets `403` (`wrong_resource`). A role that goes down narrows the token at once, and a role that is removed ends the user's app approvals for that domain. While OAuth is on, a `401` has `WWW-Authenticate` with `resource_metadata="https://<domain>/.well-known/oauth-protected-resource/api/v1"`, so an app can find where to sign in. A link that an app makes has the user who approved the app as its maker, and the source `api`. The YOURLS-compatible API takes API tokens only.
+
+App calls have limits, for each user on each domain (all the apps of that user share them) and for the whole install (all users and all apps, with the AI tools endpoint). A call costs 1 unit, and 1 more for each 1,000 rows that it read after the first 1,000: a search on a domain with 5,000 links costs about 5 units.
+
+| Limit | Free plan values | Paid plan values (`D1_WRITE_BUDGET=0`) |
+|---|---|---|
+| Requests of one user on one domain in a minute | 30 | 60 |
+| Units of one user on one domain in a UTC day | 300 | 2,000 |
+| Units of all app calls of the install in a UTC day | 1,000 | 100,000 |
+
+A call over a limit gets `429` with `Retry-After` (`call_limit` or `install_limit`). When the day's write budget is used up, every app call gets `429` (`budget_reached`), so apps never take the last rows of the day from redirects. A call that is refused for any reason writes nothing. Each call that is not refused writes 2 rows (4 for the first call of an hour), counted in the write budget. API tokens have none of these limits.
 
 ## Link rules
 
@@ -680,6 +692,8 @@ The other [link rules](#link-rules) apply to every destination of a rule or a va
 The [checks run](#the-checks-run) checks the destinations of your links, a few each day, to find broken ones. It is on by default (`vars.LINK_HEALTH` is `on`).
 
 **What is sent.** One `GET` request to the destination, and one to each redirect that it follows. The request has only these headers: `User-Agent: CLCK-LinkCheck/1`, an `Accept` header, and `X-Real-IP` with the fixed address of Cloudflare's Workers (the same as for webhooks). It has no cookie, no `Authorization`, no `Referer`, and not the UTM values of the link, so the check does not count as a campaign visit in the reports of the destination. A cookie that an answer sets is never sent on. The app does not read the body of an answer: it reads only the status and, for a redirect, the `Location` header, which it uses for the next request and never stores. Cloudflare adds `CF-Worker` with the name of the zone of your CLCK domain to each request, so a destination can see that name. If the destination is another link shortener, it can count the check as a click.
+
+**Links of apps.** A link that an app made with an OAuth access token, or whose destination an app changed, is not checked until a person saves it in the admin or selects **Check on the next run**. So an app cannot make the Worker send a request to an address of its choice.
 
 **No request from a user's request.** A request to a destination runs only in the checks run, at 06:47 UTC, never in a request of a user or an API client. **Check on the next run** in the admin (`POST /admin/api/domains/{domainId}/links/{id}/check`, for editors) only puts the link first in the next run. So nobody can make the Worker send a request to a place and at a time of their choice.
 
