@@ -8,6 +8,7 @@ import { findDomainById } from "../../src/db/domains";
 import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
 import { createLinks } from "../../src/links/create-many";
+import { removeLink } from "../../src/links/service";
 import {
   groupErrors,
   orphanRows,
@@ -799,6 +800,7 @@ describe("the numbers of a group (Task 5, Q93)", () => {
     id: number;
     links: GroupLink[];
     total_clicks: number;
+    deleted_channels: string[];
   }
   type WithGroup = Report & { group: Group | null };
 
@@ -936,6 +938,35 @@ describe("the numbers of a group (Task 5, Q93)", () => {
     const after = await snapshot();
     expect(after).toEqual(before);
     expect(await groupErrors()).toEqual([]);
+  });
+
+  it("names the channels whose link in the group is deleted (review finding C3)", async () => {
+    // The server never makes a deleted channel link again (Q76), so "Add channel" must not
+    // offer its channel.
+    const first = await get<WithGroup>(`/domains/${primaryId}/links/${main}/stats?${range}`);
+    // The fixture deleted the print link of the group.
+    expect(first.group?.deleted_channels).toEqual(["print"]);
+    await removeLink(env.DB, primaryId, nl);
+    await removeLink(env.DB, primaryId, bs);
+    for (const q of [range, "range=24h"]) {
+      const r = await get<WithGroup>(`/domains/${primaryId}/links/${main}/stats?${q}`);
+      expect(
+        r.group?.links.map((l) => l.id),
+        q,
+      ).toEqual([main]);
+      expect(r.group?.deleted_channels, q).toEqual(["bluesky", "newsletter", "print"]);
+    }
+    const tok = await token(primaryId, ["stats:read"]);
+    const body = (await (await rest(PRIMARY, `/links/${main}/stats`, tok)).json()) as WithGroup;
+    expect(body.group?.deleted_channels).toEqual(["bluesky", "newsletter", "print"]);
+    // A deleted channel link of a group of domain B is not named on domain A.
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE links SET group_id = ?, channel = 'mastodon', deleted_at = 1 WHERE id = ?",
+      ).bind(groupId, b1),
+    ]);
+    const again = await get<WithGroup>(`/domains/${primaryId}/links/${main}/stats?${range}`);
+    expect(again.group?.deleted_channels).toEqual(["bluesky", "newsletter", "print"]);
   });
 
   it("has no group part for a link without a group", async () => {

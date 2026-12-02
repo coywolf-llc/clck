@@ -404,6 +404,7 @@ describe("channel links card (Q93)", () => {
   const GROUP = {
     id: 77,
     total_clicks: 100,
+    deleted_channels: [] as string[],
     links: [
       groupLink(7, "spring", null, null, null, null, 10),
       groupLink(8, "spring-bs", "bluesky", "Bluesky", "bluesky", "social", 60),
@@ -516,6 +517,45 @@ describe("channel links card (Q93)", () => {
     expect(await screen.findByText("Made 1 channel link.")).toBeTruthy();
     // The report reads again, with the new link.
     await waitFor(() => expect(statsCalls(calls).length).toBe(before + 1));
+  });
+
+  it("does not offer a channel whose link was deleted, and says why (review finding C3)", async () => {
+    mockApi(groupRoutes(ME, { ...GROUP, deleted_channels: ["mastodon"] }));
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Channel links" });
+    fireEvent.click(await within(card).findByRole("button", { name: "Add channel" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add channel links" });
+    expect(
+      within(dialog)
+        .getAllByRole("checkbox")
+        .map((b) => b.parentElement?.textContent),
+    ).toEqual(["Print / QRprint / qr"]);
+    expect(
+      within(card).getByText(
+        "The Mastodon channel link of this group was deleted. A deleted channel link is not made again.",
+      ),
+    ).toBeTruthy();
+    cleanup();
+    clearReportCache();
+
+    // No channel is left: no button, and the reason stays.
+    mockApi(groupRoutes(ME, { ...GROUP, deleted_channels: ["mastodon", "print", "gone"] }));
+    render(<App />);
+    const full = await screen.findByRole("region", { name: "Channel links" });
+    expect(
+      await within(full).findByText(
+        "The Mastodon, Print / QR, and gone channel links of this group were deleted. A deleted channel link is not made again.",
+      ),
+    ).toBeTruthy();
+    expect(within(full).queryByRole("button", { name: "Add channel" })).toBeNull();
+    cleanup();
+    clearReportCache();
+
+    // A viewer cannot add channels, so the line is not there.
+    mockApi(groupRoutes(memberMe({ 1: "viewer" }), { ...GROUP, deleted_channels: ["mastodon"] }));
+    render(<App />);
+    const viewer = await screen.findByRole("region", { name: "Channel links" });
+    expect(within(viewer).queryByText(/was deleted/)).toBeNull();
   });
 
   it("asks for a channel before it sends", async () => {

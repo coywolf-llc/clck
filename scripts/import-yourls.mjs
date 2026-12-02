@@ -326,6 +326,19 @@ function databaseOf(config) {
   return { id: String(entry?.database_id ?? ""), name: String(entry?.database_name ?? "") };
 }
 
+/**
+ * True when the database has the schema that this importer writes: `write_usage.api_rows`
+ * (migration 0008) is its newest column. SQLite keeps the columns of a table, also the added
+ * ones, in the table's SQL text. A database of an older CLCK would fail later with a raw
+ * SQL error ("no such column"), so the import stops before its first statement.
+ */
+async function schemaIsCurrent(db) {
+  const row = await db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'write_usage'")
+    .first();
+  return /\bapi_rows\b/.test(String(row?.sql ?? ""));
+}
+
 /** The local D1 database of `wrangler dev`, with wrangler's own local runtime. */
 export async function openLocalD1({ configPath, persistPath }) {
   const { getPlatformProxy } = await import("wrangler");
@@ -355,6 +368,12 @@ async function openDatabase(o, ctx) {
     if (!tables) {
       await local.close();
       throw new Stop("The local database has no CLCK tables. Run npm run db:migrate:local first.");
+    }
+    if (!(await schemaIsCurrent(local.db))) {
+      await local.close();
+      throw new Stop(
+        "The local database is from an older version of CLCK. Run npm run db:migrate:local first.",
+      );
     }
     return { ...local, remote: false, label: "the local database of wrangler dev" };
   }
@@ -388,6 +407,11 @@ async function openDatabase(o, ctx) {
   if (!(await checkParamTypes(db))) {
     throw new Stop(
       "The D1 API did not bind a number as a number. The import compares numbers in its statements, so it stops here. Nothing was written. Please open an issue.",
+    );
+  }
+  if (!(await schemaIsCurrent(db))) {
+    throw new Stop(
+      "The database in Cloudflare is from an older version of CLCK. Run npm run deploy first. It applies the database migrations. Nothing was written.",
     );
   }
   return {

@@ -208,6 +208,29 @@ export function groupLinkRows(
   );
 }
 
+/**
+ * The channel keys of the deleted channel links of the group of the link `?2`, in key
+ * order. The server never makes a deleted channel link again (Q76), so "Add channel" does
+ * not offer these channels.
+ */
+export function groupDeletedChannels(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT l.channel FROM links m
+     CROSS JOIN links l
+       ON l.domain_id = ?1 AND l.group_id = m.group_id AND l.channel IS NOT NULL
+         AND l.deleted_at IS NOT NULL
+     WHERE m.domain_id = ?1 AND m.id = ?2
+     ORDER BY l.channel`,
+    domainId,
+    linkId,
+  );
+}
+
 /** Clicks and bot clicks of one link of a group. */
 export interface GroupClicksRow {
   link_id: number;

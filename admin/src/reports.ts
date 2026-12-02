@@ -56,6 +56,11 @@ export interface GroupNumbers {
   id: number;
   links: GroupLinkNumbers[];
   total_clicks: number;
+  /**
+   * The keys of the channels whose link in this group is deleted. The server never makes a
+   * deleted channel link again, so "Add channel" does not offer them.
+   */
+  deleted_channels: string[];
 }
 
 export type StepName = "salts" | "rollup" | "prune" | "storage" | "webhooks" | "housekeeping";

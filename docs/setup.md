@@ -513,7 +513,7 @@ Use them when you make links:
 - **Edit** has **None** and **Manual** only: a template is applied when a link is made. For a link in a group, the destination field says how many other links share the destination. A change of the destination changes all of them.
 - **Quick shorten**, at the top of **Links**, makes one link from a URL, an optional slug, and an optional template, and copies its short URL. It makes no channel links. CLCK does not open the page, so it does not suggest a slug from the page title.
 - In **Links**, channel links are folded under their main link: the main link shows, for example, "4 channel links", which opens its analytics. The **Channel links** filter shows only channel links, or every link. A search always finds channel links. Deleting a main link also deletes its channel links. The confirm dialog says how many.
-- The analytics of a link in a group have a **Channel links** card: each link of the group with its clicks in the range, its share of the group's clicks, and a total. Each link counts its own clicks. **Add channel** makes links for the channels that the group does not have yet.
+- The analytics of a link in a group have a **Channel links** card: each link of the group with its clicks in the range, its share of the group's clicks, and a total. Each link counts its own clicks. **Add channel** makes links for the channels that the group does not have yet. A channel link that was deleted is not made again, so **Add channel** does not offer its channel, and the card says so.
 - A request with channels counts against the day's write budget (see [Plan limits](#plan-limits)). When the budget is used up, the admin says so and when it resets (00:00 UTC). One link without channels is never refused.
 
 A **channel** is a place where you share a link, for example Bluesky. It has:
@@ -645,6 +645,7 @@ For a link in a group, `GET /api/v1/links/{id}/stats` also has `group`, so one c
 
 - `group.links`: each link of the group that is not deleted, the main link first, with `id`, `slug`, `short_url`, `channel`, `channel_name`, `utm_source`, `utm_medium`, and `clicks`, its clicks in the range.
 - `group.total_clicks`: the sum of the clicks of the links.
+- `group.deleted_channels`: the keys of the channels whose link in this group is deleted. A deleted channel link is not made again.
 
 Each link has its own numbers. The clicks of a main link (in `totals` and in `group.links`) do not include the clicks of its channel links, so a click never counts two times. The numbers are the same for every link of the group, and the same before and after the daily job. `clicks` has no bot clicks, as `totals.clicks` (with `bots=1`, it has them). `group` is `null` for a link without a group.
 
@@ -976,6 +977,8 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
    ```
 
    The token needs **Account > D1 > Edit** (see [The setup token](#the-setup-token-stays-on-your-computer)). The command never stores or prints it. With the token in your shell, a dry run also reads the links that the domain already has. It only reads.
+
+   The command needs the database of this version of CLCK. When the database is older, the command stops before it reads or writes a link, and tells you to run `npm run deploy` first (with `--local`: `npm run db:migrate:local`).
 
    The command takes the limits of the day (`D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY`) from the `wrangler.jsonc` on your computer. It prints both numbers and says where they come from. With the token, it also reads the vars of the deployed Worker to compare them. It uses **Account > Workers Scripts > Edit** of the setup token for that, and it only reads. If the Worker runs with other numbers, the import writes nothing. Then run `npm run deploy`, or change the vars in `wrangler.jsonc`, so that both are the same. If the command cannot read the Worker, it says so and goes on with the numbers of the file.
 

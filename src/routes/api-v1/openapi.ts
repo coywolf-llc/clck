@@ -325,6 +325,12 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         },
       },
       total_clicks: { ...count, description: "The sum of clicks of the links" },
+      deleted_channels: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "The keys of the channels whose link in this group is deleted. A deleted channel link is not made again.",
+      },
     },
   };
   const linkReport = {

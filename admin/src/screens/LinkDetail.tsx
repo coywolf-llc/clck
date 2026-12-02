@@ -528,6 +528,11 @@ function History(props: { link: LinkItem; items: HistoryItem[] }) {
   );
 }
 
+/** "A", "A and B", or "A, B, and C". */
+function listText(items: string[]): string {
+  return new Intl.ListFormat("en-US", { style: "long", type: "conjunction" }).format(items);
+}
+
 /** "bluesky / social", "bluesky", or "None". */
 function utmPair(source: string | null, medium: string | null): string {
   if (source && medium) return `${source} / ${medium}`;
@@ -580,7 +585,14 @@ function ChannelLinks(props: {
   }, [canEdit, mainId, domainId]);
 
   const have = new Set((group?.links ?? []).map((l) => l.channel).filter((c) => c !== null));
-  const missing = (channels ?? []).filter((c) => !have.has(c.key));
+  // A deleted channel link is never made again (Q76), so its channel is not offered. The
+  // card says why, with the channel's name, or its key when the channel is gone too.
+  const deleted = group?.deleted_channels ?? [];
+  const missing = (channels ?? []).filter((c) => !have.has(c.key) && !deleted.includes(c.key));
+  const deletedNames =
+    canEdit && channels !== null
+      ? deleted.map((key) => channels.find((c) => c.key === key)?.name ?? key)
+      : [];
   const canAdd = canEdit && mainId !== null && missing.length > 0;
   // A link without a group gets the card only when channels can be added to it.
   if (!group && !canAdd) return null;
@@ -717,6 +729,13 @@ function ChannelLinks(props: {
       ) : (
         <p class="muted">This link has no channel links yet.</p>
       )}
+      {deletedNames.length > 0 ? (
+        <p class="muted small">
+          The {listText(deletedNames)} channel {deletedNames.length === 1 ? "link" : "links"} of
+          this group {deletedNames.length === 1 ? "was" : "were"} deleted. A deleted channel link is
+          not made again.
+        </p>
+      ) : null}
       <FormDialog
         open={open}
         title="Add channel links"

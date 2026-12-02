@@ -10,6 +10,7 @@ import {
   type GroupClicksRow,
   type GroupLinkRow,
   groupDailyRows,
+  groupDeletedChannels,
   groupHourRows,
   groupLinkRows,
   groupRawRows,
@@ -409,6 +410,11 @@ export interface GroupNumbers {
   id: number;
   links: GroupLinkNumbers[];
   total_clicks: number;
+  /**
+   * The keys of the channels whose link in this group is deleted. A deleted channel link is
+   * never made again (Q76), so the admin does not offer these channels in "Add channel".
+   */
+  deleted_channels: string[];
 }
 
 /**
@@ -433,16 +439,18 @@ export function groupPart(
     "start" in range
       ? [
           groupLinkRows(db, domainId, linkId),
+          groupDeletedChannels(db, domainId, linkId),
           groupHourRows(db, domainId, linkId, range.start, range.end, daysOfHours(range)),
         ]
       : [
           groupLinkRows(db, domainId, linkId),
+          groupDeletedChannels(db, domainId, linkId),
           groupDailyRows(db, domainId, linkId, range.from, range.to),
           groupRawRows(db, domainId, linkId, range.from, range.to),
         ];
   return {
     statements,
-    read: ([links, ...counts]) => {
+    read: ([links, deleted, ...counts]) => {
       const rows = rowsOf<GroupLinkRow>(links);
       if (rows.length === 0) return null;
       const clicks = new Map<number, number>();
@@ -464,6 +472,7 @@ export function groupPart(
         id: num(rows[0]?.group_id),
         links: out,
         total_clicks: out.reduce((n, l) => n + l.clicks, 0),
+        deleted_channels: rowsOf<{ channel: string }>(deleted).map((r) => r.channel),
       };
     },
   };

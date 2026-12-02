@@ -63,6 +63,7 @@ function report() {
     group: {
       id: 77,
       total_clicks: 0,
+      deleted_channels: [],
       links: [
         {
           id: 7,
