@@ -19,6 +19,7 @@ import {
   type ChannelListMode,
   clearPasswordLock,
   countBrokenLinks,
+  countFlaggedLinks,
   findLinkById,
   jumpLinks,
   listAllDomainLinks,
@@ -50,6 +51,7 @@ import {
   toView,
 } from "../../links/service";
 import { listStatsPart, runParts } from "../../reports/service";
+import { requestSafety, safetyKey } from "../../safety/service";
 import { deliverAfterResponse } from "../../webhooks/deliver";
 import type { AdminApp } from "./index";
 import {
@@ -320,22 +322,24 @@ export function manageRoutes(app: AdminApp): void {
       channels,
       state: q.state,
       health: q.health,
+      safety: q.safety,
       cursor: q.cursor,
       limit: q.limit ? Number(q.limit) : undefined,
       sort: sort as LinkSort,
       maxLimit: withStats ? LIST_STATS_MAX : undefined,
     });
     const b = base(c, domain);
-    // The number of channel links of each main link of the page: one query. The count of the
-    // "broken destinations" filter button: an index read of the broken links only.
+    // The number of channel links of each main link of the page: one query. The counts of the
+    // "broken destinations" and "Flagged" filter buttons: index reads of those links only.
     const mains = page.links.filter((l) => l.link.group_id !== null && l.link.channel === null);
-    const [counts, broken] = await Promise.all([
+    const [counts, broken, flagged] = await Promise.all([
       channelLinkCounts(
         c.env.DB,
         domain.id,
         mains.map((l) => l.link.group_id as number),
       ),
       countBrokenLinks(c.env.DB, domain.id),
+      countFlaggedLinks(c.env.DB, domain.id),
     ]);
     const links = page.links.map((l) => ({
       ...toView(l.link, l.tags, b),
@@ -344,7 +348,7 @@ export function manageRoutes(app: AdminApp): void {
           ? (counts.get(l.link.group_id) ?? 0)
           : 0,
     }));
-    if (!withStats) return json({ links, nextCursor: page.nextCursor, broken });
+    if (!withStats) return json({ links, nextCursor: page.nextCursor, broken, flagged });
     const [stats] = await runParts(c.env.DB, [
       listStatsPart(
         c.env.DB,
@@ -358,11 +362,13 @@ export function manageRoutes(app: AdminApp): void {
       nextCursor: page.nextCursor,
       statsRange: { from: stats.from, to: stats.to },
       broken,
+      flagged,
     });
   });
 
   // A new link. With `channels`, also one link for each channel, in one group (Q73). The
-  // redirect rules and a link password need the editor role too (Q124).
+  // redirect rules and a link password need the editor role too (Q124). With a Safe Browsing
+  // key, the destinations are checked first: a match is `422` (Q115).
   app.post("/domains/:domainId/links", requireDomainRole("editor"), async (c) => {
     const domain = c.get("domain");
     const result = await createLinks(
@@ -370,7 +376,11 @@ export function manageRoutes(app: AdminApp): void {
       domain,
       await jsonBody(c.req.raw),
       { userId: c.get("session").user_id, source: "admin", ua: c.get("ua") },
-      { config: readConfig(c.env), hash: linkPasswordHasher(c.env) },
+      {
+        config: readConfig(c.env),
+        hash: linkPasswordHasher(c.env),
+        safety: requestSafety(c.env),
+      },
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, result.outbox);
     return madeLinks(result, base(c, domain));
@@ -455,6 +465,7 @@ export function manageRoutes(app: AdminApp): void {
       await jsonBody(c.req.raw),
       { userId: c.get("session").user_id, source: "admin", ua: c.get("ua") },
       linkPasswordHasher(c.env),
+      requestSafety(c.env),
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, changed.outbox);
     return json({ link: toView(changed.link, changed.tags, base(c, domain)) });
@@ -489,24 +500,27 @@ export function manageRoutes(app: AdminApp): void {
     });
   });
 
-  // "Check on the next run" (Q113): the link is first in the next checks run. It sends no
-  // request to the destination: no request to a link destination ever runs inside a user's
-  // request. 409 when `LINK_HEALTH` is off. (Task 9 also puts the link first for Safe Browsing.)
+  // "Check on the next run" (Q113): the link is first in the next checks run, for link health
+  // (`LINK_HEALTH` on) and for Safe Browsing (a key is set). It sends no request: no request to
+  // a link destination ever runs inside a user's request, and the Safe Browsing check of the
+  // link waits for the run too. A `pending` link keeps its time, so the 24 hours of the "not
+  // checked yet" page still count (Q116). 409 when both are off.
   app.post("/domains/:domainId/links/:id/check", requireDomainRole("editor"), async (c) => {
     // No field: a body with one is refused before anything is read or written.
     await noFields(c.req.raw);
     const domain = c.get("domain");
-    if (!readConfig(c.env).linkHealth) {
+    const steps = { health: readConfig(c.env).linkHealth, safety: safetyKey(c.env) !== null };
+    if (!steps.health && !steps.safety) {
       return jsonError(
         409,
         "health_off",
-        "Link health is off on this install (LINK_HEALTH). Nothing is checked.",
+        "Link health is off on this install (LINK_HEALTH), and no Safe Browsing key is set. Nothing is checked.",
       );
     }
     const id = Number(c.req.param("id"));
-    const queued = Number.isSafeInteger(id) && (await queueCheck(c.env.DB, domain.id, id));
+    const queued = Number.isSafeInteger(id) && (await queueCheck(c.env.DB, domain.id, id, steps));
     if (!queued) return jsonError(404, "not_found", "There is no such link on this domain.");
-    return json({ queued: true });
+    return json({ queued: true, health: steps.health, safety: steps.safety });
   });
 
   app.delete("/domains/:domainId/links/:id", requireDomainRole("editor"), async (c) => {

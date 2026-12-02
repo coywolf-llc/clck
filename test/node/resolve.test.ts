@@ -69,6 +69,7 @@ function input(extra: Partial<ResolveInput> = {}): ResolveInput {
     tilde: false,
     country: null,
     device: () => null,
+    safeBrowsing: false,
     ...extra,
   };
 }
@@ -229,6 +230,7 @@ describe("resolve: the preview page (Q106)", () => {
       location: `${PATH_DESTINATION}/a?x=1&utm_source=news`,
       limited: false,
       variant: null,
+      threat: null,
     };
     const on = link({ preview: 1, utm, path_passthrough: 1 });
     expect(resolve(on, input({ rest: "a", search: "?x=1" }))).toEqual(expected);
@@ -244,6 +246,84 @@ describe("resolve: the preview page (Q106)", () => {
     expect(resolve(limited, input({ isBot: () => true }))).toMatchObject({ reason: "bot" });
     expect(resolve(link({ preview: 1, deleted_at: 1 }), input())).toMatchObject({
       reason: "deleted",
+    });
+  });
+});
+
+describe("resolve: the Safe Browsing pages (Q116)", () => {
+  const HOUR = 60 * 60_000;
+  const key = { safeBrowsing: true };
+
+  it("gives a flagged link the warning page, not the redirect, with its threat", () => {
+    const l = link({ safety_status: "flagged", safety_threat: "MALWARE", safety_checked_at: 1 });
+    expect(resolve(l, input(key))).toEqual({
+      kind: "unsafe",
+      location: PATH_DESTINATION,
+      limited: false,
+      variant: null,
+      threat: "MALWARE",
+    });
+    // Before the preview page and the ~ suffix.
+    expect(resolve({ ...l, preview: 1 }, input(key)).kind).toBe("unsafe");
+    expect(resolve(l, input({ ...key, tilde: true })).kind).toBe("unsafe");
+  });
+
+  it("gives the warning for any destination: the flag covers the rules and the variants", () => {
+    const checked = checkTargeting({
+      rules: [{ id: "de", countries: ["DE"], destination: "https://example.com/de" }],
+    });
+    const targeting = checked.ok ? checked.json : null;
+    const l = link({ targeting, safety_status: "flagged", safety_threat: "SOCIAL_ENGINEERING" });
+    expect(resolve(l, input({ ...key, country: "DE" }))).toMatchObject({
+      kind: "unsafe",
+      location: "https://example.com/de",
+      variant: "r:de",
+    });
+    expect(resolve(l, input({ ...key, country: "US" }))).toMatchObject({ kind: "unsafe" });
+  });
+
+  it("redirects a pending link of 23 hours and pages one of 25 hours", () => {
+    const young = link({ safety_status: "pending", safety_checked_at: NOW - 23 * HOUR });
+    expect(resolve(young, input(key)).kind).toBe("redirect");
+    const old = link({ safety_status: "pending", safety_checked_at: NOW - 25 * HOUR });
+    expect(resolve(old, input(key))).toEqual({
+      kind: "unchecked",
+      location: PATH_DESTINATION,
+      limited: false,
+      variant: null,
+      threat: null,
+    });
+    // Exactly 24 hours still redirects. A pending link without a time is paged.
+    const edge = link({ safety_status: "pending", safety_checked_at: NOW - 24 * HOUR });
+    expect(resolve(edge, input(key)).kind).toBe("redirect");
+    const noTime = link({ safety_status: "pending", safety_checked_at: null });
+    expect(resolve(noTime, input(key)).kind).toBe("unchecked");
+  });
+
+  it("redirects every link without a key, and an imported or ok link with one", () => {
+    for (const s of [
+      { safety_status: "flagged", safety_threat: "MALWARE", safety_checked_at: 1 },
+      { safety_status: "pending", safety_checked_at: NOW - 25 * HOUR },
+    ]) {
+      expect(resolve(link(s), input()).kind).toBe("redirect");
+    }
+    expect(resolve(link({ safety_status: null }), input(key)).kind).toBe("redirect");
+    expect(resolve(link({ safety_status: "ok", safety_checked_at: 1 }), input(key)).kind).toBe(
+      "redirect",
+    );
+  });
+
+  it("keeps the password form, the expiry, and the limit rules first", () => {
+    const flagged = { safety_status: "flagged", safety_threat: "MALWARE" };
+    expect(resolve(link({ ...flagged, password_hash: "x" }), input(key)).kind).toBe("password");
+    expect(resolve(link({ ...flagged, expires_at: NOW }), input(key)).kind).toBe("not_found");
+    expect(
+      resolve(link({ ...flagged, max_clicks: 1 }), input({ ...key, method: "HEAD" })).kind,
+    ).toBe("not_found");
+    // A limited link that is flagged records its click on the warning page.
+    expect(resolve(link({ ...flagged, max_clicks: 5 }), input(key))).toMatchObject({
+      kind: "unsafe",
+      limited: true,
     });
   });
 });
@@ -451,6 +531,7 @@ describe("resolve: targeting and the A/B split (Q108, Q109)", () => {
       location: "https://example.com/b",
       limited: false,
       variant: "s:b",
+      threat: null,
     });
     expect(pick(link({ targeting: split, preview: 1 }), input(), 0)).toMatchObject({
       kind: "preview",

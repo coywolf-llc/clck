@@ -2,15 +2,17 @@ import { WORKERS_CLIENT_IP } from "../webhooks/deliver";
 
 /**
  * The one function that sends the requests of Phase 4 to other hosts (docs/plan-phase-4.md,
- * section 1, "Rules for the layout"): the link health checks of the checks run, and in later
- * tasks the Safe Browsing check and the Fathom calls. No other file in src/health/,
- * src/safety/, src/fathom/, src/bio/, or src/cron/ calls `fetch()` (a test reads the source).
+ * section 1, "Rules for the layout"): the link health checks of the checks run, the Safe
+ * Browsing check (before a save, and in the checks run), and in a later task the Fathom calls.
+ * No other file in src/health/, src/safety/, src/fathom/, src/bio/, or src/cron/ calls
+ * `fetch()` (a test reads the source).
  * Webhook sends keep their own sender (src/webhooks/deliver.ts).
  *
  * - `GET` only, with no request body.
- * - The headers come from a fixed list for each kind of request. The function never gets the
- *   request that started it, so it cannot copy a header of a visitor or a user: no cookie, no
- *   `Authorization`, no `Referer`, and no IP header of a visitor.
+ * - The headers come from a fixed list for each kind of request, and a key only in the fixed
+ *   key header of its kind (`X-Goog-Api-Key` for Safe Browsing), never in the URL. The
+ *   function never gets the request that started it, so it cannot copy a header of a visitor
+ *   or a user: no cookie, no `Authorization`, no `Referer`, and no IP header of a visitor.
  * - `redirect: "manual"`: a `3xx` answer comes back as it is. Only its `Location` header is
  *   read, and only for a `3xx`. The caller checks the next URL with its own rules before it
  *   asks for it. A `Set-Cookie` of an answer is never read or sent on.
@@ -30,17 +32,33 @@ import { WORKERS_CLIENT_IP } from "../webhooks/deliver";
  */
 
 /** What a request is for. Each kind has its own fixed headers (`KIND_HEADERS`). */
-export type OutboundKind = "health";
+export type OutboundKind = "health" | "safe_browsing";
 
 /** The user agent of a link health check (Q111): a clear name, so a site can tell. */
 export const HEALTH_USER_AGENT = "CLCK-LinkCheck/1";
 
-/** The headers of each kind, besides `X-Real-IP`. Nothing else is ever sent. */
+/** The user agent of a Safe Browsing request: a clear name. */
+export const SAFE_BROWSING_USER_AGENT = "CLCK-SafeBrowsing/1";
+
+/** The headers of each kind, besides `X-Real-IP` and the key header. Nothing else is sent. */
 const KIND_HEADERS: Record<OutboundKind, Readonly<Record<string, string>>> = {
   health: {
     "User-Agent": HEALTH_USER_AGENT,
     Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
   },
+  // Safe Browsing v5 `hashes.search` (src/safety/safe-browsing.ts): the answer is protobuf.
+  safe_browsing: {
+    "User-Agent": SAFE_BROWSING_USER_AGENT,
+    Accept: "application/x-protobuf, application/json;q=0.5",
+  },
+};
+
+/**
+ * The header that carries the key of a kind, when the kind has one. The value is never in a
+ * URL, never logged, and never in an error. A kind without an entry never sends a key.
+ */
+const KEY_HEADERS: Partial<Record<OutboundKind, string>> = {
+  safe_browsing: "X-Goog-Api-Key",
 };
 
 export interface OutboundRequest {
@@ -54,6 +72,11 @@ export interface OutboundRequest {
    * A longer body is the failure `too_large`.
    */
   maxBodyBytes?: number;
+  /**
+   * The key of a kind that has a key header (`KEY_HEADERS`), sent in that header only. A key
+   * for a kind without one, or a key that is not visible ASCII, sends nothing (`blocked`).
+   */
+  key?: string;
 }
 
 /**
@@ -138,8 +161,19 @@ export async function sendOutbound(
   runtime: OutboundRuntime = outboundRuntime,
 ): Promise<OutboundAnswer> {
   if (!isWebUrl(request.url)) return { ok: false, code: "blocked" };
+  // A key goes only in the fixed key header of its kind, and only when it is visible ASCII.
+  const keyName = request.key === undefined ? null : (KEY_HEADERS[request.kind] ?? null);
+  if (
+    request.key !== undefined &&
+    (keyName === null || !/^[\x21-\x7e]{1,512}$/.test(request.key))
+  ) {
+    return { ok: false, code: "blocked" };
+  }
+  const keyHeader: Record<string, string> =
+    keyName === null || request.key === undefined ? {} : { [keyName]: request.key };
   const headers = {
     ...KIND_HEADERS[request.kind],
+    ...keyHeader,
     "X-Real-IP": WORKERS_CLIENT_IP,
   };
   try {

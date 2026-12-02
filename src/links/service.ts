@@ -17,6 +17,7 @@ import {
   isoTimeMs,
   LinkRuleError,
 } from "../../shared/link-rules";
+import { type ThreatType, threatName } from "../../shared/safe-browsing";
 import {
   firstIssue,
   type LinkCreateInput,
@@ -53,6 +54,9 @@ import {
   listLinksByClicks,
   type NewLink,
   type PasswordAudit,
+  SAFETY_FILTERS,
+  type SafetyFilter,
+  type SafetyWrite,
   softDeleteLink,
   tagsForLinks,
   updateLinkWithEvent,
@@ -61,6 +65,16 @@ import { isUniqueViolation } from "../db/query";
 import { findTemplate, templateUtm } from "../db/templates";
 import type { DomainRow, LinkRow, LinkSource, QueryMode, StatusCode } from "../db/types";
 import type { AppEnv } from "../env";
+import {
+  checkTargetLists,
+  linkTargets,
+  NO_SAFETY,
+  type SafetyColumns,
+  type SafetyContext,
+  type SafetyTarget,
+  safetyColumns,
+  unsafeMessage,
+} from "../safety/service";
 import { newEventId } from "../webhooks/deliver";
 import type { EventField } from "../webhooks/events";
 
@@ -82,6 +96,20 @@ export class ServiceError extends Error {
   }
 }
 
+/**
+ * A write that Safe Browsing refused (Q115): a destination of the link matched. `422`,
+ * `unsafe_destination`, with the field of the destination and the threat type. No role can
+ * override it.
+ */
+export class UnsafeDestinationError extends ServiceError {
+  constructor(
+    readonly threat: ThreatType,
+    field: string,
+  ) {
+    super(422, "unsafe_destination", unsafeMessage(threat, field), field);
+  }
+}
+
 /** The problem of one item of a bulk request (Q78). `index` is its place in the request. */
 export interface ItemError {
   index: number;
@@ -89,6 +117,8 @@ export interface ItemError {
   field: string | null;
   code: string;
   message: string;
+  /** The threat type of an `unsafe_destination` (Safe Browsing). */
+  threat?: ThreatType;
 }
 
 /**
@@ -167,6 +197,37 @@ export interface LinkView {
   inactive_reason: InactiveReason | null;
   /** The stored result of the last health check of the destination (Q111). */
   health: HealthView;
+  /** The stored Safe Browsing result of the destinations of the link (Q116). */
+  safety: SafetyView;
+}
+
+/**
+ * The Safe Browsing result of a link: `ok` (no match at `checked_at`), `flagged` (a match, with
+ * the threat type), `pending` (made or changed while a key was set, not checked yet:
+ * `checked_at` is the time it got this status), or null (never checked: made without a key,
+ * or imported). Never "safe": a check can miss a bad page.
+ */
+export interface SafetyView {
+  status: "ok" | "pending" | "flagged" | null;
+  threat: ThreatType | null;
+  checked_at: string | null;
+}
+
+const SAFETY_STATUSES = ["ok", "pending", "flagged"] as const;
+
+/** The Safe Browsing result of a link row. A stored value that is not a known name is null. */
+export function safetyView(
+  row: Pick<LinkRow, "safety_status" | "safety_threat" | "safety_checked_at">,
+): SafetyView {
+  const status = (SAFETY_STATUSES as readonly string[]).includes(row.safety_status ?? "")
+    ? (row.safety_status as SafetyView["status"])
+    : null;
+  return {
+    status,
+    threat: status === "flagged" ? threatName(row.safety_threat) : null,
+    checked_at:
+      row.safety_checked_at === null ? null : new Date(row.safety_checked_at).toISOString(),
+  };
 }
 
 /**
@@ -284,6 +345,7 @@ export function toView(
     active: reason === null,
     inactive_reason: reason,
     health: healthView(row),
+    safety: safetyView(row),
   };
 }
 
@@ -575,8 +637,27 @@ export async function createLink(
   rawInput: unknown,
   actor: Actor,
   hash?: HashPassword,
+  safety: SafetyContext = NO_SAFETY,
 ): Promise<CreateResult & WithOutbox> {
-  return createParsedLink(db, domain, parseInput(LinkCreateSchema, rawInput), actor, hash);
+  return createParsedLink(db, domain, parseInput(LinkCreateSchema, rawInput), actor, hash, safety);
+}
+
+/**
+ * The Safe Browsing check before a write of one link (Q115): every destination of the link.
+ * A match throws `UnsafeDestinationError` (422). Else the values to store: `ok`, `pending`
+ * when the check failed, or NULL without a key (`safety` is `NO_SAFETY` or has no key).
+ */
+export async function checkBeforeWrite(
+  safety: SafetyContext,
+  targets: SafetyTarget[],
+  now: number,
+): Promise<SafetyColumns> {
+  const outcome = await checkTargetLists(safety, [targets]);
+  if (outcome.kind === "off") return safetyColumns("off", now);
+  if (outcome.kind === "failed") return safetyColumns("failed", now);
+  const hit = outcome.hits[0];
+  if (hit) throw new UnsafeDestinationError(hit.threat, hit.field);
+  return safetyColumns("ok", now);
 }
 
 /** The 400 answer for a template that the domain does not have (Q76). */
@@ -600,6 +681,7 @@ export async function createParsedLink(
   input: LinkCreateInput,
   actor: Actor,
   hash?: HashPassword,
+  safety: SafetyContext = NO_SAFETY,
 ): Promise<CreateResult & WithOutbox> {
   if (input.external_key) {
     const existing = await existingForKey(db, domain.id, input.external_key);
@@ -641,6 +723,14 @@ export async function createParsedLink(
     }
   }
 
+  // Safe Browsing (Q115), after every other check: a match refuses the link (422), a failed
+  // check makes it `pending`. The URL never leaves the Worker, only hash prefixes.
+  const checked = await checkBeforeWrite(
+    safety,
+    linkTargets(destination, rules.targeting ?? null),
+    Date.now(),
+  );
+
   // The password is hashed one time, after every other check, and before the first try.
   const passwordHash = rules.password ? await requireHasher(hash)(rules.password) : null;
   const audit = passwordHash ? passwordAudit("link_password_set", actor, domain) : null;
@@ -667,7 +757,14 @@ export async function createParsedLink(
       const { link, outbox } = await insertLink(
         db,
         domain.id,
-        { ...base, ...utmColumns(utm), ...newLinkRules(rules), password_hash: passwordHash, slug },
+        {
+          ...base,
+          ...utmColumns(utm),
+          ...newLinkRules(rules),
+          password_hash: passwordHash,
+          slug,
+          ...checked,
+        },
         tags,
         Date.now(),
         newEventId(),
@@ -791,6 +888,7 @@ export async function changeLink(
   rawPatch: unknown,
   actor: Actor,
   hash?: HashPassword,
+  safety: SafetyContext = NO_SAFETY,
 ): Promise<{ link: LinkRow; tags: string[] } & WithOutbox> {
   for (const key of FIXED_KEYS) {
     if (typeof rawPatch === "object" && rawPatch !== null && key in rawPatch) {
@@ -843,6 +941,23 @@ export async function changeLink(
   const tags = normalizeTags(patch.tags);
   const beforeTags =
     tags === undefined ? [] : ((await tagsForLinks(db, domain.id, [id])).get(id) ?? []);
+
+  // Safe Browsing (Q115): a change of the destination or of the targeting checks every
+  // destination of the link as it will be. A match refuses the change (422). Without a key the
+  // result is cleared: it was made for other destinations.
+  if (changes.destination !== undefined || changes.targeting !== undefined) {
+    const destination = changes.destination ?? before.destination;
+    const targeting = changes.targeting !== undefined ? changes.targeting : before.targeting;
+    const checked = await checkBeforeWrite(safety, linkTargets(destination, targeting), now);
+    const write: SafetyWrite = {
+      status: checked.safety_status,
+      other: safety.key === null ? null : "pending",
+      checkedAt: checked.safety_checked_at,
+      destination,
+      targeting,
+    };
+    changes.safety = write;
+  }
 
   // A new password is hashed one time, after every other check. Removing a password that the
   // link does not have is no change.
@@ -957,6 +1072,8 @@ export interface ListQuery {
   state?: string | undefined;
   /** `ok`, `failing`, `broken`, `unknown`, or `unchecked` (text from a query string). */
   health?: string | undefined;
+  /** `flagged` or `pending` (text from a query string). */
+  safety?: string | undefined;
   cursor?: string | undefined;
   limit?: number | undefined;
   /** Default "newest". */
@@ -1029,6 +1146,16 @@ function healthFilter(value: string | undefined): HealthFilter | undefined {
   return text as HealthFilter;
 }
 
+/** The `safety` filter: `flagged` or `pending`, or 400. */
+function safetyFilter(value: string | undefined): SafetyFilter | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (!(SAFETY_FILTERS as readonly string[]).includes(text)) {
+    throw new ServiceError(400, "invalid_safety", "The safety is flagged or pending.", "safety");
+  }
+  return text as SafetyFilter;
+}
+
 /** The `group` filter: a group ID, or 400. */
 function groupFilter(value: string | undefined): number | undefined {
   const text = value?.trim();
@@ -1057,6 +1184,7 @@ export async function searchLinks(
     channels: query.channels,
     state: stateFilter(query.state),
     health: healthFilter(query.health),
+    safety: safetyFilter(query.safety),
     now: Date.now(),
     before: query.cursor && !byClicks ? decodeCursor(query.cursor) : undefined,
     afterClicks: query.cursor && byClicks ? decodeClicksCursor(query.cursor) : undefined,

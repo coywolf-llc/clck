@@ -386,7 +386,12 @@ export const CHECKS_HEALTH_REQUESTS_PAID = 5_000;
 /** The smallest health share, after runs that were ended (R77). */
 export const CHECKS_HEALTH_MIN = 4;
 
-/** SHA-256 hashes of Safe Browsing in a checks run with the Free plan values (about 1.3 ms). */
+/**
+ * SHA-256 hashes of Safe Browsing in a checks run with the Free plan values (about 1.3 ms by the
+ * plan's numbers: 0.01 ms for one hash on a laptop). A link with one destination needs 4 to 10
+ * hashes in most cases and 30 at most, so a run checks about 15 to 35 links. 150 prefixes fit
+ * in one request (`PREFIXES_PER_REQUEST` of src/safety/safe-browsing.ts).
+ */
 export const CHECKS_SAFETY_HASHES_FREE = 150;
 
 /** SHA-256 hashes of Safe Browsing in a checks run with the Paid plan values: a ceiling. */
@@ -406,6 +411,12 @@ export const CHECKS_FATHOM_CALLS_PAID = 200;
 /** D1 calls of a checks run: under the 50 of a Free invocation, and the 1,000 of a Paid one. */
 export const CHECKS_CALLS_FREE = 40;
 export const CHECKS_CALLS_PAID = 900;
+
+/**
+ * Links of one Safe Browsing request of the checks run, whose results are then written with one
+ * D1 call before the next request starts. A run that is ended loses at most one request.
+ */
+export const CHECKS_SAFETY_LINKS_PER_REQUEST = 100;
 
 /**
  * Links whose health results are written with one D1 call: 10 with the Free plan values, 25
@@ -442,6 +453,8 @@ export interface ChecksLimits {
   chunk: number;
   /** Links read for the health step at a time. */
   page: number;
+  /** Links read for the Safe Browsing step at a time. */
+  safetyPage: number;
   /** See `CHECKS_WINDOW_MS`. */
   windowMs: number;
 }
@@ -462,6 +475,8 @@ export function checksLimits(config: Pick<Config, "d1WriteBudget">): ChecksLimit
     calls: free ? CHECKS_CALLS_FREE : CHECKS_CALLS_PAID,
     chunk: free ? CHECKS_CHUNK_FREE : CHECKS_CHUNK_PAID,
     page: free ? health : CHECKS_PAGE_PAID,
+    // With the Free plan values, the full share of hashes: a link needs one hash at least.
+    safetyPage: free ? safety : CHECKS_PAGE_PAID,
     windowMs: CHECKS_WINDOW_MS,
   };
 }

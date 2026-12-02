@@ -1,8 +1,10 @@
+import { threatName } from "../../shared/safe-browsing";
 import { type AttemptResult, checkLinkPassword } from "../auth/link-password";
 import type { AppEnv } from "../env";
 import { escapeHtml, htmlPage } from "../http/html";
 import { FORM_CSP } from "../http/security-headers";
 import { ServiceError } from "../links/service";
+import { ADVISORY_URL, THREAT_LEARN_MORE, THREAT_TEXT } from "../safety/service";
 import { readLimitedBody } from "./admin-api/index";
 
 /**
@@ -177,10 +179,12 @@ export function passwordCorrectPage(next: string, setCookie: string): Response {
   );
 }
 
-/** A page with a destination: the preview page, and later the pages of Safe Browsing. */
+/** A page with a destination: the preview page, and the two pages of Safe Browsing. */
 export interface DestinationPage {
   /** The `<title>` and the heading. */
   heading: string;
+  /** A class of the heading (`warning` for the Safe Browsing warning), or none. */
+  headingClass?: "warning";
   /** Paragraphs under the heading, as escaped HTML. */
   intro?: string[];
   /** The final URL: shown as text and used by the one link. */
@@ -198,7 +202,7 @@ export interface DestinationPage {
  * link goes straight to the destination, so nothing counts or follows the visitor after the
  * page. The page has the `Referrer-Policy` of every server-made page
  * (`strict-origin-when-cross-origin`), so the destination gets the short domain as the
- * referrer. Task 9 uses it with another heading and text for Safe Browsing.
+ * referrer. The two Safe Browsing pages are this page with another heading and text.
  */
 export function destinationPage(page: DestinationPage): Response {
   let host = "";
@@ -207,7 +211,8 @@ export function destinationPage(page: DestinationPage): Response {
   } catch {
     host = "";
   }
-  const parts = [`<h1>${escapeHtml(page.heading)}</h1>`];
+  const cls = page.headingClass ? ` class="${page.headingClass}"` : "";
+  const parts = [`<h1${cls}>${escapeHtml(page.heading)}</h1>`];
   for (const p of page.intro ?? []) parts.push(`<p>${p}</p>`);
   if (host !== "") parts.push(`<p class="host"><strong>${escapeHtml(host)}</strong></p>`);
   parts.push(`<p class="url" translate="no">${escapeHtml(page.location)}</p>`);
@@ -226,6 +231,51 @@ export function destinationPage(page: DestinationPage): Response {
 export function previewPage(location: string): Response {
   return destinationPage({
     heading: "This short link goes to",
+    location,
+    continueText: "Continue",
+  });
+}
+
+/** A link to another site, escaped, for a paragraph of a page. */
+function externalLink(href: string, text: string): string {
+  return `<a href="${escapeHtml(href)}" rel="noopener noreferrer">${escapeHtml(text)}</a>`;
+}
+
+/**
+ * The warning page of a flagged link (docs/plan-phase-4.md, "Safe Browsing", Q116): the
+ * destination page with the heading "This link may be unsafe", the threat that Google's list
+ * names, the line "Advisory provided by Google" with Google's link, Google's page to learn more,
+ * the destination as text, and "Continue anyway". It never says that the page is unsafe without
+ * doubt ("may be", "suspected"), as Google's rules ask. No `Location` header: not a redirect.
+ */
+export function unsafePage(location: string, storedThreat: string | null): Response {
+  const threat = threatName(storedThreat);
+  const intro = threat
+    ? `Google Safe Browsing lists the destination as suspected ${escapeHtml(THREAT_TEXT[threat])}.`
+    : "Google Safe Browsing lists the destination as suspected harmful.";
+  const notes = [`${externalLink(ADVISORY_URL, "Advisory provided by Google")}`];
+  if (threat) notes.push(externalLink(THREAT_LEARN_MORE[threat], "Learn more about this threat"));
+  notes.push("Safe Browsing can be wrong. Continue only if you trust the destination.");
+  return destinationPage({
+    heading: "This link may be unsafe",
+    headingClass: "warning",
+    intro: [intro],
+    location,
+    continueText: "Continue anyway",
+    notes,
+  });
+}
+
+/**
+ * The page of a link that Safe Browsing has not checked for more than 24 hours (Q116): the
+ * destination page with the text "This link was not checked yet." and "Continue". So a link
+ * that was made while Google did not answer, and that the checks run did not reach, does not
+ * send a visitor straight to a destination that nobody checked.
+ */
+export function uncheckedPage(location: string): Response {
+  return destinationPage({
+    heading: "This short link goes to",
+    intro: ["This link was not checked yet. Look at the address before you go on."],
     location,
     continueText: "Continue",
   });

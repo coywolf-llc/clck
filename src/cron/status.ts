@@ -148,8 +148,20 @@ export interface ChecksCounts {
   links_broken: number;
   /** Safe Browsing hashes of the run. */
   safety_hashes: number;
-  /** Links that the run flagged. */
+  /** Links that got a Safe Browsing result in the run. */
+  safety_checked: number;
+  /** Links that the run flagged (they were not flagged before). */
   links_flagged: number;
+  /** Flagged links of the install after the run (Safe Browsing on only). */
+  flagged_total: number;
+  /**
+   * Links of the install that are `pending` for more than 24 hours after the run: they get the
+   * "not checked yet" page (Q116). Counted among the links that the run read, so it is a lower
+   * bound when `pending_old_more` is 1.
+   */
+  pending_old: number;
+  /** 1 when more links may be `pending` for more than 24 hours than `pending_old` says. */
+  pending_old_more: number;
   /** Days of Fathom numbers that the run read. */
   fathom_days: number;
 }
@@ -161,7 +173,11 @@ export function emptyCounts(): ChecksCounts {
     links_checked: 0,
     links_broken: 0,
     safety_hashes: 0,
+    safety_checked: 0,
     links_flagged: 0,
+    flagged_total: 0,
+    pending_old: 0,
+    pending_old_more: 0,
     fathom_days: 0,
   };
 }

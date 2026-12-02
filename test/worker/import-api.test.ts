@@ -1,5 +1,5 @@
 import { createExecutionContext, env } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { dayOf, dayStart } from "../../shared/day";
 import { fingerprint } from "../../shared/importers/fingerprint";
 import { CRON_ROWS_PER_CLICK } from "../../shared/importers/sql";
@@ -29,6 +29,7 @@ import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
 import { ADMIN_CSP } from "../../src/http/security-headers";
 import { addChannels } from "../../src/links/create-many";
+import { outboundRuntime } from "../../src/outbound/fetch";
 import { LINK_RULE_CASES } from "../fixtures/link-rules";
 import BASIC from "../fixtures/yourls/basic.sql?raw";
 import {
@@ -39,6 +40,7 @@ import {
   seedLink,
   sortClicksErrors,
 } from "./helpers/db";
+import { noRequests } from "./helpers/fake-services";
 import { seedChannels } from "./helpers/groups";
 import { addClicks } from "./helpers/reports";
 import { api, memberSession, type Owner, setupOwner } from "./helpers/request";
@@ -369,6 +371,26 @@ describe("YOURLS import through the admin API", () => {
       { type: "import_started", target: PRIMARY },
       { type: "import_finished", target: PRIMARY },
     ]);
+  });
+
+  it("sends no Safe Browsing request, and the links keep no result (NULL, Q115)", async () => {
+    const spy = vi.spyOn(outboundRuntime, "fetch").mockImplementation(noRequests().fetch);
+    try {
+      const client = new Client(owner.cookie, primaryId, {
+        SAFE_BROWSING_API_KEY: "AIzaTest-import-key",
+      } as Partial<AppEnv>);
+      const done = await client.importAll(BASIC, settings());
+      expect(done.summary.links.created).toBeGreaterThan(0);
+      expect(spy).not.toHaveBeenCalled();
+      expect(
+        await rows(
+          "SELECT DISTINCT safety_status, safety_checked_at FROM links WHERE domain_id = ?",
+          primaryId,
+        ),
+      ).toEqual([{ safety_status: null, safety_checked_at: null }]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("makes no webhook event (Q81)", async () => {

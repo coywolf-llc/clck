@@ -37,6 +37,13 @@ export interface NewLink {
   preview: 0 | 1;
   path_passthrough: 0 | 1;
   targeting: string | null;
+  /*
+   * The Safe Browsing result of the check before the write (src/safety/service.ts, Q115):
+   * `ok`, `pending` (the check failed or waits for the checks run), or NULL (no key, or an
+   * import). The time of the check, or of `pending`. A flagged link is never written.
+   */
+  safety_status?: "ok" | "pending" | null;
+  safety_checked_at?: number | null;
 }
 
 /** The redirect rules of a new link without rules. */
@@ -121,8 +128,8 @@ export function insertLinkStatement(
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
        external_key, created_by, created_at, updated_at, group_id, expires_at, max_clicks,
-       password_hash, preview, path_passthrough, targeting)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       password_hash, preview, path_passthrough, targeting, safety_status, safety_checked_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      RETURNING *`,
     domainId,
     link.slug,
@@ -149,6 +156,8 @@ export function insertLinkStatement(
     link.preview,
     link.path_passthrough,
     link.targeting,
+    link.safety_status ?? null,
+    link.safety_checked_at ?? null,
   );
 }
 
@@ -273,6 +282,35 @@ export interface LinkChanges {
   preview?: 0 | 1;
   path_passthrough?: 0 | 1;
   targeting?: string | null;
+  /**
+   * The Safe Browsing result of a change of the destination or of the targeting (Q115). Set
+   * whenever one of them changes: without a key it clears the result (NULL), so a result never
+   * describes a destination that it was not made for.
+   */
+  safety?: SafetyWrite;
+}
+
+/**
+ * The Safe Browsing values that a change of the destination or of the targeting writes. The
+ * check covered `destination` and `targeting` as this request writes them:
+ *
+ * - The link gets `status` while its destination is `destination` when the statement runs,
+ *   else `other` (another request changed the destination in between, and this check did not
+ *   cover it).
+ * - A destination change moves the destination of every link of the group (Q77). A link of the
+ *   group whose targeting is `targeting` gets `status`: the check covered all its destinations.
+ *   Any other gets `other`, so the checks run checks it first.
+ *
+ * `other` is `pending` with a key and NULL without one. `checkedAt` is the time of the check,
+ * or of `pending`, or NULL without a key. `safety_threat` becomes NULL: a flagged destination
+ * is never written.
+ */
+export interface SafetyWrite {
+  status: "ok" | "pending" | null;
+  other: "pending" | null;
+  checkedAt: number | null;
+  destination: string;
+  targeting: string | null;
 }
 
 const CHANGE_COLUMNS = [
@@ -376,6 +414,20 @@ export async function updateLinkWithEvent(
       if (also) sets.push(also);
     }
   }
+  if (changes.safety) {
+    // The result of the check, while the link has the destination that was checked.
+    sets.push(
+      "safety_status = CASE WHEN destination = ? THEN ? ELSE ? END",
+      "safety_checked_at = ?",
+      "safety_threat = NULL",
+    );
+    params.push(
+      changes.safety.destination,
+      changes.safety.status,
+      changes.safety.other,
+      changes.safety.checkedAt,
+    );
+  }
   sets.push("updated_at = ?");
   params.push(now);
   const statements: D1PreparedStatement[] = [];
@@ -412,15 +464,23 @@ export async function updateLinkWithEvent(
       // A new destination has no health result yet (docs/plan-phase-4.md, "Link health"): the
       // columns are cleared and the link is first in the next checks run. A check of the old
       // destination that is still running finds another destination and writes nothing.
+      // Safe Browsing (Q115): the result of this check for the links whose destinations it
+      // covered, and `pending` (or NULL without a key) for the others (`SafetyWrite`).
       stmt(
         db,
-        `UPDATE links SET destination = ?3, updated_at = ?4, ${CLEAR_HEALTH}
+        `UPDATE links SET destination = ?3, updated_at = ?4, ${CLEAR_HEALTH},
+           safety_status = CASE WHEN targeting IS ?5 THEN ?6 ELSE ?7 END,
+           safety_checked_at = ?8, safety_threat = NULL
          WHERE +domain_id = ?1 AND destination <> ?3
            AND id IN (${GROUP_OF_LINK})`,
         domainId,
         link.id,
         changes.destination,
         now,
+        changes.safety?.targeting ?? null,
+        changes.safety?.status ?? null,
+        changes.safety?.other ?? null,
+        changes.safety?.checkedAt ?? null,
       ),
       stmt(
         db,
@@ -867,6 +927,8 @@ export interface ListFilter {
   state?: LinkState | undefined;
   /** Links with this health status, or never checked (`unchecked`). */
   health?: HealthFilter | undefined;
+  /** Links with this Safe Browsing status: `flagged` or `pending`. */
+  safety?: SafetyFilter | undefined;
   /** The time for `state`. Default `Date.now()`. */
   now?: number | undefined;
   /** Rows older than this position (created_at, id). For the order "newest". */
@@ -875,6 +937,10 @@ export interface ListFilter {
   afterClicks?: { clicks: number; id: number } | undefined;
   limit: number;
 }
+
+/** The values of the `safety` filter (Safe Browsing, Q116). */
+export const SAFETY_FILTERS = ["flagged", "pending"] as const;
+export type SafetyFilter = (typeof SAFETY_FILTERS)[number];
 
 /**
  * The `state` filter (Phase 4): `active` links redirect, `expired` links are past their
@@ -950,6 +1016,9 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
     where.push("health_status = ?");
     params.push(f.health);
   }
+  // As text too: `flagged` reads the partial index `links_safety_flagged` (migrations/0012).
+  if (f.safety === "flagged") where.push("safety_status = 'flagged'");
+  else if (f.safety === "pending") where.push("safety_status = 'pending'");
   return { where, params };
 }
 
@@ -985,9 +1054,11 @@ export function listLinks(db: D1Database, domainId: number, f: ListFilter): Prom
   const index =
     f.health === "broken"
       ? "INDEXED BY links_health_broken"
-      : onlyChannels
-        ? "INDEXED BY links_channel"
-        : "";
+      : f.safety === "flagged"
+        ? "INDEXED BY links_safety_flagged"
+        : onlyChannels
+          ? "INDEXED BY links_channel"
+          : "";
   return all<LinkRow>(
     db,
     `SELECT * FROM links ${index} WHERE domain_id = ? AND deleted_at IS NULL
@@ -1225,20 +1296,125 @@ export function healthResultStatement(db: D1Database, r: HealthResultRow): D1Pre
 }
 
 /**
- * "Check on the next run" (Q113): `health_checked_at` becomes NULL, so the link is first in the
- * next checks run. It sends no request. 1 row written. Null when the link is not on the domain
- * or is deleted.
+ * "Check on the next run" (Q113): the link is first in the next checks run. It sends no
+ * request. 1 row written. Null when the link is not on the domain or is deleted.
+ *
+ * - `health`: `health_checked_at` becomes NULL.
+ * - `safety`: `safety_checked_at` becomes NULL and the status stays, so the link is in front of
+ *   the Safe Browsing list. A `pending` link keeps its time: it is first in that list already,
+ *   and the 24 hours of the "not checked yet" page count from that time (Q116).
  */
-export async function queueHealthCheck(
+export async function queueLinkCheck(
   db: D1Database,
   domainId: number,
   id: number,
+  steps: { health: boolean; safety: boolean },
 ): Promise<{ id: number } | null> {
   return first<{ id: number }>(
     db,
-    `UPDATE links SET health_checked_at = NULL
+    `UPDATE links SET
+       health_checked_at = CASE WHEN ?3 = 1 THEN NULL ELSE health_checked_at END,
+       safety_checked_at = CASE WHEN ?4 = 1 AND safety_status IS NOT 'pending' THEN NULL
+                                ELSE safety_checked_at END
      WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL RETURNING id`,
     domainId,
     id,
+    steps.health ? 1 : 0,
+    steps.safety ? 1 : 0,
+  );
+}
+
+/*
+ * Safe Browsing (docs/plan-phase-4.md, section 3, "Safe Browsing", Q115, Q116).
+ */
+
+/** The flagged links of a domain, for the "Flagged" filter: an index read. */
+export async function countFlaggedLinks(db: D1Database, domainId: number): Promise<number> {
+  const row = await first<{ n: number }>(
+    db,
+    `SELECT COUNT(*) AS n FROM links INDEXED BY links_safety_flagged
+     WHERE domain_id = ?1 AND safety_status = 'flagged' AND deleted_at IS NULL`,
+    domainId,
+  );
+  return row?.n ?? 0;
+}
+
+/** The flagged links of the install, for `checks_status`: an index read of those links only. */
+export function flaggedTotalStatement(db: D1Database): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT COUNT(*) AS n FROM links INDEXED BY links_safety_flagged
+     WHERE domain_id IN (SELECT d.id FROM domains d) AND safety_status = 'flagged'
+       AND deleted_at IS NULL`,
+  );
+}
+
+/** A link that the Safe Browsing step of the checks run may check. */
+export interface SafetyLink {
+  domain_id: number;
+  id: number;
+  destination: string;
+  targeting: string | null;
+  safety_status: string | null;
+  safety_checked_at: number | null;
+}
+
+/**
+ * The links of the Safe Browsing step, for the whole install: not deleted and not expired.
+ * `pending` first (the oldest first), then the links without a check time (never checked, or
+ * queued by "Check on the next run"), then the oldest `safety_checked_at`. No index for this
+ * order: the statement reads every link of the install and sorts (about 2 rows for each link,
+ * as the health list). An index would add a written row to every new link and every check.
+ */
+export function safetyListStatement(
+  db: D1Database,
+  now: number,
+  limit: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT l.domain_id, l.id, l.destination, l.targeting, l.safety_status, l.safety_checked_at
+     FROM links l
+     WHERE l.domain_id IN (SELECT d.id FROM domains d)
+       AND l.deleted_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > ?1)
+     ORDER BY l.safety_status IS NOT 'pending', l.safety_checked_at IS NOT NULL,
+       l.safety_checked_at, l.id
+     LIMIT ?2`,
+    now,
+    limit,
+  );
+}
+
+/** The values of one Safe Browsing result. Only a status, a threat name, and a time. */
+export interface SafetyResultRow {
+  domainId: number;
+  id: number;
+  /** The destination and the targeting that were checked. */
+  destination: string;
+  targeting: string | null;
+  status: "ok" | "flagged";
+  threat: string | null;
+  checkedAt: number;
+}
+
+/**
+ * Stores one result of the checks run. The `UPDATE` names the destination and the targeting
+ * that were checked, so a result never lands on a link whose destinations changed during the
+ * check (review finding 10): it then writes no row. 1 row written, 2 when the link enters or
+ * leaves `links_safety_flagged` (the partial index).
+ */
+export function safetyResultStatement(db: D1Database, r: SafetyResultRow): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE links SET safety_status = ?5, safety_threat = ?6, safety_checked_at = ?7
+     WHERE domain_id = ?1 AND id = ?2 AND destination = ?3 AND targeting IS ?4
+       AND deleted_at IS NULL`,
+    r.domainId,
+    r.id,
+    r.destination,
+    r.targeting,
+    r.status,
+    r.threat,
+    r.checkedAt,
   );
 }

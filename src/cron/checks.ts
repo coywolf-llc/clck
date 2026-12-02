@@ -1,15 +1,23 @@
 import { dayOf } from "../../shared/day";
 import { type ChecksLimits, checksLimits, type UsageNumbers } from "../budget";
 import { type Config, readConfig } from "../config";
-import { type HealthLink, healthListStatement } from "../db/links";
+import {
+  flaggedTotalStatement,
+  type HealthLink,
+  healthListStatement,
+  type SafetyLink,
+  safetyListStatement,
+} from "../db/links";
 import { checksStatusEnd, checksStatusStart, readChecksStatus } from "../db/stats";
 import { installHostsStatement } from "../db/webhook-deliveries";
 import { readUsage } from "../db/write-usage";
 import type { AppEnv } from "../env";
 import { type OutboundRuntime, outboundRuntime } from "../outbound/fetch";
+import { safetyKey } from "../safety/service";
 import { installHosts } from "../webhooks/url";
 import { healthStep } from "./health";
 import { CallLimitReached, Job } from "./job";
+import { safetyStep } from "./safety";
 import {
   CHECK_STEPS,
   type CheckCode,
@@ -32,7 +40,8 @@ import {
  *    last run's shares when that run has a start and no end). The same batch reads the status,
  *    today's `write_usage`, the hostnames of the install, and the links of the steps.
  * 2. Fathom, yesterday (Task 11).
- * 3. Safe Browsing (Task 9).
+ * 3. Safe Browsing (src/cron/safety.ts), with the hash share of the run: one request, then one
+ *    D1 call with its results, and more with the Paid plan values.
  * 4. Link health (src/cron/health.ts), in chunks that are each written before the next one
  *    starts.
  * 5. Fathom, older days (Task 11).
@@ -72,8 +81,8 @@ export interface ChecksContext {
   shares: { health: number; safety: number };
   /** The hostnames of the install: every row of `domains`, and `PRIMARY_DOMAIN`. */
   hosts: string[];
-  /** The results of the start batch, after its fixed statements, for the steps that read there. */
-  startReads: D1Result[];
+  /** The reads of the start batch for the steps, by name: the links of a step, and counts. */
+  startReads: Partial<Record<"health" | "safety" | "flagged", D1Result>>;
   counts: ChecksCounts;
 }
 
@@ -95,7 +104,7 @@ export interface ChecksResult {
  */
 export function checksOn(env: AppEnv): boolean {
   const set = (v: unknown) => typeof v === "string" && v.trim() !== "";
-  return readConfig(env).linkHealth || set(env.SAFE_BROWSING_API_KEY) || set(env.FATHOM_API_TOKEN);
+  return readConfig(env).linkHealth || safetyKey(env) !== null || set(env.FATHOM_API_TOKEN);
 }
 
 /** Runs a step. A D1 error is `d1_error`, a run without calls `calls`. Never throws. */
@@ -116,7 +125,7 @@ function shareOf(value: unknown, full: number): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : full;
 }
 
-/** A step that later tasks build (Safe Browsing: Task 9, Fathom: Task 11). */
+/** A step that a later task builds (Fathom: Task 11). */
 async function notBuilt(): Promise<CheckCode> {
   return "off";
 }
@@ -129,24 +138,31 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
   const job = new Job(env.DB, config, dayOf(startedAt), limits.calls);
   const counts = emptyCounts();
   const steps: CheckCodes = { fathom: "off", safety: "off", health: "off", fathom_old: "off" };
-  /** The steps that are on. Safe Browsing (Task 9) and Fathom (Task 11) are not built yet. */
+  /** The steps that are on. Fathom (Task 11) is not built yet. */
   const on: Record<keyof CheckCodes, boolean> = {
     fathom: false,
-    safety: false,
+    safety: safetyKey(env) !== null,
     health: config.linkHealth,
     fathom_old: false,
   };
 
   let ctx: ChecksContext | null = null;
   try {
+    // The reads of the steps, with the start, so a step needs no call of its own before its
+    // first write: the links of the Safe Browsing step and the flagged links of the install
+    // (an index read), and the links of the health step.
+    const reads: [keyof ChecksContext["startReads"], D1PreparedStatement][] = [];
+    if (on.safety) {
+      reads.push(["safety", safetyListStatement(env.DB, startedAt, limits.safetyPage)]);
+      reads.push(["flagged", flaggedTotalStatement(env.DB)]);
+    }
+    if (on.health) reads.push(["health", healthListStatement(env.DB, startedAt, limits.page)]);
     const [, status, usage, domains, ...rest] = await job.batch([
       checksStatusStart(env.DB, startedAt, limits.health, limits.safety),
       readChecksStatus(env.DB),
       readUsage(env.DB, job.today),
       installHostsStatement(env.DB),
-      // The links of the health step (Task 8). Read with the start, so the step needs no call
-      // of its own before its first chunk.
-      ...(on.health ? [healthListStatement(env.DB, startedAt, limits.page)] : []),
+      ...reads.map(([, statement]) => statement),
     ]);
     job.setUsage(rowsOf<UsageNumbers>(usage)[0]);
     let stored: Record<string, unknown> = {};
@@ -167,7 +183,7 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
         safety: shareOf(stored.safety_share, limits.safety.full),
       },
       hosts: installHosts(env, rowsOf<{ hostname: string }>(domains)),
-      startReads: rest,
+      startReads: Object.fromEntries(reads.map(([name], i) => [name, rest[i]])),
       counts,
     };
   } catch (error) {
@@ -179,9 +195,13 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
   if (ctx) {
     const c = ctx;
     steps.fathom = await step(notBuilt);
-    steps.safety = await step(notBuilt);
+    if (on.safety) {
+      const links = rowsOf<SafetyLink>(c.startReads.safety);
+      const flagged = rowsOf<{ n: number }>(c.startReads.flagged)[0]?.n ?? 0;
+      steps.safety = await step(() => safetyStep(c, links, flagged));
+    }
     if (on.health) {
-      const links = rowsOf<HealthLink>(c.startReads[0]);
+      const links = rowsOf<HealthLink>(c.startReads.health);
       steps.health = await step(() => healthStep(c, links));
     }
     steps.fathom_old = await step(notBuilt);

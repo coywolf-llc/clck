@@ -3,7 +3,7 @@ import {
   type HealthLink,
   type HealthResultRow,
   healthResultStatement,
-  queueHealthCheck,
+  queueLinkCheck,
 } from "../db/links";
 
 /**
@@ -50,9 +50,15 @@ export function becameBroken(link: HealthLink, status: HealthStatus): boolean {
 export const HEALTH_RESULT_ROWS = 2;
 
 /**
- * "Check on the next run": the link is first in the next checks run. No request is sent. False
- * when the link is not on the domain or is deleted.
+ * "Check on the next run": the link is first in the next checks run, for each step that is on
+ * (link health, Safe Browsing). No request is sent. False when the link is not on the domain or
+ * is deleted.
  */
-export async function queueCheck(db: D1Database, domainId: number, id: number): Promise<boolean> {
-  return (await queueHealthCheck(db, domainId, id)) !== null;
+export async function queueCheck(
+  db: D1Database,
+  domainId: number,
+  id: number,
+  steps: { health: boolean; safety: boolean },
+): Promise<boolean> {
+  return (await queueLinkCheck(db, domainId, id, steps)) !== null;
 }

@@ -19,6 +19,7 @@ import {
   toView,
 } from "../../links/service";
 import { templatesAndChannels } from "../../links/templates";
+import { requestSafety } from "../../safety/service";
 import { deliverAfterResponse } from "../../webhooks/deliver";
 import { errorResponse, jsonBody } from "../admin-api/index";
 import { openApiDocument } from "./openapi";
@@ -105,6 +106,7 @@ export function createApiV1(): Hono<ApiEnv> {
       channel: q.channel,
       state: q.state,
       health: q.health,
+      safety: q.safety,
       cursor: q.cursor,
       limit,
     });
@@ -123,7 +125,11 @@ export function createApiV1(): Hono<ApiEnv> {
       c.get("domain"),
       body,
       apiActor(key, requestUa(c.req)),
-      { config: readConfig(c.env), hash: linkPasswordHasher(c.env) },
+      {
+        config: readConfig(c.env),
+        hash: linkPasswordHasher(c.env),
+        safety: requestSafety(c.env),
+      },
     );
     deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, result.outbox);
     const answer = createdAnswer(result, base(c));
@@ -134,8 +140,11 @@ export function createApiV1(): Hono<ApiEnv> {
   // (Q79). The scope is checked before the body is read.
   app.post("/links/bulk", requireScope("links:write"), async (c) => {
     const body = await jsonBody(c.req.raw, BULK_BODY_MAX);
+    // Safe Browsing (Q115): checked in the request with the Paid plan values, `pending` for
+    // the checks run with the Free plan values.
     const result = await createBulk(c.env.DB, c.get("domain"), body, apiActor, {
       config: readConfig(c.env),
+      safety: requestSafety(c.env),
     });
     deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, result.outbox);
     const b = base(c);
@@ -161,6 +170,7 @@ export function createApiV1(): Hono<ApiEnv> {
       body,
       { userId: null, source: "api", ua: requestUa(c.req) },
       linkPasswordHasher(c.env),
+      requestSafety(c.env),
     );
     deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, changed.outbox);
     return json({ link: toView(changed.link, changed.tags, base(c)) });

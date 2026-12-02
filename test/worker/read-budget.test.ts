@@ -1,7 +1,7 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { handleRequest } from "../../src/app";
-import { healthListStatement } from "../../src/db/links";
+import { healthListStatement, safetyListStatement } from "../../src/db/links";
 import type { AppEnv } from "../../src/env";
 import { groupErrors, resetDb, sortClicksErrors } from "./helpers/db";
 import { seedChannels, seedTemplate } from "./helpers/groups";
@@ -268,6 +268,35 @@ describe("rows read on a domain with many links", () => {
     const list = await healthListStatement(env.DB, Date.now(), 20).all();
     expect(list.results).toHaveLength(20);
     // No index for its order: it reads every link of the install and sorts.
+    expect(list.meta.rows_read).toBeGreaterThan(LINKS);
+    expect(list.meta.rows_read).toBeLessThan(2.2 * LINKS);
+  });
+
+  it("the flagged filter and its count read the flagged links only, from links_safety_flagged (Phase 4, Task 9)", async () => {
+    await env.DB.prepare(
+      `UPDATE links SET safety_status = 'flagged', safety_threat = 'MALWARE',
+         deleted_at = CASE WHEN slug = 'old8' THEN 1 ELSE NULL END
+       WHERE domain_id = ? AND slug IN ('old5', 'old6', 'old7', 'old8')`,
+    )
+      .bind(domainId)
+      .run();
+    const d = `/admin/api/domains/${domainId}`;
+    const api = await within<{ links: Made[] }>(200, "GET", "/api/v1/links?safety=flagged");
+    expect(api.links.map((l) => l.slug)).toEqual(["old7", "old6", "old5"]);
+    const admin = await within<{ links: Made[]; flagged: number }>(
+      200,
+      "GET",
+      `${d}/links?safety=flagged`,
+    );
+    expect(admin.links.map((l) => l.slug)).toEqual(["old7", "old6", "old5"]);
+    expect(admin.flagged).toBe(3);
+    const plain = await within<{ flagged: number }>(200, "GET", `${d}/links?limit=10`);
+    expect(plain.flagged).toBe(3);
+  });
+
+  it("the Safe Browsing list of the checks run reads about 2 rows for each link of the install (docs/setup.md)", async () => {
+    const list = await safetyListStatement(env.DB, Date.now(), 150).all();
+    expect(list.results).toHaveLength(150);
     expect(list.meta.rows_read).toBeGreaterThan(LINKS);
     expect(list.meta.rows_read).toBeLessThan(2.2 * LINKS);
   });

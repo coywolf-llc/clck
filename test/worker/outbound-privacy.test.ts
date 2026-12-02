@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HEALTH_USER_AGENT, sendOutbound } from "../../src/outbound/fetch";
+import {
+  HEALTH_USER_AGENT,
+  SAFE_BROWSING_USER_AGENT,
+  sendOutbound,
+} from "../../src/outbound/fetch";
 import { WORKERS_CLIENT_IP } from "../../src/webhooks/deliver";
 import { fakeServices, redirectTo, trackedBody } from "./helpers/fake-services";
 
@@ -171,6 +175,37 @@ describe("requests to other hosts (src/outbound/fetch.ts)", () => {
       },
     );
     expect(thrown).toEqual({ ok: false, code: "network" });
+  });
+
+  it("sends a key only in the key header of its kind, and only a key of visible ASCII", async () => {
+    const fake = fakeServices(() => new Response(new Uint8Array()));
+    const key = "AIzaKey_0123-abc";
+    const url = "https://safebrowsing.googleapis.com/v5/hashes:search?hashPrefixes=AAAAAA";
+    const answer = await sendOutbound(
+      { kind: "safe_browsing", url, timeoutMs: 2_000, key, maxBodyBytes: 1_024 },
+      fake.runtime,
+    );
+    expect(answer).toMatchObject({ ok: true, status: 200, location: null });
+    expect(fake.calls[0]?.headers).toEqual({
+      "user-agent": SAFE_BROWSING_USER_AGENT,
+      accept: "application/x-protobuf, application/json;q=0.5",
+      "x-goog-api-key": key,
+      "x-real-ip": WORKERS_CLIENT_IP,
+    });
+    expect(fake.calls[0]?.url).toBe(url);
+    // A kind without a key header, and a key with a line break or a space: nothing is sent.
+    for (const request of [
+      { kind: "health" as const, key },
+      { kind: "safe_browsing" as const, key: "a\r\nX-Other: 1" },
+      { kind: "safe_browsing" as const, key: "with space" },
+      { kind: "safe_browsing" as const, key: "" },
+    ]) {
+      expect(await sendOutbound({ ...request, url, timeoutMs: 2_000 }, fake.runtime)).toEqual({
+        ok: false,
+        code: "blocked",
+      });
+    }
+    expect(fake.calls).toHaveLength(1);
   });
 
   it("sends nothing to a URL that is not http or https", async () => {

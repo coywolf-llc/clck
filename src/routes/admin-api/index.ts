@@ -8,7 +8,12 @@ import type { DomainRole, DomainRow, MemberRole } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { json, jsonError } from "../../http/errors";
 import { checkOrigin } from "../../http/origin";
-import { ItemsError, onlyKnownFields, ServiceError } from "../../links/service";
+import {
+  ItemsError,
+  onlyKnownFields,
+  ServiceError,
+  UnsafeDestinationError,
+} from "../../links/service";
 
 export type AdminVars = {
   session: SessionWithUser;
@@ -41,6 +46,13 @@ export function createAdminApi(): AdminApp {
 export function errorResponse(err: unknown): Response {
   if (err instanceof ItemsError) {
     return json({ error: { code: err.code, message: err.message, items: err.items } }, err.status);
+  }
+  if (err instanceof UnsafeDestinationError) {
+    // Safe Browsing (Q115): the field of the destination that matched and the threat type.
+    return json(
+      { error: { code: err.code, message: err.message, field: err.field, threat: err.threat } },
+      err.status,
+    );
   }
   if (err instanceof ServiceError) {
     // `field` names the place of the problem when there is one (for example

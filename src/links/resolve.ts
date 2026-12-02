@@ -1,4 +1,5 @@
 import { finalUrl } from "../../shared/build-url";
+import { UNCHECKED_AFTER_MS } from "../../shared/safe-browsing";
 import {
   matchRule,
   NO_TARGET,
@@ -21,8 +22,8 @@ import type { LinkRow, StatusCode } from "../db/types";
  * tested in Node.js (test/node/resolve.test.ts).
  *
  * Phase 4 has the expiry, the click limit, and path passthrough (Task 3), the password form
- * and the preview page (Task 4), and targeting with the A/B split (Task 5). The Safe Browsing
- * pages come in Task 9.
+ * and the preview page (Task 4), targeting with the A/B split (Task 5), and the two Safe
+ * Browsing pages (Task 9).
  */
 
 /** The columns of a link that the redirect lookup reads, with its UTM values. */
@@ -81,10 +82,25 @@ export interface ResolveInput {
    * targeting rule names a device, at most one time.
    */
   device: () => Device | null;
+  /**
+   * A Safe Browsing key is set (`SAFE_BROWSING_API_KEY`). Without it, no link gets a Safe
+   * Browsing page (docs/plan-phase-4.md, "Safe Browsing"): the stored results stay, and the
+   * links redirect as before.
+   */
+  safeBrowsing: boolean;
 }
 
 /** The parts of a `POST` (the password form) that the rules read. */
 export type ResolvePostInput = Pick<ResolveInput, "now" | "rest" | "search" | "limits" | "usage">;
+
+/**
+ * A page that shows the destination before a visitor goes on. Each records a click, as the
+ * redirect does, because the app does not see the next step.
+ * - `preview`: `preview` is on, or the slug segment ended with `~` (Q106).
+ * - `unsafe`: Safe Browsing flagged a destination of the link: the warning page (Q116).
+ * - `unchecked`: the link is `pending` for more than 24 hours: the "not checked yet" page.
+ */
+export type PageKind = "preview" | "unsafe" | "unchecked";
 
 /** Why a link does not redirect. Each one gets the not-found behavior of the domain. */
 export type NotFoundReason =
@@ -121,12 +137,14 @@ export type Outcome =
       variant: string | null;
     }
   | {
-      /** The preview page (`preview` is on, or the slug segment ended with `~`). A click. */
-      kind: "preview";
+      /** A page before the destination (`PageKind`). A click. */
+      kind: PageKind;
       /** The final URL, as the redirect would send it: the chosen destination. */
       location: string;
       limited: boolean;
       variant: string | null;
+      /** The stored threat type of a flagged link (`unsafe`), else null. */
+      threat: string | null;
     };
 
 export type Resolution =
@@ -196,11 +214,36 @@ function finish(
   const location = locationOf(link, input, choice.destination);
   if (location === null) return notFound("path");
   const { variant } = choice;
-  // Step 6. Task 9 puts the two Safe Browsing pages here, before the preview page (a flagged
-  // link, and a link not checked for 24 hours). `safety_status` covers every destination of
-  // the link: its own, and each one of `targetDestinations()` in shared/targeting.ts.
-  if (link.preview === 1 || input.tilde) return { kind: "preview", location, limited, variant };
+  // Step 6. The Safe Browsing pages come first (Q116): `safety_status` covers every
+  // destination of the link, its own and each one of `targetDestinations()` (shared/
+  // targeting.ts), so a flag of any destination gives the warning, whichever was chosen.
+  const page = safetyPage(link, input);
+  if (page !== null) {
+    const threat = page === "unsafe" ? link.safety_threat : null;
+    return { kind: page, location, limited, variant, threat };
+  }
+  if (link.preview === 1 || input.tilde) {
+    return { kind: "preview", location, limited, variant, threat: null };
+  }
   return { kind: "redirect", location, status: link.status_code, limited, variant };
+}
+
+/**
+ * The Safe Browsing page of a link, or null (Q116). Only while a key is set:
+ * - `flagged`: the warning page, not a redirect.
+ * - `pending` for more than 24 hours (or without a time): the "not checked yet" page. A link
+ *   with NULL (made without a key, or imported) redirects as before. The checks run checks it
+ *   over time, and a match gives it the warning page.
+ */
+function safetyPage(
+  link: Pick<ResolveLink, "safety_status" | "safety_checked_at">,
+  input: Pick<ResolveInput, "now" | "safeBrowsing">,
+): "unsafe" | "unchecked" | null {
+  if (!input.safeBrowsing) return null;
+  if (link.safety_status === "flagged") return "unsafe";
+  if (link.safety_status !== "pending") return null;
+  const since = link.safety_checked_at;
+  return since === null || input.now - since > UNCHECKED_AFTER_MS ? "unchecked" : null;
 }
 
 /**
@@ -222,8 +265,10 @@ function finish(
  *    part, and never changes the host), then the query mode and the UTM values. Null (a rest
  *    that is refused, or more than 8,192 characters) is the not-found behavior. With path
  *    passthrough off, the rest is ignored, as before Phase 4.
- * 6. `preview` is on, or the slug segment ended with `~`: the preview page with the final URL
- *    (Q106). Else the redirect with the link's status code.
+ * 6. With a Safe Browsing key: a flagged link gets the warning page, and a link that is
+ *    `pending` for more than 24 hours the "not checked yet" page (Q116). Else `preview` is on,
+ *    or the slug segment ended with `~`: the preview page with the final URL (Q106). Else the
+ *    redirect with the link's status code.
  */
 export function resolve(link: ResolveLink, input: ResolveInput): Resolution {
   const gone = unavailable(link, input);

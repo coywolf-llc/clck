@@ -16,6 +16,7 @@ import { countUnusedRecoveryCodes } from "../../db/recovery-codes";
 import { findUserById } from "../../db/users";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
+import { safetyKey } from "../../safety/service";
 import type { AdminApp } from "./index";
 import { isOwner, jsonBody, requireSession } from "./index";
 
@@ -127,6 +128,9 @@ export function authRoutes(app: AdminApp): void {
       // Whether the checks run sends health checks to link destinations (`LINK_HEALTH`, Q128),
       // for the link form and link analytics. A true or false only.
       linkHealth: readConfig(c.env).linkHealth,
+      // Whether a Safe Browsing key is set (Q116), for the link form and the links list. A true
+      // or false only, never the key.
+      safeBrowsing: safetyKey(c.env) !== null,
       // Only whether the optional admin token is set, and only for the owner. Never the token.
       ...(isOwner(session)
         ? { cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) } }

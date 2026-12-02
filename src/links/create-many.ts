@@ -56,6 +56,17 @@ import {
   apiBudgetGate,
   readUsage,
 } from "../db/write-usage";
+import {
+  checkTargetLists,
+  linkTargets,
+  NO_RESULT,
+  NO_SAFETY,
+  type SafetyColumns,
+  type SafetyContext,
+  type SafetyTarget,
+  safetyColumns,
+  unsafeMessage,
+} from "../safety/service";
 import { newEventId } from "../webhooks/deliver";
 import {
   createdEvents,
@@ -85,6 +96,7 @@ import {
   requireHasher,
   ruleError,
   ServiceError,
+  UnsafeDestinationError,
   unknownTemplate,
   utmColumns,
   YOURLS_KEYWORD_TEXT,
@@ -188,6 +200,11 @@ export interface ManyOptions {
    * time, also over several rounds, and every link of the item gets the same hash.
    */
   hash?: HashPassword;
+  /**
+   * The Safe Browsing check of new main links (Q115, `requestSafety()`). Without it, or
+   * without a key, no request is made and new links have no result (NULL).
+   */
+  safety?: SafetyContext;
 }
 
 /** Bulk create has the budget of an import, which keeps room for the clicks of the day. */
@@ -258,7 +275,14 @@ export async function createLinks(
   const input = parseInput(LinkCreateSchema, rawInput);
   const keys = channelKeys(input.channels);
   if (keys.length === 0) {
-    const { outbox, ...link } = await createParsedLink(db, domain, input, actor, options.hash);
+    const { outbox, ...link } = await createParsedLink(
+      db,
+      domain,
+      input,
+      actor,
+      options.hash,
+      options.safety,
+    );
     return { links: [link], skipped: [], outbox };
   }
   const item = itemOf(0, input, keys, actor);
@@ -394,6 +418,8 @@ interface Item {
    * that runs more than one round hashes one time. Undefined until then.
    */
   passwordHash?: string;
+  /** The Safe Browsing result of the item's new main link, made one time like the hash. */
+  safety?: SafetyColumns;
 }
 
 function itemOf(index: number, input: LinkCreateInput, keys: string[], actor: Actor): Item {
@@ -1032,6 +1058,8 @@ async function makeRound(
   let copied = 0;
   // New main links with a link password: their hash is made after the budget check.
   const withPassword: { item: Item; password: string; main: NewMainLink }[] = [];
+  // New main links and their destinations, for the Safe Browsing check after the budget check.
+  const newMains: { item: Item; main: NewMainLink; targets: SafetyTarget[] }[] = [];
   // The new links in the order of the answer, with the size of their text in a webhook body,
   // for the `links.created` events (Q81).
   const texts: NewLinkText[] = [];
@@ -1099,6 +1127,11 @@ async function makeRound(
         password_hash: null,
       };
       mains.push(newMain);
+      newMains.push({
+        item: p.item,
+        main: newMain,
+        targets: linkTargets(p.destination, newMain.targeting),
+      });
       if (password !== null) {
         withPassword.push({ item: p.item, password, main: newMain });
         count.rows += API_ROWS.audit;
@@ -1142,6 +1175,9 @@ async function makeRound(
       ? apiRowsFit(options.config, state.usage, rows)
       : rows <= (state.allowed ?? 0);
   if (!fits) throw budgetReached(now);
+
+  // Safe Browsing (Q115), after every other check and the budget, one time for an item.
+  await checkNewMains(newMains, budget, options, now);
 
   // A link password is hashed one time for its item, also over rounds, and only now: after
   // every check and the budget. The main link stores the hash, and its channel links copy it
@@ -1232,6 +1268,72 @@ async function makeRound(
     })),
     outbox: events.length > 0 ? (results[outboxAt]?.meta.changes ?? 0) : 0,
   };
+}
+
+/**
+ * The Safe Browsing check of the new main links of a round (Q115). Their channel links copy
+ * the result of their main link inside SQL: they have the same destination and targeting.
+ *
+ * - No key: no request, the links have no result (NULL).
+ * - One request (`POST /links` with channels): one check for the destinations of the link. A
+ *   match refuses the request with `422` (`UnsafeDestinationError`). A failed check makes the
+ *   links `pending`.
+ * - Bulk create with the Paid plan values (`D1_WRITE_BUDGET=0`): the destinations of every new
+ *   link are checked in the request. One match refuses the whole request (`422`, every item
+ *   that matched is listed), as bulk create is all or nothing.
+ * - Bulk create with the Free plan values: no request. 100 links can need 3,000 hashes, too much
+ *   CPU time for one request there. The links are `pending`, and the checks run checks them.
+ *
+ * The result is kept on the item, so a request of more rounds checks one time.
+ */
+async function checkNewMains(
+  newMains: { item: Item; main: NewMainLink; targets: SafetyTarget[] }[],
+  budget: ApiBudget,
+  options: ManyOptions,
+  now: number,
+): Promise<void> {
+  const safety = options.safety ?? NO_SAFETY;
+  const todo = newMains.filter((m) => m.item.safety === undefined);
+  if (todo.length > 0) {
+    const bulk = budget.kind === "import";
+    if (safety.key === null) {
+      for (const m of todo) m.item.safety = NO_RESULT;
+    } else if (bulk && options.config.d1WriteBudget !== 0) {
+      for (const m of todo) m.item.safety = safetyColumns("later", now);
+    } else {
+      const outcome = await checkTargetLists(
+        safety,
+        todo.map((m) => m.targets),
+      );
+      if (outcome.kind === "checked") {
+        const hits = todo.flatMap((m, i) => {
+          const hit = outcome.hits[i];
+          return hit ? [{ item: m.item, hit }] : [];
+        });
+        const first = hits[0];
+        if (first && !bulk) throw new UnsafeDestinationError(first.hit.threat, first.hit.field);
+        if (first) {
+          const n = hits.length;
+          throw new ItemsError(
+            422,
+            "unsafe_destination",
+            `${n} ${n === 1 ? "item" : "items"} of the request may have an unsafe destination. Advisory provided by Google. Nothing was made.`,
+            hits.map(({ item, hit }) => ({
+              index: item.index,
+              status: 422,
+              field: hit.field,
+              code: "unsafe_destination",
+              message: unsafeMessage(hit.threat, hit.field),
+              threat: hit.threat,
+            })),
+          );
+        }
+      }
+      const kind = outcome.kind === "checked" ? "ok" : outcome.kind;
+      for (const m of todo) m.item.safety = safetyColumns(kind, now);
+    }
+  }
+  for (const m of newMains) Object.assign(m.main, m.item.safety ?? NO_RESULT);
 }
 
 /** True when a D1 error is a constraint failure: a UNIQUE index or a gate statement. */

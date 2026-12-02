@@ -152,6 +152,24 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
           checked_at: { type: ["string", "null"], format: "date-time" },
         },
       },
+      safety: {
+        type: "object",
+        description:
+          "The Google Safe Browsing result of every destination of the link (its own and those of its targeting rules and A/B variants), only when the install has a Safe Browsing key. ok: no match at checked_at (never a promise that a page is safe). flagged: a match, with the threat type; a visitor gets a warning page. pending: made or changed while a key was set, not checked yet (checked_at is the time it got this status); after 24 hours a visitor gets a page before the destination. null: never checked (made without a key, or imported).",
+        properties: {
+          status: { enum: ["ok", "pending", "flagged", null] },
+          threat: {
+            enum: [
+              "MALWARE",
+              "SOCIAL_ENGINEERING",
+              "UNWANTED_SOFTWARE",
+              "POTENTIALLY_HARMFUL_APPLICATION",
+              null,
+            ],
+          },
+          checked_at: { type: ["string", "null"], format: "date-time" },
+        },
+      },
     },
   };
   const linkInput = {
@@ -294,10 +312,14 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
               type: "object",
               properties: {
                 index: { type: "integer", description: "The place of the item in links, from 0" },
-                status: { type: "integer", description: "400 or 409" },
+                status: { type: "integer", description: "400, 409, or 422" },
                 field: { type: ["string", "null"] },
                 code: { type: "string" },
                 message: { type: "string" },
+                threat: {
+                  type: "string",
+                  description: "unsafe_destination only: the threat type of Google Safe Browsing.",
+                },
               },
             },
           },
@@ -358,9 +380,20 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             description:
               "The field of the problem, when there is one, for example slug or targeting.rules.2.countries.",
           },
+          threat: {
+            type: "string",
+            description:
+              "unsafe_destination only: the threat type that Google Safe Browsing lists for the destination of `field`.",
+          },
         },
       },
     },
+  };
+  /** The answer of a write that Safe Browsing refused (Q115). */
+  const unsafe = {
+    description:
+      "unsafe_destination: with a Safe Browsing key, a destination of the link (field: destination, targeting.rules.N.destination, or targeting.split.N.destination) may be unsafe by Google Safe Browsing (threat). Nothing was written. No role can override it. Advisory provided by Google.",
+    content: { "application/json": { schema: error } },
   };
   const errors = {
     "400": { description: "Not valid", content: { "application/json": { schema: error } } },
@@ -599,6 +632,13 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
                   "Links by the last health check of their destination. broken: two failed checks in a row. unchecked: never checked.",
               } as never,
               {
+                name: "safety",
+                in: "query",
+                schema: { enum: ["flagged", "pending"] },
+                description:
+                  "Links by their Safe Browsing result. flagged: Google Safe Browsing lists a destination. pending: not checked yet.",
+              } as never,
+              {
                 name: "group",
                 in: "query",
                 schema: { type: "integer" },
@@ -627,7 +667,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         post: {
           summary: "Make a link, and a channel link for each channel",
           description:
-            "Scope: links:write. Get or create for each key: a link whose key exists is returned as it is, and only the missing links are made. A new channel link of a main link that exists joins its group and takes the group's destination. A request with channels counts its rows in the daily write budget of the install and gets 429 when they do not fit. A taken, reserved, or invalid slug of any link fails the whole request: nothing is made.",
+            "Scope: links:write. Get or create for each key: a link whose key exists is returned as it is, and only the missing links are made. A new channel link of a main link that exists joins its group and takes the group's destination. A request with channels counts its rows in the daily write budget of the install and gets 429 when they do not fit. A taken, reserved, or invalid slug of any link fails the whole request: nothing is made. With a Safe Browsing key, the destinations of a new link are checked first (only 4-byte hash prefixes are sent to Google): a match is 422, and a check that fails makes the link pending.",
           requestBody: {
             required: true,
             content: { "application/json": { schema: { $ref: "#/components/schemas/LinkInput" } } },
@@ -655,6 +695,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
                 "slug_taken, slug_taken_deleted, slug_taken_yourls (a slug of the request, or the slug of a channel link made from it), external_key_deleted (the main key belongs to a deleted link), external_key_is_channel_link (the main key belongs to a channel link), external_key_taken (another link holds the key of a channel link)",
               content: { "application/json": { schema: error } },
             },
+            "422": unsafe,
             "429": {
               description:
                 "budget_reached: the rows of a request with channels do not fit in today's write budget. Retry-After gives the seconds to 00:00 UTC.",
@@ -708,6 +749,13 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
               description: "too_large: the body has more than 512 KB",
               content: { "application/json": { schema: error } },
             },
+            "422": {
+              description:
+                "unsafe_destination: with a Safe Browsing key and D1_WRITE_BUDGET=0 (the Workers Paid plan values), the destinations are checked in the request, and an item whose destination Google Safe Browsing lists fails the whole request (each such item is listed, with its threat). With a write budget (the Free plan values), the links are made as pending and the daily checks run checks them.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/ItemsError" } },
+              },
+            },
             "429": {
               description:
                 "budget_reached: the rows do not fit in today's write budget. Retry-After gives the seconds to 00:00 UTC.",
@@ -744,6 +792,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
           responses: {
             "200": { description: "The changed link" },
             "404": { description: "Not found" },
+            "422": unsafe,
             ...errors,
           },
         },

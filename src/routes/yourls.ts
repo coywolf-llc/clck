@@ -13,6 +13,7 @@ import {
   runParts,
   statsLinksPart,
 } from "../reports/service";
+import { requestSafety } from "../safety/service";
 import { deliverAfterResponse } from "../webhooks/deliver";
 
 /**
@@ -208,11 +209,14 @@ async function shorturl(
     };
   }
   try {
+    // Safe Browsing (Q115), as every create of one link: a match is refused.
     const { link, outbox } = await createLink(
       env.DB,
       domain,
       { destination, slug: keyword || null, title: title || null },
       { userId: null, source: "api" },
+      undefined,
+      requestSafety(env),
     );
     // The `links.created` event of the link goes out after the response.
     deliverAfterResponse(ctx, env, domain.id, outbox);

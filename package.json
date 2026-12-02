@@ -61,7 +61,7 @@
         "description": "Optional. Fathom API token with read access, from app.usefathom.com/api."
       },
       "SAFE_BROWSING_API_KEY": {
-        "description": "Optional. Google Safe Browsing API key."
+        "description": "Optional. A Google Safe Browsing API key, for non-commercial installs only. Only 4-byte hash prefixes of link destinations are sent to Google. See docs/setup.md, Safe Browsing."
       },
       "CF_API_TOKEN": {
         "description": "Optional. A Cloudflare admin token for the Cloudflare screen. Zone permissions and Workers Scripts Read only, never Workers Scripts Edit. See docs/setup.md."

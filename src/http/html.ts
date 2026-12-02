@@ -28,6 +28,7 @@ a { color: #2450c4; text-underline-offset: 0.15em; }
 label { display: block; font-weight: 600; color: #17181c; margin-block-end: 0.25rem; }
 input { display: block; inline-size: 100%; font: inherit; font-size: 1rem; padding: 0.5rem 0.75rem; color: #17181c; background: #fff; border: 1px solid #767b87; border-radius: 8px; }
 .error { color: #b42318; font-weight: 600; margin-block: 0.25rem 0.5rem; }
+.warning { color: #b42318; }
 .button { display: inline-block; margin-block-start: 1rem; padding: 0.625rem 1.25rem; font: inherit; font-weight: 600; color: #fff; background: #2450c4; border: 1px solid #2450c4; border-radius: 8px; text-decoration: none; cursor: pointer; }
 .host { color: #17181c; font-size: 1.125rem; margin-block: 0 0.5rem; overflow-wrap: anywhere; }
 .url { color: #17181c; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9375rem; overflow-wrap: anywhere; padding: 0.5rem 0.75rem; background: #f6f6f3; border-radius: 8px; }

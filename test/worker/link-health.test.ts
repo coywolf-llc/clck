@@ -610,7 +610,8 @@ describe("Check on the next run, and the health filter", () => {
       body: {},
     });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ queued: true });
+    // No Safe Browsing key in the tests: only link health is queued.
+    expect(await res.json()).toEqual({ queued: true, health: true, safety: false });
     // The time is cleared, the stored result stays.
     expect(await health(id)).toMatchObject({
       health_status: "ok",

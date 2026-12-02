@@ -19,12 +19,20 @@ import { adminApi } from "./routes/admin-api/app";
 import { adminShell, adminWorkerFile, WORKER_FILES_PREFIX } from "./routes/admin-shell";
 import { apiV1 } from "./routes/api-v1/index";
 import { health } from "./routes/health";
-import { type LinkPath, passwordFormPage, passwordPost, previewPage } from "./routes/link-pages";
+import {
+  type LinkPath,
+  passwordFormPage,
+  passwordPost,
+  previewPage,
+  uncheckedPage,
+  unsafePage,
+} from "./routes/link-pages";
 import { notFound } from "./routes/not-found";
 import { lookupRedirect, redirectResponse } from "./routes/redirect";
 import { favicon, robotsTxt } from "./routes/reserved-files";
 import { root } from "./routes/root";
 import { yourlsApi } from "./routes/yourls";
+import { safetyKey } from "./safety/service";
 
 export interface RequestInfo {
   request: Request;
@@ -208,6 +216,7 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
     tilde,
     country: readCountry(request.cf),
     device: () => readDevice(request),
+    safeBrowsing: safetyKey(env) !== null,
   });
   // Step 4: the A/B split decides. The bucket is one HMAC in memory, or a random number
   // (src/clicks/split.ts), and needs no query.
@@ -239,7 +248,7 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
   if (result.kind === "password") return passwordFormPage(401);
 
   // Step 7: record the click after the response is made, for the redirect and for the
-  // preview page. The response needs only the lookup query. The click function starts in a
+  // preview page and the two Safe Browsing pages. The response needs only the lookup query. The click function starts in a
   // later microtask, never throws, and never logs. HEAD records no click (Q50).
   if (request.method === "GET") {
     const target = {
@@ -254,8 +263,10 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
         .catch(() => {}),
     );
   }
-  if (result.kind === "preview") return previewPage(result.location);
-  return redirectResponse(result.location, result.status);
+  if (result.kind === "redirect") return redirectResponse(result.location, result.status);
+  if (result.kind === "unsafe") return unsafePage(result.location, result.threat);
+  if (result.kind === "unchecked") return uncheckedPage(result.location);
+  return previewPage(result.location);
 }
 
 /**
