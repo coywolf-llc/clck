@@ -799,7 +799,8 @@ describe("recording clicks", () => {
     const value = cookie.slice(cookie.indexOf("=") + 1);
     const forged = [
       "__Host-clck_session=forged",
-      `__Host-clck_session=${value.slice(0, -2)}xx`,
+      // Change the last two characters, also when they already are "xx".
+      `__Host-clck_session=${value.slice(0, -2)}${value.endsWith("xx") ? "yy" : "xx"}`,
       `__Host-clck_session=other.${value.split(".")[1]}`,
     ];
     for (const c of forged) {
