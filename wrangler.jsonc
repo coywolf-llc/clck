@@ -39,8 +39,9 @@
   //   events that are due (at most 4 in a run with a write budget, 200 with
   //   D1_WRITE_BUDGET=0), and deletes expired sign-in data and old webhook events.
   // 47 6 * * * (06:47 UTC), the checks run: the requests to other hosts, in an invocation of
-  //   its own. It checks the health of link destinations (LINK_HEALTH), and later Safe
-  //   Browsing and Fathom, within a share of requests and the write budget.
+  //   its own. It reads the Fathom numbers (FATHOM_API_TOKEN), checks link destinations with
+  //   Safe Browsing (SAFE_BROWSING_API_KEY), and checks the health of link destinations
+  //   (LINK_HEALTH), each within its share of the run and the write budget.
   // With `npm run dev`, start them by hand:
   // curl "http://localhost:8787/__scheduled?cron=17+6+*+*+*"
   // curl "http://localhost:8787/__scheduled?cron=47+6+*+*+*"
