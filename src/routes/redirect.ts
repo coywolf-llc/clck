@@ -15,6 +15,7 @@ interface RedirectRow {
   d_not_found_mode: DomainRow["not_found_mode"];
   d_default_status: StatusCode;
   d_fathom_site_id: string | null;
+  d_fathom_event: string | null;
   d_created_at: number;
   id: number | null;
   destination: string | null;
@@ -52,7 +53,7 @@ export async function lookupRedirect(
        d.case_sensitive AS d_case_sensitive, d.root_mode AS d_root_mode, d.root_url AS d_root_url,
        d.root_status AS d_root_status, d.not_found_mode AS d_not_found_mode,
        d.default_status AS d_default_status, d.fathom_site_id AS d_fathom_site_id,
-       d.created_at AS d_created_at,
+       d.fathom_event AS d_fathom_event, d.created_at AS d_created_at,
        l.id, l.destination, l.status_code, l.query_mode, l.utm_source, l.utm_medium,
        l.utm_campaign, l.utm_term, l.utm_content, l.utm_extra, l.deleted_at
      FROM domains d
@@ -75,6 +76,7 @@ export async function lookupRedirect(
     not_found_mode: row.d_not_found_mode,
     default_status: row.d_default_status,
     fathom_site_id: row.d_fathom_site_id,
+    fathom_event: row.d_fathom_event,
     created_at: row.d_created_at,
   };
   if (row.id === null || row.destination === null || row.deleted_at !== null) {

@@ -18,4 +18,8 @@ export const DOMAIN_TABLES = [
   // Phase 3 (migrations/0009_webhooks.sql).
   "webhooks",
   "webhook_deliveries",
+  // Phase 4 (migrations/0013_fathom.sql and 0014_bio.sql).
+  "fathom_daily",
+  "bio_pages",
+  "bio_items",
 ] as const;

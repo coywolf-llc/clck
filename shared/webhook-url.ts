@@ -15,37 +15,19 @@
  * A Worker cannot look up DNS before `fetch()`, so these rules cannot see the address that a
  * public name points to (R33). `docs/setup.md` has the check for the owner.
  *
+ * The host rules are in shared/public-host.ts, which the URL rules of a link check
+ * (shared/check-url.ts) use too. This file adds the rules of a webhook URL around them.
+ *
  * No runtime APIs other than `URL`, so the Worker, the admin, and Node.js load this file.
  */
+
+import { LOCAL_SUFFIXES, publicHostProblem } from "./public-host.ts";
 
 /** The longest webhook URL, after the parser. */
 export const WEBHOOK_URL_MAX = 2048;
 
-/**
- * Names that are local or internal, never on the public Internet: the name itself and every
- * name under it. RFC 6761 (`localhost`, `test`, `invalid`, `example`), RFC 6762 (`local`, and
- * the private names of its appendix G: `intranet`, `internal`, `private`, `corp`, `home`,
- * `lan`), RFC 8375 (`home.arpa`), RFC 7686 (`onion`), RFC 9476 (`alt`), `arpa` (reverse
- * lookups and other infrastructure), and `localdomain`.
- */
-export const LOCAL_SUFFIXES = [
-  "localhost",
-  "local",
-  "internal",
-  "intranet",
-  "private",
-  "corp",
-  "home",
-  "lan",
-  "localdomain",
-  "home.arpa",
-  "arpa",
-  "test",
-  "invalid",
-  "example",
-  "onion",
-  "alt",
-] as const;
+/** The local and internal names (shared/public-host.ts), kept here for the admin and tests. */
+export { LOCAL_SUFFIXES };
 
 export type WebhookUrlProblem =
   | "invalid"
@@ -89,12 +71,6 @@ export type WebhookUrlCheck =
     }
   | { ok: false; code: WebhookUrlProblem; message: string };
 
-/**
- * One label of a DNS name: letters, digits, and hyphens, 1 to 63, no hyphen at an end. No
- * lookbehind: the admin bundle loads this file, and Safari before 16.4 cannot parse one.
- */
-const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-
 const problem = (code: WebhookUrlProblem): WebhookUrlCheck => ({
   ok: false,
   code,
@@ -127,24 +103,8 @@ export function checkWebhookUrl(
   if (url.href.length > WEBHOOK_URL_MAX) return problem("too_long");
 
   const host = url.hostname.toLowerCase();
-  // IPv6 (`[::1]`, `[::ffff:7f00:1]`) and IPv4 in any form: the parser has made every IPv4
-  // form into four decimal numbers.
-  if (host.startsWith("[") || host.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
-    return problem("ip_address");
-  }
-  if (host.endsWith(".")) return problem("trailing_dot");
-  const labels = host.split(".");
-  if (labels.some((l) => l === "")) return problem("empty_label");
-  if (labels.length < 2) return problem("no_dot");
-  if (host.length > 253 || !labels.every((l) => LABEL.test(l))) return problem("bad_name");
-  // A last label of digits only is an IPv4 form to the parser. It never gets here, but a
-  // top-level domain always has a letter.
-  if (/^\d+$/.test(labels[labels.length - 1] ?? "")) return problem("ip_address");
-  for (const suffix of LOCAL_SUFFIXES) {
-    if (host === suffix || host.endsWith(`.${suffix}`)) return problem("local_name");
-  }
-  const own = new Set(installHosts.map((h) => h.trim().toLowerCase().replace(/\.$/, "")));
-  if (own.has(host)) return problem("install_host");
+  const hostProblem = publicHostProblem(host, installHosts);
+  if (hostProblem) return problem(hostProblem);
   return { ok: true, url: url.href, host };
 }
 

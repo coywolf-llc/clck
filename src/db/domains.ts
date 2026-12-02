@@ -234,6 +234,29 @@ export function deleteDomainStatements(
       domainId,
     ),
     stmt(db, `DELETE FROM webhooks WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
+    // Phase 4: the bio page and its items (the items first, though the page deletes them
+    // too), and the Fathom numbers. A domain without links can have a page with URL items.
+    stmt(
+      db,
+      `DELETE FROM bio_items WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(
+      db,
+      `DELETE FROM bio_pages WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(
+      db,
+      `DELETE FROM fathom_daily WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
     stmt(
       db,
       `DELETE FROM domains WHERE id = ? AND is_primary = 0
@@ -247,7 +270,8 @@ export function deleteDomainStatements(
 /**
  * Deletes a domain that has no links (deleted links count too): its API tokens, its
  * settings, its memberships and invite roles, its import runs, its UTM templates, channels,
- * groups, webhooks, and webhook deliveries, and the domain row. An open
+ * groups, webhooks, and webhook deliveries, its bio page and items, its Fathom numbers, and
+ * the domain row. An open
  * invite that has no other domain is revoked. Returns false when the domain has links or is
  * primary.
  */

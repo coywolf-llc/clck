@@ -9,19 +9,17 @@ import { b64url, fromB64url, hmac, pepperKey, randomBytes, timingSafeEqual, utf8
  * part of the stored value, so the count can go up later.
  *
  * Format: `pbkdf2-sha256$i=<iterations>$p=<pepper version>$<salt>$<hash>`
+ *
+ * A link password (docs/plan-phase-4.md, Q102) uses the same functions and the same format.
  */
 
-export const PASSWORD_MIN = 12;
-export const PASSWORD_MAX = 256;
-export const ITERATIONS = 100_000;
+/**
+ * The length rules are in shared/link-rules.ts, so a link password (Q102) and the admin
+ * forms use the same rules.
+ */
+export { PASSWORD_MAX, PASSWORD_MIN, passwordProblem } from "../../shared/link-rules";
 
-export function passwordProblem(password: string): string | null {
-  if (password.length < PASSWORD_MIN) {
-    return `Use at least ${PASSWORD_MIN} characters.`;
-  }
-  if (password.length > PASSWORD_MAX) return `Use at most ${PASSWORD_MAX} characters.`;
-  return null;
-}
+export const ITERATIONS = 100_000;
 
 async function derive(
   env: AppEnv,

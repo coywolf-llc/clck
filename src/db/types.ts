@@ -21,6 +21,8 @@ export interface DomainRow {
   default_status: StatusCode;
   fathom_site_id: string | null;
   created_at: number;
+  /** The Fathom event that counts as a conversion (Phase 4, migrations/0013, Q118), or NULL. */
+  fathom_event: string | null;
 }
 
 export interface UserRow {
@@ -111,6 +113,33 @@ export interface LinkRow {
    * for a link without a group. A channel link always has a `group_id`.
    */
   channel: string | null;
+  /*
+   * Phase 4 (migrations/0011_link_rules.sql and 0012_link_checks.sql).
+   */
+  /** The clicks that count toward `max_clicks`. It starts at 0 when a limit is set (Q101). */
+  counted_clicks: number;
+  /** Targeting rules and the A/B split as JSON (shared/targeting.ts), or NULL. */
+  targeting: string | null;
+  /** Finished wrong password checks in a row (Q103). */
+  password_fails: number;
+  /** The end of a password lock, or NULL. */
+  password_locked_until: number | null;
+  /** Password checks that started in the 60 seconds after `password_pending_at`. */
+  password_pending: number;
+  password_pending_at: number | null;
+  /** The last HTTP status of a health check, or NULL. */
+  health_code: number | null;
+  /** The redirects that the last health check followed, or NULL. */
+  health_hops: number | null;
+  /** A fixed code of shared/health.ts when the last check had no HTTP status, or NULL. */
+  health_reason: string | null;
+  /** Failed health checks in a row. */
+  health_fails: number;
+  /** NULL (never checked), `pending`, `ok`, or `flagged` (Safe Browsing). */
+  safety_status: string | null;
+  safety_checked_at: number | null;
+  /** The threat type of a flagged link, or NULL. */
+  safety_threat: string | null;
 }
 
 export interface ApiTokenRow {
@@ -151,6 +180,8 @@ export interface ClickRow {
   is_bot: 0 | 1;
   /** The first 8 bytes of the uniques hash, until the daily job rolls up the day (Q70). */
   visitor_hash: ArrayBuffer | null;
+  /** The targeting rule or A/B variant of the click: `r:<id>` or `s:<id>` (Phase 4), or NULL. */
+  variant: string | null;
 }
 
 export interface SaltRow {
@@ -373,4 +404,39 @@ export interface WebhookDeliveryRow {
   created_at: number;
   first_attempt_at: number | null;
   finished_at: number | null;
+}
+
+/* Row types for Phase 4 (migrations/0013_fathom.sql and 0014_bio.sql). */
+
+/** Fathom visits and conversions of one UTC day, campaign, and source (Q119, Q120). */
+export interface FathomDailyRow {
+  domain_id: number;
+  day: number;
+  /** Lowercase, at most 100 characters. */
+  campaign: string;
+  /** Lowercase, at most 100 characters. '' without a source, '(other)' for sources no link uses. */
+  source: string;
+  visits: number;
+  conversions: number;
+}
+
+/** The link-in-bio page of a domain (Q122). */
+export interface BioPageRow {
+  domain_id: number;
+  title: string;
+  intro: string | null;
+  published: 0 | 1;
+  updated_by: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/** An item of a bio page: a short link of the same domain or a URL, never both. */
+export interface BioItemRow {
+  id: number;
+  domain_id: number;
+  position: number;
+  label: string;
+  link_id: number | null;
+  url: string | null;
 }

@@ -529,12 +529,14 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
     where.push("group_id = ?");
     params.push(f.group);
   }
+  // `channel > ''` names the channel links as the partial index `links_channel` does
+  // (migrations/0011), so SQLite can read them from it. A channel key is never empty.
   if (f.channel) {
-    where.push("channel = ?");
+    where.push("channel = ? AND channel > ''");
     params.push(f.channel);
   }
   if (f.channels === "fold") where.push("channel IS NULL");
-  if (f.channels === "only") where.push("channel IS NOT NULL");
+  if (f.channels === "only") where.push("channel > ''");
   if (f.tag) {
     where.push(
       "id IN (SELECT link_id FROM link_tags WHERE domain_id = links.domain_id AND tag = ?)",
@@ -552,6 +554,16 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
  * the few links of the group from the index `links_group_channel` and sorts them. Without
  * the `+` it walked `links_domain_created` and read every link of the domain to find them
  * (measured: 5,003 rows for a group of 3 on a domain with 5,000 links, now 3).
+ *
+ * The channel filters use the partial index `links_channel` (migrations/0011), which has a
+ * row for each channel link only (Phase 3 review, carried over to Phase 4):
+ *
+ * - `channel` (the links of one channel key): a range of the index, already in the order of
+ *   the list. SQLite picks it by itself.
+ * - `channels=only` (every channel link): the index is named (`INDEXED BY`), so SQLite reads
+ *   the channel links of the domain and sorts them. On its own it walked
+ *   `links_domain_created` and read every link of the domain to find a few channel links
+ *   (measured: 5,006 rows for 4 channel links on a domain with 5,000 links).
  */
 export function listLinks(db: D1Database, domainId: number, f: ListFilter): Promise<LinkRow[]> {
   const { where, params } = filterWhere(f);
@@ -560,9 +572,11 @@ export function listLinks(db: D1Database, domainId: number, f: ListFilter): Prom
     params.push(f.before.createdAt, f.before.createdAt, f.before.id);
   }
   const order = f.group === undefined ? "created_at DESC, id DESC" : "+created_at DESC, +id DESC";
+  const onlyChannels = f.channels === "only" && f.group === undefined && !f.channel;
+  const index = onlyChannels ? "INDEXED BY links_channel" : "";
   return all<LinkRow>(
     db,
-    `SELECT * FROM links WHERE domain_id = ? AND deleted_at IS NULL
+    `SELECT * FROM links ${index} WHERE domain_id = ? AND deleted_at IS NULL
      ${where.map((w) => `AND ${w}`).join("\n")}
      ORDER BY ${order} LIMIT ?`,
     domainId,

@@ -1006,8 +1006,14 @@ describe("the write budget of channel links (Q79)", () => {
       counted.db,
     );
     const rows = (await usage())?.api_rows ?? 0;
-    // 11 links with 20 tags each, a group, and the usage row.
-    expect(rows).toBe(API_ROWS.usage + API_ROWS.group + 11 * (API_ROWS.link + 20 * API_ROWS.tag));
+    // 11 links with 20 tags each, the index row of the 10 channel links, a group, and the
+    // usage row.
+    expect(rows).toBe(
+      API_ROWS.usage +
+        API_ROWS.group +
+        11 * (API_ROWS.link + 20 * API_ROWS.tag) +
+        10 * API_ROWS.channel,
+    );
     expect(rows).toBeGreaterThanOrEqual(counted.written());
     // Add channel copies the tags of the main link: they are counted inside SQL.
     const main = await linkBySlug(a.id, "c");
@@ -1019,7 +1025,7 @@ describe("the write budget of channel links (Q79)", () => {
       config: { d1WriteBudget: 90_000 },
     });
     const added = ((await usage())?.api_rows ?? 0) - rows;
-    expect(added).toBe(API_ROWS.usage + API_ROWS.link + 20 * API_ROWS.tag);
+    expect(added).toBe(API_ROWS.usage + API_ROWS.link + API_ROWS.channel + 20 * API_ROWS.tag);
     expect(added).toBeGreaterThanOrEqual(again.written());
     // A main link that joins a new group is counted too.
     const { link } = await createLink(
@@ -1035,7 +1041,10 @@ describe("the write budget of channel links (Q79)", () => {
     });
     const joined = ((await usage())?.api_rows ?? 0) - before;
     expect(joined).toBe(
-      API_ROWS.usage + API_ROWS.group + API_ROWS.joinGroup + 2 * (API_ROWS.link + API_ROWS.tag),
+      API_ROWS.usage +
+        API_ROWS.group +
+        API_ROWS.joinGroup +
+        2 * (API_ROWS.link + API_ROWS.channel + API_ROWS.tag),
     );
     expect(joined).toBeGreaterThanOrEqual(join.written());
   });
@@ -1050,7 +1059,11 @@ describe("the write budget of channel links (Q79)", () => {
 
   it("may use the reserve, and gets 429 and writes nothing at the full budget", async () => {
     const budget = 90_000;
-    const cost = API_ROWS.usage + API_ROWS.group + 11 * (API_ROWS.link + 20 * API_ROWS.tag);
+    const cost =
+      API_ROWS.usage +
+      API_ROWS.group +
+      11 * (API_ROWS.link + 20 * API_ROWS.tag) +
+      10 * API_ROWS.channel;
     // Only the reserve is left: the request still works.
     await setUsage(budget - 5_000);
     await make(

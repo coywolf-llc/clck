@@ -210,6 +210,29 @@ describe("rows read on a domain with many links", () => {
     await within(200, "GET", `/api/v1/links?group=${g}&channel=bluesky`);
   });
 
+  it("the channel filters read the channel links only, from links_channel (Phase 4, 0011)", async () => {
+    await makeGroup("post");
+    await makeGroup("note");
+    const d = `/admin/api/domains/${domainId}`;
+    const one = await within<{ links: Made[] }>(200, "GET", "/api/v1/links?channel=bluesky");
+    expect(one.links.map((l) => l.slug)).toEqual(["note-bs", "post-bs"]);
+    const page = await within<{ links: Made[]; next_cursor: string | null }>(
+      200,
+      "GET",
+      "/api/v1/links?channel=bluesky&limit=1",
+    );
+    expect(page.links.map((l) => l.slug)).toEqual(["note-bs"]);
+    await within(200, "GET", `/api/v1/links?channel=bluesky&cursor=${page.next_cursor}`);
+    const only = await within<{ links: Made[] }>(200, "GET", `${d}/links?channels=only`);
+    expect(only.links.map((l) => l.slug).sort()).toEqual([
+      "note-bs",
+      "note-ma",
+      "post-bs",
+      "post-ma",
+    ]);
+    await within(200, "GET", `${d}/links?channels=only&limit=2`);
+  });
+
   it("every other Phase 3 request for one link, group, template, or channel", async () => {
     const template = await seedTemplate(domainId, "T", { campaign: "c" });
     const group = await makeGroup("post");

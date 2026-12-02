@@ -728,8 +728,9 @@ describe("the outbox (Q84)", () => {
     );
     expect(made.outbox).toBe(2);
     const counted = await usage();
-    // 2 links (7 each), 1 group, the usage row, and 1 event for 2 webhooks (3 rows each).
-    expect(counted).toBe(2 * 7 + 1 + 1 + 2 * 3);
+    // 2 links (7 each), the links_channel row of the channel link, 1 group, the usage row,
+    // and 1 event for 2 webhooks (3 rows each).
+    expect(counted).toBe(2 * 7 + 1 + 1 + 1 + 2 * 3);
     expect(counted).toBeGreaterThanOrEqual(written);
 
     written = 0;

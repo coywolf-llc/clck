@@ -2,6 +2,11 @@ import { env } from "cloudflare:test";
 
 /** Tables in an order that respects foreign keys when rows are deleted. */
 export const TABLES = [
+  // Phase 4 bio pages: the items refer to the pages and to links, the pages to users and
+  // domains. Fathom numbers have no foreign keys.
+  "bio_items",
+  "bio_pages",
+  "fathom_daily",
   // Phase 2 click and report tables. They have no foreign keys (Q68).
   "clicks",
   "salts",

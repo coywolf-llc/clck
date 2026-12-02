@@ -134,6 +134,11 @@ export const BULK_LINKS_MAX = 100;
 export const API_ROWS = {
   /** The link row, the slug, key, and date index rows, the group index row, the `link_totals` row and its index row. */
   link: 7,
+  /**
+   * The row of a channel link in the partial index `links_channel` (Phase 4,
+   * migrations/0011). Other links have no row there.
+   */
+  channel: 1,
   /** A `link_tags` row and its two index rows. */
   tag: 3,
   /** A `destination_groups` row. */
@@ -1044,7 +1049,9 @@ async function makeRound(
         count.rows += API_ROWS.group;
       }
       if (p.tags.length > 0) tagSets.push({ slugs: newSlugsOf(p), tags: p.tags });
-      count.rows += (1 + p.channelLinks.length) * (API_ROWS.link + API_ROWS.tag * p.tags.length);
+      count.rows +=
+        (1 + p.channelLinks.length) * (API_ROWS.link + API_ROWS.tag * p.tags.length) +
+        p.channelLinks.length * API_ROWS.channel;
     } else if (main) {
       if (main.group_id === null) {
         // Read before, so the gate fails the batch when another request made a group since.
@@ -1052,7 +1059,7 @@ async function makeRound(
         count.rows += API_ROWS.group + API_ROWS.joinGroup;
       }
       copyTo.push(...p.channelLinks);
-      count.rows += p.channelLinks.length * API_ROWS.link;
+      count.rows += p.channelLinks.length * (API_ROWS.link + API_ROWS.channel);
       for (const l of p.channelLinks) channelText(main, l, state.mainTags.get(main.id) ?? 0, []);
       // The tags of the main link are copied inside SQL, and counted there too.
       const perTag = API_ROWS.tag * p.channelLinks.length;
