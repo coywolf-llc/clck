@@ -94,8 +94,26 @@ export type DocumentProblem =
   | "redirect_uris"
   | "client_secret"
   | "auth_method"
+  | "auth_methods"
   | "grant_types"
   | "response_types";
+
+/** The most methods in the `token_endpoint_auth_methods_supported` of a document. */
+export const MAX_AUTH_METHODS = 10;
+
+/** One method name of that list: printable ASCII with no space, 1 to 64 characters. */
+const AUTH_METHOD_NAME = /^[\x21-\x7e]{1,64}$/;
+
+/**
+ * The methods of client authentication that use a shared secret. A document never names one
+ * (draft 03 section 4.1: "MUST NOT include client_secret_post, client_secret_basic,
+ * client_secret_jwt"), in either field.
+ */
+const SHARED_SECRET_METHODS: ReadonlySet<string> = new Set([
+  "client_secret_basic",
+  "client_secret_post",
+  "client_secret_jwt",
+]);
 
 export const DOCUMENT_TEXT: Readonly<Record<DocumentProblem, string>> = {
   too_large: `The document has more than ${MAX_DOCUMENT_BYTES / 1024} KB.`,
@@ -107,6 +125,7 @@ export const DOCUMENT_TEXT: Readonly<Record<DocumentProblem, string>> = {
   client_secret: "The document has a client secret. An app allowed by its address has none.",
   auth_method:
     "The document asks for a way of client authentication that CLCK does not build. Only none (with PKCE) is served.",
+  auth_methods: `The token_endpoint_auth_methods_supported of the document is not valid. It must be a list of 1 to ${MAX_AUTH_METHODS} different methods, with no method that uses a shared secret, and with the token_endpoint_auth_method of the document when it has one.`,
   grant_types: "The grant_types of the document do not have authorization_code.",
   response_types: "The response_types of the document do not have code.",
 };
@@ -126,14 +145,12 @@ export interface ClientDocument {
  * - `client_name`: the rule of an app's name (`appNameProblem()`);
  * - `redirect_uris`: 1 to 10 different URIs, each passes the redirect URI rules (Q157);
  * - no `client_secret` and no `client_secret_expires_at`;
- * - `token_endpoint_auth_method` missing (the draft: then `none`) or `none`. Every other method
- *   is refused: a shared secret is forbidden by the draft, and `private_key_jwt` is not built,
- *   so a client that asks for it would not be authenticated as it expects;
+ * - the document offers `none`, the one method of a document app (`authMethodProblem()`);
  * - `grant_types`, when there, has `authorization_code`; `response_types`, when there, has
  *   `code`.
  *
- * `logo_uri`, `client_uri`, and every other field are not read: nothing of them is kept or
- * shown.
+ * `logo_uri`, `client_uri`, `jwks_uri`, and every other field are not read: nothing of them is
+ * kept or shown.
  */
 export function checkClientDocument(
   bytes: Uint8Array,
@@ -155,9 +172,8 @@ export function checkClientDocument(
   if (own("client_secret") || own("client_secret_expires_at")) {
     return { ok: false, problem: "client_secret" };
   }
-  if (own("token_endpoint_auth_method") && doc.token_endpoint_auth_method !== "none") {
-    return { ok: false, problem: "auth_method" };
-  }
+  const authProblem = authMethodProblem(doc);
+  if (authProblem !== null) return { ok: false, problem: authProblem };
   if (
     own("grant_types") &&
     !(Array.isArray(doc.grant_types) && doc.grant_types.includes("authorization_code"))
@@ -185,6 +201,50 @@ export function checkClientDocument(
     ok: true,
     document: { name: (doc.client_name as string).trim(), redirectUris: uris as string[] },
   };
+}
+
+/**
+ * Why the client authentication of a document cannot be served, or null (draft 03 sections
+ * 4.1 and 5, and MCP SEP-3149, read on 2026-12-02). A document app is always a public app:
+ * `none` with PKCE, and no client authentication at the token endpoint. So the document must
+ * offer `none`, and nothing else of it is used:
+ *
+ * - With `token_endpoint_auth_methods_supported` (the methods that the client can use): an
+ *   array of 1 to 10 different method names, each printable ASCII of 1 to 64 characters, with
+ *   no shared-secret method, and with `token_endpoint_auth_method` in it when the document has
+ *   that field too (draft 03 section 5: it "MUST be included"). Else `auth_methods`. The list
+ *   must have `none`, else `auth_method`. The singular field is then only the client's
+ *   preference for a server that reads no list. ChatGPT's document prefers `private_key_jwt`
+ *   and lists `none` too; CLCK's metadata lists no `private_key_jwt`, so by SEP-3149 ChatGPT
+ *   uses `none` here.
+ * - Without the list: `token_endpoint_auth_method` missing (draft 03 section 5: then `none`)
+ *   or `none`. Every other method is refused (`auth_method`): a shared secret is forbidden by
+ *   the draft, and `private_key_jwt` is not built.
+ *
+ * A token request of a document app that sends client authentication (a secret, HTTP Basic, or
+ * a client assertion) gets `invalid_client` (`readClientCredentials()`,
+ * `authenticateClient()`), as draft 03 section 5 requires for a client whose method is `none`.
+ */
+function authMethodProblem(doc: Record<string, unknown>): "auth_method" | "auth_methods" | null {
+  const hasSingle = Object.hasOwn(doc, "token_endpoint_auth_method");
+  const single = doc.token_endpoint_auth_method;
+  if (!Object.hasOwn(doc, "token_endpoint_auth_methods_supported")) {
+    return !hasSingle || single === "none" ? null : "auth_method";
+  }
+  const list: unknown = doc.token_endpoint_auth_methods_supported;
+  if (
+    !Array.isArray(list) ||
+    list.length === 0 ||
+    list.length > MAX_AUTH_METHODS ||
+    !list.every(
+      (m) => typeof m === "string" && AUTH_METHOD_NAME.test(m) && !SHARED_SECRET_METHODS.has(m),
+    ) ||
+    new Set(list).size !== list.length ||
+    (hasSingle && !list.includes(single))
+  ) {
+    return "auth_methods";
+  }
+  return list.includes("none") ? null : "auth_method";
 }
 
 /** How a client said who it is at the token or revoke endpoint. */
@@ -217,13 +277,20 @@ function formDecode(text: string): string | null {
 
 const MAX_CLIENT_ID = MAX_REDIRECT_URI_LENGTH;
 
+/** The fields of a client assertion (RFC 7521 section 4.2, RFC 7523 section 2.2). */
+const CLIENT_ASSERTION_FIELDS = ["client_assertion", "client_assertion_type"] as const;
+
 /**
  * The client ID and the secret of a token or revoke request (section 3, "The token endpoint").
  * A confidential app sends its secret with HTTP Basic (the ID and the secret each
  * form-encoded, then Base64) or in the body (`client_secret_post`), never both. A public app
  * sends `client_id` in the body. Refused: a field sent two times, both ways at once, a Basic
  * ID that differs from the body's `client_id`, another scheme in `Authorization`, and a request
- * without a client ID. Nothing here reads D1 or compares a secret.
+ * without a client ID. A client assertion (`client_assertion` or `client_assertion_type` with a
+ * value: `private_key_jwt`, `client_secret_jwt`) is refused with `invalid_client`: CLCK builds
+ * no such method, and a request with one is never read as the request of a public app (draft 03
+ * section 5: a client whose method is `none` and that sends client authentication MUST get
+ * `invalid_client`). Nothing here reads D1 or compares a secret.
  */
 export function readClientCredentials(
   authorization: string | null,
@@ -232,6 +299,13 @@ export function readClientCredentials(
   const bodyId = single(form, "client_id");
   const bodySecret = single(form, "client_secret");
   const basicSent = authorization !== null && /^basic\s/i.test(authorization);
+  if (CLIENT_ASSERTION_FIELDS.some((key) => form.getAll(key).some((v) => v !== ""))) {
+    return fail(
+      "invalid_client",
+      "A client assertion is not served. Send only client_id, or the secret of a confidential app.",
+      basicSent,
+    );
+  }
   if (bodyId === undefined || bodySecret === undefined) {
     return fail("invalid_request", "A client field is in the request two times.", basicSent);
   }

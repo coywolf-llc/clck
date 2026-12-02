@@ -85,6 +85,14 @@ export function ConfirmHost(props: {
   );
 }
 
+/**
+ * The kind of every app that is allowed by its address. CLCK serves it as a public app (`none`
+ * with PKCE), also when its document names a key (ChatGPT's names `private_key_jwt`): the token
+ * endpoint takes no secret and no key from it, and refuses one.
+ */
+export const DOCUMENT_KIND_TEXT =
+  "Public: CLCK takes no secret and no key from this app. Anyone can start a request in its name.";
+
 /** The hosts of a document, as a list. */
 function Hosts(props: { hosts: string[] }) {
   return (
@@ -197,6 +205,8 @@ export function DocumentApp(props: { full: boolean; onMade: (name: string) => Pr
             <dd>
               <Hosts hosts={read.redirectHosts} />
             </dd>
+            <dt>Kind</dt>
+            <dd>{DOCUMENT_KIND_TEXT}</dd>
           </dl>
           {read.appId !== null ? (
             <p>This app is allowed already. Use "Read again" in its row to change its copy.</p>
@@ -302,6 +312,8 @@ export function ReadAgain(props: {
             <dd>
               <Hosts hosts={read.redirectHosts} />
             </dd>
+            <dt>Kind</dt>
+            <dd>{DOCUMENT_KIND_TEXT}</dd>
           </dl>
           {added.length > 0 ? (
             <p class="small">

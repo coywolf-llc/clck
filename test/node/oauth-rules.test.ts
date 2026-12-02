@@ -23,6 +23,7 @@ import {
   authenticateClient,
   checkClientDocument,
   clientIdUrlProblem,
+  MAX_AUTH_METHODS,
   MAX_DOCUMENT_BYTES,
   readClientCredentials,
 } from "../../src/oauth/clients";
@@ -50,6 +51,13 @@ import {
   REFRESH_TTL_MS,
   tokenKind,
 } from "../../src/oauth/tokens";
+import {
+  CHATGPT_DOCUMENT,
+  CHATGPT_DOCUMENT_FETCHED_ON,
+  CHATGPT_DOCUMENT_SHA256,
+  CHATGPT_DOCUMENT_URL,
+  CHATGPT_REDIRECT_URI,
+} from "../fixtures/chatgpt-client-document";
 
 /** The OAuth rules (docs/plan-phase-6.md, Task 3): pure functions, no D1. */
 
@@ -487,6 +495,191 @@ describe("client ID URLs and metadata documents (Q154, Q155)", () => {
     expect(appNameProblem("  Claude  ")).toBeNull();
     expect(appNameProblem("a​b")).toBe("hidden");
   });
+
+  /** ChatGPT's real document, with fields changed (`undefined` removes one). */
+  const chatgpt = (over: Record<string, unknown> = {}) =>
+    new TextEncoder().encode(JSON.stringify({ ...JSON.parse(CHATGPT_DOCUMENT), ...over }));
+  const accepted = {
+    ok: true,
+    document: { name: "ChatGPT", redirectUris: [CHATGPT_REDIRECT_URI] },
+  };
+
+  it("accepts ChatGPT's document as a public app, because its list of methods has none", async () => {
+    const bytes = new TextEncoder().encode(CHATGPT_DOCUMENT);
+    // The fixture is the exact bytes that were fetched on that day.
+    expect(CHATGPT_DOCUMENT_FETCHED_ON).toBe("2026-12-02");
+    expect(bytes.byteLength).toBe(590);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    expect([...digest].map((b) => b.toString(16).padStart(2, "0")).join("")).toBe(
+      CHATGPT_DOCUMENT_SHA256,
+    );
+    // What the document says: a preference for private_key_jwt, and none in its list.
+    expect(JSON.parse(CHATGPT_DOCUMENT)).toMatchObject({
+      client_id: CHATGPT_DOCUMENT_URL,
+      client_name: "ChatGPT",
+      redirect_uris: [CHATGPT_REDIRECT_URI],
+      token_endpoint_auth_method: "private_key_jwt",
+      token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
+      grant_types: [
+        "authorization_code",
+        "refresh_token",
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      ],
+      response_types: ["code"],
+      jwks_uri: "https://chatgpt.com/oauth/jwks.json",
+    });
+    expect(clientIdUrlProblem(CHATGPT_DOCUMENT_URL, install)).toBeNull();
+    // Only the name and the redirect URI are kept: no method, no key, no logo.
+    expect(checkClientDocument(bytes, CHATGPT_DOCUMENT_URL)).toEqual(accepted);
+  });
+
+  it("refuses private_key_jwt with a list of methods that has no none", () => {
+    const refused: unknown[][] = [
+      ["private_key_jwt"],
+      ["private_key_jwt", "tls_client_auth"],
+      ["private_key_jwt", "None"],
+    ];
+    for (const list of refused) {
+      expect(
+        checkClientDocument(
+          chatgpt({ token_endpoint_auth_methods_supported: list }),
+          CHATGPT_DOCUMENT_URL,
+        ),
+        JSON.stringify(list),
+      ).toEqual({ ok: false, problem: "auth_method" });
+    }
+    // The same document with none in its list is accepted: none is what decides.
+    expect(
+      checkClientDocument(
+        chatgpt({ token_endpoint_auth_methods_supported: ["private_key_jwt", "none"] }),
+        CHATGPT_DOCUMENT_URL,
+      ),
+    ).toEqual(accepted);
+  });
+
+  it("refuses private_key_jwt with no list of methods, as before", () => {
+    expect(
+      checkClientDocument(
+        chatgpt({ token_endpoint_auth_methods_supported: undefined }),
+        CHATGPT_DOCUMENT_URL,
+      ),
+    ).toEqual({ ok: false, problem: "auth_method" });
+    // The list is what makes ChatGPT's document pass.
+    expect(checkClientDocument(chatgpt(), CHATGPT_DOCUMENT_URL)).toEqual(accepted);
+  });
+
+  it("refuses a list of methods that is broken, also next to the method none", () => {
+    const eleven = Array.from({ length: MAX_AUTH_METHODS + 1 }, (_, i) =>
+      i === 0 ? "none" : `method_${i}`,
+    );
+    const broken: [string, Record<string, unknown>][] = [
+      ["not an array", { token_endpoint_auth_methods_supported: "none" }],
+      ["an object", { token_endpoint_auth_methods_supported: { 0: "none" } }],
+      ["null", { token_endpoint_auth_methods_supported: null }],
+      ["empty", { token_endpoint_auth_methods_supported: [] }],
+      ["too long", { token_endpoint_auth_methods_supported: eleven }],
+      ["a number", { token_endpoint_auth_methods_supported: ["none", 1] }],
+      ["null in it", { token_endpoint_auth_methods_supported: ["none", null] }],
+      ["an array in it", { token_endpoint_auth_methods_supported: [["none"]] }],
+      ["an object in it", { token_endpoint_auth_methods_supported: ["none", {}] }],
+      ["a duplicate", { token_endpoint_auth_methods_supported: ["none", "none"] }],
+      ["an empty name", { token_endpoint_auth_methods_supported: ["none", ""] }],
+      ["a long name", { token_endpoint_auth_methods_supported: ["none", "x".repeat(65)] }],
+      ["a space", { token_endpoint_auth_methods_supported: ["none", "private key_jwt"] }],
+      ["not ASCII", { token_endpoint_auth_methods_supported: ["nоne"] }],
+      ["a hidden character", { token_endpoint_auth_methods_supported: ["none", "none​"] }],
+      [
+        "client_secret_basic",
+        { token_endpoint_auth_methods_supported: ["none", "client_secret_basic"] },
+      ],
+      [
+        "client_secret_post",
+        { token_endpoint_auth_methods_supported: ["none", "client_secret_post"] },
+      ],
+      [
+        "client_secret_jwt",
+        { token_endpoint_auth_methods_supported: ["client_secret_jwt", "none"] },
+      ],
+      // The singular method must be in the list (draft 03 section 5).
+      ["none not in the list", { token_endpoint_auth_methods_supported: ["private_key_jwt"] }],
+      [
+        "private_key_jwt not in the list",
+        {
+          token_endpoint_auth_method: "private_key_jwt",
+          token_endpoint_auth_methods_supported: ["none"],
+        },
+      ],
+      [
+        "a singular that is not a text",
+        { token_endpoint_auth_method: null, token_endpoint_auth_methods_supported: ["none"] },
+      ],
+    ];
+    // `doc()` has token_endpoint_auth_method "none".
+    for (const [label, over] of broken) {
+      expect(checkClientDocument(doc(over), URL_), label).toEqual({
+        ok: false,
+        problem: "auth_methods",
+      });
+    }
+    // Without the singular field too.
+    expect(
+      checkClientDocument(
+        doc({
+          token_endpoint_auth_method: undefined,
+          token_endpoint_auth_methods_supported: "none",
+        }),
+        URL_,
+      ),
+    ).toEqual({ ok: false, problem: "auth_methods" });
+    // The limits themselves pass.
+    const ten = eleven.slice(0, MAX_AUTH_METHODS);
+    expect(checkClientDocument(doc({ token_endpoint_auth_methods_supported: ten }), URL_).ok).toBe(
+      true,
+    );
+    expect(
+      checkClientDocument(
+        doc({ token_endpoint_auth_methods_supported: ["none", "x".repeat(64)] }),
+        URL_,
+      ).ok,
+    ).toBe(true);
+  });
+
+  it("accepts a document with the method none as before", () => {
+    // Claude Code's document (fetched on 2026-12-02): the method none and no list.
+    const claudeCode = "https://claude.ai/oauth/claude-code-client-metadata";
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({
+        client_id: claudeCode,
+        client_name: "Claude Code",
+        client_uri: "https://claude.ai",
+        redirect_uris: ["http://localhost/callback", "http://127.0.0.1/callback"],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      }),
+    );
+    expect(checkClientDocument(bytes, claudeCode)).toEqual({
+      ok: true,
+      document: {
+        name: "Claude Code",
+        redirectUris: ["http://localhost/callback", "http://127.0.0.1/callback"],
+      },
+    });
+    for (const over of [
+      {},
+      { token_endpoint_auth_method: undefined },
+      { token_endpoint_auth_methods_supported: ["none"] },
+      { token_endpoint_auth_method: undefined, token_endpoint_auth_methods_supported: ["none"] },
+    ]) {
+      expect(checkClientDocument(doc(over), URL_), JSON.stringify(over)).toEqual({
+        ok: true,
+        document: {
+          name: "Example Client",
+          redirectUris: ["https://client.example.com/callback", "http://localhost/callback"],
+        },
+      });
+    }
+  });
 });
 
 describe("client authentication at the token endpoint (RFC 6749 section 2.3.1)", () => {
@@ -549,6 +742,43 @@ describe("client authentication at the token endpoint (RFC 6749 section 2.3.1)",
         basic: isBasic,
       });
     }
+  });
+
+  it("refuses a client assertion with invalid_client, from any app, before any lookup", () => {
+    const assertion = {
+      client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+      client_assertion: "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJ4In0.c2ln",
+    };
+    const cases: [string | null, Record<string, string | string[]>, boolean][] = [
+      [null, { client_id: CHATGPT_DOCUMENT_URL, ...assertion }, false],
+      [null, assertion, false],
+      [
+        null,
+        { client_id: CHATGPT_DOCUMENT_URL, client_assertion: assertion.client_assertion },
+        false,
+      ],
+      [
+        null,
+        { client_id: CHATGPT_DOCUMENT_URL, client_assertion_type: assertion.client_assertion_type },
+        false,
+      ],
+      [null, { client_id: "clck_app_x", client_secret: "s", ...assertion }, false],
+      [null, { client_id: CHATGPT_DOCUMENT_URL, client_assertion: ["", "x"] }, false],
+      [basic("clck_app_x", "s"), assertion, true],
+    ];
+    for (const [auth, fields, isBasic] of cases) {
+      expect(
+        readClientCredentials(auth, form(fields)),
+        `${auth} ${JSON.stringify(fields)}`,
+      ).toMatchObject({ ok: false, error: "invalid_client", basic: isBasic });
+    }
+    // A field without a value is as if it were omitted (RFC 6749 section 3.2).
+    expect(
+      readClientCredentials(
+        null,
+        form({ client_id: CHATGPT_DOCUMENT_URL, client_assertion: "", client_assertion_type: "" }),
+      ),
+    ).toEqual({ ok: true, clientId: CHATGPT_DOCUMENT_URL, secret: null, method: "none" });
   });
 
   it("authenticates a public app without a secret and a confidential app with its secret", async () => {

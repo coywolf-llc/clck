@@ -5,6 +5,7 @@ import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
 import { resetFirstRoute } from "../src/components/page";
 import type { AppView } from "../src/screens/apps/AppRow";
+import { DOCUMENT_KIND_TEXT } from "../src/screens/apps/DocumentApp";
 import type { GrantView } from "../src/screens/apps/Grants";
 import { goTo, type Handler, liveRegionText, ME, memberMe, mockApi } from "./helpers";
 
@@ -712,6 +713,8 @@ describe("the app registry", () => {
     expect(panel.textContent).toContain("Host of the document");
     expect(panel.textContent).toContain("tool.example");
     expect(panel.textContent).toContain("localhost");
+    // Every app allowed by its address is public: no secret and no key.
+    expect(panel.textContent).toContain(`Kind${DOCUMENT_KIND_TEXT}`);
     const allow = within(panel).getByRole("button", { name: "Allow the app" });
     expect(allow.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(allow);
@@ -761,6 +764,7 @@ describe("the app registry", () => {
     ).closest("section") as HTMLElement;
     await within(panel).findByText("Hosts in the document now");
     expect(panel.textContent).toContain("Hosts in your copy");
+    expect(panel.textContent).toContain(`Kind${DOCUMENT_KIND_TEXT}`);
     expect(panel.textContent).toContain("New: new.chatgpt.com.");
     const save = within(panel).getByRole("button", { name: "Save the new copy" });
     expect(save.getAttribute("aria-disabled")).toBe("true");

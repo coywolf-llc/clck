@@ -145,8 +145,9 @@ interface EndpointContext {
 /**
  * The app of a request (RFC 6749 section 2.3, Q156): a public app sends its client ID, a
  * confidential app its secret with HTTP Basic or in the body. Refused with `invalid_client`
- * (`401`): an unknown app, a public app that sends a secret, a confidential app without its
- * secret, and a wrong secret (compared by its hash in constant time). Writes nothing.
+ * (`401`): an unknown app, a public app that sends a secret (a document app is always public),
+ * a confidential app without its secret, a wrong secret (compared by its hash in constant
+ * time), and a client assertion from any app (before the app is read). Writes nothing.
  */
 async function authenticate(
   ctx: EndpointContext,

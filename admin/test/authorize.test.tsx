@@ -235,6 +235,8 @@ describe("the approval screen", () => {
     expect(text).toContain(
       "Warning: Anyone can start this request. Approve it only if you started it in this app, in this browser, just now.",
     );
+    // Nothing says that the app proves who it is with a key: it is a public app.
+    expect(text.toLowerCase()).not.toMatch(/\bkeys?\b|jwt|assertion/);
     // The address is text, not a link: nothing on the screen goes to the app's site.
     expect(card().querySelectorAll("a")).toHaveLength(0);
   });

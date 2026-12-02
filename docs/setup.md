@@ -1210,10 +1210,10 @@ Some apps, for example an AI tool that you add with only the address of the AI t
 
 1. In **Apps**, go to **Allow an app by its address**.
 2. In **Address of the app's document**, paste the address, and select **Read the document**. The address must be `https`, with a path, and with no port and no query. This needs a sign-in in the last 15 minutes.
-3. Check the name, the host of the document, and the hosts that codes go to.
+3. Check the name, the host of the document, the hosts that codes go to, and the kind: always **Public**.
 4. Type the host of the document, and select **Allow the app**. The button is off until the host matches.
 
-CLCK reads the document only when you ask, through the one sender of outside requests: 5 seconds and 5 KB at most, and no redirect is followed. It keeps that copy, and never reads the document again by itself. An app that was allowed by its address has no secret, so the approval screen shows the warning for it.
+CLCK reads the document only when you ask, through the one sender of outside requests: 5 seconds and 5 KB at most, and no redirect is followed. It keeps that copy, and never reads the document again by itself. An app that was allowed by its address is always a public app: it has no secret, so the approval screen shows the warning for it. CLCK reads only the name and the redirect addresses of the document, and allows it only when the document offers `none` (no client authentication, with PKCE) as a way to use the token endpoint. A document can name other ways too, for example a key that the app signs with (ChatGPT's names `private_key_jwt`): CLCK takes no secret and no key from such an app, and refuses one.
 
 When the app changes its redirect addresses, sign-in fails with "The app sent an address that it did not register". Then select **Read again** in the row of the app, and then **Read the document now**: CLCK reads the document one time, only when you select this button. The screen then shows the hosts of your copy and the hosts of the document now. Type the host of the document, and select **Save the new copy**. When an address is gone from the document, the approvals that were made with it end, as for **Edit**: the app is off while they end, and when a request fails, the row shows **Disabled** until you save the new copy again.
 
@@ -1347,12 +1347,33 @@ This is a different server than the [MCP script](#connect-an-ai-tool-mcp): the s
 
 ### Connect ChatGPT
 
-ChatGPT is not supported yet. Its client document asks for a way of client authentication that CLCK does not build (`private_key_jwt` as its preferred method), so **Read the document** refuses it with "The document asks for a way of client authentication that CLCK does not build." OpenAI's docs say that ChatGPT can also use an OAuth client that you enter, but they do not name the fields, and the project could not try it. If your ChatGPT has a field for a client ID and a secret when you add a custom MCP server:
+ChatGPT names the address of its client document in OpenAI's docs: `https://chatgpt.com/oauth/client.json`, for a server that returns `iss` in every redirect, as CLCK does (read and fetched on 2026-12-02). The document names the app "ChatGPT", and sends codes to one address: `https://chatgpt.com/connector_platform_oauth_redirect`. Allow it by that address.
 
-1. In CLCK, register a confidential app (see [Register an app](#register-an-app)) with the redirect address that ChatGPT shows for the server. For a server that returns `iss`, as CLCK does, OpenAI's docs name `https://chatgpt.com/connector_platform_oauth_redirect`.
-2. In ChatGPT, go to [chatgpt.com/plugins](https://chatgpt.com/plugins), select the plus button, then **Add custom MCP server**. Enter `https://links.example.com/api/mcp`, and the client ID and the secret in its authentication settings.
+The document prefers `private_key_jwt` (a key that ChatGPT signs with), and also lists `none`. OpenAI's docs say that ChatGPT picks a way that both its document and the server's metadata list. CLCK's metadata lists no `private_key_jwt`, so ChatGPT uses `none` with CLCK: a public app with PKCE, like every app that is allowed by its address. CLCK takes no secret and no key from ChatGPT, and refuses one.
 
-Tell the CLCK project whether this works.
+In CLCK:
+
+1. In **Apps** > **Switches**, turn on **Apps (OAuth)**, and **AI tools endpoint (MCP)** for the domain that ChatGPT may use (see [The switches](#the-switches)).
+2. In **Apps**, go to **Allow an app by its address**.
+3. In **Address of the app's document**, paste `https://chatgpt.com/oauth/client.json`, and select **Read the document**.
+4. Under **The document says**, check the **Name** (**ChatGPT**), the **Host of the document** (`chatgpt.com`), the **Hosts that codes go to** (`chatgpt.com`), and the **Kind** ("Public: CLCK takes no secret and no key from this app. Anyone can start a request in its name.").
+5. In **To confirm, type chatgpt.com**, type `chatgpt.com`, and select **Allow the app**.
+6. Keep **Members may approve ChatGPT** off unless members connect ChatGPT with their own CLCK account. ChatGPT's document is the same for every ChatGPT account, so anyone can start a request in its name (see [Members may approve](#members-may-approve)).
+
+In ChatGPT, on the web (OpenAI's docs say that the policies of your account and workspace apply to custom MCP servers):
+
+1. Go to [chatgpt.com/plugins](https://chatgpt.com/plugins). Select the plus button, then **Add custom MCP server**.
+2. Type a name, for example `CLCK links.example.com`, and a description if you want one. Under **Connection**, type `https://links.example.com/api/mcp` (your domain) as the **Server URL**.
+3. For **Authentication**, choose **OAuth**. Do not type a client ID or a secret: OpenAI's docs say that ChatGPT uses them when you give them, in place of its document. CLCK has no dynamic client registration, so ChatGPT uses its document (CIMD).
+4. Read the risk warning, and select **I understand and want to continue**. Then select **Create as a plugin**.
+5. ChatGPT opens CLCK's approval screen: "Approve ChatGPT for links.example.com?", "The owner allowed this app by its address: chatgpt.com.", the warning "Anyone can start this request…", and "After you approve, your browser goes to chatgpt.com." Check the scopes, and select **Approve**.
+6. Review the tools that ChatGPT found. Install the plugin from your personal plugins, start a new conversation, type `@`, and select the plugin.
+
+OpenAI's docs say that ChatGPT's page of the server shows the client document and the redirect address that it uses. They must be `https://chatgpt.com/oauth/client.json` and `https://chatgpt.com/connector_platform_oauth_redirect`. An address with a callback ID in it (`https://chatgpt.com/oauth/<id>/client.json`) means that ChatGPT did not see CLCK's `iss`: the approval screen then says "This app is not allowed on this install." Do not allow that address. Tell the CLCK project.
+
+To end the access, select **Revoke** in **Apps** > **Connected apps**. Its tokens stop at once.
+
+The other way, only if the document does not work for you: OpenAI's docs say that ChatGPT also takes an OAuth client that you enter (a client ID and a secret), but they do not name the fields, and the project did not try it. Register a confidential app (see [Register an app](#register-an-app)) with the redirect address that ChatGPT's page of the server shows (`https://chatgpt.com/connector_platform_oauth_redirect` for a server that returns `iss`), and type its client ID and secret in ChatGPT's OAuth settings. Tell the CLCK project whether this works.
 
 ### Connect another app to the API
 
@@ -1385,7 +1406,7 @@ There is no dynamic client registration and no CORS: the app calls CLCK from its
 |---|---|---|
 | The tool says that it cannot reach the server, or sign-in never starts | A Cloudflare rule blocks or challenges the tool's servers on `/api/mcp`, `/api/oauth/*`, or `/.well-known/*`: a `CLCK:` custom rule, Browser Integrity Check, the security level, or the sign-in rate limit. Or **AI tools endpoint (MCP)** is off for the domain: then `/api/mcp` answers `404`. | Turn the switch on. Change the rule so that it does not match these paths. The Cloudflare screen warns about its own rules. |
 | The approval window stays open, or the tool waits after **Approve** | The tool opened the screen in a pop-up and waits for a message from it. The screen has `Cross-Origin-Opener-Policy: same-origin`, so a pop-up cannot send one. | Close the window when the tool's own page is back. If the tool cannot finish, tell the CLCK project which tool. Do not change the header yourself. |
-| "This app is not allowed on this install." | The tool uses a client that the owner did not register or allow, or the wrong option is chosen in the tool | For claude.ai, choose **Use your own OAuth client**. For Claude Code, allow its address. For another app, the owner registers it. |
+| "This app is not allowed on this install." | The tool uses a client that the owner did not register or allow, or the wrong option is chosen in the tool | For claude.ai, choose **Use your own OAuth client**. For Claude Code and ChatGPT, allow its address. In ChatGPT, type no client ID, and check that its page of the server shows the client document `https://chatgpt.com/oauth/client.json`. For another app, the owner registers it. |
 | "The app sent an address that it did not register." | The tool changed its redirect addresses | For an app that was allowed by its address, select **Read again** in its row, then **Read the document now**, type the host, and select **Save the new copy**. For a registered app, add the address with **Edit**. |
 | "The request of the app is too long." | The tool sent more than 4,096 characters, or a `state` of more than 1,024 | Tell the CLCK project which tool |
 | "This install has no such domain, or you have no access to it." | The address in the tool is not a domain of this install, or you have no role on it | Check the address. The owner gives you a role in **Users**. |
@@ -2323,7 +2344,10 @@ npx wrangler d1 execute DB --remote --command "SELECT id, user_id, type, target,
    claude mcp remove clck-local
    ```
 
-4. **ChatGPT.** Read [Connect ChatGPT](#connect-chatgpt). If your ChatGPT takes a client ID and a secret for a custom MCP server, try it with a registered app, and tell the CLCK project the labels of its fields and the redirect address that it showed.
+4. **ChatGPT.** Do the steps of [Connect ChatGPT](#connect-chatgpt): allow `https://chatgpt.com/oauth/client.json` by its address, add the custom MCP server with **OAuth** and no client ID, and select **Approve** on CLCK's approval screen. After **Approve**, the browser must go back to chatgpt.com, and ChatGPT must list the tools that your switches, scopes, and role allow. Then ask ChatGPT, with the plugin selected, to list your newest links. The audit rows must have `oauth_grant_approved` with the target `ChatGPT on <domain>`, and **Connected apps** must show a **Last used** day for the approval.
+   - Check ChatGPT's page of the server: the client document must be `https://chatgpt.com/oauth/client.json`, and the redirect address `https://chatgpt.com/connector_platform_oauth_redirect`. Tell the CLCK project what it shows.
+   - If the approval worked (`oauth_grant_approved`) but ChatGPT says that it could not connect, and the approval is never used, ChatGPT sent a way of client authentication to the token endpoint (a secret or a signed key), which CLCK refuses with `invalid_client`. Tell the CLCK project.
+   - If the approval screen says "This app is not allowed on this install.", see [Connect ChatGPT](#connect-chatgpt) for the address with a callback ID.
 5. **For each tool that you connect,** with the audit rows above:
    - A `403` in the tool when it connects means that it sends an `Origin` header from a page of its own. CLCK refuses a request from another site. Tell the CLCK project.
    - Use the tool from two windows when its token is about 55 minutes old. A new `oauth_refresh_reused` row means that the tool sent the same refresh token two times, and the approval ended. Tell the CLCK project.
