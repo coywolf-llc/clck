@@ -539,7 +539,12 @@ export async function changeLink(
   if (!before) throw new ServiceError(404, "not_found", "There is no such link on this domain.");
 
   const changes: LinkChanges = {};
-  if (patch.destination !== undefined) changes.destination = checkDestination(patch.destination);
+  // The admin form sends the destination with every save. The destination that the link
+  // has is no change: no history row, no group statement, and no `destination` in the event.
+  if (patch.destination !== undefined) {
+    const destination = checkDestination(patch.destination);
+    if (destination !== before.destination) changes.destination = destination;
+  }
   if (patch.title !== undefined) changes.title = patch.title || null;
   if (patch.note !== undefined) changes.note = patch.note || null;
   if (patch.status_code !== undefined) changes.status_code = patch.status_code;

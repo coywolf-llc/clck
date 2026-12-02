@@ -173,6 +173,23 @@ const CHANGE_COLUMNS = [
 ] as const;
 
 /**
+ * The IDs of the link `?2` of the domain `?1` and of every link of its group, deleted ones
+ * too. No ID when the link is deleted or gone.
+ *
+ * The statements that use it name their rows by ID (`id IN (...)`, with `+domain_id`), so
+ * SQLite finds each row by its primary key. With `domain_id = ?1 AND (id = ?2 OR group_id =
+ * (...))` it walked the index on `domain_id` and read every link of the domain (measured:
+ * 5,007 rows for one link on a domain with 5,000 links, now 4). `CROSS JOIN` keeps the link
+ * as the outer table, and the group is read from the index `links_group_channel`.
+ */
+const GROUP_OF_LINK = `
+  SELECT g.id FROM links g WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL
+  UNION
+  SELECT l.id FROM links g CROSS JOIN links l
+  WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL
+    AND l.domain_id = ?1 AND l.group_id = g.group_id`;
+
+/**
  * Updates a link, its tags (when `tags` is given), and the destination history (when the
  * destination changes), in one batch. Every statement checks that the link is not deleted,
  * so nothing is written for a link that was deleted after it was read. Only the ID of the
@@ -239,10 +256,8 @@ export async function updateLinkWithEvent(
         db,
         `INSERT INTO destination_history (domain_id, link_id, destination, changed_by, source, changed_at)
          SELECT domain_id, id, destination, ?4, ?5, ?6 FROM links
-         WHERE domain_id = ?1 AND deleted_at IS NULL AND destination <> ?3
-           AND (id = ?2 OR group_id = (SELECT g.group_id FROM links g
-                                       WHERE g.domain_id = ?1 AND g.id = ?2
-                                         AND g.deleted_at IS NULL))`,
+         WHERE +domain_id = ?1 AND deleted_at IS NULL AND destination <> ?3
+           AND id IN (${GROUP_OF_LINK})`,
         domainId,
         link.id,
         changes.destination,
@@ -253,10 +268,8 @@ export async function updateLinkWithEvent(
       stmt(
         db,
         `UPDATE links SET destination = ?3, updated_at = ?4
-         WHERE domain_id = ?1 AND destination <> ?3
-           AND ((id = ?2 AND deleted_at IS NULL)
-             OR group_id = (SELECT g.group_id FROM links g
-                            WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL))`,
+         WHERE +domain_id = ?1 AND destination <> ?3
+           AND id IN (${GROUP_OF_LINK})`,
         domainId,
         link.id,
         changes.destination,
@@ -531,18 +544,27 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
   return { where, params };
 }
 
-/** Links of one domain, newest first. Returns `limit + 1` rows so the caller can tell if more exist. */
+/**
+ * Links of one domain, newest first. Returns `limit + 1` rows so the caller can tell if more
+ * exist.
+ *
+ * With a group filter the order is written `+created_at DESC, +id DESC`: SQLite then reads
+ * the few links of the group from the index `links_group_channel` and sorts them. Without
+ * the `+` it walked `links_domain_created` and read every link of the domain to find them
+ * (measured: 5,003 rows for a group of 3 on a domain with 5,000 links, now 3).
+ */
 export function listLinks(db: D1Database, domainId: number, f: ListFilter): Promise<LinkRow[]> {
   const { where, params } = filterWhere(f);
   if (f.before) {
     where.push("(created_at < ? OR (created_at = ? AND id < ?))");
     params.push(f.before.createdAt, f.before.createdAt, f.before.id);
   }
+  const order = f.group === undefined ? "created_at DESC, id DESC" : "+created_at DESC, +id DESC";
   return all<LinkRow>(
     db,
     `SELECT * FROM links WHERE domain_id = ? AND deleted_at IS NULL
      ${where.map((w) => `AND ${w}`).join("\n")}
-     ORDER BY created_at DESC, id DESC LIMIT ?`,
+     ORDER BY ${order} LIMIT ?`,
     domainId,
     ...params,
     f.limit + 1,

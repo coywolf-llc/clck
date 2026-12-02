@@ -153,6 +153,11 @@ export type EventField = (typeof EVENT_FIELDS)[number];
  *   Q77), `changed` with `destination` first, and `previous_destination`.
  * - Else the link alone, with the other changed fields (`others`).
  * - No row when nothing that an event names changes, or the link is deleted or gone.
+ *
+ * The links of the event are named by ID (`l.id IN (...)`, with `+l.domain_id`), so SQLite
+ * finds each one by its primary key and the group by the index `links_group_channel`. With
+ * `l.domain_id = ?1 AND (l.id = ?2 OR l.group_id = (...))` it read every link of the domain.
+ * `linksDeletedStatement()` has the same form.
  */
 export function linksUpdatedStatement(
   db: D1Database,
@@ -171,9 +176,11 @@ export function linksUpdatedStatement(
        SELECT CASE WHEN ?4 IS NOT NULL AND m.destination <> ?4 THEN json_object(
                 'ids', json((SELECT json_group_array(id) FROM (
                   SELECT l.id FROM links l
-                  WHERE l.domain_id = ?1 AND l.deleted_at IS NULL
-                    AND (l.id = ?2 OR l.group_id = (SELECT g.group_id FROM links g
-                                                    WHERE g.domain_id = ?1 AND g.id = ?2))
+                  WHERE +l.domain_id = ?1 AND l.deleted_at IS NULL
+                    AND l.id IN (SELECT ?2 UNION
+                                 SELECT x.id FROM links g CROSS JOIN links x
+                                 WHERE g.domain_id = ?1 AND g.id = ?2
+                                   AND x.domain_id = ?1 AND x.group_id = g.group_id)
                   ORDER BY l.channel IS NOT NULL, l.channel, l.id))),
                 'changed', json(?5),
                 'previous_destination', m.destination)
@@ -213,11 +220,13 @@ export function linksDeletedStatement(
      SELECT w.domain_id, w.id, ?3, 'links.deleted',
        json_object('ids', json((SELECT json_group_array(id) FROM (
          SELECT l.id FROM links l
-         WHERE l.domain_id = ?1 AND l.deleted_at IS NULL
-           AND (l.id = ?2 OR (l.channel IS NOT NULL
-                AND l.group_id = (SELECT g.group_id FROM links g
-                                  WHERE g.domain_id = ?1 AND g.id = ?2 AND g.channel IS NULL
-                                    AND g.deleted_at IS NULL)))
+         WHERE +l.domain_id = ?1 AND l.deleted_at IS NULL
+           AND l.id IN (SELECT ?2 UNION
+                        SELECT x.id FROM links g CROSS JOIN links x
+                        WHERE g.domain_id = ?1 AND g.id = ?2 AND g.channel IS NULL
+                          AND g.deleted_at IS NULL
+                          AND x.domain_id = ?1 AND x.group_id = g.group_id
+                          AND x.channel IS NOT NULL)
          ORDER BY l.channel IS NOT NULL, l.channel, l.id)))),
        'pending', 0, ?4, ?4
      FROM webhooks w

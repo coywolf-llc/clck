@@ -1,0 +1,283 @@
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { handleRequest } from "../../src/app";
+import type { AppEnv } from "../../src/env";
+import { groupErrors, resetDb, sortClicksErrors } from "./helpers/db";
+import { seedChannels, seedTemplate } from "./helpers/groups";
+import { type ReadMeter, readMeter } from "./helpers/reports";
+import { type Owner, PRIMARY, setupOwner } from "./helpers/request";
+import { apiToken, fakeRouteFetch, makeWebhook, receiver } from "./helpers/webhooks";
+
+/**
+ * The rows that the Phase 3 requests read on a domain with many links (review finding G1).
+ * D1 counts every row that a statement visits, and the account has a limit of rows read for
+ * each day. A request for one link or one group must read a few rows, never every link of
+ * the domain. Each request here runs through the router with a D1 binding that adds up
+ * `meta.rows_read`, on a domain with 5,000 links, 10,000 tags, and 3 webhooks.
+ */
+
+const LINKS = 5_000;
+/** The most rows that one statement of a request for one link or one group may read. */
+const STATEMENT_ROWS = 150;
+/** The most rows that such a request may read in all, with its session or token reads. */
+const REQUEST_ROWS = 400;
+
+let owner: Owner;
+let domainId: number;
+let token: string;
+let meter: ReadMeter;
+let spy: ReturnType<typeof fakeRouteFetch>;
+
+interface Made {
+  id: number;
+  group_id: number | null;
+  slug: string;
+}
+
+async function seed(): Promise<void> {
+  await env.DB.prepare(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+     INSERT INTO links (domain_id, slug, destination, status_code, created_at, updated_at)
+     SELECT ?1, 'old' || i, 'https://example.com/old', 301, i, 1 FROM n`,
+  )
+    .bind(domainId, LINKS)
+    .run();
+  await env.DB.prepare(
+    `INSERT INTO link_totals (domain_id, link_id, sort_clicks)
+     SELECT domain_id, id, 0 FROM links WHERE domain_id = ?`,
+  )
+    .bind(domainId)
+    .run();
+  await env.DB.prepare(
+    `INSERT INTO link_tags (domain_id, link_id, tag)
+     SELECT l.domain_id, l.id, t.value FROM links l, json_each('["news", "old"]') t
+     WHERE l.domain_id = ?`,
+  )
+    .bind(domainId)
+    .run();
+}
+
+/** One request through the router with the metered database. Waits for `waitUntil()`. */
+async function call(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ res: Response; rows: number; worst: number; log: string }> {
+  const admin = path.startsWith("/admin/");
+  const headers: Record<string, string> = admin
+    ? { Cookie: owner.cookie, Origin: PRIMARY }
+    : { Authorization: `Bearer ${token}` };
+  const init: RequestInit = { method, headers, redirect: "manual" };
+  if (method !== "GET") headers["Content-Type"] = "application/json";
+  if (body !== undefined) init.body = JSON.stringify(body);
+  meter.reset();
+  const ctx = createExecutionContext();
+  const res = await handleRequest(
+    new Request(`${PRIMARY}${path}`, init),
+    { ...env, DB: meter.db } as AppEnv,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  const log = meter.log.map((l) => `${String(l.rowsRead).padStart(6)} ${l.sql}`).join("\n");
+  return {
+    res,
+    rows: meter.rowsRead,
+    worst: Math.max(0, ...meter.log.map((l) => l.rowsRead)),
+    log: `${method} ${path}\n${log}`,
+  };
+}
+
+/**
+ * Runs a request, checks its status, and checks both budgets. A request over a budget fails
+ * with each of its statements and the rows that it read. Returns the JSON answer.
+ */
+async function within<T = unknown>(
+  status: number,
+  method: string,
+  path: string,
+  body?: unknown,
+  limits = { statement: STATEMENT_ROWS, request: REQUEST_ROWS },
+): Promise<T> {
+  const r = await call(method, path, body);
+  const text = await r.res.text();
+  expect(r.res.status, `${r.log}\n${text}`).toBe(status);
+  expect(r.worst, r.log).toBeLessThan(limits.statement);
+  expect(r.rows, r.log).toBeLessThan(limits.request);
+  return (text ? JSON.parse(text) : null) as T;
+}
+
+const adminLinks = () => `/admin/api/domains/${domainId}/links`;
+
+async function makeGroup(slug: string): Promise<Made[]> {
+  const made = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
+    destination: `https://example.com/${slug}`,
+    slug,
+    tags: ["news"],
+    channels: ["bluesky", "mastodon"],
+  });
+  return made.links;
+}
+
+describe("rows read on a domain with many links", () => {
+  beforeEach(async () => {
+    await resetDb();
+    owner = await setupOwner();
+    const d = await env.DB.prepare("SELECT id FROM domains WHERE is_primary = 1").first<number>(
+      "id",
+    );
+    domainId = d as number;
+    token = await apiToken(domainId);
+    await seed();
+    await seedChannels(domainId, [
+      { key: "bluesky", source: "bluesky", medium: "social", suffix: "bs" },
+      { key: "mastodon", source: "mastodon", medium: "social", suffix: "ma" },
+      { key: "threads", source: "threads", medium: "social", suffix: "th" },
+    ]);
+    for (const name of ["One", "Two", "Three"]) await makeWebhook(domainId, { name });
+    spy = fakeRouteFetch(receiver());
+    meter = readMeter();
+  });
+
+  afterEach(() => {
+    spy.mockRestore();
+  });
+
+  it("a change and a delete of a link read a few rows, with webhooks (G1)", async () => {
+    const plain = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
+      destination: "https://example.com/x",
+      slug: "plain",
+    });
+    const id = (plain.links[0] as Made).id;
+    const group = await makeGroup("post");
+    const channel = group[1] as Made;
+
+    // A link without a group: the destination, the same destination with a new title (what
+    // the admin form sends on every save), and a title alone.
+    await within(200, "PATCH", `/api/v1/links/${id}`, { destination: "https://example.com/x2" });
+    await within(200, "PATCH", `${adminLinks()}/${id}`, {
+      destination: "https://example.com/x2",
+      title: "A new title",
+    });
+    await within(200, "PATCH", `/api/v1/links/${id}`, { title: "Another", tags: ["a", "b"] });
+    // A link in a group: the destination moves the group.
+    await within(200, "PATCH", `/api/v1/links/${channel.id}`, {
+      destination: "https://example.com/post-2",
+    });
+    await within(200, "PATCH", `${adminLinks()}/${channel.id}`, {
+      destination: "https://example.com/post-2",
+      title: "Same destination",
+    });
+    const rows = await env.DB.prepare(
+      "SELECT destination FROM links WHERE domain_id = ? AND group_id = ?",
+    )
+      .bind(domainId, channel.group_id)
+      .all<{ destination: string }>();
+    expect(rows.results.map((r) => r.destination)).toEqual(
+      Array(3).fill("https://example.com/post-2"),
+    );
+    const history = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM destination_history WHERE domain_id = ?",
+    )
+      .bind(domainId)
+      .first<number>("n");
+    // One row for the link without a group, and one for each of the 3 links of the group.
+    // The saves with the same destination wrote none.
+    expect(history).toBe(4);
+
+    // Deletes: a channel link, a main link with its channel links, a link without a group.
+    await within(204, "DELETE", `/api/v1/links/${channel.id}`);
+    await within(204, "DELETE", `${adminLinks()}/${(group[0] as Made).id}`);
+    await within(204, "DELETE", `/api/v1/links/${id}`);
+    const sent = await env.DB.prepare(
+      "SELECT event_type AS event, COUNT(*) AS n FROM webhook_deliveries WHERE domain_id = ? GROUP BY 1",
+    )
+      .bind(domainId)
+      .all<{ event: string; n: number }>();
+    expect(Object.fromEntries(sent.results.map((r) => [r.event, r.n]))).toEqual({
+      "links.created": 6,
+      "links.updated": 15,
+      "links.deleted": 9,
+    });
+    expect(await groupErrors()).toEqual([]);
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
+  it("the links of a group read a few rows (G2)", async () => {
+    const group = await makeGroup("post");
+    const g = (group[0] as Made).group_id;
+    const page = await within<{ links: Made[] }>(200, "GET", `/api/v1/links?group=${g}`);
+    expect(page.links.map((l) => l.slug).sort()).toEqual(["post", "post-bs", "post-ma"]);
+    await within(200, "GET", `/api/v1/links?group=${g}&channel=bluesky`);
+  });
+
+  it("every other Phase 3 request for one link, group, template, or channel", async () => {
+    const template = await seedTemplate(domainId, "T", { campaign: "c" });
+    const group = await makeGroup("post");
+    const main = group[0] as Made;
+    const d = `/admin/api/domains/${domainId}`;
+
+    // Links and groups.
+    await within(200, "GET", `${d}/links/${main.id}`);
+    await within(200, "GET", `${d}/links/jump?q=po`);
+    await within(200, "GET", `${d}/links/jump?q=old1`);
+    await within(200, "GET", `${d}/slug-check?slug=post`);
+    await within(201, "POST", `${d}/links/${main.id}/channels`, { channels: ["threads"] });
+    await within(201, "POST", `${d}/links`, {
+      destination: "https://example.com/n",
+      slug: "next",
+      template,
+      channels: ["bluesky"],
+    });
+    await within(201, "POST", "/api/v1/links", {
+      destination: "https://example.com/k",
+      external_key: "emdash:s:1",
+      channels: ["bluesky"],
+    });
+    await within(201, "POST", "/api/v1/links", {
+      destination: "https://example.com/k",
+      external_key: "emdash:s:1",
+      channels: ["bluesky", "mastodon"],
+    });
+    await within(200, "GET", `/api/v1/links/${main.id}`);
+    // A report reads one row for each day of its range, never the links of the domain.
+    const report = { statement: 500, request: 1_500 };
+    await within(200, "GET", `/api/v1/links/${main.id}/stats`, undefined, report);
+    await within(200, "GET", `${d}/links/${main.id}/stats`, undefined, report);
+    await within(200, "GET", "/api/v1/utm-templates");
+
+    // Templates and channels.
+    await within(200, "GET", `${d}/utm-templates`);
+    await within(200, "GET", `${d}/channels`);
+    const made = await within<{ template: { id: number } }>(201, "POST", `${d}/utm-templates`, {
+      name: "New",
+      utm: { campaign: "spring" },
+      channels: ["bluesky"],
+    });
+    await within(200, "PATCH", `${d}/utm-templates/${made.template.id}`, { name: "Newer" });
+    await within(204, "DELETE", `${d}/utm-templates/${made.template.id}`);
+    await within(201, "POST", `${d}/channels`, {
+      key: "news",
+      name: "News",
+      source: "news",
+      suffix: "nw",
+    });
+    await within(200, "PATCH", `${d}/channels/news`, { name: "Newsletter" });
+    await within(204, "DELETE", `${d}/channels/news`);
+    await within(201, "POST", `${d}/channels/suggested`);
+
+    // Webhooks.
+    const hooks = await within<{ webhooks: { id: number }[] }>(200, "GET", `${d}/webhooks`);
+    const hook = (hooks.webhooks[0] as { id: number }).id;
+    await within(200, "GET", `${d}/webhooks/${hook}`);
+    await within(200, "GET", `${d}/webhooks/${hook}/deliveries`);
+    await within(200, "POST", `${d}/webhooks/${hook}/test`);
+    await within(200, "PATCH", `${d}/webhooks/${hook}`, { name: "Renamed" });
+    await within(201, "POST", `${d}/webhooks`, {
+      name: "Four",
+      url: "https://hooks.example.org/four",
+      events: ["links.created"],
+    });
+    expect(await groupErrors()).toEqual([]);
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+});
