@@ -190,18 +190,37 @@ export const THRESHOLD_EVENTS_MAX = 100;
 export const THRESHOLD_ROWS = 3 * THRESHOLD_EVENTS_MAX;
 
 /**
- * Webhook sends of the daily job (Q83, R38). The job sends in rounds of 3 D1 calls (claim,
- * read, results), with at most this many sends in each. The Free plan allows 50 requests to
- * other hosts in one invocation, and in Phase 3 the job makes no other such request. Phase 4
- * adds link health checks and Fathom calls to the job, and must lower this share (R38). The
- * step code `late` and `webhooks_due` in `cron_status` show when it is too small.
+ * Webhook sends in one round of the daily job without a write budget (`D1_WRITE_BUDGET=0`, the
+ * Workers Paid plan values of docs/setup.md). The job sends in rounds of 3 D1 calls (claim,
+ * read, results), with at most this many sends in each (Q83, R38).
  */
 export const JOB_WEBHOOK_SENDS = 40;
 
 /**
+ * Webhook sends of the daily job with a write budget (the Workers Free plan values). The Free
+ * plan gives a Cron Trigger 10 ms of CPU time, and a run that passes it stops before it writes
+ * its status. Each send costs CPU time in the Worker: two AES-GCM decrypts (the URL and the
+ * secret of its webhook), the body (up to 25 links), and the HMAC signature. Measured in
+ * Node.js on 2026-12-01 (docs/plan-phase-3.md, "Phase 3 report"): the job's own JavaScript,
+ * with 60 domains of clicks and full-size bodies (about 64 KB, each send to another webhook),
+ * took 0.4 ms with no send, 1.7 ms with 4 sends, and 9.9 ms with 40. Cloudflare's servers can
+ * be 2 to 3 times slower, so the job stays under about 2 ms here. The Free plan also allows
+ * 50 requests to other hosts in one run. Phase 4 adds link health checks and Fathom calls to
+ * the job, and must measure again (R38). The step code `late` and `webhooks_due` in
+ * `cron_status` show when this share is too small.
+ */
+export const JOB_WEBHOOK_SENDS_FREE = 4;
+
+/** The most webhook sends in one round of the daily job (see the two numbers above). */
+export function jobWebhookSends(config: Pick<Config, "d1WriteBudget">): number {
+  return config.d1WriteBudget === 0 ? JOB_WEBHOOK_SENDS : JOB_WEBHOOK_SENDS_FREE;
+}
+
+/**
  * Rounds of webhook sends in one run of the daily job: one with a write budget (the Free
  * plan values), and up to 5 without one (`D1_WRITE_BUDGET=0`, the Workers Paid plan values of
- * docs/setup.md, which allow far more requests to other hosts), while D1 calls are left.
+ * docs/setup.md, which allow far more requests to other hosts and more CPU time), while D1
+ * calls are left.
  */
 export function jobWebhookRounds(config: Pick<Config, "d1WriteBudget">): number {
   return config.d1WriteBudget === 0 ? 5 : 1;

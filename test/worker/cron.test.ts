@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DAY_MS, dayStart } from "../../shared/day";
 import {
   ADMIN_RESERVE_ROWS,
+  JOB_WEBHOOK_SENDS,
+  JOB_WEBHOOK_SENDS_FREE,
   ROLLUP_ROWS_PER_CLICK,
   ROLLUP_ROWS_PER_DAY,
   rollupEstimate,
@@ -1460,7 +1462,9 @@ describe("daily job: webhooks", () => {
     expect((await cronStatus())?.thresholds_capped).toBe(0);
   });
 
-  it("sends the 40 oldest due rows over all domains in one round on the Free plan values, and 60 in two rounds without a budget", async () => {
+  it("sends the 4 oldest due rows over all domains in one round on the Free plan values, and 60 in two rounds of 40 without a budget", async () => {
+    expect(JOB_WEBHOOK_SENDS_FREE).toBe(4);
+    expect(JOB_WEBHOOK_SENDS).toBe(40);
     const domains = [domainId];
     for (const h of ["two.example.com", "three.example.com"]) {
       domains.push(await seedDomain({ hostname: h }));
@@ -1482,11 +1486,11 @@ describe("daily job: webhooks", () => {
     await runJob(T);
 
     expect(sentIds().sort((x, y) => x - y)).toEqual(
-      Array.from({ length: 40 }, (_, i) => 1_000 + i),
+      Array.from({ length: JOB_WEBHOOK_SENDS_FREE }, (_, i) => 1_000 + i),
     );
     let status = await cronStatus();
     expect(status?.steps.webhooks).toBe("late");
-    expect(status?.webhooks_due).toBe(20);
+    expect(status?.webhooks_due).toBe(60 - JOB_WEBHOOK_SENDS_FREE);
     expect(status?.webhooks_failed).toBe(0);
     // The rows of the job count in cron_rows, not in api_rows.
     expect(await rows("SELECT api_rows FROM write_usage WHERE day = ?", T)).toEqual([
@@ -1525,15 +1529,15 @@ describe("daily job: webhooks", () => {
       { n: 0 },
     ]);
 
-    // Room for about 20 sends after the room for today's clicks: what fits is sent.
+    // Room for 3 sends (a round has 4 on the Free plan values) after the room for today's
+    // clicks and the few rows of the job's status: what fits is sent.
     const budget = 20_000;
     const clickRoom = Math.floor((budget - ADMIN_RESERVE_ROWS) / 11);
     await env.DB.prepare("UPDATE write_usage SET cron_rows = ?, click_rows = ? WHERE day = ?")
-      .bind(budget - ADMIN_RESERVE_ROWS - clickRoom - 100, clickRoom, T)
+      .bind(budget - ADMIN_RESERVE_ROWS - clickRoom - 22, clickRoom, T)
       .run();
     await runJob(T, { D1_WRITE_BUDGET: String(budget), MAX_CLICKS_PER_DAY: "0" });
-    expect(fake.sent.length).toBeGreaterThan(10);
-    expect(fake.sent.length).toBeLessThanOrEqual(20);
+    expect(fake.sent).toHaveLength(3);
     status = await cronStatus();
     expect(status?.steps.webhooks).toBe("budget");
     expect(status?.webhooks_due).toBe(60 - fake.sent.length);
@@ -1677,10 +1681,10 @@ describe("daily job: webhooks", () => {
 
     expect(spy.calls).toBeLessThanOrEqual(40);
     expect(await thresholdRows()).toHaveLength(60);
-    expect(fake.sent).toHaveLength(40);
+    expect(fake.sent).toHaveLength(JOB_WEBHOOK_SENDS_FREE);
     const status = await cronStatus();
     expect(status?.steps).toEqual({ ...ALL_OK, webhooks: "late" });
-    expect(status?.webhooks_due).toBe(20);
+    expect(status?.webhooks_due).toBe(60 - JOB_WEBHOOK_SENDS_FREE);
     expect(status?.lag_days).toBe(0);
   });
 

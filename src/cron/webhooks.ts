@@ -1,4 +1,4 @@
-import { JOB_WEBHOOK_SENDS, jobWebhookRounds } from "../budget";
+import { jobWebhookRounds, jobWebhookSends } from "../budget";
 import { dueCountStatement, expireStatement } from "../db/webhook-deliveries";
 import type { AppEnv } from "../env";
 import { DELIVERY_ROWS, runRound, type WebhookRuntime, webhookRuntime } from "../webhooks/deliver";
@@ -12,9 +12,11 @@ import type { RunCounts } from "./status";
  * - One claim for the whole install, oldest first over all domains (`runRound()` in
  *   src/webhooks/deliver.ts with the scope `install`), so a domain with many rows cannot use
  *   the calls of the run, and no loop over domains is needed.
- * - A round is 3 D1 calls (claim, read, results) and at most `JOB_WEBHOOK_SENDS` sends. With
- *   a write budget the run makes one round. Without one (`D1_WRITE_BUDGET=0`), up to
- *   `jobWebhookRounds()` rounds while D1 calls are left. A round starts only in the first
+ * - A round is 3 D1 calls (claim, read, results) and at most `jobWebhookSends()` sends. With
+ *   a write budget (the Free plan values) the run makes one round of
+ *   `JOB_WEBHOOK_SENDS_FREE` sends, which keeps the CPU time of the run inside the Free plan
+ *   (src/budget.ts). Without one (`D1_WRITE_BUDGET=0`), up to `jobWebhookRounds()` rounds of
+ *   `JOB_WEBHOOK_SENDS` while D1 calls are left. A round starts only in the first
  *   `ROUND_START_MS` of the run, so the run ends inside the wall time of a scheduled Worker.
  * - The write budget comes first: `DELIVERY_ROWS` rows for each send, from what is left for
  *   the job after the room for today's clicks (`Job.rowsLeft()`). The rows are counted in
@@ -82,10 +84,11 @@ export async function sendWebhooks(
 ): Promise<StepCode> {
   const { db } = job;
   const rounds = jobWebhookRounds(job.config);
+  const sends = jobWebhookSends(job.config);
   /** Due rows after the last round, or null before a round. */
   let left: number | null = null;
   let stop: StepCode = "ok";
-  /** True when the budget made the last round smaller than `JOB_WEBHOOK_SENDS`. */
+  /** True when the budget made the last round smaller than `sends`. */
   let cut = false;
   for (let round = 0; left !== 0; round++) {
     const fit = Math.floor(job.rowsLeft() / DELIVERY_ROWS);
@@ -101,8 +104,8 @@ export async function sendWebhooks(
       stop = cut ? "budget" : "calls";
       break;
     }
-    const limit = Math.min(JOB_WEBHOOK_SENDS, fit);
-    cut = fit < JOB_WEBHOOK_SENDS;
+    const limit = Math.min(sends, fit);
+    cut = fit < sends;
     // The first round also expires old rows, with what the budget has left after the sends.
     const expire =
       round === 0
