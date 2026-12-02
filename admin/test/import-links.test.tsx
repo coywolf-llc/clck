@@ -50,9 +50,22 @@ class FakeWorker {
     FakeWorker.created.push(this);
   }
   postMessage(message: ToWorker): void {
+    if (this.broken) {
+      // A worker whose file did not load: one `error` event, and no answer to any message.
+      if (!this.errored) setTimeout(() => this.onerror?.(), 0);
+      this.errored = true;
+      return;
+    }
     setTimeout(() => void this.handle(message), 0);
   }
-  terminate(): void {}
+  terminate(): void {
+    this.terminated = true;
+  }
+  /** The next workers that are made fail to load (Phase 5 review, F6). */
+  static breakNext = 0;
+  terminated = false;
+  private errored = false;
+  private readonly broken = FakeWorker.breakNext-- > 0;
 }
 
 const STATE_EMPTY = {
@@ -118,8 +131,12 @@ async function chooseFile(label: string, f: File): Promise<void> {
 
 /** Submits the form of the dry run, as Enter in a field of it does. */
 async function submitDryRun(): Promise<void> {
+  // The button is never `disabled`: it is `aria-disabled` while a step runs (the file is read).
+  // One turn first, so the screen has drawn the step that the last event started.
+  await new Promise((resolve) => setTimeout(resolve, 0));
   const button = screen.getByRole("button", { name: /^Run the dry run/ }) as HTMLButtonElement;
-  await waitFor(() => expect(button.disabled).toBe(false));
+  await waitFor(() => expect(button.getAttribute("aria-disabled")).toBeNull());
+  expect(button.disabled).toBe(false);
   fireEvent.submit(button.closest("form") as HTMLFormElement);
 }
 
@@ -127,8 +144,8 @@ async function dryRunDone(): Promise<void> {
   await screen.findByRole("heading", { name: "Dry run result" });
   await waitFor(() =>
     expect(
-      (screen.getByRole("button", { name: "Run the dry run again" }) as HTMLButtonElement).disabled,
-    ).toBe(false),
+      screen.getByRole("button", { name: "Run the dry run again" }).getAttribute("aria-disabled"),
+    ).toBeNull(),
   );
 }
 
@@ -178,6 +195,7 @@ describe("Import screen: CSV and Bitly", () => {
     localStorage.clear();
     clearReportCache();
     FakeWorker.created = [];
+    FakeWorker.breakNext = 0;
     vi.stubGlobal("Worker", FakeWorker);
     goTo("/admin/import");
   });
@@ -410,6 +428,106 @@ describe("Import screen: CSV and Bitly", () => {
         },
       },
     });
+  });
+
+  it("keeps Run the dry run on before a file is chosen, and says what is missing at the file field", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    for (const [source, label] of [
+      [/CSV file/, "CSV file"],
+      [/Bitly export/, "Bitly export (CSV file)"],
+    ] as const) {
+      await chooseSource(source);
+      const input = (await screen.findByLabelText(label)) as HTMLInputElement;
+      const button = screen.getByRole("button", { name: "Run the dry run" }) as HTMLButtonElement;
+      // Not off, in any way: a keyboard and a screen reader reach it and can press it.
+      expect(button.disabled).toBe(false);
+      expect(button.hasAttribute("aria-disabled")).toBe(false);
+      expect(input.getAttribute("aria-invalid")).toBe("false");
+      fireEvent.click(button);
+      const error = await screen.findByText("Choose a file first.");
+      // The message is the error of the file field, and the field has the focus.
+      expect(error.closest("p")?.id).toBe("import-file-error");
+      expect(input.getAttribute("aria-describedby")).toContain("import-file-error");
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      await waitFor(() => expect(document.activeElement).toBe(input));
+      expect(screen.queryByRole("heading", { name: "There is a problem" })).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Dry run result" })).toBeNull();
+    }
+    // Nothing was read and nothing was sent.
+    expect(FakeWorker.created).toHaveLength(0);
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+
+    // With a file, the message goes, and the button is `aria-disabled` only while a step runs.
+    await chooseFile(
+      "Bitly export (CSV file)",
+      file(
+        "Link,Custom Link,Date Created,Title,Destination URL,Engagements,Status\nhttps://links.example.com/a,,1/2/2026,T,https://example.com/a,1,Active\n",
+      ),
+    );
+    await waitFor(() => expect(screen.queryByText("Choose a file first.")).toBeNull());
+    const button = screen.getByRole("button", { name: "Run the dry run" }) as HTMLButtonElement;
+    await waitFor(() => expect(button.getAttribute("aria-disabled")).toBe("true"));
+    expect(button.disabled).toBe(false);
+    // A press while the file is read starts nothing.
+    fireEvent.click(button);
+    await screen.findByRole("group", { name: "Short domain of the links" });
+    await waitFor(() => expect(button.hasAttribute("aria-disabled")).toBe(false));
+    expect(screen.queryByRole("heading", { name: "Dry run result" })).toBeNull();
+    await submitDryRun();
+    await dryRunDone();
+  });
+
+  it("makes a new worker after a worker error, and says to reload when that one fails too (F6)", async () => {
+    mockApi(routes());
+    render(<App />);
+    await chooseSource(/CSV file/);
+    const csv = () => file("slug,destination\na,https://example.com/a\n");
+    const idle = () =>
+      waitFor(() =>
+        expect((screen.getByLabelText("CSV file") as HTMLInputElement).disabled).toBe(false),
+      );
+
+    // The first worker does not load: one error event, then no answer to anything.
+    FakeWorker.breakNext = 1;
+    await chooseFile("CSV file", csv());
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The file could not be read. Try again.",
+    );
+    await idle();
+    expect(FakeWorker.created).toHaveLength(1);
+    expect(FakeWorker.created[0]?.terminated).toBe(true);
+
+    // The next try makes a new worker. Before, it waited for the dead one, with every control off.
+    await chooseFile("CSV file", csv());
+    expect(await screen.findByText(/Columns that are read:/)).toBeTruthy();
+    expect(FakeWorker.created).toHaveLength(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await submitDryRun();
+    await dryRunDone();
+
+    // Two workers in a row that fail: the files of this tab are old. The text says what to do.
+    FakeWorker.breakNext = 2;
+    // The session of the dry run is alive; a new screen starts with a new worker.
+    cleanup();
+    clearReportCache();
+    goTo("/admin/import");
+    render(<App />);
+    await chooseSource(/CSV file/);
+    await chooseFile("CSV file", csv());
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The file could not be read. Try again.",
+    );
+    await idle();
+    await chooseFile("CSV file", csv());
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toBe(
+        "The file could not be read again. Reload the page, then choose the file again.",
+      ),
+    );
+    await idle();
+    expect(FakeWorker.created).toHaveLength(4);
+    expect(FakeWorker.created.slice(2).every((w) => w.terminated)).toBe(true);
   });
 
   it("estimates the days and the Safe Browsing checks with the plan values of the install (I5)", async () => {

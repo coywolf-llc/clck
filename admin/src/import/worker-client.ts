@@ -35,6 +35,13 @@ export class ImportFailure extends Error {
 
 type Waiter = (message: FromWorker) => void;
 
+/** The worker itself failed (its file did not load, or it threw outside a step). */
+const WORKER_FAILURE: WriteFailure = {
+  status: 0,
+  code: "worker",
+  message: "The file could not be read. Try again.",
+};
+
 export class ImportSession {
   private readonly worker: Worker;
   private waiter: Waiter | null = null;
@@ -43,16 +50,26 @@ export class ImportSession {
   onProgress: ((read: number, total: number) => void) | null = null;
   /** Each batch that is sent, for the progress of the import. */
   onBatch: ((request: WriteRequest) => void) | null = null;
+  private failed = false;
 
   constructor(worker: Worker = createImportWorker()) {
     this.worker = worker;
     this.worker.onmessage = (event: MessageEvent<FromWorker>) => this.dispatch(event.data);
     this.worker.onerror = () => {
-      this.waiter?.({
-        type: "failed",
-        error: { status: 0, code: "worker", message: "The file could not be read. Try again." },
-      });
+      // A worker whose file did not load (an old tab after a deploy, a dropped connection)
+      // fires `error` one time and then answers nothing. The session is dead from here: the
+      // step that waits gets the failure, and every later step fails at once instead of
+      // waiting for an answer that never comes. The screen makes a new session.
+      this.failed = true;
+      const waiter = this.waiter;
+      this.waiter = null;
+      waiter?.({ type: "failed", error: WORKER_FAILURE });
     };
+  }
+
+  /** True after the worker failed. A dead session answers no step: make a new one. */
+  get dead(): boolean {
+    return this.failed;
   }
 
   private dispatch(message: FromWorker): void {
@@ -97,6 +114,10 @@ export class ImportSession {
     expected: T,
   ): Promise<Extract<FromWorker, { type: T }>> {
     return new Promise((resolve, reject) => {
+      if (this.failed) {
+        reject(new ImportFailure(WORKER_FAILURE));
+        return;
+      }
       this.waiter = (answer) => {
         if (answer.type === expected) resolve(answer as Extract<FromWorker, { type: T }>);
         else if (answer.type === "failed") reject(new ImportFailure(answer.error));

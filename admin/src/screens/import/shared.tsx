@@ -5,7 +5,7 @@ import { ApiError, apiFetch, errorMessage } from "../../api/client";
 import { ConfirmDialog } from "../../components/dialog";
 import { TableWrap } from "../../components/table";
 import type { ReservationText } from "../../import/engine";
-import { ImportFailure } from "../../import/worker-client";
+import { ImportFailure, ImportSession } from "../../import/worker-client";
 
 /**
  * What the import screens share (docs/plan-phase-5.md, Task 6): the YOURLS screen of
@@ -37,6 +37,9 @@ export interface ImportState {
 }
 
 export const OPEN = new Set(["running", "paused"]);
+
+/** "Run the dry run" before a file is chosen: shown at the file field, which takes the focus. */
+export const NO_FILE = "Choose a file first.";
 
 export const STEPS = ["Source", "Settings", "Dry run", "Import", "Verify and cut over"];
 
@@ -107,6 +110,53 @@ export async function loadExisting(
     if (!page.next) return out;
     after = page.next;
   }
+}
+
+/**
+ * The import worker of a screen. A session whose worker failed is dead: it answers no step
+ * (Phase 5 review, F6: the screen then waited for ever, with every control off). So a failure
+ * with the code `worker` ends the session, and the next step makes a new worker. When a second
+ * worker fails too, the text says to reload the page (the files of this tab are old, or the
+ * connection is gone).
+ */
+export function useImportSession() {
+  const session = useRef<ImportSession | null>(null);
+  const failures = useRef(0);
+  const drop = () => {
+    session.current?.terminate();
+    session.current = null;
+  };
+  useEffect(() => drop, []);
+  return {
+    /** The session, or a new one when there is none or the last one is dead. */
+    worker(): ImportSession {
+      if (session.current?.dead) drop();
+      session.current ??= new ImportSession();
+      return session.current;
+    },
+    /**
+     * After a step that failed: ends a session whose worker failed. Returns the text to show,
+     * and whether the worker failed (the dry run that it held is gone with it).
+     */
+    failed(error: unknown): { message: string; code: string; workerLost: boolean } {
+      const f = failureOf(error).failure;
+      if (f.code !== "worker") return { message: f.message, code: f.code, workerLost: false };
+      drop();
+      failures.current += 1;
+      return {
+        message:
+          failures.current >= 2
+            ? "The file could not be read again. Reload the page, then choose the file again."
+            : f.message,
+        code: f.code,
+        workerLost: true,
+      };
+    },
+    /** After a step that ended well. */
+    ok(): void {
+      failures.current = 0;
+    },
+  };
 }
 
 /** Turns an API error into the failure that the worker passes on. */

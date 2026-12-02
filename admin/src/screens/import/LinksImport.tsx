@@ -7,7 +7,7 @@ import { apiFetch, errorMessage } from "../../api/client";
 import { TypedConfirmDialog } from "../../components/dialog";
 import { ErrorSummary, Field, type Problem } from "../../components/forms";
 import type { LinksDetected, LinksDryRunDone, WriteRequest } from "../../import/engine";
-import { ImportFailure, ImportSession } from "../../import/worker-client";
+import { ImportFailure } from "../../import/worker-client";
 import { useApp } from "../../state";
 import type { SourceProps } from "../Import";
 import { BitlySettingsFields } from "./BitlySettings";
@@ -23,6 +23,7 @@ import {
   type ImportState,
   ImportSteps,
   loadExisting,
+  NO_FILE,
   n,
   OPEN,
   OpenRunNote,
@@ -35,6 +36,7 @@ import {
   stopImportRun,
   time,
   timeZones,
+  useImportSession,
 } from "./shared";
 
 /**
@@ -92,18 +94,14 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
   const [reauth, setReauth] = useState(false);
   const [askReset, setAskReset] = useState(false);
   const [stopping, setStopping] = useState<RunView | null>(null);
-  const session = useRef<ImportSession | null>(null);
+  const importSession = useImportSession();
   const resetAnswer = useRef<((typed: string | null) => void) | null>(null);
   const pauseAsked = useRef(false);
   const zones = useMemo(timeZones, []);
   // The plan values of the install (`GET /me`): the estimates of the dry run use them.
   const freePlan = me.freePlanValues !== false;
 
-  const worker = (): ImportSession => {
-    session.current ??= new ImportSession();
-    return session.current;
-  };
-  useEffect(() => () => session.current?.terminate(), []);
+  const worker = importSession.worker;
   // "Go on with it" from the screen of another source: the file comes next.
   useEffect(() => {
     if (props.goOn?.kind === kind) document.getElementById("import-file")?.focus();
@@ -172,6 +170,7 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
     w.onProgress = onReadProgress;
     try {
       const found = await w.detectLinks(kind, chosen);
+      importSession.ok();
       setDetected(found);
       if (found.kind === "bitly" && form.host === "") {
         // The default short domain is the CLCK domain's own name, when the file has it.
@@ -180,7 +179,8 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
         }
       }
     } catch (e) {
-      const f = failureOf(e).failure;
+      // A worker that failed is ended here, so choosing the file again makes a new one.
+      const f = importSession.failed(e);
       if (f.code === "file") showFileError(f.message);
       else setProblem(f.message);
     } finally {
@@ -192,8 +192,7 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
   /** The problems of the form before a dry run, each with its field. */
   const formProblems = (): Problem[] => {
     const out: Problem[] = [];
-    if (!file) out.push({ field: "import-file", message: "Choose a file." });
-    else if (fileError) out.push({ field: "import-file", message: fileError });
+    if (fileError) out.push({ field: "import-file", message: fileError });
     if (kind === "csv" && !TimeZone.parse(form.timeZone.trim())) {
       out.push({
         field: "import-time-zone",
@@ -211,9 +210,18 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
 
   const runDryRun = async (event?: Event) => {
     event?.preventDefault();
+    // The button stays focusable while a step runs (`aria-disabled`), so the guard is here.
+    if (busy !== null) return;
+    if (!file) {
+      // The button is on before a file is chosen, and says what is missing, at the field.
+      setProblems([]);
+      setFileError(NO_FILE);
+      document.getElementById("import-file")?.focus();
+      return;
+    }
     const found = formProblems();
     setProblems(found);
-    if (found.length > 0 || !file) return;
+    if (found.length > 0) return;
     setBusy("dryRun");
     setOutcome(null);
     setProblem(null);
@@ -235,11 +243,12 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
       });
       // The key of the settings that this dry run used. A first dry run that finds case
       // collisions blocks the import: the owner picks for each group, and runs it again.
+      importSession.ok();
       setDry(result);
       setDryKey(key);
       await loadState();
     } catch (e) {
-      const f = failureOf(e).failure;
+      const f = importSession.failed(e);
       if (f.code === "file") showFileError(f.message);
       else setProblem(f.message);
     } finally {
@@ -262,7 +271,12 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
     else if (f.code === "budget_reached")
       setOutcome({ kind: "budget", retryAt: f.retryAt ?? null });
     else if (f.code === "paused") setOutcome({ kind: "paused" });
-    else setOutcome({ kind: "error", message: f.message });
+    else {
+      // A worker that failed held the dry run: it is gone, and the next dry run makes a new one.
+      const lost = importSession.failed(e);
+      if (lost.workerLost) setDry(null);
+      setOutcome({ kind: "error", message: lost.message });
+    }
   };
 
   /** Asks for the domain name before `reset`. Resolves with the typed name, or null. */
@@ -586,7 +600,7 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
                 type="submit"
                 id="import-dry-run"
                 class="button primary"
-                disabled={disabled || !file}
+                aria-disabled={disabled ? "true" : undefined}
               >
                 {dry ? "Run the dry run again" : "Run the dry run"}
               </button>

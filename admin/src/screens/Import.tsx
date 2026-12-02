@@ -14,7 +14,6 @@ import { codeInputProps, Field } from "../components/forms";
 import { PageHeading } from "../components/page";
 import { TableWrap } from "../components/table";
 import type { DryRunDone, WriteRequest } from "../import/engine";
-import { ImportSession } from "../import/worker-client";
 import { type DomainInfo, useApp } from "../state";
 import { LinksImport } from "./import/LinksImport";
 import {
@@ -27,6 +26,7 @@ import {
   ImportSteps,
   Issue,
   loadExisting,
+  NO_FILE,
   n,
   OPEN,
   OpenRunNote,
@@ -40,6 +40,7 @@ import {
   stopImportRun,
   time,
   timeZones,
+  useImportSession,
 } from "./import/shared";
 
 /**
@@ -219,17 +220,14 @@ function YourlsImport(props: SourceProps) {
   const [progress, setProgress] = useState<Progress | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [reauth, setReauth] = useState(false);
   const [confirm, setConfirm] = useState<null | "before_import" | "remove">(null);
-  const session = useRef<ImportSession | null>(null);
+  const importSession = useImportSession();
   const confirmed = useRef<((typed: string | null) => void) | null>(null);
   const zones = useMemo(timeZones, []);
 
-  const worker = (): ImportSession => {
-    session.current ??= new ImportSession();
-    return session.current;
-  };
-  useEffect(() => () => session.current?.terminate(), []);
+  const worker = importSession.worker;
 
   const loadState = async () => {
     if (!domain) return;
@@ -264,6 +262,7 @@ function YourlsImport(props: SourceProps) {
     setDetected(null);
     setOutcome(null);
     setProblem(null);
+    setFileError(null);
     if (!chosen) return;
     // The open YOURLS run goes on with its settings (an open run of another kind does not).
     const ownOpen = openRun?.kind === "yourls" ? openRun : null;
@@ -273,6 +272,7 @@ function YourlsImport(props: SourceProps) {
     w.onProgress = onReadProgress("Reading the file");
     try {
       const found = await w.detect(chosen);
+      importSession.ok();
       setDetected(found);
       if (found.prefix !== null && !ownOpen)
         setForm((f) => ({ ...f, prefix: found.prefix as string }));
@@ -280,7 +280,8 @@ function YourlsImport(props: SourceProps) {
         setProblem("This file has no YOURLS tables. Make the dump with mysqldump.");
       }
     } catch (e) {
-      setProblem(errorMessage(e));
+      // A worker that failed is ended here, so choosing the file again makes a new one.
+      setProblem(importSession.failed(e).message);
     } finally {
       setBusy(null);
       setProgress(null);
@@ -289,7 +290,14 @@ function YourlsImport(props: SourceProps) {
 
   const runDryRun = async (event?: Event) => {
     event?.preventDefault();
-    if (!file || !domain) return;
+    // The button stays focusable while a step runs (`aria-disabled`), so the guard is here.
+    if (busy !== null || !domain) return;
+    if (!file) {
+      // The button is on before a file is chosen, and says what is missing, at the field.
+      setFileError(NO_FILE);
+      document.getElementById("import-file")?.focus();
+      return;
+    }
     setBusy("dryRun");
     setOutcome(null);
     setProblem(null);
@@ -306,11 +314,12 @@ function YourlsImport(props: SourceProps) {
       // The key of the settings that this dry run used. A first dry run that finds case
       // collisions blocks the import: the owner checks the choice for each group, and runs
       // the dry run again with it.
+      importSession.ok();
       setDry(result);
       setDryKey(JSON.stringify([domain.id, settings]));
       await loadState();
     } catch (e) {
-      setProblem(errorMessage(e));
+      setProblem(importSession.failed(e).message);
     } finally {
       setBusy(null);
       setProgress(null);
@@ -355,7 +364,12 @@ function YourlsImport(props: SourceProps) {
     if (f.code === "reauth_required") setReauth(true);
     else if (f.code === "budget_reached")
       setOutcome({ kind: "budget", retryAt: f.retryAt ?? null });
-    else setOutcome({ kind: "error", message: f.message });
+    else {
+      // A worker that failed held the dry run: it is gone, and the next dry run makes a new one.
+      const lost = importSession.failed(e);
+      if (lost.workerLost) setDry(null);
+      setOutcome({ kind: "error", message: lost.message });
+    }
   };
 
   const runImport = async () => {
@@ -576,6 +590,7 @@ function YourlsImport(props: SourceProps) {
               id="import-file"
               label="mysqldump file"
               hint="The file is read in this browser. It is not uploaded."
+              error={fileError}
             >
               {(aria) => (
                 <input
@@ -729,7 +744,11 @@ function YourlsImport(props: SourceProps) {
               </p>
             </div>
             <div class="cluster">
-              <button type="submit" class="button primary" disabled={disabled || !file}>
+              <button
+                type="submit"
+                class="button primary"
+                aria-disabled={disabled ? "true" : undefined}
+              >
                 {dry ? "Run the dry run again" : "Run the dry run"}
               </button>
               <span class="muted small">The dry run writes nothing.</span>
