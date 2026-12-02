@@ -1920,6 +1920,9 @@ describe("the admin routes of a CSV or Bitly run (Task 5)", () => {
       { key: "yourls_convert", value: "36" },
       { key: "yourls_next_id", value: "50" },
     ]);
+    // The admin reads them (Q54): its dry run skips a slug that YOURLS gave out.
+    const state = await (await client.call("GET", "/runs")).json();
+    expect(state).toMatchObject({ yourls: { nextId: "50", convert: 36 } });
   });
 
   it("needs a fresh session to start and to stop, and refuses a second open run (409)", async () => {

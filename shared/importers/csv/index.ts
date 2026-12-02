@@ -502,7 +502,7 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
     },
     blockers: [...f.blockers],
   };
-  return { report, rows, links, otherAddresses };
+  return { report, rows, links, otherAddresses, collisions: plan.collisions };
 }
 
 /**

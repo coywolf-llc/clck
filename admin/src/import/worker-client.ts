@@ -1,11 +1,21 @@
 import type { ExistingLink, ImportSummary, LinkWriteResult } from "../../../shared/importers/types";
 import type { DetectResult } from "../../../shared/importers/yourls/detect";
 import type { YourlsSettings } from "../../../shared/importers/yourls/index";
-import type { DryRunDone, FromWorker, ToWorker, WriteFailure, WriteRequest } from "./engine";
+import type {
+  DryRunDone,
+  FromWorker,
+  LinksDetected,
+  LinksDryRunDone,
+  LinksSettings,
+  ReservationText,
+  ToWorker,
+  WriteFailure,
+  WriteRequest,
+} from "./engine";
 
 /**
- * The page side of the import worker: one method for each operation, and the batches that
- * the worker asks the page to send. The worker is a module Web Worker from the same origin
+ * The page side of the import worker: one method for each operation of each kind (a YOURLS
+ * dump, or a CSV file or Bitly export), and the batches that the worker asks the page to send. The worker is a module Web Worker from the same origin
  * (`new Worker(new URL(…, import.meta.url), { type: "module" })`), which Vite builds to a file
  * of /admin/workers/, served by the Worker with its own CSP (src/routes/admin-shell.ts).
  */
@@ -117,6 +127,37 @@ export class ImportSession {
         now: Date.now(),
       },
       "dryRunDone",
+    );
+    return answer.result;
+  }
+
+  /** The header of a CSV file or of a Bitly export. Throws ImportFailure (code `file`). */
+  async detectLinks(kind: LinksSettings["kind"], file: Blob): Promise<LinksDetected> {
+    return (await this.run({ type: "detectLinks", kind, file }, "detectedLinks")).result;
+  }
+
+  /** The dry run of a CSV file or a Bitly export. Throws ImportFailure (code `file`). */
+  async dryRunLinks(o: {
+    file: File;
+    settings: LinksSettings;
+    caseSensitive: boolean;
+    existing: Map<string, ExistingLink>;
+    hostname: string;
+    reservation: ReservationText | null;
+  }): Promise<LinksDryRunDone> {
+    const answer = await this.run(
+      {
+        type: "dryRunLinks",
+        file: o.file,
+        fileName: o.file.name,
+        settings: o.settings,
+        caseSensitive: o.caseSensitive,
+        existing: [...o.existing],
+        now: Date.now(),
+        hostname: o.hostname,
+        reservation: o.reservation,
+      },
+      "linksDryRunDone",
     );
     return answer.result;
   }

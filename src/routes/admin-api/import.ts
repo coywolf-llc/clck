@@ -35,6 +35,7 @@ import {
   listImportRuns,
   listOpenRuns,
   type OpenRunRow,
+  yourlsReservation,
 } from "../../db/import-runs";
 import type { DomainRow, ImportRunRow } from "../../db/types";
 import { json, jsonError } from "../../http/errors";
@@ -661,13 +662,16 @@ export function importRoutes(app: AdminApp): void {
     });
   });
 
-  // The runs of the domain, the import that the domain holds, and today's budget.
+  // The runs of the domain, the import that the domain holds, today's budget, and the YOURLS
+  // keyword numbers of the domain (Q54): the dry run of a CSV or Bitly file skips a slug that
+  // YOURLS gave out and that is not a link.
   app.get("/domains/:domainId/import/runs", async (c) => {
     const domain = c.get("domain");
     const ctx = stepContext(c, 0);
-    const [runs, state] = await Promise.all([
+    const [runs, state, reservation] = await Promise.all([
       listImportRuns(c.env.DB, domain.id),
       readRunState(ctx),
+      yourlsReservation(c.env.DB, domain.id),
     ]);
     const holder = state.holder;
     const holderRun =
@@ -685,6 +689,9 @@ export function importRoutes(app: AdminApp): void {
         allowed: config.d1WriteBudget === 0 ? null : Math.max(0, Math.floor(state.allowed)),
         resetsAt: iso(nextMidnight(ctx.now)),
       },
+      yourls: reservation
+        ? { nextId: reservation.nextId.toString(), convert: reservation.convert }
+        : null,
     });
   });
 

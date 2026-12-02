@@ -698,7 +698,7 @@ To turn the check off again, delete the key: `npm run cf -- secrets delete SAFE_
 |---|---|
 | You make one link (admin, `POST /api/v1/links`, YOURLS `shorturl`), or change a destination or the targeting | One request before the save. A match refuses the save with `422` (`unsafe_destination`, with the field and the threat type), for every role. No match: the link is saved as `ok`. When the check fails (Google does not answer in 2 seconds, an error, or a refused key), the save goes on and the link is `pending`. |
 | Bulk create (`POST /api/v1/links/bulk`) | With the Paid plan values (`D1_WRITE_BUDGET=0`), the same check in the request, for every link. One match refuses the whole request. With the Free plan values, the links are saved as `pending` without a request (100 links can need 3,000 hashes, too much CPU time for one request there), and the checks run checks them. |
-| A YOURLS import | No check in the request. Imported links have no result. The checks run checks them over time. |
+| An import (YOURLS, Bitly, or CSV) | No check in the request. Imported links have no result, and they redirect before their check. The checks run checks them over time. The dry run of a Bitly or CSV import shows how many days that takes. |
 | The checks run, each day at 06:47 UTC | `flagged` links first (so each run checks them again, see below), then `pending` links, then links without a result (imported, made without a key, or queued with **Check on the next run**), then the links whose last check is the oldest. A destination that turns bad later is found this way, and a flag that Google removed is cleared. |
 
 With the Free plan values, a run computes at most 40 hashes, so it checks about 4 to 10 links a day (a link with one destination needs 4 to 10 hashes in most cases, and 30 at most). The share is small because the run must fit in 10 ms of CPU time (see [Plan limits](#plan-limits)). With the Paid plan values, a run checks for up to 10 minutes. An install on the Free plan that makes many links a day with bulk create should not set the key, or should use the Paid plan: links that wait for more than 24 hours get a page (below).
@@ -1247,7 +1247,7 @@ If the first value is `SYSTEM`, the time zone is the second value. Note it. For 
 ### 2. Run the dry run in the admin
 
 1. Open **Import** in the admin.
-2. Choose the domain in **Import into**.
+2. Choose the domain in **Import into**, and **YOURLS database dump** in **What do you import?**
 3. Choose the `yourls.sql` file. The file is read in your browser. It is not uploaded, so the IP address columns of YOURLS never leave your computer.
 4. Check the settings:
    - **Table prefix**: as found in the dump.
@@ -1282,7 +1282,7 @@ If the dates of the links are wrong after an import, the MySQL time zone was wro
 
 An import of another file, or of the same file with other settings (the table prefix, `YOURLS_URL_CONVERT`, the PHP time zone, the breakdowns, or a choice of the report), first removes the imported clicks of the earlier import. You type the domain name to confirm. If you cancel, nothing changes.
 
-A domain has one open import at a time. While an import is not finished, an import of another file or with other settings does not start, and nothing is written: the admin and the command line say so. Finish the open import first: choose its file with the same settings, and select **Resume the import** (on the command line, run its command again).
+A domain has one open import at a time, of any kind (YOURLS, Bitly, or CSV). While an import is not finished, an import of another file or with other settings does not start, and nothing is written: the admin and the command line say so. **Import** names the open import. Finish it: choose its file with the same settings, and select **Resume the import** (on the command line, run its command again). Or end it with **Stop this import** (see [Stop an import](#stop-an-import)).
 
 ### 4. Verify and cut over
 
@@ -1394,6 +1394,117 @@ Bitly's help pages list the fields of the export, but not its header row. The CL
 4. Send the CLCK project two things: the header line of step 3 (the line with the column names), and the `xxd` lines of step 2 up to the end of that header line (the first `0a`, or `0d 0a`). Do not send the lines after the header: they have your links. If the file has lines before the header, send those lines only when they have no link or name in them.
 
 CLCK expects these columns, in any order: `Link, Custom Link, Date Created, Title, Destination URL, Engagements, Status`, or the older names `Bitlink, Custom Bitlink, Date Created, Title, Long URL, Clicks for all time, Status`. `Link` and `Destination URL` are needed. When the import does not find such a header row in the first 10 lines of the file, it stops and says "This file is not a Bitly export", and lists the columns that it expects.
+
+### The file
+
+A small example of the columns that CLCK reads. Other columns (an `IP` column, for example) are never read, and they never leave your computer.
+
+```csv
+Link,Custom Link,Date Created,Title,Destination URL,Engagements,Status
+https://go.example.com/3xYzAbC,https://go.example.com/launch,11/28/2026,Launch,https://example.com/launch?utm_source=news,120,Active
+https://go.example.com/4aBcDeF,,11/27/2026,Pricing,https://example.com/pricing,7,Active
+https://go.example.com/7gOnE00,,11/23/2026,Old promo,https://example.com/old,50,Deleted
+```
+
+- **Link** and **Custom Link**: each short link with one back-half becomes a CLCK link with that back-half as its slug. A row with a custom back-half becomes two links with the same destination, so both old addresses go on to work. The click count goes on the custom one.
+- **Date Created**: a day with no time. It is read as 12:00 UTC. `M/D/YYYY` and `YYYY-MM-DD` are read. When a date of the file has a first number over 12, the whole file is read with the day first. A file with both forms stops the dry run, and the text names a line of each.
+- **Destination URL**: the destination. `utm_*` values move to the UTM fields of the link.
+- **Engagements**: the click count (see the click counts below).
+- **Status** `Deleted`: the link is deleted at Bitly. By default each of its back-halves is made as a deleted link: it never redirects, and no new link can take its slug, so an old address never points somewhere new.
+
+### Import in the admin
+
+1. Open **Import** in the admin.
+2. Choose the domain in **Import into**, and **Bitly export** in **What do you import?**
+3. Choose the file. It is read in your browser. It is not uploaded. It must be UTF-8, with commas between the cells, and at most 64 MB.
+4. Check the settings:
+   - **Short domain of the links**: the dry run lists every short domain of the file with its rows. Choose the domain of your own links. The default is the domain that you import into, when the file has it. Links on another short domain are skipped.
+   - **Dates such as 3/4/2026**: month first or day first. It shows only when no date of the file decides it. Check the samples of the dry run.
+   - **Links that are deleted at Bitly**: **Keep the slug taken** (the default) or **Skip them**. A deleted link is never made as a live link.
+   - **Click counts**: **Import the click counts of the file**, **Keep the click counts that CLCK has**, or **Set the click counts to 0** (see [Click counts of a Bitly or CSV import](#click-counts-of-a-bitly-or-csv-import)).
+   - **Rows to write each day**: optional.
+5. Select **Run the dry run**. It writes nothing.
+6. Read the report, then select **Start import**. The admin asks you to sign in again when your sign-in is older than 15 minutes.
+
+The report has the counts, and lists with the line of the file: the rows that are renamed, kept, or skipped, with the reason; the click counts that change, with the old and the new number; the rows without a click count or a readable date; the old addresses that will go to another destination; the short domains of the file; the date samples; the rows to write and the days that they take; and, with a Safe Browsing key, the days that the checks run needs for the new links. **Download dry-run report (CSV)** saves every row.
+
+**Case.** Bitly back-halves are case-sensitive, and a CLCK domain is not, by default. Two back-halves that are the same in lowercase (for example `Promo` and `promo`) are a case collision. The dry run lists each group, and you choose the one that keeps the slug (**Keep the first one of each group** chooses them all). The import cannot start until each group has a choice. The other back-half of a group is skipped or renamed, and its old address still works, because CLCK compares slugs without case: it then goes to the destination of the link that kept the slug. The dry run lists these addresses with both destinations. To keep every back-half, make the domain case-sensitive in **Domains and API** before it has links, then run the dry run again.
+
+### What is not imported from Bitly
+
+- Tags, the click history for each day, and the click log: the export does not have them. The link analytics of an imported link starts empty. Its click count is in **Clicks, all time**.
+- Links on another short domain than the one that you choose, such as `bit.ly`.
+- A back-half longer than 100 characters, or with characters that CLCK does not allow (unless you choose **Rename with a -1 suffix**), and a back-half that is a reserved path (for example `admin`).
+
+## Import a CSV file
+
+The generic CSV import makes links from any list: an export of another shortener, or a sheet that you made. Only the owner imports.
+
+### The file
+
+The first row names the columns, in any order, without case. `slug` and `destination` are needed. Other columns are not read, and the dry run lists their names.
+
+| Column | What it becomes |
+|---|---|
+| `slug` | The slug. A row with an empty slug is skipped: no random slug is made, so a second import of the file makes no new links. |
+| `destination` | The destination. `utm_*` values move to the UTM fields of the link. |
+| `title` | The title. A longer title is cut to 200 characters. |
+| `tags` | Tags, split at `,` and `;`, in lowercase. A row with more than 20 tags, or a tag longer than 40 characters, is skipped. |
+| `created_at` | The date: `2026-11-28`, `2026-11-28T10:00:00Z`, `2026-11-28T10:00:00+01:00`, or `2026-11-28 10:00:00`. A value with no offset is read in the time zone of the settings. An empty or unreadable date, or one after tomorrow: a new link gets the time when its import started, and a link that is already imported keeps its date. |
+| `clicks` | The click count: a whole number. An empty cell or another text keeps the number that the link has (a new link starts at 0). |
+| `note` | The note. A longer note is cut to 1,000 characters. |
+
+A small example:
+
+```csv
+slug,destination,title,tags,created_at,clicks,note
+launch,https://example.com/launch?utm_source=news,Launch day,"news;launch",2026-11-28,120,From the old shortener
+pricing,https://example.com/pricing,Pricing,,2026-11-27 09:30:00,7,
+```
+
+The file must be UTF-8 text with commas between the cells (in a spreadsheet program: **CSV UTF-8 (comma delimited)**), at most 64 MB and 200,000 rows. The reader is strict: a file in another encoding, with semicolons or tabs between the cells, or with a broken quote stops the dry run, and the text names the line. Nothing is guessed, because a guess could put a destination on the wrong slug. A row with more or fewer cells than the header is skipped, and none of its cells is read. A cell that starts with `=` is text, never a formula.
+
+### Import in the admin
+
+1. Open **Import** in the admin.
+2. Choose the domain in **Import into**, and **CSV file** in **What do you import?**
+3. Choose the file. It is read in your browser. It is not uploaded.
+4. Check the settings:
+   - **Time zone of the dates**: for a `created_at` value with no offset. Default `UTC`.
+   - **Click counts**: see [Click counts of a Bitly or CSV import](#click-counts-of-a-bitly-or-csv-import).
+   - **Add tags to links that exist**: off by default. Off: only the links that the import makes get the tags of the file. On: a link that an earlier CSV import made also gets the tags that it does not have, up to 20 tags. No tag is removed, so a tag that you removed in CLCK comes back only with this setting.
+   - **Rows to write each day**: optional.
+5. Select **Run the dry run**. It writes nothing. Read the report (as for Bitly, above), and make the choices of **Needs a decision**.
+6. Select **Start import**.
+
+### What is not imported from a CSV file
+
+- Columns other than the seven above.
+- Clicks for each day: a click count goes into **Clicks, all time**, and the link analytics of an imported link starts empty.
+- Rows without a slug, with a destination that is not `http` or `https`, with a slug that is a reserved path or has characters that CLCK does not allow (unless you choose **Rename with a -1 suffix**), or with too many tags.
+
+### What a Bitly or CSV import changes
+
+- A new link gets the source `csv-import` (the links list says **CSV or Bitly import**). It gets no webhook event and no Safe Browsing check in the import: the checks run checks it later, and it redirects before its check.
+- A slug that is a link already is not changed, unless an earlier import of the same kind made it with the same destination. Then only its click count and its date change (and its tags, with **Add tags to links that exist**). Its destination, title, and note stay as they are in CLCK, so the changes that you made stay.
+- A Bitly import and a CSV import never change each other's links, a YOURLS link, or a link made in CLCK. A domain that holds a YOURLS import keeps all of its numbers.
+- The import is safe to run again: a second import of the same file changes nothing. The batches write inside the write budget of the day. At the limit the import pauses: after 00:00 UTC, choose the same file with the same settings, run the dry run, and select **Resume the import**. **Pause after this batch** pauses it by hand.
+
+### Click counts of a Bitly or CSV import
+
+The click count of a link goes into **Clicks, all time**, as clicks from before the import. It is not in any chart. One setting has three values:
+
+| Value | A new link | A link that the same kind of import made before |
+|---|---|---|
+| **Import the click counts of the file** (default when the file has counts) | The number of the file, or 0 when the cell is empty | The number of the file. An empty or bad cell keeps its number. |
+| **Keep the click counts that CLCK has** (default when the file has none) | 0 | Its number does not change. |
+| **Set the click counts to 0** | 0 | 0 |
+
+**Set the click counts to 0** undoes the click counts of an earlier import of the same kind: import the file again with it. It changes only the links of that kind that are in the file. Before the import starts, the admin lists the links that go to 0 and asks you to type the domain name, and the server checks it. **Remove imported clicks** is for a YOURLS import only.
+
+### Stop an import
+
+**Import** names an import that is not finished, of any kind, with **Go on with it** and **Stop this import**. **Stop this import** needs a sign-in younger than 15 minutes, and asks you to confirm. The import takes no more batches. Its links (and the click totals of a YOURLS import) stay. To import the rest later, start the import again with the same file and settings: the links that it made are matched, and nothing is written twice.
 
 ## Update
 

@@ -246,6 +246,11 @@ export interface LinksDryRun {
   links: ImportLink[];
   /** Every old address that goes to another destination; the report has the first 200. */
   otherAddresses: OtherAddress[];
+  /**
+   * Every case collision group, with the pick of the settings (or none); the report has the
+   * first 200. The admin asks for a pick for each group before the import can start.
+   */
+  collisions: PlanCollision[];
 }
 
 /** The counts of the dry run that an import run keeps in `import_runs.report`. */
@@ -355,6 +360,7 @@ export function safetyRuns(
 // Texts
 
 const KEY_WORD: Record<LinkImportKind, string> = { csv: "slug", bitly: "back-half" };
+const KEY_WORDS: Record<LinkImportKind, string> = { csv: "slugs", bitly: "back-halves" };
 
 /** The text of a reason, with the word of the kind: "slug" or "back-half". */
 export function reasonText(reason: RowReason, kind: LinkImportKind): string {
@@ -404,10 +410,9 @@ export const ACTION_TEXT: Record<SlugAction, string> = {
 };
 
 export function blockerText(blocker: LinksBlocker, kind: LinkImportKind): string {
-  const key = KEY_WORD[kind];
   switch (blocker) {
     case "case_collisions":
-      return `Some ${key}s are the same in lowercase, and this domain is not case-sensitive. Choose which one keeps each slug, or make the domain case-sensitive while it has no links.`;
+      return `Some ${KEY_WORDS[kind]} are the same in lowercase, and this domain is not case-sensitive. Choose which one keeps each slug, or make the domain case-sensitive while it has no links.`;
     case "time_zone":
       return "The time zone is not a time zone. Use a name such as UTC or America/Chicago.";
     case "no_host":
@@ -421,7 +426,7 @@ export function blockerText(blocker: LinksBlocker, kind: LinkImportKind): string
  */
 export function collisionNote(kind: LinkImportKind): string {
   const key = KEY_WORD[kind];
-  return `This domain is not case-sensitive, and the ${key}s of this file are. A domain can become case-sensitive only while it has no links: to keep every ${key}, stop here and make the domain case-sensitive first (Domains and API). Else the old address of a ${key} that is skipped or renamed still works, because CLCK compares slugs without case, and it now goes to the destination of the link that keeps the slug.`;
+  return `This domain is not case-sensitive, and the ${KEY_WORDS[kind]} of this file are. A domain can become case-sensitive only while it has no links: to keep every ${key}, stop here and make the domain case-sensitive first (Domains and API). Else the old address of a ${key} that is skipped or renamed still works, because CLCK compares slugs without case, and it now goes to the destination of the link that keeps the slug.`;
 }
 
 /** What the dry run says about Safe Browsing (Q149). */

@@ -391,7 +391,7 @@ export const SOURCE_LABELS: Record<string, string> = {
   api: "API",
   emdash: "EmDash",
   "yourls-import": "YOURLS import",
-  "csv-import": "CSV import",
+  "csv-import": "CSV or Bitly import",
 };
 
 /** The answer of `POST …/links` and of "Add channel": the main link first. */

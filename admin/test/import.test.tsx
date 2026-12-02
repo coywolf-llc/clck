@@ -7,7 +7,8 @@ import { createEngine, type FromWorker, type ToWorker } from "../src/import/engi
 import { goTo, type Handler, ME, memberMe, mockApi } from "./helpers";
 
 /**
- * The import screen (docs/plan-phase-2.md, Task 12). The Web Worker runs in the test's own
+ * The import screen with a YOURLS dump (docs/plan-phase-2.md, Task 12). The CSV and Bitly
+ * steps of Phase 5 are in import-links.test.tsx. The Web Worker runs in the test's own
  * thread here (the same engine as admin/src/import-worker.ts), with the real importer core
  * and the fixture dump. The admin API is mocked.
  */
@@ -154,9 +155,13 @@ describe("Import screen", () => {
   it("reads the dump in a module worker of the same origin, and the dry run writes nothing", async () => {
     const { calls } = mockApi(routes());
     render(<App />);
+    expect(await screen.findByRole("heading", { level: 1, name: "Import links" })).toBeTruthy();
+    // Step 1 is the source (Phase 5): a YOURLS dump is the first choice.
+    const source = screen.getByRole("group", { name: "What do you import?" });
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Import from YOURLS" }),
-    ).toBeTruthy();
+      (within(source).getByRole("radio", { name: /YOURLS database dump/ }) as HTMLInputElement)
+        .checked,
+    ).toBe(true);
     const steps = screen.getByRole("list", { name: "Import steps" });
     expect(within(steps).getAllByRole("listitem")).toHaveLength(5);
     expect(steps.querySelector('[aria-current="step"]')?.textContent).toContain("Source");
@@ -352,7 +357,7 @@ describe("Import screen", () => {
     mockApi(routes({ "GET /me": () => ({ body: memberMe({ 1: "editor" }) }) }));
     render(<App />);
     expect(await screen.findByRole("link", { name: "Links" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Import from YOURLS" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Import links" })).toBeNull();
     expect(FakeWorker.created).toHaveLength(0);
   });
 });
