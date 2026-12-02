@@ -15,6 +15,60 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
     },
   };
+  const targeting = {
+    type: ["object", "null"],
+    description:
+      "Targeting rules and an A/B split. The first rule whose countries and devices both match gives the destination. When no rule matches, the split picks a variant by the visitor. Else the link's own destination. At most 16 KB of JSON. null removes it.",
+    properties: {
+      rules: {
+        type: "array",
+        maxItems: 10,
+        items: {
+          type: "object",
+          required: ["id", "destination"],
+          properties: {
+            id: {
+              type: "string",
+              pattern: "^[a-z0-9]{1,8}$",
+              description: "Used one time in the link (rules and variants). Clicks store it.",
+            },
+            countries: {
+              type: "array",
+              maxItems: 50,
+              items: { type: "string", pattern: "^[A-Z0-9]{2}$" },
+              description: "Two-letter codes as Cloudflare sends them, for example DE.",
+            },
+            devices: { type: "array", items: { enum: ["desktop", "mobile", "tablet"] } },
+            destination: { type: "string", format: "uri" },
+          },
+          description: "A rule needs at least one country or one device.",
+        },
+      },
+      split: {
+        type: "array",
+        description: "2 to 4 variants, or none.",
+        maxItems: 4,
+        items: {
+          type: "object",
+          required: ["id", "weight"],
+          properties: {
+            id: { type: "string", pattern: "^[a-z0-9]{1,8}$" },
+            weight: {
+              type: "integer",
+              minimum: 1,
+              maximum: 100,
+              description: "The weights are shares of their sum.",
+            },
+            destination: {
+              type: ["string", "null"],
+              format: "uri",
+              description: "null: the link's own destination.",
+            },
+          },
+        },
+      },
+    },
+  };
   const link = {
     type: "object",
     required: ["id", "slug", "short_url", "destination"],
@@ -42,6 +96,32 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
       created_at: { type: "string", format: "date-time" },
       updated_at: { type: "string", format: "date-time" },
+      expires_at: {
+        type: ["string", "null"],
+        format: "date-time",
+        description: "After this time the link no longer redirects.",
+      },
+      max_clicks: {
+        type: ["integer", "null"],
+        description: "The link no longer redirects after this many counted clicks.",
+      },
+      counted_clicks: {
+        type: "integer",
+        description:
+          "The clicks that count toward max_clicks: since the limit was set, without bots.",
+      },
+      has_password: {
+        type: "boolean",
+        description: "The link asks for a password. The password is never returned.",
+      },
+      preview: { type: "boolean", description: "The link shows a preview page first." },
+      path_passthrough: {
+        type: "boolean",
+        description: "The rest of the request path is added to the destination's path.",
+      },
+      targeting: { $ref: "#/components/schemas/Targeting" },
+      active: { type: "boolean", description: "False when the link no longer redirects." },
+      inactive_reason: { enum: ["expired", "limit_reached", null] },
     },
   };
   const linkInput = {
@@ -77,6 +157,34 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         description:
           "Channel keys (GET /utm-templates). One more link for each channel, in one group with the main link. Its slug is <main slug>-<channel suffix>. The channel sets utm_source and utm_medium. Its other values are those of the main link. A key given two times counts one time. At most 10 channels.",
       },
+      expires_at: {
+        type: ["string", "null"],
+        format: "date-time",
+        description:
+          "An ISO time with a time zone, at least 1 minute ahead. After it the link no longer redirects. null: never.",
+      },
+      max_clicks: {
+        type: ["integer", "null"],
+        minimum: 1,
+        maximum: 1_000_000_000,
+        description:
+          "The link no longer redirects after this many clicks, counted from when the limit is set. Bots do not count. Small limits are approximate: requests at the same moment can pass the limit. null: no limit.",
+      },
+      password: {
+        type: ["string", "null"],
+        writeOnly: true,
+        minLength: 12,
+        maxLength: 256,
+        description:
+          "Visitors type it before the redirect. Stored as a hash, never returned. null removes it. Not taken by POST /links/bulk. Channel links get the same password.",
+      },
+      preview: { type: "boolean", description: "Show a page with the destination first." },
+      path_passthrough: {
+        type: "boolean",
+        description:
+          "Add the rest of the request path to the destination's path: /gh/clck/issues with the destination https://github.com/coywolf goes to https://github.com/coywolf/clck/issues.",
+      },
+      targeting: { $ref: "#/components/schemas/Targeting" },
     },
   };
   const madeLink = {
@@ -212,7 +320,15 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
     properties: {
       error: {
         type: "object",
-        properties: { code: { type: "string" }, message: { type: "string" } },
+        properties: {
+          code: { type: "string" },
+          message: { type: "string" },
+          field: {
+            type: "string",
+            description:
+              "The field of the problem, when there is one, for example slug or targeting.rules.2.countries.",
+          },
+        },
       },
     },
   };
@@ -392,6 +508,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         BulkMade: bulkMade,
         ItemsError: itemsError,
         Error: error,
+        Targeting: targeting,
         Totals: totals,
         Report: report,
         LinkReport: linkReport,
@@ -408,6 +525,13 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
           parameters: ["q", "tag", "source", "campaign", "channel", "cursor"]
             .map((name) => ({ name, in: "query", schema: { type: "string" } }))
             .concat([
+              {
+                name: "state",
+                in: "query",
+                schema: { enum: ["active", "expired", "limit_reached"] },
+                description:
+                  "active: links that redirect. expired: links after their expiry. limit_reached: links that used their click limit.",
+              } as never,
               {
                 name: "group",
                 in: "query",
@@ -457,7 +581,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             },
             "400": {
               description:
-                "Not valid: invalid_request, invalid_destination, invalid_utm, invalid_tag, slug_invalid, slug_reserved, unknown_template, unknown_channel, external_key_too_long",
+                "Not valid: invalid_request, invalid_destination, invalid_utm, invalid_tag, slug_invalid, slug_reserved, unknown_template, unknown_channel, external_key_too_long, invalid_expiry, invalid_max_clicks, invalid_password, invalid_targeting (field names the place of the problem)",
               content: { "application/json": { schema: error } },
             },
             "409": {
@@ -503,7 +627,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             },
             "400": {
               description:
-                "too_many_links (more than 100 links, channel links counted), invalid_request, or failed items (the codes of POST /links, and duplicate_in_request for a slug or a key that is two times in the request). At least one failed item is a 400.",
+                "too_many_links (more than 100 links, channel links counted), invalid_request, or failed items (the codes of POST /links, duplicate_in_request for a slug or a key that is two times in the request, and password_in_bulk for an item with a password). At least one failed item is a 400.",
               content: {
                 "application/json": { schema: { $ref: "#/components/schemas/ItemsError" } },
               },
@@ -546,7 +670,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         patch: {
           summary: "Change a link",
           description:
-            'Scope: links:write. Only the fields in the request change. A destination change is kept in the history. A destination change of a link in a group changes every link of the group and the group, with one history row for each link: the links of a group always have one destination. In `utm`, only the fields that you send change: a field set to null or "" is removed, the other fields keep their values, and `extra`, when you send it, replaces all custom parameters. `utm: null` removes all UTM values. The slug and the external key cannot change, and a template and channels are used only when a link is made: a request with `slug`, `external_key`, `template`, or `channels` gets 400.',
+            'Scope: links:write. Only the fields in the request change. A destination change is kept in the history. A destination change of a link in a group changes every link of the group and the group, with one history row for each link: the links of a group always have one destination. In `utm`, only the fields that you send change: a field set to null or "" is removed, the other fields keep their values, and `extra`, when you send it, replaces all custom parameters. `utm: null` removes all UTM values. `null` removes an expiry, a click limit, a password, or the targeting. A click limit on a link that had none counts from 0; a new limit on a link with a limit keeps the count. A new password also ends the lock of the password form. The slug and the external key cannot change, and a template and channels are used only when a link is made: a request with `slug`, `external_key`, `template`, or `channels` gets 400.',
           parameters: [id],
           requestBody: {
             content: { "application/json": { schema: { $ref: "#/components/schemas/LinkInput" } } },

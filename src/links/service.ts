@@ -2,7 +2,11 @@ import * as v from "valibot";
 import { isSequentialKeyword } from "../../shared/importers/yourls/keywords";
 import {
   checkDestination as checkDestinationRule,
+  checkExpiresAt,
+  checkLinkPassword,
+  checkMaxClicks,
   checkUtm,
+  isoTimeMs,
   LinkRuleError,
 } from "../../shared/link-rules";
 import {
@@ -21,8 +25,10 @@ import {
   SLUG_PROBLEM_TEXT,
   slugProblem,
 } from "../../shared/slug";
+import { checkTargeting, parseTargeting, type Targeting } from "../../shared/targeting";
 import { applyTemplate } from "../../shared/templates";
 import { UTM_FIELDS, type Utm, UtmError, type UtmInput } from "../../shared/utm";
+import { hashPassword } from "../auth/password";
 import { yourlsReservation } from "../db/import-runs";
 import {
   type ChannelListMode,
@@ -31,10 +37,14 @@ import {
   findLinkById,
   findLinkBySlug,
   insertLink,
+  LINK_STATES,
   type LinkChanges,
+  type LinkState,
   type ListFilter,
   listLinks,
   listLinksByClicks,
+  type NewLink,
+  type PasswordAudit,
   softDeleteLink,
   tagsForLinks,
   updateLinkWithEvent,
@@ -42,6 +52,7 @@ import {
 import { isUniqueViolation } from "../db/query";
 import { findTemplate, templateUtm } from "../db/templates";
 import type { DomainRow, LinkRow, LinkSource, QueryMode, StatusCode } from "../db/types";
+import type { AppEnv } from "../env";
 import { newEventId } from "../webhooks/deliver";
 import type { EventField } from "../webhooks/events";
 
@@ -90,6 +101,26 @@ export class ItemsError extends ServiceError {
 export interface Actor {
   userId: number | null;
   source: LinkSource;
+  /** The browser and OS of the request (`uaSummary()`), for an audit row. Never the full agent. */
+  ua?: string | null;
+}
+
+/**
+ * Hashes a link password (Q102) with `hashPassword()` of src/auth/password.ts: PBKDF2-SHA256
+ * at 100,000 iterations over an HMAC with a key from `ENCRYPTION_KEY`, as for an account
+ * password. About 7 ms of CPU time, so a request hashes a password at most one time.
+ */
+export type HashPassword = (password: string) => Promise<string>;
+
+/** The hash function of the routes. Tests pass their own to count the calls. */
+export function linkPasswordHasher(env: AppEnv): HashPassword {
+  return (password) => hashPassword(env, password);
+}
+
+/** The hash function of a request with a password. A route that takes one must pass it. */
+export function requireHasher(hash: HashPassword | undefined): HashPassword {
+  if (!hash) throw new Error("A link password needs the hash function of the route.");
+  return hash;
 }
 
 export interface LinkView {
@@ -111,6 +142,34 @@ export interface LinkView {
   channel: string | null;
   created_at: string;
   updated_at: string;
+  /* The redirect rules (Phase 4). Never the password, the hash, or the lock. */
+  /** The expiry, or null. */
+  expires_at: string | null;
+  /** The click limit, or null. */
+  max_clicks: number | null;
+  /** The clicks that count toward `max_clicks`: since the limit was set, without bots. */
+  counted_clicks: number;
+  has_password: boolean;
+  preview: boolean;
+  path_passthrough: boolean;
+  /** Rules and the A/B split (shared/targeting.ts), or null. */
+  targeting: Targeting | null;
+  /** False when the link no longer redirects: `inactive_reason` says why. */
+  active: boolean;
+  inactive_reason: InactiveReason | null;
+}
+
+/** Why a link no longer redirects. An expiry comes first when both apply. */
+export type InactiveReason = "expired" | "limit_reached";
+
+/** Why a link no longer redirects at `now`, or null when it redirects. */
+export function inactiveReason(
+  row: Pick<LinkRow, "expires_at" | "max_clicks" | "counted_clicks">,
+  now: number,
+): InactiveReason | null {
+  if (row.expires_at !== null && row.expires_at <= now) return "expired";
+  if (row.max_clicks !== null && row.counted_clicks >= row.max_clicks) return "limit_reached";
+  return null;
 }
 
 /** `https://<hostname>` for a domain, or the local origin in local mode. */
@@ -140,7 +199,13 @@ export function utmOf(
   };
 }
 
-export function toView(row: LinkRow, tags: string[], baseUrl: BaseUrl): LinkView {
+export function toView(
+  row: LinkRow,
+  tags: string[],
+  baseUrl: BaseUrl,
+  now: number = Date.now(),
+): LinkView {
+  const reason = inactiveReason(row, now);
   return {
     id: row.id,
     slug: row.slug,
@@ -158,6 +223,15 @@ export function toView(row: LinkRow, tags: string[], baseUrl: BaseUrl): LinkView
     channel: row.channel,
     created_at: new Date(row.created_at).toISOString(),
     updated_at: new Date(row.updated_at).toISOString(),
+    expires_at: row.expires_at === null ? null : new Date(row.expires_at).toISOString(),
+    max_clicks: row.max_clicks,
+    counted_clicks: row.counted_clicks,
+    has_password: row.password_hash !== null,
+    preview: row.preview === 1,
+    path_passthrough: row.path_passthrough === 1,
+    targeting: parseTargeting(row.targeting),
+    active: reason === null,
+    inactive_reason: reason,
   };
 }
 
@@ -214,6 +288,90 @@ export function parseUtm(input: UtmInput | null | undefined): Utm {
   } catch (e) {
     throw ruleError(e);
   }
+}
+
+/** The redirect rules of a request: each one is undefined when the request does not name it. */
+export interface RuleInput {
+  expires_at?: string | null | undefined;
+  max_clicks?: number | null | undefined;
+  password?: unknown;
+  preview?: boolean | undefined;
+  path_passthrough?: boolean | undefined;
+  targeting?: unknown;
+}
+
+/** The redirect rules as they are stored, and the password before its hash. */
+export interface CheckedRules {
+  expires_at?: number | null;
+  max_clicks?: number | null;
+  /** The new password (to hash), or null to remove it. */
+  password?: string | null;
+  preview?: 0 | 1;
+  path_passthrough?: 0 | 1;
+  targeting?: string | null;
+}
+
+/**
+ * The link password of a request: undefined when it is not named, null to remove it, or the
+ * new password. The value is never in a message: a value that is not text gets a fixed one.
+ */
+export function checkPasswordField(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value !== null && typeof value !== "string") {
+    throw new ServiceError(400, "invalid_password", "The password must be text.", "password");
+  }
+  try {
+    return checkLinkPassword(value);
+  } catch (e) {
+    throw ruleError(e);
+  }
+}
+
+/**
+ * Checks the redirect rules of a request (Phase 4): the expiry (at least 1 minute after
+ * `now`), the click limit, the password, preview, path passthrough, and targeting. Only the
+ * fields that the request names are in the result. 400 for a value that breaks a rule.
+ */
+export function checkRules(input: RuleInput, now: number): CheckedRules {
+  const out: CheckedRules = {};
+  try {
+    if (input.expires_at !== undefined) out.expires_at = checkExpiresAt(input.expires_at, now);
+    if (input.max_clicks !== undefined) out.max_clicks = checkMaxClicks(input.max_clicks);
+  } catch (e) {
+    throw ruleError(e);
+  }
+  const password = checkPasswordField(input.password);
+  if (password !== undefined) out.password = password;
+  if (input.preview !== undefined) out.preview = input.preview ? 1 : 0;
+  if (input.path_passthrough !== undefined) out.path_passthrough = input.path_passthrough ? 1 : 0;
+  if (input.targeting !== undefined) {
+    const checked = checkTargeting(input.targeting);
+    if (!checked.ok) throw new ServiceError(400, checked.code, checked.message, checked.field);
+    out.targeting = checked.json;
+  }
+  return out;
+}
+
+/** The rule columns of a new link (no password hash yet): the defaults for what is not named. */
+export function newLinkRules(
+  rules: CheckedRules,
+): Pick<NewLink, "expires_at" | "max_clicks" | "preview" | "path_passthrough" | "targeting"> {
+  return {
+    expires_at: rules.expires_at ?? null,
+    max_clicks: rules.max_clicks ?? null,
+    preview: rules.preview ?? 0,
+    path_passthrough: rules.path_passthrough ?? 0,
+    targeting: rules.targeting ?? null,
+  };
+}
+
+/** The audit row of a new or changed link password, or null. */
+export function passwordAudit(
+  type: PasswordAudit["type"],
+  actor: Actor,
+  domain: Pick<DomainRow, "hostname">,
+): PasswordAudit {
+  return { type, userId: actor.userId, ua: actor.ua ?? null, hostname: domain.hostname };
 }
 
 export function randomSlug(): string {
@@ -345,8 +503,9 @@ export async function createLink(
   domain: DomainRow,
   rawInput: unknown,
   actor: Actor,
+  hash?: HashPassword,
 ): Promise<CreateResult & WithOutbox> {
-  return createParsedLink(db, domain, parseInput(LinkCreateSchema, rawInput), actor);
+  return createParsedLink(db, domain, parseInput(LinkCreateSchema, rawInput), actor, hash);
 }
 
 /** The 400 answer for a template that the domain does not have (Q76). */
@@ -369,6 +528,7 @@ export async function createParsedLink(
   domain: DomainRow,
   input: LinkCreateInput,
   actor: Actor,
+  hash?: HashPassword,
 ): Promise<CreateResult & WithOutbox> {
   if (input.external_key) {
     const existing = await existingForKey(db, domain.id, input.external_key);
@@ -377,6 +537,7 @@ export async function createParsedLink(
 
   const destination = checkDestination(input.destination);
   parseUtm(input.utm);
+  const rules = checkRules(input, Date.now());
   const tags = normalizeTags(input.tags) ?? [];
   let template: Utm | null = null;
   if (input.template) {
@@ -409,6 +570,10 @@ export async function createParsedLink(
     }
   }
 
+  // The password is hashed one time, after every other check, and before the first try.
+  const passwordHash = rules.password ? await requireHasher(hash)(rules.password) : null;
+  const audit = passwordHash ? passwordAudit("link_password_set", actor, domain) : null;
+
   // A random slug that YOURLS gave out before (Q54) is not used: another one is tried.
   const reservation = wanted === null ? await yourlsReservation(db, domain.id) : null;
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -431,10 +596,11 @@ export async function createParsedLink(
       const { link, outbox } = await insertLink(
         db,
         domain.id,
-        { ...base, ...utmColumns(utm), slug },
+        { ...base, ...utmColumns(utm), ...newLinkRules(rules), password_hash: passwordHash, slug },
         tags,
         Date.now(),
         newEventId(),
+        audit,
       );
       return { link, tags, created: true, outbox };
     } catch (e) {
@@ -553,6 +719,7 @@ export async function changeLink(
   id: number,
   rawPatch: unknown,
   actor: Actor,
+  hash?: HashPassword,
 ): Promise<{ link: LinkRow; tags: string[] } & WithOutbox> {
   for (const key of FIXED_KEYS) {
     if (typeof rawPatch === "object" && rawPatch !== null && key in rawPatch) {
@@ -560,6 +727,7 @@ export async function changeLink(
     }
   }
   const patch: LinkPatchInput = parseInput(LinkPatchSchema, rawPatch);
+  const now = Date.now();
   const before = await findLinkById(db, domain.id, id);
   if (!before) throw new ServiceError(404, "not_found", "There is no such link on this domain.");
 
@@ -577,9 +745,44 @@ export async function changeLink(
   if (patch.utm !== undefined) {
     Object.assign(changes, utmColumns(mergeUtm(utmOf(before), patch.utm)));
   }
+  // The expiry that the link has is no change, also when it has passed: the admin form
+  // sends it with every save.
+  const sameExpiry =
+    typeof patch.expires_at === "string" &&
+    isoTimeMs(patch.expires_at.trim()) === before.expires_at;
+  const rules = checkRules(
+    { ...patch, expires_at: sameExpiry ? undefined : patch.expires_at },
+    now,
+  );
+  if (rules.expires_at !== undefined && rules.expires_at !== before.expires_at) {
+    changes.expires_at = rules.expires_at;
+  }
+  if (rules.max_clicks !== undefined && rules.max_clicks !== before.max_clicks) {
+    changes.max_clicks = rules.max_clicks;
+  }
+  if (rules.preview !== undefined && rules.preview !== before.preview) {
+    changes.preview = rules.preview;
+  }
+  if (rules.path_passthrough !== undefined && rules.path_passthrough !== before.path_passthrough) {
+    changes.path_passthrough = rules.path_passthrough;
+  }
+  if (rules.targeting !== undefined && rules.targeting !== before.targeting) {
+    changes.targeting = rules.targeting;
+  }
   const tags = normalizeTags(patch.tags);
   const beforeTags =
     tags === undefined ? [] : ((await tagsForLinks(db, domain.id, [id])).get(id) ?? []);
+
+  // A new password is hashed one time, after every other check. Removing a password that the
+  // link does not have is no change.
+  let audit: PasswordAudit | null = null;
+  if (typeof rules.password === "string") {
+    changes.password_hash = await requireHasher(hash)(rules.password);
+    audit = passwordAudit("link_password_set", actor, domain);
+  } else if (rules.password === null && before.password_hash !== null) {
+    changes.password_hash = null;
+    audit = passwordAudit("link_password_removed", actor, domain);
+  }
 
   const { link, outbox } = await updateLinkWithEvent(
     db,
@@ -589,8 +792,9 @@ export async function changeLink(
     tags,
     actor.userId,
     actor.source,
-    Date.now(),
+    now,
     { id: newEventId(), others: changedFields(before, changes, beforeTags, tags) },
+    audit,
   );
   if (!link) throw new ServiceError(404, "not_found", "There is no such link on this domain.");
   const finalTags = tags ?? (await tagsForLinks(db, domain.id, [id])).get(id) ?? [];
@@ -631,6 +835,18 @@ function changedFields(
     const b = [...new Set(tags)].sort().join("\n");
     if (a !== b) out.push("tags");
   }
+  // The redirect rules (Phase 4). `password` names a new or removed password: the event never
+  // has the password, the hash, or the lock.
+  for (const k of [
+    "expires_at",
+    "max_clicks",
+    "preview",
+    "path_passthrough",
+    "targeting",
+  ] as const) {
+    if (changes[k] !== undefined && changes[k] !== before[k]) out.push(k);
+  }
+  if (changes.password_hash !== undefined) out.push("password");
   return out;
 }
 
@@ -666,6 +882,8 @@ export interface ListQuery {
   channel?: string | undefined;
   /** Default `all`. */
   channels?: ChannelListMode | undefined;
+  /** `active`, `expired`, or `limit_reached` (text from a query string). */
+  state?: string | undefined;
   cursor?: string | undefined;
   limit?: number | undefined;
   /** Default "newest". */
@@ -708,6 +926,21 @@ function decodeClicksCursor(cursor: string): { clicks: number; id: number } {
   return { clicks: Number(m[1]), id: Number(m[2]) };
 }
 
+/** The `state` filter: a state of `LINK_STATES`, or 400. */
+function stateFilter(value: string | undefined): LinkState | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (!(LINK_STATES as readonly string[]).includes(text)) {
+    throw new ServiceError(
+      400,
+      "invalid_state",
+      "The state is active, expired, or limit_reached.",
+      "state",
+    );
+  }
+  return text as LinkState;
+}
+
 /** The `group` filter: a group ID, or 400. */
 function groupFilter(value: string | undefined): number | undefined {
   const text = value?.trim();
@@ -734,6 +967,8 @@ export async function searchLinks(
     group: groupFilter(query.group),
     channel: query.channel?.trim() || undefined,
     channels: query.channels,
+    state: stateFilter(query.state),
+    now: Date.now(),
     before: query.cursor && !byClicks ? decodeCursor(query.cursor) : undefined,
     afterClicks: query.cursor && byClicks ? decodeClicksCursor(query.cursor) : undefined,
     limit,

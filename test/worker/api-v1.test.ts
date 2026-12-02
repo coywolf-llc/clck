@@ -308,4 +308,33 @@ describe("REST API", () => {
     };
     expect(doc.paths["/links/{id}"]?.patch?.description).toMatch(/only the fields that you send/);
   });
+
+  it("describes the redirect rules and the state filter in the OpenAPI document (Phase 4)", async () => {
+    const doc = (await (await call(A, "/openapi.json", null)).json()) as {
+      components: {
+        schemas: Record<string, { properties: Record<string, { writeOnly?: boolean }> }>;
+      };
+      paths: Record<string, { get?: { parameters: { name: string }[] } }>;
+    };
+    const input = doc.components.schemas.LinkInput?.properties ?? {};
+    for (const f of [
+      "expires_at",
+      "max_clicks",
+      "password",
+      "preview",
+      "path_passthrough",
+      "targeting",
+    ]) {
+      expect(input, f).toHaveProperty(f);
+    }
+    expect(input.password?.writeOnly).toBe(true);
+    const link = doc.components.schemas.Link?.properties ?? {};
+    for (const f of ["has_password", "counted_clicks", "active", "inactive_reason", "targeting"]) {
+      expect(link, f).toHaveProperty(f);
+    }
+    expect(link).not.toHaveProperty("password");
+    expect(link).not.toHaveProperty("password_hash");
+    expect(doc.components.schemas).toHaveProperty("Targeting");
+    expect(doc.paths["/links"]?.get?.parameters.map((p) => p.name)).toContain("state");
+  });
 });

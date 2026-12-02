@@ -44,6 +44,7 @@ import {
   type YourlsReservation,
   yourlsReservationStatement,
 } from "../db/import-runs";
+import { passwordAuditBySlugStatement } from "../db/links";
 import { stmt } from "../db/query";
 import { templatesByIdStatement, templateUtm } from "../db/templates";
 import type { ChannelRow, DomainRow, LinkRow, UtmTemplateRow } from "../db/types";
@@ -65,17 +66,23 @@ import {
 import {
   type Actor,
   applyUtm,
+  type CheckedRules,
   type CreateResult,
   checkDestination,
+  checkRules,
   createParsedLink,
+  type HashPassword,
   type ItemError,
   ItemsError,
   keyDeleted,
   keyIsChannelLink,
+  newLinkRules,
   normalizeTags,
   parseInput,
   parseUtm,
+  passwordAudit,
   randomSlug,
+  requireHasher,
   ruleError,
   ServiceError,
   unknownTemplate,
@@ -147,6 +154,11 @@ export const API_ROWS = {
   joinGroup: 2,
   /** The `write_usage` row of the count. */
   usage: 1,
+  /**
+   * The `auth_events` row of a new link password and its index row (Phase 4), for a main link
+   * with a password. Its channel links share the audit row of the main link.
+   */
+  audit: 2,
   /** A webhook outbox row and its two index rows, for each event and webhook (Q84). */
   outbox: 3,
 } as const;
@@ -171,6 +183,11 @@ export interface ManyOptions {
   config: Pick<Config, "d1WriteBudget">;
   random?: GroupRandom;
   now?: () => number;
+  /**
+   * Hashes a link password (`linkPasswordHasher()`). A request with a password hashes it one
+   * time, also over several rounds, and every link of the item gets the same hash.
+   */
+  hash?: HashPassword;
 }
 
 /** Bulk create has the budget of an import, which keeps room for the clicks of the day. */
@@ -241,7 +258,7 @@ export async function createLinks(
   const input = parseInput(LinkCreateSchema, rawInput);
   const keys = channelKeys(input.channels);
   if (keys.length === 0) {
-    const { outbox, ...link } = await createParsedLink(db, domain, input, actor);
+    const { outbox, ...link } = await createParsedLink(db, domain, input, actor, options.hash);
     return { links: [link], skipped: [], outbox };
   }
   const item = itemOf(0, input, keys, actor);
@@ -308,6 +325,9 @@ export async function createBulk(
   list.forEach((raw, index) => {
     errors.run(index, () => {
       const input = parseInput(LinkCreateSchema, raw);
+      // 100 password hashes are about 700 ms of CPU time (Q102): a password is set on each
+      // link with a change instead.
+      if (input.password !== undefined && input.password !== null) throw passwordInBulk();
       const keys = channelKeys(input.channels);
       items.push(itemOf(index, input, keys, actorFor(input.external_key ?? null)));
     });
@@ -338,6 +358,16 @@ export async function createBulk(
   return run(db, domain, req, budget, options);
 }
 
+/** The 400 answer for a bulk item with a password. The message never has the password. */
+function passwordInBulk(): ServiceError {
+  return new ServiceError(
+    400,
+    "password_in_bulk",
+    "Bulk create does not take a password. Make the link, then set its password with PATCH /links/{id}.",
+    "password",
+  );
+}
+
 /** The 400 answer for a bulk request with too many links. */
 function tooManyLinks(n: number): ServiceError {
   return new ServiceError(
@@ -359,6 +389,11 @@ interface Item {
   keys: string[];
   template: number | null;
   actor: Actor;
+  /**
+   * The hash of the item's link password, made the first time a round needs it, so a request
+   * that runs more than one round hashes one time. Undefined until then.
+   */
+  passwordHash?: string;
 }
 
 function itemOf(index: number, input: LinkCreateInput, keys: string[], actor: Actor): Item {
@@ -425,6 +460,8 @@ interface Planned {
   /** The main slug: of the main link that exists, the fixed slug, or a random one. */
   mainSlug: string;
   channelLinks: NewChannelLink[];
+  /** The redirect rules of a new main link (Phase 4). Channel links copy them in SQL. */
+  rules: CheckedRules;
 }
 
 function notFound(): ServiceError {
@@ -744,7 +781,13 @@ function slugError(
  * The checks of an item that makes links, only for the links that it makes (Q76): the
  * template, the channels, the length of the derived keys, and the rules of a new main link.
  */
-function checkItem(item: Item, decision: Decision, state: State, caseSensitive: boolean): Planned {
+function checkItem(
+  item: Item,
+  decision: Decision,
+  state: State,
+  caseSensitive: boolean,
+  now: number,
+): Planned {
   const { main, mainKey, toMake } = decision;
   let template: Utm | null = null;
   if (item.template !== null) {
@@ -777,10 +820,12 @@ function checkItem(item: Item, decision: Decision, state: State, caseSensitive: 
   let fixed: string | null = null;
   let destination = "";
   let tags: string[] = [];
+  let rules: CheckedRules = {};
   if (!main) {
     if (!input) throw notFound();
     destination = checkDestination(input.destination);
     parseUtm(input.utm);
+    rules = checkRules(input, now);
     tags = normalizeTags(input.tags) ?? [];
     if (input.slug) {
       const problem = slugProblem(input.slug);
@@ -805,6 +850,7 @@ function checkItem(item: Item, decision: Decision, state: State, caseSensitive: 
     fixed,
     mainSlug: main ? main.slug : (fixed ?? ""),
     channelLinks: [],
+    rules,
   };
 }
 
@@ -963,7 +1009,7 @@ async function makeRound(
   for (const { item, decision } of decided) {
     if (decision.main && decision.toMake.length === 0) continue;
     errors.run(item.index, () => {
-      planned.push(checkItem(item, decision, state, domain.case_sensitive === 1));
+      planned.push(checkItem(item, decision, state, domain.case_sensitive === 1, now));
     });
   }
   if (!(await planSlugs(db, domain, planned, state, errors, random))) return null;
@@ -984,6 +1030,8 @@ async function makeRound(
   };
   const count: ApiRows = { rows: API_ROWS.usage, copies: [], domainId: d };
   let copied = 0;
+  // New main links with a link password: their hash is made after the budget check.
+  const withPassword: { item: Item; password: string; main: NewMainLink }[] = [];
   // The new links in the order of the answer, with the size of their text in a webhook body,
   // for the `links.created` events (Q81).
   const texts: NewLinkText[] = [];
@@ -1019,6 +1067,7 @@ async function makeRound(
       const utm = errors.value(p.item.index, () => applyUtm(p.template, input.utm, p.mainSlug));
       if (!utm) continue;
       const groupId = p.channelLinks.length > 0 ? newGroupId() : null;
+      const password = p.rules.password ?? null;
       const fields = {
         slug: p.mainSlug,
         destination: p.destination,
@@ -1028,10 +1077,13 @@ async function makeRound(
         ...utmColumns(utm),
         source: p.item.actor.source,
         external_key: p.decision.mainKey,
+        ...newLinkRules(p.rules),
+        // Only `has_password` is in a body: any text counts the same.
+        password_hash: password === null ? null : "",
       };
       texts.push({ slug: p.mainSlug, size: linkTextSize(fields, p.tags, domain.hostname) });
       for (const l of p.channelLinks) channelText(fields, l, 0, p.tags);
-      mains.push({
+      const newMain: NewMainLink = {
         slug: p.mainSlug,
         destination: p.destination,
         title: input.title || null,
@@ -1043,7 +1095,14 @@ async function makeRound(
         external_key: p.decision.mainKey,
         created_by: p.item.actor.userId,
         group_id: groupId,
-      });
+        ...newLinkRules(p.rules),
+        password_hash: null,
+      };
+      mains.push(newMain);
+      if (password !== null) {
+        withPassword.push({ item: p.item, password, main: newMain });
+        count.rows += API_ROWS.audit;
+      }
       if (groupId !== null) {
         groups.push({ id: groupId, name: p.mainSlug, destination: p.destination });
         count.rows += API_ROWS.group;
@@ -1084,6 +1143,14 @@ async function makeRound(
       : rows <= (state.allowed ?? 0);
   if (!fits) throw budgetReached(now);
 
+  // A link password is hashed one time for its item, also over rounds, and only now: after
+  // every check and the budget. The main link stores the hash, and its channel links copy it
+  // inside SQL, so the links of an item share one hash.
+  for (const w of withPassword) {
+    w.item.passwordHash ??= await requireHasher(options.hash)(w.password);
+    w.main.password_hash = w.item.passwordHash;
+  }
+
   const day = dayOf(now);
   const statements: D1PreparedStatement[] = [
     apiBudgetGate(db, day, budget, count),
@@ -1107,6 +1174,18 @@ async function makeRound(
   statements.push(insertTotalsBySlugStatement(db, d, newSlugs));
   if (tagSets.length > 0) statements.push(insertTagsBySlugStatement(db, d, tagSets));
   if (copyTo.length > 0) statements.push(copyMainTagsStatement(db, d, copyTo));
+  // The audit row of each new main link with a password (its channel links share it).
+  for (const w of withPassword) {
+    statements.push(
+      passwordAuditBySlugStatement(
+        db,
+        d,
+        [w.main.slug],
+        passwordAudit("link_password_set", w.item.actor, domain),
+        now,
+      ),
+    );
+  }
   const outboxAt = statements.length;
   if (events.length > 0) statements.push(linksCreatedStatement(db, d, events, now));
 

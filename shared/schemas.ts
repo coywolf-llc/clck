@@ -61,6 +61,24 @@ export const LinkCreateSchema = v.object({
   template: v.optional(v.nullable(v.pipe(v.number(), v.safeInteger(), v.minValue(1)))),
   /** Channel keys: one more link for each channel (Q73). */
   channels: v.optional(v.nullable(ChannelKeysSchema)),
+  /*
+   * The redirect rules of a link (Phase 4). The values are checked by shared/link-rules.ts
+   * and shared/targeting.ts, so the messages are the same on every path.
+   */
+  /** An ISO time with a time zone, at least 1 minute ahead, or null for none. */
+  expires_at: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(64)))),
+  /** 1 to 1,000,000,000 clicks, or null for none. */
+  max_clicks: v.optional(v.nullable(v.number())),
+  /**
+   * Write only: hashed, never stored as text and never returned. `null` removes it. Any type
+   * passes here, so that a message of the schema never repeats the value
+   * (`checkPasswordField()` in src/links/service.ts checks it).
+   */
+  password: v.optional(v.unknown()),
+  preview: v.optional(v.boolean()),
+  path_passthrough: v.optional(v.boolean()),
+  /** Rules and the A/B split (shared/targeting.ts), or null for none. */
+  targeting: v.optional(v.unknown()),
 });
 
 /**

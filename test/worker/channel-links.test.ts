@@ -6,6 +6,7 @@ import { clickLimits } from "../../src/budget";
 import { insertClick } from "../../src/db/clicks";
 import { findDomainById } from "../../src/db/domains";
 import { insertMainLinksStatement, mainLinksGate } from "../../src/db/groups";
+import { NO_RULES } from "../../src/db/links";
 import type { DomainRow, LinkRow } from "../../src/db/types";
 import {
   API_ROWS,
@@ -785,6 +786,7 @@ describe("channel links at the same time", () => {
       external_key: null,
       created_by: null,
       group_id: null,
+      ...NO_RULES,
     };
     await expect(
       env.DB.batch([mainLinksGate(env.DB, a.id, [link], dayOf(now), now)]),

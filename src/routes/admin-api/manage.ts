@@ -38,6 +38,7 @@ import {
   getLink,
   LINK_SORTS,
   type LinkSort,
+  linkPasswordHasher,
   removeLink,
   ServiceError,
   searchLinks,
@@ -311,6 +312,7 @@ export function manageRoutes(app: AdminApp): void {
       source: q.source,
       campaign: q.campaign,
       channels,
+      state: q.state,
       cursor: q.cursor,
       limit: q.limit ? Number(q.limit) : undefined,
       sort: sort as LinkSort,
@@ -347,15 +349,16 @@ export function manageRoutes(app: AdminApp): void {
     });
   });
 
-  // A new link. With `channels`, also one link for each channel, in one group (Q73).
+  // A new link. With `channels`, also one link for each channel, in one group (Q73). The
+  // redirect rules and a link password need the editor role too (Q124).
   app.post("/domains/:domainId/links", requireDomainRole("editor"), async (c) => {
     const domain = c.get("domain");
     const result = await createLinks(
       c.env.DB,
       domain,
       await jsonBody(c.req.raw),
-      { userId: c.get("session").user_id, source: "admin" },
-      { config: readConfig(c.env) },
+      { userId: c.get("session").user_id, source: "admin", ua: c.get("ua") },
+      { config: readConfig(c.env), hash: linkPasswordHasher(c.env) },
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, result.outbox);
     return madeLinks(result, base(c, domain));
@@ -436,10 +439,8 @@ export function manageRoutes(app: AdminApp): void {
       domain,
       Number(c.req.param("id")),
       await jsonBody(c.req.raw),
-      {
-        userId: c.get("session").user_id,
-        source: "admin",
-      },
+      { userId: c.get("session").user_id, source: "admin", ua: c.get("ua") },
+      linkPasswordHasher(c.env),
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, changed.outbox);
     return json({ link: toView(changed.link, changed.tags, base(c, domain)) });

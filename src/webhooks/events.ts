@@ -1,4 +1,5 @@
 import { formatDay } from "../../shared/day";
+import { parseTargeting, type Targeting } from "../../shared/targeting";
 import {
   CLICK_THRESHOLDS,
   type DeliveryEvent,
@@ -108,6 +109,12 @@ export function linkTextSize(
       created_at: 0,
       updated_at: 0,
       deleted_at: 0,
+      expires_at: null,
+      max_clicks: null,
+      password_hash: null,
+      preview: 0,
+      path_passthrough: 0,
+      targeting: null,
       ...link,
     } as LinkRow,
     [...tags],
@@ -141,8 +148,24 @@ export function linksCreatedStatement(
   );
 }
 
-/** The fields of a link change that an event names. `note` is private: it is never named. */
-export const EVENT_FIELDS = ["title", "status_code", "query_mode", "utm", "tags"] as const;
+/**
+ * The fields of a link change that an event names. `note` is private: it is never named.
+ * `password` names a new or removed link password (Phase 4): the body has `has_password`, and
+ * never the password, the hash, or the lock.
+ */
+export const EVENT_FIELDS = [
+  "title",
+  "status_code",
+  "query_mode",
+  "utm",
+  "tags",
+  "expires_at",
+  "max_clicks",
+  "password",
+  "preview",
+  "path_passthrough",
+  "targeting",
+] as const;
 export type EventField = (typeof EVENT_FIELDS)[number];
 
 /**
@@ -397,7 +420,8 @@ export interface EventUtm {
 
 /**
  * A link in a body: only these fields. Never `note` (it is private), never `created_by`, never
- * an email address, and no value of a click.
+ * an email address, and no value of a click. Never the link password, its hash, or its lock:
+ * only `has_password`.
  */
 export interface EventLink {
   id: number;
@@ -416,6 +440,13 @@ export interface EventLink {
   created_at: string;
   updated_at: string;
   deleted_at?: string;
+  /* The redirect rules (Phase 4). */
+  expires_at: string | null;
+  max_clicks: number | null;
+  has_password: boolean;
+  preview: boolean;
+  path_passthrough: boolean;
+  targeting: Targeting | null;
 }
 
 function extraOf(text: string | null): Record<string, string> {
@@ -458,6 +489,12 @@ export function eventLink(row: LinkRow, tags: string[], hostname: string): Event
     channel: row.channel,
     created_at: iso(row.created_at),
     updated_at: iso(row.updated_at),
+    expires_at: row.expires_at === null ? null : iso(row.expires_at),
+    max_clicks: row.max_clicks,
+    has_password: row.password_hash !== null,
+    preview: row.preview === 1,
+    path_passthrough: row.path_passthrough === 1,
+    targeting: parseTargeting(row.targeting),
   };
   if (row.deleted_at !== null) link.deleted_at = iso(row.deleted_at);
   return link;

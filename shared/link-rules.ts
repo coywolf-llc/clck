@@ -159,10 +159,11 @@ const ISO_TIME =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
 
 /**
- * The time of an ISO text in UTC milliseconds, or NaN. Every part must be in its range: the
- * parser of the runtime takes February 31 and 24:00, and moves them to another day.
+ * The time of an ISO text with a time zone in UTC milliseconds, or NaN. Every part must be in
+ * its range: the parser of the runtime takes February 31 and 24:00, and moves them to another
+ * day.
  */
-function parseIsoTime(text: string): number {
+export function isoTimeMs(text: string): number {
   const m = ISO_TIME.exec(text);
   if (!m) return Number.NaN;
   const [y, mo, d, h, mi, sec, oh, om] = m.slice(1).map((x) => (x === undefined ? 0 : Number(x)));
@@ -189,7 +190,7 @@ function parseIsoTime(text: string): number {
 export function checkExpiresAt(value: string | null | undefined, now: number): number | null {
   if (value === null || value === undefined) return null;
   const text = value.trim();
-  const ms = parseIsoTime(text);
+  const ms = isoTimeMs(text);
   if (!Number.isSafeInteger(ms)) {
     throw new LinkRuleError(
       "invalid_expiry",

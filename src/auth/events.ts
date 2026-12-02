@@ -54,7 +54,12 @@ export type AuthEventType =
   | "webhook_turned_off"
   | "webhook_secret_made"
   | "webhook_removed"
-  | "webhook_disabled";
+  | "webhook_disabled"
+  // Link passwords (docs/plan-phase-4.md, Q102): the target is `<hostname>/<slug>`, never the
+  // password, its hash, or a URL with a query. Written in the batch of the link change
+  // (src/db/links.ts).
+  | "link_password_set"
+  | "link_password_removed";
 
 export async function logEvent(
   db: D1Database,

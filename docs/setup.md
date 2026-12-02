@@ -498,6 +498,41 @@ Each domain has its own API at `https://<domain>/api/v1`. A token works on one d
 
 To make a token, you must have signed in in the last 15 minutes. When your sign-in is older, the card says "For your security, sign in again to make this change." Select **Sign in again**. To revoke a token, you do not need a new sign-in. CLCK writes each new token and each revoked token to its audit log (`auth_events`), with the name of the token and its domain, never the token.
 
+## Link rules
+
+A link can have rules for its redirect. Editors of the domain and the owner set them. Viewers can read them. In the REST API (`POST /links`, `PATCH /links/{id}`, and `POST /links/bulk`) and in the admin API, each rule is a field of the link. In a change, only the fields that you send change, and `null` removes a rule.
+
+| Field | What it does | Limits |
+|---|---|---|
+| `expires_at` | After this time, the link no longer redirects. Visitors get the not-found behavior of the domain (the 404 page, or a redirect to the root). | An ISO time with a time zone, for example `2027-01-31T23:59:00Z`, at least 1 minute in the future. A time without `Z` or an offset is refused. |
+| `max_clicks` | After this many clicks, the link no longer redirects. | A whole number from 1 to 1,000,000,000. |
+| `password` | Visitors type the password before the redirect. | 12 to 256 characters. Not taken by `POST /links/bulk`. |
+| `preview` | Visitors see a page with the destination first, and go on with a link. | `true` or `false`. |
+| `path_passthrough` | The rest of the request path goes to the end of the destination's path. | `true` or `false`. |
+| `targeting` | Rules by country and device, and an A/B split, each with its own destination. | At most 10 rules, 4 variants, and 16 KB. |
+
+The status code of a link can be `301`, `302`, `307`, or `308` in the APIs.
+
+**Expiry.** A save that sends the expiry that the link has is no change, also after that time has passed. So you can change the title of an expired link with a form that sends every field.
+
+**Click limit.** The count starts when you set the limit, at 0, also on a link with many clicks. Bot clicks and your own clicks (while you are signed in to the admin) do not count. When you change the limit, for example from 100 to 200, the count stays. When you remove the limit and set a new one, the count starts again at 0. The answer has `counted_clicks`. A click limit does not keep a destination secret.
+
+**Password.** CLCK stores a hash of the password, made with the same rules as an account password (PBKDF2 with a key from `ENCRYPTION_KEY`). No answer, webhook, or log has the password or its hash: a link has `has_password` only. A new password, and a removed password, also clear the lock of the password form. The audit log (`auth_events`) has a `link_password_set` or `link_password_removed` row with the domain and the slug (for example `clck.io/launch`), never the password. A link with channel links gives the same password to each of them. `POST /links/bulk` refuses an item with a password (`400`, `password_in_bulk`): set it on each link with `PATCH /links/{id}`.
+
+**Path passthrough.** With the destination `https://github.com/coywolf` and the short link `/gh`, a request for `/gh/clck/issues` goes to `https://github.com/coywolf/clck/issues`. The query of the destination stays. A rest of the path with an encoded `/` or `\`, a `.` or `..` part, or an empty part (`//`) gets the not-found behavior, and so does a final URL of more than 8,192 characters. Without path passthrough, the rest of the path is ignored.
+
+**Active or not.** Each link in an answer has `active` and `inactive_reason`: `expired`, `limit_reached`, or `null`. `GET /api/v1/links?state=active` lists the links that redirect, `state=expired` the expired links, and `state=limit_reached` the links at their click limit. The admin API takes the same filter.
+
+An error of a rule has the code and the field, for example `{ "error": { "code": "invalid_targeting", "field": "targeting.rules.2.countries", "message": "…" } }`:
+
+| Code | Field |
+|---|---|
+| `invalid_expiry` | `expires_at` |
+| `invalid_max_clicks` | `max_clicks` |
+| `invalid_password` | `password` |
+| `invalid_targeting` | The place of the problem in `targeting` |
+| `password_in_bulk` | `password`, in an item of `POST /links/bulk` |
+
 ## UTM templates and channels
 
 Each domain has its own UTM templates and channels. Editors of the domain and the owner change them. Viewers can read them.
@@ -631,6 +666,7 @@ The error codes of `POST /links`:
 | `400` | `slug_invalid`, `slug_reserved` | A slug, or the slug of a channel link made from it, breaks the slug rules (for example more than 100 characters) or is a reserved path. Nothing is made. |
 | `400` | `external_key_too_long` | The external key, `:`, and a channel key have more than 200 characters. |
 | `400` | `invalid_request` | The body is not valid, for example more than 10 channels. |
+| `400` | `invalid_expiry`, `invalid_max_clicks`, `invalid_password`, `invalid_targeting` | A link rule is not valid (see [Link rules](#link-rules)). `field` names the place. |
 | `409` | `slug_taken`, `slug_taken_deleted`, `slug_taken_yourls` | A slug that you chose, or the slug of a channel link made from it, belongs to another link, a deleted link, or the old YOURLS install. Nothing is made. |
 | `409` | `external_key_deleted` | The main key belongs to a deleted link. |
 | `409` | `external_key_is_channel_link` | The main key is the key of a channel link, for example `emdash:site1:42:bluesky`. |
@@ -750,12 +786,12 @@ The app stores the secret and the URL encrypted with `ENCRYPTION_KEY`, because a
 | Event | When | `data` |
 |---|---|---|
 | `links.created` | Links were made: in the admin, with the REST API (also bulk), or with YOURLS `shorturl`. An import makes no event. | `links`: at most 25 links. A request with more links sends more events. |
-| `links.updated` | A link changed: its destination, title, status code, query mode, UTM values, or tags. A change of the note alone sends no event. A new destination of a group is one event with every link of the group. | `links`, `changed` (the field names), and `previous_destination` when the destination changed |
+| `links.updated` | A link changed: its destination, title, status code, query mode, UTM values, tags, or a [link rule](#link-rules) (`expires_at`, `max_clicks`, `password`, `preview`, `path_passthrough`, `targeting`). `password` means that a password was set, changed, or removed. A change of the note alone sends no event. A new destination of a group is one event with every link of the group. | `links`, `changed` (the field names), and `previous_destination` when the destination changed |
 | `links.deleted` | A link was deleted. A main link and its channel links are one event. | `links` |
 | `link.click_threshold` | The daily job counted that a link passed 100, 1,000, 10,000, 100,000, or 1,000,000 clicks (without bots), on the day before. `clicks` is the number of the links list: it has the YOURLS counter and imported clicks. An import itself makes no event, and a deleted link gets none. The job sends it in the same run, within its limit of sends (see [Retries and order](#retries-and-order)). | `link` (`id`, `slug`, `short_url`), `threshold`, `clicks`, `day` |
 | `webhook.test` | You sent a test event. Only to that webhook. | Empty |
 
-A link in `links` has only these fields: `id`, `slug`, `short_url`, `destination`, `title`, `status_code`, `query_mode`, `utm`, `tags`, `source`, `external_key`, `group_id`, `channel`, `created_at`, `updated_at`, and `deleted_at` for a deleted link. It never has the private note, and no body has an IP address, a user agent, a referrer, a country, or any other value of a click.
+A link in `links` has only these fields: `id`, `slug`, `short_url`, `destination`, `title`, `status_code`, `query_mode`, `utm`, `tags`, `source`, `external_key`, `group_id`, `channel`, `created_at`, `updated_at`, `expires_at`, `max_clicks`, `has_password`, `preview`, `path_passthrough`, `targeting`, and `deleted_at` for a deleted link. It never has the private note, the link password, or its hash, and no body has an IP address, a user agent, a referrer, a country of a visitor, or any other value of a click.
 
 ### The request
 

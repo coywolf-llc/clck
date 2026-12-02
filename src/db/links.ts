@@ -1,3 +1,4 @@
+import type { AuthEventType } from "../auth/events";
 import {
   type EventField,
   linksCreatedStatement,
@@ -23,6 +24,45 @@ export interface NewLink {
   source: LinkSource;
   external_key: string | null;
   created_by: number | null;
+  /*
+   * The redirect rules (Phase 4). `password_hash` is the hash of `hashPassword()`, never the
+   * password. `targeting` is the JSON of shared/targeting.ts.
+   */
+  expires_at: number | null;
+  max_clicks: number | null;
+  password_hash: string | null;
+  preview: 0 | 1;
+  path_passthrough: 0 | 1;
+  targeting: string | null;
+}
+
+/** The redirect rules of a new link without rules. */
+export const NO_RULES: Pick<
+  NewLink,
+  "expires_at" | "max_clicks" | "password_hash" | "preview" | "path_passthrough" | "targeting"
+> = {
+  expires_at: null,
+  max_clicks: null,
+  password_hash: null,
+  preview: 0,
+  path_passthrough: 0,
+  targeting: null,
+};
+
+/**
+ * An audit row of a link password (`link_password_set`, `link_password_removed`). The target
+ * is `<hostname>/<slug>`: never the password, the hash, or a URL with a query.
+ */
+export interface PasswordAudit {
+  type: Extract<AuthEventType, "link_password_set" | "link_password_removed">;
+  userId: number | null;
+  ua: string | null;
+  hostname: string;
+}
+
+/** The audit target of a link: `<hostname>/<slug>`, at most 200 characters. */
+export function linkTarget(hostname: string, slug: string): string {
+  return `${hostname}/${slug}`.slice(0, 200);
 }
 
 export function findLinkById(
@@ -76,8 +116,10 @@ export function insertLinkStatement(
     db,
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
-       external_key, created_by, created_at, updated_at, group_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+       external_key, created_by, created_at, updated_at, group_id, expires_at, max_clicks,
+       password_hash, preview, path_passthrough, targeting)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     RETURNING *`,
     domainId,
     link.slug,
     link.destination,
@@ -97,6 +139,67 @@ export function insertLinkStatement(
     now,
     now,
     groupId,
+    link.expires_at,
+    link.max_clicks,
+    link.password_hash,
+    link.preview,
+    link.path_passthrough,
+    link.targeting,
+  );
+}
+
+/**
+ * The audit row of a link password, written in the batch of the change and only while the
+ * link `?2` of the domain `?1` exists and is not deleted. The target comes from the link row.
+ */
+function passwordAuditStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  audit: PasswordAudit,
+  now: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+     SELECT ?3, ?4, ?5, ?6, substr(?7 || '/' || l.slug, 1, 200)
+     FROM links l WHERE l.domain_id = ?1 AND l.id = ?2 AND l.deleted_at IS NULL`,
+    domainId,
+    linkId,
+    audit.userId,
+    audit.type,
+    now,
+    audit.ua,
+    audit.hostname,
+  );
+}
+
+/**
+ * The audit rows of new links with a password, by slug: one row for each slug, written in the
+ * batch that makes the links. For a link and its channel links, the caller names the main
+ * link only.
+ */
+export function passwordAuditBySlugStatement(
+  db: D1Database,
+  domainId: number,
+  slugs: string[],
+  audit: PasswordAudit,
+  now: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+     SELECT ?3, ?4, ?5, ?6, substr(?7 || '/' || l.slug, 1, 200)
+     FROM json_each(?2) j
+     CROSS JOIN links l
+     WHERE l.domain_id = ?1 AND l.slug = j.value`,
+    domainId,
+    JSON.stringify(slugs),
+    audit.userId,
+    audit.type,
+    now,
+    audit.ua,
+    audit.hostname,
   );
 }
 
@@ -113,6 +216,7 @@ export async function insertLink(
   tags: string[],
   now: number,
   eventId: number,
+  audit: PasswordAudit | null = null,
 ): Promise<{ link: LinkRow; outbox: number }> {
   const insert = insertLinkStatement(db, domainId, link, now);
   const tagInserts = tags.map((tag) =>
@@ -138,7 +242,8 @@ export async function insertLink(
     link.slug,
   );
   const outbox = linksCreatedStatement(db, domainId, [{ id: eventId, slugs: [link.slug] }], now);
-  const results = await db.batch<LinkRow>([insert, totals, ...tagInserts, outbox]);
+  const audits = audit ? [passwordAuditBySlugStatement(db, domainId, [link.slug], audit, now)] : [];
+  const results = await db.batch<LinkRow>([insert, totals, ...tagInserts, ...audits, outbox]);
   const row = results[0]?.results[0];
   if (!row) throw new Error("The link was not saved.");
   return { link: row, outbox: results[results.length - 1]?.meta.changes ?? 0 };
@@ -156,6 +261,14 @@ export interface LinkChanges {
   utm_content?: string | null;
   utm_extra?: string | null;
   note?: string | null;
+  expires_at?: number | null;
+  /** A new limit. The count starts at 0 when the link had no limit (Q101). */
+  max_clicks?: number | null;
+  /** A new hash, or null to remove the password. Either one clears the lock (Q103). */
+  password_hash?: string | null;
+  preview?: 0 | 1;
+  path_passthrough?: 0 | 1;
+  targeting?: string | null;
 }
 
 const CHANGE_COLUMNS = [
@@ -170,7 +283,27 @@ const CHANGE_COLUMNS = [
   "utm_content",
   "utm_extra",
   "note",
+  "expires_at",
+  "max_clicks",
+  "password_hash",
+  "preview",
+  "path_passthrough",
+  "targeting",
 ] as const;
+
+/**
+ * Columns that change with another column, inside the UPDATE (the values on the right of `=`
+ * are those of the row before the change):
+ *
+ * - A limit on a link that had none starts its count at 0 (Q101). A change of the limit, for
+ *   example from 100 to 200, keeps the count.
+ * - A new password, and a removed password, clear the lock and the reservations (Q103).
+ */
+const WITH_COLUMN: Partial<Record<(typeof CHANGE_COLUMNS)[number], string>> = {
+  max_clicks: "counted_clicks = CASE WHEN max_clicks IS NULL THEN 0 ELSE counted_clicks END",
+  password_hash:
+    "password_fails = 0, password_locked_until = NULL, password_pending = 0, password_pending_at = NULL",
+};
 
 /**
  * The IDs of the link `?2` of the domain `?1` and of every link of its group, deleted ones
@@ -222,6 +355,7 @@ export async function updateLinkWithEvent(
   source: LinkSource,
   now: number,
   event: { id: number; others: EventField[] } | null,
+  audit: PasswordAudit | null = null,
 ): Promise<{ link: LinkRow | null; outbox: number }> {
   const sets: string[] = [];
   const params: Param[] = [];
@@ -230,6 +364,8 @@ export async function updateLinkWithEvent(
     if (changes[col] !== undefined) {
       sets.push(`${col} = ?`);
       params.push(changes[col] ?? null);
+      const also = WITH_COLUMN[col];
+      if (also) sets.push(also);
     }
   }
   sets.push("updated_at = ?");
@@ -288,6 +424,8 @@ export async function updateLinkWithEvent(
       ),
     );
   }
+  // The audit row of a password change, before the change, only while the link exists.
+  if (audit) statements.push(passwordAuditStatement(db, domainId, link.id, audit, now));
   const updateIndex = statements.length;
   statements.push(
     stmt(
@@ -490,12 +628,24 @@ export interface ListFilter {
   channel?: string | undefined;
   /** Default `all`. */
   channels?: ChannelListMode | undefined;
+  /** Links that redirect, or that no longer redirect because of their expiry or limit. */
+  state?: LinkState | undefined;
+  /** The time for `state`. Default `Date.now()`. */
+  now?: number | undefined;
   /** Rows older than this position (created_at, id). For the order "newest". */
   before?: { createdAt: number; id: number } | undefined;
   /** Rows after this position (all-time clicks, id). For the order "clicks". */
   afterClicks?: { clicks: number; id: number } | undefined;
   limit: number;
 }
+
+/**
+ * The `state` filter (Phase 4): `active` links redirect, `expired` links are past their
+ * expiry, and `limit_reached` links have used their click limit. A deleted link is in no
+ * state: lists never show it.
+ */
+export const LINK_STATES = ["active", "expired", "limit_reached"] as const;
+export type LinkState = (typeof LINK_STATES)[number];
 
 /** Escapes LIKE wildcards. Used with ESCAPE '\'. */
 function likePattern(q: string): string {
@@ -542,6 +692,18 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
       "id IN (SELECT link_id FROM link_tags WHERE domain_id = links.domain_id AND tag = ?)",
     );
     params.push(f.tag);
+  }
+  const now = f.now ?? Date.now();
+  if (f.state === "active") {
+    where.push(
+      "(expires_at IS NULL OR expires_at > ?) AND (max_clicks IS NULL OR counted_clicks < max_clicks)",
+    );
+    params.push(now);
+  } else if (f.state === "expired") {
+    where.push("expires_at <= ?");
+    params.push(now);
+  } else if (f.state === "limit_reached") {
+    where.push("counted_clicks >= max_clicks");
   }
   return { where, params };
 }

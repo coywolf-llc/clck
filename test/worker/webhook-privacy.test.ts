@@ -62,6 +62,19 @@ const BODY_KEYS = new Set([
   "created_at",
   "updated_at",
   "deleted_at",
+  // The redirect rules (Phase 4). Never the password, the hash, or the lock.
+  "expires_at",
+  "max_clicks",
+  "has_password",
+  "preview",
+  "path_passthrough",
+  "targeting",
+  // targeting (shared/targeting.ts)
+  "rules",
+  "split",
+  "countries",
+  "devices",
+  "weight",
   // utm
   "medium",
   "campaign",

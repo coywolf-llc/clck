@@ -86,7 +86,8 @@ export function insertMainLinksStatement(
     db,
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
-       external_key, created_by, created_at, updated_at, group_id)
+       external_key, created_by, created_at, updated_at, group_id, expires_at, max_clicks,
+       password_hash, preview, path_passthrough, targeting)
      SELECT ?1, json_extract(j.value, '$.slug'), json_extract(j.value, '$.destination'),
        json_extract(j.value, '$.title'), json_extract(j.value, '$.status_code'),
        json_extract(j.value, '$.query_mode'), json_extract(j.value, '$.utm_source'),
@@ -94,7 +95,10 @@ export function insertMainLinksStatement(
        json_extract(j.value, '$.utm_term'), json_extract(j.value, '$.utm_content'),
        json_extract(j.value, '$.utm_extra'), json_extract(j.value, '$.note'),
        json_extract(j.value, '$.source'), json_extract(j.value, '$.external_key'),
-       json_extract(j.value, '$.created_by'), ?3, ?3, json_extract(j.value, '$.group_id')
+       json_extract(j.value, '$.created_by'), ?3, ?3, json_extract(j.value, '$.group_id'),
+       json_extract(j.value, '$.expires_at'), json_extract(j.value, '$.max_clicks'),
+       json_extract(j.value, '$.password_hash'), json_extract(j.value, '$.preview'),
+       json_extract(j.value, '$.path_passthrough'), json_extract(j.value, '$.targeting')
      FROM json_each(?2) j`,
     domainId,
     JSON.stringify(links),
@@ -209,10 +213,13 @@ export function groupForMainsStatements(
 /**
  * Channel links, in one statement, for any number of main links. Each link takes its group
  * and its destination from its main link row inside the insert, never from the request. Its
- * other values (title, status code, query mode, and the UTM values other than source and
- * medium) are those of the main link. The channel sets `utm_source`, and `utm_medium` when
- * it has one. Inserts nothing for a main link that is not a main link in a group or is
- * deleted: `channelLinksGate` then fails the batch.
+ * other values (title, status code, query mode, the UTM values other than source and medium,
+ * and the redirect rules of Phase 4: expiry, click limit, password hash, preview, path
+ * passthrough, and targeting) are those of the main link. So a request with a password
+ * hashes it one time, and every link of the group has the same hash. A channel link gets its
+ * own count of clicks for the limit, and its own password lock. The channel sets
+ * `utm_source`, and `utm_medium` when it has one. Inserts nothing for a main link that is not
+ * a main link in a group or is deleted: `channelLinksGate` then fails the batch.
  */
 export function insertChannelLinksStatement(
   db: D1Database,
@@ -224,13 +231,15 @@ export function insertChannelLinksStatement(
     db,
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, source,
-       external_key, created_by, created_at, updated_at, group_id, channel)
+       external_key, created_by, created_at, updated_at, group_id, channel, expires_at,
+       max_clicks, password_hash, preview, path_passthrough, targeting)
      SELECT m.domain_id, json_extract(j.value, '$.slug'), m.destination, m.title,
        m.status_code, m.query_mode, json_extract(j.value, '$.source'),
        COALESCE(json_extract(j.value, '$.medium'), m.utm_medium), m.utm_campaign,
        m.utm_term, m.utm_content, m.utm_extra, json_extract(j.value, '$.link_source'),
        json_extract(j.value, '$.external_key'), json_extract(j.value, '$.created_by'), ?3, ?3,
-       m.group_id, json_extract(j.value, '$.channel')
+       m.group_id, json_extract(j.value, '$.channel'), m.expires_at, m.max_clicks,
+       m.password_hash, m.preview, m.path_passthrough, m.targeting
      FROM json_each(?2) j
      CROSS JOIN links m
      WHERE m.domain_id = ?1 AND m.slug = json_extract(j.value, '$.main')

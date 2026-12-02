@@ -104,12 +104,22 @@ const WEBHOOK_ROUTES = [
   "GET /domains/:domainId/webhooks/:webhookId/deliveries",
 ];
 
+/** The redirect rules of Phase 4 and a link password: editors set them (Q124). */
+const RULES = {
+  expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+  max_clicks: 10,
+  password: "a long link password",
+  preview: true,
+  path_passthrough: true,
+  targeting: { rules: [{ id: "r1", countries: ["DE"], destination: "https://example.com/de" }] },
+};
+
 /** Bodies that make the routes for editors work. */
 const BODIES: Record<string, unknown> = {
-  "POST /domains/:domainId/links": { destination: "https://example.com/new" },
+  "POST /domains/:domainId/links": { destination: "https://example.com/new", ...RULES },
   // "Add channel" (Phase 3, Task 3): editors add channel links.
   "POST /domains/:domainId/links/:id/channels": { channels: ["seeded"] },
-  "PATCH /domains/:domainId/links/:id": { title: "Changed" },
+  "PATCH /domains/:domainId/links/:id": { title: "Changed", ...RULES },
   // UTM templates and channels (Phase 3, Task 2): editors change them (Q88).
   "POST /domains/:domainId/channels": { key: "made", name: "Made", source: "made", suffix: "md" },
   "PATCH /domains/:domainId/channels/:key": { name: "Changed" },
@@ -230,6 +240,12 @@ describe("roles for each domain", () => {
     expect(await linkCount(b)).toBe(1);
     expect(await rowCount("channels", b)).toBe(1);
     expect(await rowCount("utm_templates", b)).toBe(1);
+    // A viewer sets no rule and no password (Q124).
+    expect(
+      await env.DB.prepare("SELECT password_hash, max_clicks, targeting FROM links WHERE id = ?")
+        .bind(linkB)
+        .first(),
+    ).toEqual({ password_hash: null, max_clicks: null, targeting: null });
 
     for (const r of mutating) {
       const key = `${r.method} ${r.path}`;
@@ -240,6 +256,14 @@ describe("roles for each domain", () => {
         expect(res.status, `${key} on the editor's domain`).toBeLessThan(300);
       }
     }
+    // The editor set the rules and a password on the link and on the new link.
+    const ruled = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM links
+       WHERE domain_id = ? AND password_hash IS NOT NULL AND max_clicks = 10 AND targeting IS NOT NULL`,
+    )
+      .bind(a)
+      .first<number>("n");
+    expect(ruled).toBe(2);
     expect(await sortClicksErrors()).toEqual([]);
     expect(await groupErrors()).toEqual([]);
   });

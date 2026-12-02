@@ -43,6 +43,15 @@ export function errorResponse(err: unknown): Response {
     return json({ error: { code: err.code, message: err.message, items: err.items } }, err.status);
   }
   if (err instanceof ServiceError) {
+    // `field` names the place of the problem when there is one (for example
+    // `targeting.rules.2.countries`), so a client can show the message at its field.
+    if (err.field) {
+      return json(
+        { error: { code: err.code, message: err.message, field: err.field } },
+        err.status,
+        err.headers,
+      );
+    }
     return jsonError(err.status, err.code, err.message, err.headers);
   }
   if (err instanceof ConfigError) {
