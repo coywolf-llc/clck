@@ -106,6 +106,10 @@ export interface DomainSettings {
   root_status?: 301 | 302;
   not_found_mode?: DomainRow["not_found_mode"];
   default_status?: DomainRow["default_status"];
+  /** A Fathom site ID that passed `isFathomSiteId()` (shared/schemas.ts), or null. */
+  fathom_site_id?: string | null;
+  /** A Fathom event name that passed `fathomEventProblem()`, or null. */
+  fathom_event?: string | null;
 }
 
 const SETTING_COLUMNS = [
@@ -115,13 +119,16 @@ const SETTING_COLUMNS = [
   "root_status",
   "not_found_mode",
   "default_status",
+  "fathom_site_id",
+  "fathom_event",
 ] as const;
 
-export async function updateDomain(
+/** The `UPDATE … RETURNING *` of the settings that are set, or null when none is. */
+export function updateDomainStatement(
   db: D1Database,
   id: number,
   settings: DomainSettings,
-): Promise<DomainRow | null> {
+): D1PreparedStatement | null {
   const sets: string[] = [];
   const params: (string | number | null)[] = [];
   for (const col of SETTING_COLUMNS) {
@@ -130,13 +137,18 @@ export async function updateDomain(
       params.push(settings[col] ?? null);
     }
   }
-  if (sets.length === 0) return findDomainById(db, id);
-  return first<DomainRow>(
-    db,
-    `UPDATE domains SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
-    ...params,
-    id,
-  );
+  if (sets.length === 0) return null;
+  return stmt(db, `UPDATE domains SET ${sets.join(", ")} WHERE id = ? RETURNING *`, ...params, id);
+}
+
+export async function updateDomain(
+  db: D1Database,
+  id: number,
+  settings: DomainSettings,
+): Promise<DomainRow | null> {
+  const statement = updateDomainStatement(db, id, settings);
+  if (statement === null) return findDomainById(db, id);
+  return statement.first<DomainRow>();
 }
 
 /** True when the domain has links, deleted or not. */

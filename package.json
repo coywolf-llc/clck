@@ -58,7 +58,7 @@
         "description": "A long random string. Encrypts authenticator secrets. Keep a copy in a password manager."
       },
       "FATHOM_API_TOKEN": {
-        "description": "Optional. Fathom API token with read access, from app.usefathom.com/api."
+        "description": "Optional. A Fathom API token with Read some sites access to the sites of your domains, from app.usefathom.com/api. The app only reads. See docs/setup.md, Fathom."
       },
       "SAFE_BROWSING_API_KEY": {
         "description": "Optional. A Google Safe Browsing API key, for non-commercial installs only. Only 4-byte hash prefixes of link destinations are sent to Google. See docs/setup.md, Safe Browsing."

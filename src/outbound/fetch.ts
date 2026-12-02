@@ -3,16 +3,18 @@ import { WORKERS_CLIENT_IP } from "../webhooks/deliver";
 /**
  * The one function that sends the requests of Phase 4 to other hosts (docs/plan-phase-4.md,
  * section 1, "Rules for the layout"): the link health checks of the checks run, the Safe
- * Browsing check (before a save, and in the checks run), and in a later task the Fathom calls.
+ * Browsing check (before a save, and in the checks run), and the Fathom calls (the pull of the
+ * checks run, and the site and event lists of the owner).
  * No other file in src/health/, src/safety/, src/fathom/, src/bio/, or src/cron/ calls
  * `fetch()` (a test reads the source).
  * Webhook sends keep their own sender (src/webhooks/deliver.ts).
  *
  * - `GET` only, with no request body.
  * - The headers come from a fixed list for each kind of request, and a key only in the fixed
- *   key header of its kind (`X-Goog-Api-Key` for Safe Browsing), never in the URL. The
- *   function never gets the request that started it, so it cannot copy a header of a visitor
- *   or a user: no cookie, no `Authorization`, no `Referer`, and no IP header of a visitor.
+ *   key header of its kind (`X-Goog-Api-Key` for Safe Browsing, `Authorization: Bearer` for
+ *   Fathom), never in the URL. The function never gets the request that started it, so it
+ *   cannot copy a header of a visitor or a user: no cookie, no `Authorization` of the request,
+ *   no `Referer`, and no IP header of a visitor.
  * - `redirect: "manual"`: a `3xx` answer comes back as it is. Only its `Location` header is
  *   read, and only for a `3xx`. The caller checks the next URL with its own rules before it
  *   asks for it. A `Set-Cookie` of an answer is never read or sent on.
@@ -32,13 +34,16 @@ import { WORKERS_CLIENT_IP } from "../webhooks/deliver";
  */
 
 /** What a request is for. Each kind has its own fixed headers (`KIND_HEADERS`). */
-export type OutboundKind = "health" | "safe_browsing";
+export type OutboundKind = "health" | "safe_browsing" | "fathom";
 
 /** The user agent of a link health check (Q111): a clear name, so a site can tell. */
 export const HEALTH_USER_AGENT = "CLCK-LinkCheck/1";
 
 /** The user agent of a Safe Browsing request: a clear name. */
 export const SAFE_BROWSING_USER_AGENT = "CLCK-SafeBrowsing/1";
+
+/** The user agent of a Fathom API request: a clear name. */
+export const FATHOM_USER_AGENT = "CLCK-Fathom/1";
 
 /** The headers of each kind, besides `X-Real-IP` and the key header. Nothing else is sent. */
 const KIND_HEADERS: Record<OutboundKind, Readonly<Record<string, string>>> = {
@@ -51,6 +56,11 @@ const KIND_HEADERS: Record<OutboundKind, Readonly<Record<string, string>>> = {
     "User-Agent": SAFE_BROWSING_USER_AGENT,
     Accept: "application/x-protobuf, application/json;q=0.5",
   },
+  // The Fathom API (src/fathom/client.ts): JSON answers, and errors as JSON too.
+  fathom: {
+    "User-Agent": FATHOM_USER_AGENT,
+    Accept: "application/json",
+  },
 };
 
 /**
@@ -59,6 +69,13 @@ const KIND_HEADERS: Record<OutboundKind, Readonly<Record<string, string>>> = {
  */
 const KEY_HEADERS: Partial<Record<OutboundKind, string>> = {
   safe_browsing: "X-Goog-Api-Key",
+  // The Fathom API token, as `Authorization: Bearer <token>` (`KEY_PREFIXES`).
+  fathom: "Authorization",
+};
+
+/** The fixed text before the key in its header, for a kind that has one. */
+const KEY_PREFIXES: Partial<Record<OutboundKind, string>> = {
+  fathom: "Bearer ",
 };
 
 export interface OutboundRequest {
@@ -170,7 +187,9 @@ export async function sendOutbound(
     return { ok: false, code: "blocked" };
   }
   const keyHeader: Record<string, string> =
-    keyName === null || request.key === undefined ? {} : { [keyName]: request.key };
+    keyName === null || request.key === undefined
+      ? {}
+      : { [keyName]: `${KEY_PREFIXES[request.kind] ?? ""}${request.key}` };
   const headers = {
     ...KIND_HEADERS[request.kind],
     ...keyHeader,

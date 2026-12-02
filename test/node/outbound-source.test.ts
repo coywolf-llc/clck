@@ -99,4 +99,30 @@ describe("requests to other hosts in the source", () => {
     expect(callsFetch(source)).toBe(false);
     expect(source).not.toMatch(/console\.|\.prepare\(|\.batch\(|env\.DB/);
   });
+
+  it("the Fathom client has one function that sends, through sendOutbound(), and names no other method than GET", () => {
+    const source = code(readFileSync(join("src", "fathom", "client.ts"), "utf8"));
+    expect(callsFetch(source)).toBe(false);
+    // One call of sendOutbound(), in the one function that sends a request.
+    expect(source.match(/sendOutbound\(/g)).toHaveLength(1);
+    expect(source.match(/fathomGet\(/g)?.length).toBeGreaterThanOrEqual(4);
+    expect(source).toContain('kind: "fathom"');
+    // No other method name, in any case, anywhere in the code of the client.
+    expect(source).not.toMatch(/\b(POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/i);
+    expect(source).not.toMatch(/method\s*:/);
+    expect(source).not.toMatch(/console\./);
+    // Only the three paths of the plan.
+    const paths = [...source.matchAll(/path = [`"](\/[^`"]*)[`"]/g)].map((m) => m[1]);
+    expect(paths).toEqual([
+      "/sites",
+      ["/sites/$", "{encodeURIComponent(target.siteId)}/events"].join(""),
+      "/aggregations",
+    ]);
+    // The pull and its step neither send nor log.
+    for (const file of [join("src", "fathom", "pull.ts"), join("src", "cron", "fathom.ts")]) {
+      const text = code(readFileSync(file, "utf8"));
+      expect(callsFetch(text)).toBe(false);
+      expect(text).not.toMatch(/console\.|sendOutbound\(/);
+    }
+  });
 });

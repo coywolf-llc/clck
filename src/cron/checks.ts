@@ -1,6 +1,7 @@
 import { dayOf } from "../../shared/day";
 import { type ChecksLimits, checksLimits, type UsageNumbers } from "../budget";
 import { type Config, readConfig } from "../config";
+import { type FathomDomainRow, fathomDomainsStatement } from "../db/fathom";
 import {
   flaggedTotalStatement,
   type HealthLink,
@@ -12,9 +13,11 @@ import { checksStatusEnd, checksStatusStart, readChecksStatus } from "../db/stat
 import { installHostsStatement } from "../db/webhook-deliveries";
 import { readUsage } from "../db/write-usage";
 import type { AppEnv } from "../env";
+import { fathomToken } from "../fathom/client";
 import { type OutboundRuntime, outboundRuntime } from "../outbound/fetch";
 import { safetyKey } from "../safety/service";
 import { installHosts } from "../webhooks/url";
+import { type FathomRun, fathomOlderStep, fathomRun, fathomYesterdayStep } from "./fathom";
 import { healthStep } from "./health";
 import { CallLimitReached, Job } from "./job";
 import { safetyStep } from "./safety";
@@ -39,12 +42,14 @@ import {
  * 1. One D1 call: `checks_status` gets the start time and the shares of this run (half of the
  *    last run's shares when that run has a start and no end). The same batch reads the status,
  *    today's `write_usage`, the hostnames of the install, and the links of the steps.
- * 2. Fathom, yesterday (Task 11).
+ * 2. Fathom, yesterday (src/cron/fathom.ts): yesterday's numbers for every domain with a Fathom
+ *    site, one D1 call for each domain.
  * 3. Safe Browsing (src/cron/safety.ts), with the hash share of the run: one request, then one
  *    D1 call with its results, and more with the Paid plan values.
  * 4. Link health (src/cron/health.ts), in chunks that are each written before the next one
  *    starts.
- * 5. Fathom, older days (Task 11).
+ * 5. Fathom, older days (src/cron/fathom.ts), with the Fathom calls that are left, then the
+ *    delete of Fathom numbers older than 25 months.
  * 6. One D1 call: `checks_status` with the end time, one code for each step, the shares, and
  *    the numbers of the run.
  *
@@ -82,7 +87,7 @@ export interface ChecksContext {
   /** The hostnames of the install: every row of `domains`, and `PRIMARY_DOMAIN`. */
   hosts: string[];
   /** The reads of the start batch for the steps, by name: the links of a step, and counts. */
-  startReads: Partial<Record<"health" | "safety" | "flagged", D1Result>>;
+  startReads: Partial<Record<"health" | "safety" | "flagged" | "fathom", D1Result>>;
   counts: ChecksCounts;
 }
 
@@ -125,11 +130,6 @@ function shareOf(value: unknown, full: number): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : full;
 }
 
-/** A step that a later task builds (Fathom: Task 11). */
-async function notBuilt(): Promise<CheckCode> {
-  return "off";
-}
-
 /** Runs the checks run. `runtime.clock` is the clock of the run. */
 export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<ChecksResult> {
   const startedAt = runtime.clock();
@@ -138,12 +138,13 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
   const job = new Job(env.DB, config, dayOf(startedAt), limits.calls);
   const counts = emptyCounts();
   const steps: CheckCodes = { fathom: "off", safety: "off", health: "off", fathom_old: "off" };
-  /** The steps that are on. Fathom (Task 11) is not built yet. */
+  const token = fathomToken(env);
+  /** The steps that are on. */
   const on: Record<keyof CheckCodes, boolean> = {
-    fathom: false,
+    fathom: token !== null,
     safety: safetyKey(env) !== null,
     health: config.linkHealth,
-    fathom_old: false,
+    fathom_old: token !== null,
   };
 
   let ctx: ChecksContext | null = null;
@@ -157,6 +158,8 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
       reads.push(["flagged", flaggedTotalStatement(env.DB)]);
     }
     if (on.health) reads.push(["health", healthListStatement(env.DB, startedAt, limits.page)]);
+    // The domains with a Fathom site and their `fathom_state`.
+    if (on.fathom) reads.push(["fathom", fathomDomainsStatement(env.DB)]);
     const [, status, usage, domains, ...rest] = await job.batch([
       checksStatusStart(env.DB, startedAt, limits.health, limits.safety),
       readChecksStatus(env.DB),
@@ -194,7 +197,11 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
 
   if (ctx) {
     const c = ctx;
-    steps.fathom = await step(notBuilt);
+    const fathom: FathomRun | null =
+      token !== null
+        ? fathomRun(token, rowsOf<FathomDomainRow>(c.startReads.fathom), limits)
+        : null;
+    if (fathom) steps.fathom = await step(() => fathomYesterdayStep(c, fathom));
     if (on.safety) {
       const links = rowsOf<SafetyLink>(c.startReads.safety);
       const flagged = rowsOf<{ n: number }>(c.startReads.flagged)[0]?.n ?? 0;
@@ -204,7 +211,7 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
       const links = rowsOf<HealthLink>(c.startReads.health);
       steps.health = await step(() => healthStep(c, links));
     }
-    steps.fathom_old = await step(notBuilt);
+    if (fathom) steps.fathom_old = await step(() => fathomOlderStep(c, fathom));
   }
 
   try {

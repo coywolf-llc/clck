@@ -1118,15 +1118,17 @@ Every question has a recommendation. "Blocks" names the first task that cannot s
 
 Nothing was deployed, and nothing will be: no task waits for a result from a deploy. The plan was written without a Fathom token and without a Safe Browsing key. The owner checks marked **owner** go into `docs/setup.md` with exact commands (Task 15).
 
-- **Fathom, all of it without a token.** The docs were read, no call was made. Open points:
-  - That `entity=event` accepts `field_grouping=utm_campaign,utm_source`. The docs list the fields without saying which entity takes them, and say that a `422` can come from "incompatible fields or groupings". If it is refused, the conversions are stored for the campaign without a source, or not at all, and the code `event_error` shows it.
-  - The name and the form of the day in an answer with `date_grouping=day`, and that `date_grouping` and `field_grouping` work together with `sort_by=timestamp:desc`. The docs name `timestamp` for the order and show no answer with a date.
-  - That `timezone=UTC` still works, and what `date_to` at `23:59:59` includes.
-  - The exact text of the numbers in an answer (strings), and of an empty `utm_campaign`.
-  - The form of a real site ID. The rule `^[A-Za-z0-9]{1,32}$` fits the IDs in Fathom's docs.
-  - The name and the shape of the "Read some sites" token access in the Fathom app.
-  - The URL of a Fathom dashboard for a site with a campaign filter. The docs give none. Until it is known, "Open in Fathom" goes to `https://app.usefathom.com/`.
-  - **Owner:** after the first deploy with a token, look at the Fathom line of the checks status and at one funnel.
+- **Fathom, all of it without a token.** The docs were read, no call was made. Task 11 read them again on 2026-12-02 (usefathom.com/api, usefathom.com/api/llms.txt, and usefathom.com/api/openapi.json, API v1; v2 is still "Coming soon"). Open points:
+  - That `entity=event` accepts `field_grouping=utm_campaign,utm_source`. The docs list the fields without saying which entity takes them, and say that a `422` can come from "incompatible fields or groupings". If it is refused, the visits are still stored, and the code `event_error` of the domain (and the step code `error`, an owner warning) shows it.
+  - The name and the form of the day in an answer with `date_grouping=day`, and that `date_grouping` and `field_grouping` work together with `sort_by=timestamp:desc`. The docs name `timestamp` for the order and show no answer with a date. Task 11 reads the day from `date` or `timestamp`, from the first 10 characters (`YYYY-MM-DD`). An answer with a row without such a day is not used: the domain gets the code `error`, and nothing is stored.
+  - That `timezone=UTC` still works, and what `date_to` at `23:59:59` includes. The docs (2026-12-02) still say "deprecated … will be removed". Without it, the days follow the time zone of the Fathom site.
+  - The exact text of the numbers in an answer (strings), and of an empty `utm_campaign` (`""` or `null`: both are read as no campaign, and the row is left out).
+  - The form of a real site ID. The rule `^[A-Za-z0-9]{1,32}$` fits the IDs in Fathom's docs (`CDBUGS`).
+  - The "Read some sites" token access: its name in the Fathom app and its scope `read:{site_id}` are in the docs (2026-12-02). But `GET /v1/sites` needs "Read all sites" (`all-sites-readonly`) or full access, by the docs. So with the recommended token the owner types the site ID, and the event list of that ID (which a `read:{site_id}` token may read) shows that the token can read the site. What Fathom answers to `GET /v1/sites` for a "Read some sites" token (`403`, or a list) is not verified: the admin shows `403` as "cannot list" and asks for the ID.
+  - Events have no ID since 24 September 2026 (the docs). The pull asks for conversions with `site_id` and `entity_name`, never with a goal code.
+  - The URL of a Fathom dashboard for a site with a campaign filter. The docs (2026-12-02) give none. Until it is known, "Open in Fathom" goes to `https://app.usefathom.com/`.
+  - The size of Fathom's `utm_campaign` and `utm_source` values. An answer is read up to 512 KB (1,000 rows of about 500 bytes), and a run with the Free plan values reads at most 1 MB of answers, for CPU time.
+  - **Owner:** after the first deploy with a token, look at the Fathom line of the checks status, at the `fathom_state` of a domain (`docs/setup.md`, "Fathom"), and at one funnel.
 - **Safe Browsing, all of it without a key.**
   - That the API takes the key in the `X-Goog-Api-Key` header. Google's reference shows `?key=` only. Google's APIs take the header in general. The plan never puts the key in a URL: if the header is refused, the step has the code `auth` and no link is checked.
   - The field numbers of the v5 protobuf messages. Task 9 reads the `.proto` file first.

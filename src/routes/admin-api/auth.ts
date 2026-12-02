@@ -14,6 +14,7 @@ import { countUserPasskeys, findPasskeyByCredentialId, markPasskeyUsed } from ".
 import { first } from "../../db/query";
 import { countUnusedRecoveryCodes } from "../../db/recovery-codes";
 import { findUserById } from "../../db/users";
+import { fathomToken } from "../../fathom/client";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
 import { safetyKey } from "../../safety/service";
@@ -131,6 +132,9 @@ export function authRoutes(app: AdminApp): void {
       // Whether a Safe Browsing key is set (Q116), for the link form and the links list. A true
       // or false only, never the key.
       safeBrowsing: safetyKey(c.env) !== null,
+      // Whether a Fathom token is set (Q121), for the Fathom setting and the reports. A true or
+      // false only, never the token.
+      fathom: fathomToken(c.env) !== null,
       // Only whether the optional admin token is set, and only for the owner. Never the token.
       ...(isOwner(session)
         ? { cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) } }

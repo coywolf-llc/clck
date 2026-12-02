@@ -162,7 +162,9 @@ export interface ChecksCounts {
   pending_old: number;
   /** 1 when more links may be `pending` for more than 24 hours than `pending_old` says. */
   pending_old_more: number;
-  /** Days of Fathom numbers that the run read. */
+  /** Fathom API calls that the run sent. */
+  fathom_calls: number;
+  /** Days of Fathom numbers that the run stored (a day of each domain counts one time). */
   fathom_days: number;
 }
 
@@ -178,6 +180,7 @@ export function emptyCounts(): ChecksCounts {
     flagged_total: 0,
     pending_old: 0,
     pending_old_more: 0,
+    fathom_calls: 0,
     fathom_days: 0,
   };
 }

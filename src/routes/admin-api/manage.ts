@@ -1,4 +1,5 @@
 import { dayOf } from "../../../shared/day";
+import { fathomEventProblem, isFathomSiteId } from "../../../shared/schemas";
 import { canStartSlug, normalizeSlug } from "../../../shared/slug";
 import { UTM_FIELDS, type UtmField } from "../../../shared/utm";
 import { visibleDomains } from "../../auth/access";
@@ -13,7 +14,16 @@ import {
   findDomainByHostname,
   insertDomain,
   updateDomain,
+  updateDomainStatement,
 } from "../../db/domains";
+import {
+  deleteFathomStatements,
+  FATHOM_SITE_CHANGE_ROWS,
+  FATHOM_STATE_ROWS,
+  fathomRowCountStatement,
+  fathomSiteAuditStatement,
+  resetFathomStateStatement,
+} from "../../db/fathom";
 import { channelLinkCounts, groupLinks } from "../../db/groups";
 import {
   type ChannelListMode,
@@ -28,12 +38,13 @@ import {
 } from "../../db/links";
 import type { DomainRow } from "../../db/types";
 import { memberCounts } from "../../db/user-domains";
+import { addApiRows, apiBudgetGate } from "../../db/write-usage";
 import type { AppEnv } from "../../env";
 import { queueCheck } from "../../health/service";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
-import { addChannels, createLinks, type ManyResult } from "../../links/create-many";
+import { addChannels, budgetReached, createLinks, type ManyResult } from "../../links/create-many";
 import {
   type BaseUrl,
   changeLink,
@@ -93,6 +104,10 @@ export function domainView(d: DomainRow) {
     rootStatus: d.root_status,
     notFoundMode: d.not_found_mode,
     defaultStatus: d.default_status,
+    // The Fathom site and the conversion event (Q118, Q121). Not secret: the site ID is in the
+    // tracking code of the site. Never the token.
+    fathomSiteId: d.fathom_site_id,
+    fathomEvent: d.fathom_event,
     createdAt: new Date(d.created_at).toISOString(),
   };
 }
@@ -200,12 +215,75 @@ function parseSettings(body: Record<string, unknown>, domain: DomainRow): Domain
     }
     s.case_sensitive = body.caseSensitive ? 1 : 0;
   }
+  if (body.fathomSiteId !== undefined) {
+    // Only `^[A-Za-z0-9]{1,32}$`, as it is typed: no trim, so a space is refused too.
+    if (body.fathomSiteId === null || body.fathomSiteId === "") s.fathom_site_id = null;
+    else if (isFathomSiteId(body.fathomSiteId)) s.fathom_site_id = body.fathomSiteId;
+    else {
+      throw new ServiceError(
+        400,
+        "invalid_fathom_site",
+        "A Fathom site ID has 1 to 32 letters and digits only, for example CDBUGS.",
+        "fathomSiteId",
+      );
+    }
+  }
+  if (body.fathomEvent !== undefined) {
+    const text = typeof body.fathomEvent === "string" ? body.fathomEvent.trim() : null;
+    if (body.fathomEvent === null || text === "") s.fathom_event = null;
+    else {
+      const problem = text === null ? "The event name is text." : fathomEventProblem(text);
+      if (problem !== null) {
+        throw new ServiceError(400, "invalid_fathom_event", problem, "fathomEvent");
+      }
+      s.fathom_event = text;
+    }
+  }
   const mode = s.root_mode ?? domain.root_mode;
   const url = s.root_url !== undefined ? s.root_url : domain.root_url;
   if (mode === "redirect" && !url) {
     throw new ServiceError(400, "invalid_root_url", "A redirect needs a URL.", "rootUrl");
   }
   return s;
+}
+
+/**
+ * Saves the settings of a domain with a new Fathom site (Q121), or without one. The stored
+ * Fathom numbers and `fathom_state` of the domain are of the old site, so they are deleted in
+ * the same batch, after the `fathom_site_changed` audit row. The rows count in `api_rows`
+ * behind the gate of the full `D1_WRITE_BUDGET` (Q79): 429 when they do not fit today, and
+ * then nothing changes.
+ */
+async function changeFathomSite(
+  env: AppEnv,
+  domain: DomainRow,
+  settings: DomainSettings,
+  actor: { userId: number; ua: string | null },
+): Promise<DomainRow> {
+  const db = env.DB;
+  const now = Date.now();
+  const day = dayOf(now);
+  const counted = await fathomRowCountStatement(db, domain.id).first<{ n: number }>();
+  const count = {
+    rows: Number(counted?.n ?? 0) + FATHOM_STATE_ROWS + FATHOM_SITE_CHANGE_ROWS,
+    copies: [],
+    domainId: domain.id,
+  };
+  const update = updateDomainStatement(db, domain.id, settings);
+  let results: D1Result[];
+  try {
+    results = await db.batch([
+      apiBudgetGate(db, day, { kind: "full", budget: readConfig(env).d1WriteBudget }, count),
+      addApiRows(db, day, count),
+      fathomSiteAuditStatement(db, { ...actor, now, hostname: domain.hostname }),
+      ...deleteFathomStatements(db, domain.id),
+      ...(update ? [update] : []),
+    ]);
+  } catch (e) {
+    if (e instanceof Error && /constraint failed/i.test(e.message)) throw budgetReached(now);
+    throw e;
+  }
+  return (results[results.length - 1]?.results[0] as DomainRow | undefined) ?? domain;
 }
 
 /** Domains, links, and API tokens (spec section 12). */
@@ -261,6 +339,25 @@ export function manageRoutes(app: AdminApp): void {
         "has_links",
         "Slug case can change only while the domain has no links.",
       );
+    }
+    const siteChanged =
+      settings.fathom_site_id !== undefined && settings.fathom_site_id !== domain.fathom_site_id;
+    const eventChanged =
+      settings.fathom_event !== undefined && settings.fathom_event !== domain.fathom_event;
+    if (siteChanged) {
+      const actor = { userId: c.get("session").user_id, ua: c.get("ua") };
+      return json({ domain: domainView(await changeFathomSite(c.env, domain, settings, actor)) });
+    }
+    if (eventChanged) {
+      // A new conversion event: the next checks run reads the last 31 days again, so their
+      // conversions are of the new event. Older stored days keep the numbers of the old one.
+      const update = updateDomainStatement(c.env.DB, domain.id, settings);
+      const [result] = await c.env.DB.batch([
+        ...(update ? [update] : []),
+        resetFathomStateStatement(c.env.DB, domain.id),
+      ]);
+      const updated = (result?.results[0] as DomainRow | undefined) ?? domain;
+      return json({ domain: domainView(updated) });
     }
     const updated = await updateDomain(c.env.DB, domain.id, settings);
     return json({ domain: domainView(updated ?? domain) });

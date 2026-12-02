@@ -60,7 +60,11 @@ export type AuthEventType =
   // (src/db/links.ts). `link_lock_cleared` is "Unlock now" of an editor (Q103).
   | "link_password_set"
   | "link_password_removed"
-  | "link_lock_cleared";
+  | "link_lock_cleared"
+  // Fathom (docs/plan-phase-4.md, Q121): a new Fathom site of a domain, which deletes the
+  // stored Fathom numbers of the domain. The target is the hostname, never the token. Written
+  // first in the batch of the change (src/routes/admin-api/manage.ts).
+  | "fathom_site_changed";
 
 export async function logEvent(
   db: D1Database,

@@ -737,8 +737,15 @@ const CHECK_FAILED_CODES: readonly CheckCode[] = ["auth", "error", "d1_error"];
  *   wall time of a scheduled Worker), so Cloudflare ended it.
  * - `late`: the last run started more than 36 hours ago.
  * - `step_failed`: a step of the last run has the code `auth`, `error`, or `d1_error`.
+ * - `fathom_failed`: a Fathom step of the last run did not read every domain that was due,
+ *   for another reason than its share: `budget`, `calls`, `late`, `limit`, or `rate` (Task 11).
+ *   `auth`, `error`, and `d1_error` are `step_failed`. The domains that are left wait for the
+ *   next run, so a warning that stays means Fathom numbers that fall behind.
  */
-export type ChecksWarning = "never_ran" | "no_end" | "late" | "step_failed";
+export type ChecksWarning = "never_ran" | "no_end" | "late" | "step_failed" | "fathom_failed";
+
+/** Codes of a Fathom step that are a warning besides `CHECK_FAILED_CODES`. */
+const FATHOM_WARNING_CODES: readonly CheckCode[] = ["budget", "calls", "late", "limit", "rate"];
 
 /**
  * The usage notes for the owner (Tasks 4 and 7): raw facts, no thresholds. Only known
@@ -804,6 +811,10 @@ export function checksWarnings(
   if (started === null || input.now - started > CHECKS_LATE_MS) out.push("late");
   if (Object.values(status.steps).some((code) => CHECK_FAILED_CODES.includes(code))) {
     out.push("step_failed");
+  }
+  const fathom = [status.steps.fathom, status.steps.fathom_old];
+  if (fathom.some((code) => code !== undefined && FATHOM_WARNING_CODES.includes(code))) {
+    out.push("fathom_failed");
   }
   return out;
 }

@@ -408,6 +408,33 @@ export const CHECKS_SAFETY_MIN = 30;
 export const CHECKS_FATHOM_CALLS_FREE = 20;
 export const CHECKS_FATHOM_CALLS_PAID = 200;
 
+/**
+ * Bytes of Fathom answers in a checks run with the Free plan values, and the most bytes of one
+ * answer there. No new Fathom call starts after the run has read this many, and the domains
+ * that are left wait for the next run (the one that is the most behind first). An answer is text
+ * that visitors can make long (any `utm_campaign` in an address), and reading it costs CPU
+ * time: measured in Node.js on 2026-12-02, about 0.3 ms for an answer of 1,000 rows (84 KB),
+ * warm, so about 1.3 ms for this share. A normal day of a domain is a few KB. With the Paid plan
+ * values there is no share: each answer still has its own limit (`FATHOM_ANSWER_MAX_BYTES` in
+ * src/fathom/client.ts).
+ */
+export const CHECKS_FATHOM_BYTES_FREE = 384 * 1024;
+
+/**
+ * Days that the Fathom pull reads at most (Q119): yesterday and the 30 days before it. A day is
+ * never read before it has ended (UTC), so never today.
+ */
+export const FATHOM_DAYS_BACK = 31;
+
+/** Fathom numbers are kept for 25 months (Q129, lead's choice): rows of older days are deleted. */
+export const FATHOM_KEEP_DAYS = 761;
+
+/**
+ * Rows of `fathom_daily` that one checks run deletes at most because they are older than
+ * `FATHOM_KEEP_DAYS`. The run is daily, so about one day of rows is due each day; more wait.
+ */
+export const FATHOM_PRUNE_ROWS = 2_000;
+
 /** D1 calls of a checks run: under the 50 of a Free invocation, and the 1,000 of a Paid one. */
 export const CHECKS_CALLS_FREE = 40;
 export const CHECKS_CALLS_PAID = 900;
@@ -447,6 +474,8 @@ export interface ChecksLimits {
   safety: { full: number; min: number; step: number };
   /** Fathom calls of the run. */
   fathomCalls: number;
+  /** Bytes of Fathom answers that the run may read. `Infinity` with the Paid plan values. */
+  fathomBytes: number;
   /** D1 calls of the run. */
   calls: number;
   /** Links whose health results are written with one D1 call. */
@@ -472,6 +501,7 @@ export function checksLimits(config: Pick<Config, "d1WriteBudget">): ChecksLimit
     health: { full: health, min: CHECKS_HEALTH_MIN, step: checksShareStep(health) },
     safety: { full: safety, min: CHECKS_SAFETY_MIN, step: checksShareStep(safety) },
     fathomCalls: free ? CHECKS_FATHOM_CALLS_FREE : CHECKS_FATHOM_CALLS_PAID,
+    fathomBytes: free ? CHECKS_FATHOM_BYTES_FREE : Number.POSITIVE_INFINITY,
     calls: free ? CHECKS_CALLS_FREE : CHECKS_CALLS_PAID,
     chunk: free ? CHECKS_CHUNK_FREE : CHECKS_CHUNK_PAID,
     page: free ? health : CHECKS_PAGE_PAID,

@@ -4,6 +4,7 @@ import { inviteRoutes } from "./auth-invite";
 import { passwordRoutes } from "./auth-password";
 import { recoveryRoutes } from "./auth-recovery";
 import { cloudflareRoutes } from "./cloudflare";
+import { fathomRoutes } from "./fathom";
 import { importRoutes } from "./import";
 import { createAdminApi } from "./index";
 import { manageRoutes } from "./manage";
@@ -26,6 +27,8 @@ manageRoutes(adminApi);
 // /domains/:domainId route, the report routes too.
 reportRoutes(adminApi);
 cloudflareRoutes(adminApi);
+// The Fathom site and event lists of the owner (Q121).
+fathomRoutes(adminApi);
 userRoutes(adminApi);
 // After manageRoutes(): the import routes are under /domains/:domainId.
 importRoutes(adminApi);

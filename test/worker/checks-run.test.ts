@@ -21,9 +21,10 @@ import type { ChecksStatus } from "../../src/cron/status";
 import type { AppEnv } from "../../src/env";
 import worker from "../../src/index";
 import { outboundRuntime } from "../../src/outbound/fetch";
+import { answerFor, prefixesOf } from "../fixtures/safe-browsing";
 import { writeUsage } from "./helpers/clicks";
-import { resetDb } from "./helpers/db";
-import { noRequests } from "./helpers/fake-services";
+import { resetDb, seedDomain, seedLink } from "./helpers/db";
+import { fakeServices, noRequests } from "./helpers/fake-services";
 import { api, setupOwner } from "./helpers/request";
 
 /**
@@ -176,7 +177,7 @@ describe("the checks run: status and budget", () => {
       started_at: AT,
       health_share: CHECKS_HEALTH_REQUESTS_FREE,
       safety_share: CHECKS_SAFETY_HASHES_FREE,
-      // Link health is on (no link to check). Safe Browsing and Fathom are not built yet.
+      // Link health is on (no link to check). Safe Browsing and Fathom have no key or token.
       steps: { fathom: "off", safety: "off", health: "ok", fathom_old: "off" },
       counts: {
         requests: 0,
@@ -185,6 +186,7 @@ describe("the checks run: status and budget", () => {
         links_broken: 0,
         safety_hashes: 0,
         links_flagged: 0,
+        fathom_calls: 0,
         fathom_days: 0,
       },
     });
@@ -233,6 +235,45 @@ describe("the checks run: status and budget", () => {
     const status = await checksStatus();
     expect(status).toMatchObject({ started_at: AT, health_share: 15, safety_share: 113 });
     expect(status?.ended_at).toBeGreaterThanOrEqual(AT);
+  });
+});
+
+describe("the checks run: the order of its steps", () => {
+  it("reads Fathom's yesterday first, then Safe Browsing, then link health, then Fathom's older days", async () => {
+    const id = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    await env.DB.prepare("UPDATE domains SET fathom_site_id = 'CDBUGS' WHERE id = ?")
+      .bind(id)
+      .run();
+    await seedLink(id, "a", "https://destination.example.org/page", { utm_campaign: "spring" });
+    const fake = fakeServices(async (call) => {
+      const host = new URL(call.url).hostname;
+      if (host === "safebrowsing.googleapis.com") {
+        return new Response(await answerFor(prefixesOf(call.url), []));
+      }
+      if (host === "api.usefathom.com") return Response.json([]);
+      return new Response("ok");
+    });
+    const result = await runChecks(
+      {
+        ...env,
+        FATHOM_API_TOKEN: "fathom-token",
+        SAFE_BROWSING_API_KEY: "AIzaTest-key",
+      } as AppEnv,
+      { ...runtime(), outbound: fake.runtime },
+    );
+    expect(result.steps).toEqual({ fathom: "ok", safety: "ok", health: "ok", fathom_old: "ok" });
+    const hosts = fake.calls.map((c) => new URL(c.url).hostname);
+    expect(hosts).toEqual([
+      "api.usefathom.com",
+      "safebrowsing.googleapis.com",
+      "destination.example.org",
+      "api.usefathom.com",
+    ]);
+    // Yesterday, then the 30 days before it.
+    const days = fake.calls
+      .filter((c) => new URL(c.url).hostname === "api.usefathom.com")
+      .map((c) => new URL(c.url).searchParams.get("date_from"));
+    expect(days).toEqual(["2025-11-30 00:00:00", "2025-10-31 00:00:00"]);
   });
 });
 
@@ -385,6 +426,19 @@ describe("the warnings of the checks run in the admin", () => {
     for (const code of ["budget", "calls", "late", "limit", "rate", "off"]) {
       await setChecksStatus({ ...good, steps: { ...good.steps, health: code } });
       expect((await usage(owner.cookie, domainId)).checks_warnings, code).toEqual([]);
+    }
+    // A Fathom step that is not ok or off is a warning (Task 11): Fathom numbers fall behind.
+    for (const step of ["fathom", "fathom_old"]) {
+      for (const code of ["budget", "calls", "late", "limit", "rate"]) {
+        await setChecksStatus({ ...good, steps: { ...good.steps, [step]: code } });
+        expect((await usage(owner.cookie, domainId)).checks_warnings, code).toEqual([
+          "fathom_failed",
+        ]);
+      }
+      await setChecksStatus({ ...good, steps: { ...good.steps, [step]: "auth" } });
+      expect((await usage(owner.cookie, domainId)).checks_warnings).toEqual(["step_failed"]);
+      await setChecksStatus({ ...good, steps: { ...good.steps, [step]: "ok" } });
+      expect((await usage(owner.cookie, domainId)).checks_warnings).toEqual([]);
     }
   });
 

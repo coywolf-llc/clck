@@ -646,4 +646,23 @@ describe("roles for each domain", () => {
       await env.DB.prepare("SELECT COUNT(*) AS n FROM invite_domains").first<number>("n"),
     ).toBe(0);
   });
+
+  it("gives 403 on the Fathom lists to an editor and a viewer, and lets the owner read them (Q121)", async () => {
+    const user = await memberSession("fathom@example.com", { [a]: "editor", [b]: "viewer" });
+    const token = { FATHOM_API_TOKEN: "fathom-token" } as Partial<AppEnv>;
+    for (const path of ["/fathom/sites", "/fathom/sites/CDBUGS/events"]) {
+      const res = await api(path, { cookie: user.cookie, env: token });
+      expect(res.status, path).toBe(403);
+      // The owner gets past the role check: without a token, 409.
+      const own = await api(path, { cookie: owner.cookie, env: { FATHOM_API_TOKEN: "" } });
+      expect(own.status, path).toBe(409);
+    }
+    // The site of a domain is a setting of the owner.
+    const res = await api(`/domains/${a}`, {
+      method: "PATCH",
+      body: { fathomSiteId: "CDBUGS" },
+      cookie: user.cookie,
+    });
+    expect(res.status).toBe(403);
+  });
 });
