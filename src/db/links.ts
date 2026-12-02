@@ -1248,9 +1248,14 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
  */
 export function listLinks(db: D1Database, domainId: number, f: ListFilter): Promise<LinkRow[]> {
   const { where, params } = filterWhere(f);
+  // The position is a row value, as in the order by clicks (`listLinksByClicks()`): SQLite
+  // seeks to it in `links_domain_created` (or `links_channel`), so a page reads about its own
+  // rows. Written as `created_at < ? OR (created_at = ? AND id < ?)`, SQLite walked the index
+  // from the newest link on every page: page N read about N pages of rows, and paging through
+  // 5,000 links read about 250,000 rows (Phase 6 review, C9; on `main` since Phase 1).
   if (f.before) {
-    where.push("(created_at < ? OR (created_at = ? AND id < ?))");
-    params.push(f.before.createdAt, f.before.createdAt, f.before.id);
+    where.push("(created_at, id) < (?, ?)");
+    params.push(f.before.createdAt, f.before.id);
   }
   const order = f.group === undefined ? "created_at DESC, id DESC" : "+created_at DESC, +id DESC";
   const onlyChannels = f.channels === "only" && f.group === undefined && !f.channel;
@@ -1369,7 +1374,19 @@ export async function utmValues(
 
 export type LinkWithHost = LinkRow & { hostname: string };
 
-/** The read-only "All domains" list: links of the user's domains, newest first. */
+/**
+ * The read-only "All domains" list: links of the user's domains, newest first.
+ *
+ * No index has the order of this list over every domain, so one statement over `links` read
+ * and sorted every link of every domain for each page (Phase 6 review, C9). The newest
+ * `limit + 1` links of the list are among the newest `limit + 1` links of each domain. So the
+ * statement takes each domain (`CROSS JOIN` keeps the domains as the outer loop), reads that
+ * many links of it from `links_domain_created`, from the position on (a row value, as in
+ * `listLinks()`), and sorts only those. A page reads about `limit` links for each domain. The
+ * `+` keeps SQLite off the index of the domain for the outer `links`, so it reads the links
+ * that the subquery named, by their IDs. With a search, a domain is walked until it has
+ * `limit + 1` matches, as in `listLinks()`.
+ */
 export function listAllDomainLinks(
   db: D1Database,
   f: {
@@ -1380,29 +1397,34 @@ export function listAllDomainLinks(
     limit: number;
   },
 ): Promise<LinkWithHost[]> {
-  const where: string[] = [];
+  const domains: string[] = [];
+  const inner: string[] = [];
   const params: Param[] = [];
   if (f.memberOf !== null) {
-    where.push("l.domain_id IN (SELECT ud.domain_id FROM user_domains ud WHERE ud.user_id = ?)");
+    domains.push("AND d.id IN (SELECT ud.domain_id FROM user_domains ud WHERE ud.user_id = ?)");
     params.push(f.memberOf);
   }
   if (f.q) {
     const p = likePattern(f.q);
-    where.push(
-      "(l.slug LIKE ? ESCAPE '\\' OR l.destination LIKE ? ESCAPE '\\' OR l.title LIKE ? ESCAPE '\\')",
+    inner.push(
+      "(x.slug LIKE ? ESCAPE '\\' OR x.destination LIKE ? ESCAPE '\\' OR x.title LIKE ? ESCAPE '\\')",
     );
     params.push(p, p, p);
   }
   if (f.before) {
-    where.push("(l.created_at < ? OR (l.created_at = ? AND l.id < ?))");
-    params.push(f.before.createdAt, f.before.createdAt, f.before.id);
+    inner.push("(x.created_at, x.id) < (?, ?)");
+    params.push(f.before.createdAt, f.before.id);
   }
-  params.push(f.limit + 1);
+  params.push(f.limit + 1, f.limit + 1);
   return all<LinkWithHost>(
     db,
-    `SELECT l.*, d.hostname FROM links l JOIN domains d ON d.id = l.domain_id
-     WHERE l.deleted_at IS NULL
-     ${where.map((w) => `AND ${w}`).join("\n")}
+    `SELECT l.*, d.hostname FROM domains d CROSS JOIN links l
+     WHERE +l.domain_id = d.id
+     ${domains.join("\n")}
+       AND l.id IN (SELECT x.id FROM links x
+                    WHERE x.domain_id = d.id AND x.deleted_at IS NULL
+                    ${inner.map((w) => `AND ${w}`).join("\n")}
+                    ORDER BY x.created_at DESC, x.id DESC LIMIT ?)
      ORDER BY l.created_at DESC, l.id DESC LIMIT ?`,
     ...params,
   );
