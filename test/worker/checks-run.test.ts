@@ -176,8 +176,8 @@ describe("the checks run: status and budget", () => {
       started_at: AT,
       health_share: CHECKS_HEALTH_REQUESTS_FREE,
       safety_share: CHECKS_SAFETY_HASHES_FREE,
-      // The steps of Tasks 8, 9, and 11 are not built yet.
-      steps: { fathom: "off", safety: "off", health: "off", fathom_old: "off" },
+      // Link health is on (no link to check). Safe Browsing and Fathom are not built yet.
+      steps: { fathom: "off", safety: "off", health: "ok", fathom_old: "off" },
       counts: {
         requests: 0,
         health_requests: 0,
@@ -215,7 +215,7 @@ describe("the checks run: status and budget", () => {
     expect(usage?.cron_rows).toBeLessThanOrEqual(result.written + 2);
   });
 
-  it("writes its end when the start fails, with d1_error for each step and the last shares", async () => {
+  it("writes its end when the start fails, with d1_error for each step that is on and the last shares", async () => {
     await setChecksStatus({
       started_at: AT - 86_400_000,
       ended_at: AT - 86_400_000 + 5_000,
@@ -225,10 +225,10 @@ describe("the checks run: status and budget", () => {
     const db = failingDb((sql) => sql.some((s) => s.includes("'$.started_at', CAST(?1")));
     const result = await runChecks({ ...env, DB: db } as AppEnv, runtime());
     expect(result.steps).toEqual({
-      fathom: "d1_error",
-      safety: "d1_error",
+      fathom: "off",
+      safety: "off",
       health: "d1_error",
-      fathom_old: "d1_error",
+      fathom_old: "off",
     });
     const status = await checksStatus();
     expect(status).toMatchObject({ started_at: AT, health_share: 15, safety_share: 113 });

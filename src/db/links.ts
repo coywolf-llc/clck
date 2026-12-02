@@ -1,3 +1,4 @@
+import type { HealthFilter, HealthStatus } from "../../shared/health";
 import type { AuthEventType } from "../auth/events";
 import type { ClickLimits } from "../budget";
 import {
@@ -308,6 +309,10 @@ const WITH_COLUMN: Partial<Record<(typeof CHANGE_COLUMNS)[number], string>> = {
     "password_fails = 0, password_locked_until = NULL, password_pending = 0, password_pending_at = NULL",
 };
 
+/** The columns of a health result, cleared: never checked, first in the next checks run. */
+const CLEAR_HEALTH = `health_status = NULL, health_code = NULL, health_hops = NULL,
+  health_reason = NULL, health_fails = 0, health_checked_at = NULL`;
+
 /**
  * The IDs of the link `?2` of the domain `?1` and of every link of its group, deleted ones
  * too. No ID when the link is deleted or gone.
@@ -404,9 +409,12 @@ export async function updateLinkWithEvent(
         source,
         now,
       ),
+      // A new destination has no health result yet (docs/plan-phase-4.md, "Link health"): the
+      // columns are cleared and the link is first in the next checks run. A check of the old
+      // destination that is still running finds another destination and writes nothing.
       stmt(
         db,
-        `UPDATE links SET destination = ?3, updated_at = ?4
+        `UPDATE links SET destination = ?3, updated_at = ?4, ${CLEAR_HEALTH}
          WHERE +domain_id = ?1 AND destination <> ?3
            AND id IN (${GROUP_OF_LINK})`,
         domainId,
@@ -857,6 +865,8 @@ export interface ListFilter {
   channels?: ChannelListMode | undefined;
   /** Links that redirect, or that no longer redirect because of their expiry or limit. */
   state?: LinkState | undefined;
+  /** Links with this health status, or never checked (`unchecked`). */
+  health?: HealthFilter | undefined;
   /** The time for `state`. Default `Date.now()`. */
   now?: number | undefined;
   /** Rows older than this position (created_at, id). For the order "newest". */
@@ -932,6 +942,14 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
   } else if (f.state === "limit_reached") {
     where.push("counted_clicks >= max_clicks");
   }
+  // `broken` is written as text, not bound, so that SQLite can read the partial index
+  // `links_health_broken` (migrations/0012): only the broken links of the domain.
+  if (f.health === "broken") where.push("health_status = 'broken'");
+  else if (f.health === "unchecked") where.push("health_status IS NULL");
+  else if (f.health) {
+    where.push("health_status = ?");
+    params.push(f.health);
+  }
   return { where, params };
 }
 
@@ -962,7 +980,14 @@ export function listLinks(db: D1Database, domainId: number, f: ListFilter): Prom
   }
   const order = f.group === undefined ? "created_at DESC, id DESC" : "+created_at DESC, +id DESC";
   const onlyChannels = f.channels === "only" && f.group === undefined && !f.channel;
-  const index = onlyChannels ? "INDEXED BY links_channel" : "";
+  // The broken links of a domain are few: SQLite reads them from the partial index and sorts
+  // them. On its own it walked `links_domain_created` and read every link of the domain.
+  const index =
+    f.health === "broken"
+      ? "INDEXED BY links_health_broken"
+      : onlyChannels
+        ? "INDEXED BY links_channel"
+        : "";
   return all<LinkRow>(
     db,
     `SELECT * FROM links ${index} WHERE domain_id = ? AND deleted_at IS NULL
@@ -1104,5 +1129,116 @@ export function listAllDomainLinks(
      ${where.map((w) => `AND ${w}`).join("\n")}
      ORDER BY l.created_at DESC, l.id DESC LIMIT ?`,
     ...params,
+  );
+}
+
+/*
+ * Link health (docs/plan-phase-4.md, section 3, "Link health", Q111, Q113).
+ */
+
+/** The broken links of a domain, for the "broken destinations" filter: an index read. */
+export async function countBrokenLinks(db: D1Database, domainId: number): Promise<number> {
+  const row = await first<{ n: number }>(
+    db,
+    `SELECT COUNT(*) AS n FROM links INDEXED BY links_health_broken
+     WHERE domain_id = ?1 AND health_status = 'broken' AND deleted_at IS NULL`,
+    domainId,
+  );
+  return row?.n ?? 0;
+}
+
+/** A link that the health step of the checks run may check. */
+export interface HealthLink {
+  domain_id: number;
+  id: number;
+  destination: string;
+  health_status: string | null;
+  health_fails: number;
+}
+
+/**
+ * The links of the health step, for the whole install: not deleted and not expired. Never
+ * checked (or queued by "Check on the next run") first, then the links with the status
+ * `failing`, then the oldest `health_checked_at`. There is no index for this order, so the
+ * statement reads every link of the install and sorts (measured: about 2 rows for each link).
+ * An index on `health_checked_at` would add a written row to every new link and every check.
+ */
+export function healthListStatement(
+  db: D1Database,
+  now: number,
+  limit: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT l.domain_id, l.id, l.destination, l.health_status, l.health_fails FROM links l
+     WHERE l.domain_id IN (SELECT d.id FROM domains d)
+       AND l.deleted_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > ?1)
+     ORDER BY l.health_checked_at IS NOT NULL, l.health_status IS NOT 'failing',
+       l.health_checked_at, l.id
+     LIMIT ?2`,
+    now,
+    limit,
+  );
+}
+
+/** The values of one health result. Only a status, numbers, and a fixed code. */
+export interface HealthResultRow {
+  domainId: number;
+  id: number;
+  /** The destination that was checked. */
+  destination: string;
+  /** `health_fails` as the step read it, before the check. */
+  failsBefore: number;
+  status: HealthStatus;
+  code: number | null;
+  hops: number;
+  reason: string | null;
+  fails: number;
+  checkedAt: number;
+}
+
+/**
+ * Stores one health result. The `UPDATE` names the destination that was checked and the count
+ * of failed checks that the step read, so a result never lands on a destination that changed
+ * during the check (the change cleared the columns), and a count that changed is not counted
+ * again (review finding 10). It then writes no row. 1 row written, 2 when the link is or
+ * becomes `broken` (the partial index).
+ */
+export function healthResultStatement(db: D1Database, r: HealthResultRow): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE links SET health_status = ?5, health_code = ?6, health_hops = ?7,
+       health_reason = ?8, health_fails = ?9, health_checked_at = ?10
+     WHERE domain_id = ?1 AND id = ?2 AND destination = ?3 AND health_fails = ?4
+       AND deleted_at IS NULL`,
+    r.domainId,
+    r.id,
+    r.destination,
+    r.failsBefore,
+    r.status,
+    r.code,
+    r.hops,
+    r.reason,
+    r.fails,
+    r.checkedAt,
+  );
+}
+
+/**
+ * "Check on the next run" (Q113): `health_checked_at` becomes NULL, so the link is first in the
+ * next checks run. It sends no request. 1 row written. Null when the link is not on the domain
+ * or is deleted.
+ */
+export async function queueHealthCheck(
+  db: D1Database,
+  domainId: number,
+  id: number,
+): Promise<{ id: number } | null> {
+  return first<{ id: number }>(
+    db,
+    `UPDATE links SET health_checked_at = NULL
+     WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL RETURNING id`,
+    domainId,
+    id,
   );
 }

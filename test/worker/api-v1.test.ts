@@ -1,6 +1,7 @@
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
+import { HEALTH_FILTERS, HEALTH_REASONS } from "../../shared/health";
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { createApiToken, type Scope } from "../../src/auth/api-tokens";
 import { resetDb, seedDomain } from "./helpers/db";
@@ -176,6 +177,78 @@ describe("REST API", () => {
     expect(JSON.stringify(doc.paths["/stats"])).toContain("stats:read");
     expect(Object.keys(doc.paths["/utm-templates"] ?? {})).toEqual(["get"]);
     expect(JSON.stringify(doc.paths["/utm-templates"])).toContain("Scope: links:read");
+  });
+
+  it("filters links by the health of their destination, and gives the stored result (Task 8)", async () => {
+    const tokA = await token(aId, ["links:read", "links:write"]);
+    const made: Record<string, number> = {};
+    for (const s of ["ok", "failing", "broken", "unknown", "never"]) {
+      const res = await post(A, tokA, { destination: `https://${s}.example.org/`, slug: s });
+      expect(res.status).toBe(201);
+      made[s] = ((await res.json()) as { links: { id: number }[] }).links[0]?.id as number;
+    }
+    // A broken link of domain B: never in a list of domain A.
+    const tokB = await token(bId, ["links:read", "links:write"]);
+    const other = await post(B, tokB, { destination: "https://b-broken.example.org/", slug: "bb" });
+    const otherId = ((await other.json()) as { links: { id: number }[] }).links[0]?.id as number;
+    const at = Date.UTC(2025, 11, 1, 6, 47);
+    await env.DB.batch([
+      ...(["ok", "failing", "broken", "unknown"] as const).map((st) =>
+        env.DB.prepare(
+          "UPDATE links SET health_status = ?, health_code = ?, health_hops = 1, health_checked_at = ? WHERE id = ?",
+        ).bind(st, st === "unknown" ? 403 : st === "ok" ? 200 : 404, at, made[st] as number),
+      ),
+      env.DB.prepare("UPDATE links SET health_status = 'broken' WHERE id = ?").bind(otherId),
+    ]);
+    const list = async (q: string) => {
+      const res = await call(A, `/links${q}`, tokA);
+      expect(res.status, q).toBe(200);
+      return ((await res.json()) as { links: { slug: string; health: unknown }[] }).links;
+    };
+    for (const st of ["ok", "failing", "broken", "unknown"]) {
+      expect(
+        (await list(`?health=${st}`)).map((l) => l.slug),
+        st,
+      ).toEqual([st]);
+    }
+    expect((await list("?health=unchecked")).map((l) => l.slug)).toEqual(["never"]);
+    const broken = (await list("?health=broken"))[0];
+    expect(broken?.health).toEqual({
+      status: "broken",
+      code: 404,
+      hops: 1,
+      reason: null,
+      checked_at: new Date(at).toISOString(),
+    });
+    expect((await list("?health=unchecked"))[0]?.health).toEqual({
+      status: null,
+      code: null,
+      hops: null,
+      reason: null,
+      checked_at: null,
+    });
+    const bad = await call(A, "/links?health=dead", tokA);
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { error: { code: string } }).error.code).toBe("invalid_health");
+    // Section 17: a token of domain A gets 403 on domain B, also with the filter.
+    expect((await call(B, "/links?health=broken", tokA)).status).toBe(403);
+    // The OpenAPI document has the filter and the field.
+    const doc = (await (await call(A, "/openapi.json", null)).json()) as {
+      paths: {
+        "/links": { get: { parameters: { name: string; schema: { enum?: unknown[] } }[] } };
+      };
+      components: {
+        schemas: {
+          Link: { properties: { health: { properties: { reason: { enum: unknown[] } } } } };
+        };
+      };
+    };
+    const param = doc.paths["/links"].get.parameters.find((p) => p.name === "health");
+    expect(param?.schema.enum).toEqual([...HEALTH_FILTERS]);
+    expect(doc.components.schemas.Link.properties.health.properties.reason.enum).toEqual([
+      ...HEALTH_REASONS,
+      null,
+    ]);
   });
 
   describe("GET /utm-templates", () => {

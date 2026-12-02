@@ -1,6 +1,7 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { handleRequest } from "../../src/app";
+import { healthListStatement } from "../../src/db/links";
 import type { AppEnv } from "../../src/env";
 import { groupErrors, resetDb, sortClicksErrors } from "./helpers/db";
 import { seedChannels, seedTemplate } from "./helpers/groups";
@@ -231,6 +232,44 @@ describe("rows read on a domain with many links", () => {
       "post-ma",
     ]);
     await within(200, "GET", `${d}/links?channels=only&limit=2`);
+  });
+
+  it("the broken filter and its count read the broken links only, from links_health_broken (Phase 4, Task 8)", async () => {
+    // 3 broken links among 5,000, and a deleted broken one.
+    await env.DB.prepare(
+      `UPDATE links SET health_status = 'broken', health_fails = 2,
+         deleted_at = CASE WHEN slug = 'old4' THEN 1 ELSE NULL END
+       WHERE domain_id = ? AND slug IN ('old1', 'old2', 'old3', 'old4')`,
+    )
+      .bind(domainId)
+      .run();
+    const d = `/admin/api/domains/${domainId}`;
+    const api = await within<{ links: Made[] }>(200, "GET", "/api/v1/links?health=broken");
+    expect(api.links.map((l) => l.slug)).toEqual(["old3", "old2", "old1"]);
+    await within(200, "GET", "/api/v1/links?health=broken&limit=1");
+    const admin = await within<{ links: Made[]; broken: number }>(
+      200,
+      "GET",
+      `${d}/links?health=broken`,
+    );
+    expect(admin.links.map((l) => l.slug)).toEqual(["old3", "old2", "old1"]);
+    expect(admin.broken).toBe(3);
+    // The count of the plain list is an index read too.
+    const plain = await within<{ broken: number }>(200, "GET", `${d}/links?limit=10`);
+    expect(plain.broken).toBe(3);
+    // "Check on the next run" reads the link by its ID.
+    const one = await env.DB.prepare("SELECT id FROM links WHERE domain_id = ? AND slug = 'old1'")
+      .bind(domainId)
+      .first<number>("id");
+    await within(200, "POST", `${d}/links/${one}/check`, {});
+  });
+
+  it("the health list of the checks run reads about 2 rows for each link of the install (docs/setup.md)", async () => {
+    const list = await healthListStatement(env.DB, Date.now(), 20).all();
+    expect(list.results).toHaveLength(20);
+    // No index for its order: it reads every link of the install and sorts.
+    expect(list.meta.rows_read).toBeGreaterThan(LINKS);
+    expect(list.meta.rows_read).toBeLessThan(2.2 * LINKS);
   });
 
   it("every other Phase 3 request for one link, group, template, or channel", async () => {

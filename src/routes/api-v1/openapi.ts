@@ -122,6 +122,36 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       targeting: { $ref: "#/components/schemas/Targeting" },
       active: { type: "boolean", description: "False when the link no longer redirects." },
       inactive_reason: { enum: ["expired", "limit_reached", null] },
+      health: {
+        type: "object",
+        description:
+          "The last health check of the destination, from the daily checks run (06:47 UTC). Two failed checks in a row make a link broken. 401, 403, 429, and other unclear answers are unknown. All null before the first check and after a change of the destination.",
+        properties: {
+          status: { enum: ["ok", "failing", "broken", "unknown", null] },
+          code: { type: ["integer", "null"], description: "The HTTP status of the last answer." },
+          hops: {
+            type: ["integer", "null"],
+            description: "The redirects that the check followed.",
+          },
+          reason: {
+            enum: [
+              "network",
+              "timeout",
+              "redirects",
+              "invalid",
+              "scheme",
+              "user_info",
+              "port",
+              "too_long",
+              "not_public",
+              "own_host",
+              null,
+            ],
+            description: "Why the check has no HTTP status, or why the URL was not requested.",
+          },
+          checked_at: { type: ["string", "null"], format: "date-time" },
+        },
+      },
     },
   };
   const linkInput = {
@@ -560,6 +590,13 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
                 schema: { enum: ["active", "expired", "limit_reached"] },
                 description:
                   "active: links that redirect. expired: links after their expiry. limit_reached: links that used their click limit.",
+              } as never,
+              {
+                name: "health",
+                in: "query",
+                schema: { enum: ["ok", "failing", "broken", "unknown", "unchecked"] },
+                description:
+                  "Links by the last health check of their destination. broken: two failed checks in a row. unchecked: never checked.",
               } as never,
               {
                 name: "group",

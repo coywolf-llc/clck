@@ -104,6 +104,7 @@ export function createApiV1(): Hono<ApiEnv> {
       group: q.group,
       channel: q.channel,
       state: q.state,
+      health: q.health,
       cursor: q.cursor,
       limit,
     });

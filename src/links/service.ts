@@ -1,4 +1,12 @@
 import * as v from "valibot";
+import {
+  HEALTH_FILTERS,
+  HEALTH_REASONS,
+  HEALTH_STATUSES,
+  type HealthFilter,
+  type HealthReason,
+  type HealthStatus,
+} from "../../shared/health";
 import { isSequentialKeyword } from "../../shared/importers/yourls/keywords";
 import {
   checkDestination as checkDestinationRule,
@@ -157,6 +165,49 @@ export interface LinkView {
   /** False when the link no longer redirects: `inactive_reason` says why. */
   active: boolean;
   inactive_reason: InactiveReason | null;
+  /** The stored result of the last health check of the destination (Q111). */
+  health: HealthView;
+}
+
+/**
+ * The last health check of a link, as the checks run stored it. Only a status, the last HTTP
+ * status, the hops, a fixed reason, and the time. All null before the first check, and after a
+ * change of the destination.
+ */
+export interface HealthView {
+  /** `ok`, `failing`, `broken`, `unknown`, or null (never checked). */
+  status: HealthStatus | null;
+  /** The HTTP status of the last answer, or null. */
+  code: number | null;
+  /** The redirects that the check followed, or null. */
+  hops: number | null;
+  /** A fixed reason when the check had no HTTP status (shared/health.ts), or null. */
+  reason: HealthReason | null;
+  /** The time of the check, or null. */
+  checked_at: string | null;
+}
+
+/** The health of a link row. A stored value that is not a known name is null. */
+export function healthView(
+  row: Pick<
+    LinkRow,
+    "health_status" | "health_code" | "health_hops" | "health_reason" | "health_checked_at"
+  >,
+): HealthView {
+  const status = (HEALTH_STATUSES as readonly string[]).includes(row.health_status ?? "")
+    ? (row.health_status as HealthStatus)
+    : null;
+  const reason = (HEALTH_REASONS as readonly string[]).includes(row.health_reason ?? "")
+    ? (row.health_reason as HealthReason)
+    : null;
+  return {
+    status,
+    code: row.health_code,
+    hops: row.health_hops,
+    reason,
+    checked_at:
+      row.health_checked_at === null ? null : new Date(row.health_checked_at).toISOString(),
+  };
 }
 
 /** Why a link no longer redirects. An expiry comes first when both apply. */
@@ -232,6 +283,7 @@ export function toView(
     targeting: parseTargeting(row.targeting),
     active: reason === null,
     inactive_reason: reason,
+    health: healthView(row),
   };
 }
 
@@ -903,6 +955,8 @@ export interface ListQuery {
   channels?: ChannelListMode | undefined;
   /** `active`, `expired`, or `limit_reached` (text from a query string). */
   state?: string | undefined;
+  /** `ok`, `failing`, `broken`, `unknown`, or `unchecked` (text from a query string). */
+  health?: string | undefined;
   cursor?: string | undefined;
   limit?: number | undefined;
   /** Default "newest". */
@@ -960,6 +1014,21 @@ function stateFilter(value: string | undefined): LinkState | undefined {
   return text as LinkState;
 }
 
+/** The `health` filter: a value of `HEALTH_FILTERS`, or 400. */
+function healthFilter(value: string | undefined): HealthFilter | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (!(HEALTH_FILTERS as readonly string[]).includes(text)) {
+    throw new ServiceError(
+      400,
+      "invalid_health",
+      "The health is ok, failing, broken, unknown, or unchecked.",
+      "health",
+    );
+  }
+  return text as HealthFilter;
+}
+
 /** The `group` filter: a group ID, or 400. */
 function groupFilter(value: string | undefined): number | undefined {
   const text = value?.trim();
@@ -987,6 +1056,7 @@ export async function searchLinks(
     channel: query.channel?.trim() || undefined,
     channels: query.channels,
     state: stateFilter(query.state),
+    health: healthFilter(query.health),
     now: Date.now(),
     before: query.cursor && !byClicks ? decodeCursor(query.cursor) : undefined,
     afterClicks: query.cursor && byClicks ? decodeClicksCursor(query.cursor) : undefined,

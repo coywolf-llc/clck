@@ -180,6 +180,8 @@ describe("roles for each domain", () => {
       "POST /domains/:domainId/links/:id/channels",
       "PATCH /domains/:domainId/links/:id",
       "DELETE /domains/:domainId/links/:id",
+      // "Check on the next run" (Phase 4, Task 8): editors queue a link.
+      "POST /domains/:domainId/links/:id/check",
       "GET /domains/:domainId/stats",
       "GET /domains/:domainId/links/:id/stats.csv",
       "GET /domains/:domainId/tokens",

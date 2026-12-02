@@ -68,4 +68,35 @@ describe("requests to other hosts in the source", () => {
     expect(init.slice(0, init.indexOf("});"))).not.toMatch(/\bbody\b/);
     expect(source).not.toMatch(/console\./);
   });
+
+  it("only files in src/cron/ import src/health/check.ts: no request to a destination runs in a user's request", () => {
+    const importers: string[] = [];
+    for (const file of [...files("src"), ...files("shared")]) {
+      if (file === join("src", "health", "check.ts")) continue;
+      const source = readFileSync(file, "utf8");
+      // Any import or re-export of the file, a type import too, with or without `.ts`.
+      if (
+        /from\s+["'][^"']*health\/check(\.ts)?["']|import\(\s*["'][^"']*health\/check/.test(source)
+      ) {
+        importers.push(file);
+      }
+      // A file in src/health/ that names it as "./check".
+      if (
+        file.startsWith(join("src", "health")) &&
+        /from\s+["']\.\/check(\.ts)?["']/.test(source)
+      ) {
+        importers.push(file);
+      }
+    }
+    expect(importers.length).toBeGreaterThan(0);
+    expect(importers.every((f) => f.startsWith(`${join("src", "cron")}/`))).toBe(true);
+    expect(importers).toEqual([join("src", "cron", "health.ts")]);
+  });
+
+  it("the health check sends GET requests through sendOutbound() only", () => {
+    const source = code(readFileSync(join("src", "health", "check.ts"), "utf8"));
+    expect(source).toContain('kind: "health"');
+    expect(callsFetch(source)).toBe(false);
+    expect(source).not.toMatch(/console\.|\.prepare\(|\.batch\(|env\.DB/);
+  });
 });

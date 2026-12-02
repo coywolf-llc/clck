@@ -55,6 +55,11 @@ export interface Classified {
   reason: HealthReason | null;
 }
 
+/** The result of the check of one destination: `classify()` and the hops that it followed. */
+export interface CheckResult extends Classified {
+  hops: number;
+}
+
 /**
  * What a check counts as:
  *

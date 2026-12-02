@@ -1,12 +1,14 @@
 import { dayOf } from "../../shared/day";
 import { type ChecksLimits, checksLimits, type UsageNumbers } from "../budget";
 import { type Config, readConfig } from "../config";
+import { type HealthLink, healthListStatement } from "../db/links";
 import { checksStatusEnd, checksStatusStart, readChecksStatus } from "../db/stats";
 import { installHostsStatement } from "../db/webhook-deliveries";
 import { readUsage } from "../db/write-usage";
 import type { AppEnv } from "../env";
 import { type OutboundRuntime, outboundRuntime } from "../outbound/fetch";
 import { installHosts } from "../webhooks/url";
+import { healthStep } from "./health";
 import { CallLimitReached, Job } from "./job";
 import {
   CHECK_STEPS,
@@ -31,7 +33,8 @@ import {
  *    today's `write_usage`, the hostnames of the install, and the links of the steps.
  * 2. Fathom, yesterday (Task 11).
  * 3. Safe Browsing (Task 9).
- * 4. Link health (Task 8), in chunks that are each written before the next one starts.
+ * 4. Link health (src/cron/health.ts), in chunks that are each written before the next one
+ *    starts.
  * 5. Fathom, older days (Task 11).
  * 6. One D1 call: `checks_status` with the end time, one code for each step, the shares, and
  *    the numbers of the run.
@@ -95,9 +98,6 @@ export function checksOn(env: AppEnv): boolean {
   return readConfig(env).linkHealth || set(env.SAFE_BROWSING_API_KEY) || set(env.FATHOM_API_TOKEN);
 }
 
-/** The calls that the steps after the health step need: Fathom's older days 1, the end 1. */
-export const CALLS_AFTER_HEALTH = 2;
-
 /** Runs a step. A D1 error is `d1_error`, a run without calls `calls`. Never throws. */
 async function step(run: () => Promise<CheckCode>): Promise<CheckCode> {
   try {
@@ -116,7 +116,7 @@ function shareOf(value: unknown, full: number): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : full;
 }
 
-/** A step that later tasks build (health: Task 8, Safe Browsing: Task 9, Fathom: Task 11). */
+/** A step that later tasks build (Safe Browsing: Task 9, Fathom: Task 11). */
 async function notBuilt(): Promise<CheckCode> {
   return "off";
 }
@@ -129,6 +129,13 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
   const job = new Job(env.DB, config, dayOf(startedAt), limits.calls);
   const counts = emptyCounts();
   const steps: CheckCodes = { fathom: "off", safety: "off", health: "off", fathom_old: "off" };
+  /** The steps that are on. Safe Browsing (Task 9) and Fathom (Task 11) are not built yet. */
+  const on: Record<keyof CheckCodes, boolean> = {
+    fathom: false,
+    safety: false,
+    health: config.linkHealth,
+    fathom_old: false,
+  };
 
   let ctx: ChecksContext | null = null;
   try {
@@ -137,6 +144,9 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
       readChecksStatus(env.DB),
       readUsage(env.DB, job.today),
       installHostsStatement(env.DB),
+      // The links of the health step (Task 8). Read with the start, so the step needs no call
+      // of its own before its first chunk.
+      ...(on.health ? [healthListStatement(env.DB, startedAt, limits.page)] : []),
     ]);
     job.setUsage(rowsOf<UsageNumbers>(usage)[0]);
     let stored: Record<string, unknown> = {};
@@ -161,15 +171,19 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
       counts,
     };
   } catch (error) {
-    // Without the start, no step can run. The end status is written anyway.
+    // Without the start, no step that is on can run. The end status is written anyway.
     const code: CheckCode = error instanceof CallLimitReached ? "calls" : "d1_error";
-    for (const name of CHECK_STEPS) steps[name] = code;
+    for (const name of CHECK_STEPS) if (on[name]) steps[name] = code;
   }
 
   if (ctx) {
+    const c = ctx;
     steps.fathom = await step(notBuilt);
     steps.safety = await step(notBuilt);
-    steps.health = await step(notBuilt);
+    if (on.health) {
+      const links = rowsOf<HealthLink>(c.startReads[0]);
+      steps.health = await step(() => healthStep(c, links));
+    }
     steps.fathom_old = await step(notBuilt);
   }
 

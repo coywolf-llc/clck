@@ -366,9 +366,13 @@ export function jobWebhookRounds(config: Pick<Config, "d1WriteBudget">): number 
 
 /**
  * Health requests of a checks run with the Free plan values: the first request of each link and
- * each redirect that it follows. It starts at 20, not at the 40 of spec section 13, because the
- * CPU time of a `fetch()` in the run was not measured on Cloudflare (Q99, R77). The Node.js
- * measurement of the run is in docs/plan-phase-4.md, Task 7.
+ * each redirect that it follows. It starts at 20, not at the 40 of spec section 13 (Q99, R77).
+ * Measured in Node.js on 2026-12-02 (a node:sqlite D1 shim, the CPU time inside SQLite taken
+ * out, a stand-in `fetch`, 5,200 links): the run's own JavaScript took 0.15 ms with 20 requests
+ * and 0.3 ms with 40 (warm median), and 1.4 ms and 1.5 ms when it was the first work of a new
+ * process; with Node.js `Response` objects, 0.2 ms and 0.55 ms warm. So 40 fits the health step.
+ * The share stays at 20 until the whole run is measured with the Safe Browsing and Fathom steps
+ * (about 1.3 ms and up to 2 ms more by the plan's numbers, Task 15), as the plan asks.
  */
 export const CHECKS_HEALTH_REQUESTS_FREE = 20;
 

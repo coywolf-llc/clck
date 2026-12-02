@@ -18,6 +18,7 @@ import { channelLinkCounts, groupLinks } from "../../db/groups";
 import {
   type ChannelListMode,
   clearPasswordLock,
+  countBrokenLinks,
   findLinkById,
   jumpLinks,
   listAllDomainLinks,
@@ -27,6 +28,7 @@ import {
 import type { DomainRow } from "../../db/types";
 import { memberCounts } from "../../db/user-domains";
 import type { AppEnv } from "../../env";
+import { queueCheck } from "../../health/service";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
@@ -317,19 +319,24 @@ export function manageRoutes(app: AdminApp): void {
       campaign: q.campaign,
       channels,
       state: q.state,
+      health: q.health,
       cursor: q.cursor,
       limit: q.limit ? Number(q.limit) : undefined,
       sort: sort as LinkSort,
       maxLimit: withStats ? LIST_STATS_MAX : undefined,
     });
     const b = base(c, domain);
-    // The number of channel links of each main link of the page: one query.
+    // The number of channel links of each main link of the page: one query. The count of the
+    // "broken destinations" filter button: an index read of the broken links only.
     const mains = page.links.filter((l) => l.link.group_id !== null && l.link.channel === null);
-    const counts = await channelLinkCounts(
-      c.env.DB,
-      domain.id,
-      mains.map((l) => l.link.group_id as number),
-    );
+    const [counts, broken] = await Promise.all([
+      channelLinkCounts(
+        c.env.DB,
+        domain.id,
+        mains.map((l) => l.link.group_id as number),
+      ),
+      countBrokenLinks(c.env.DB, domain.id),
+    ]);
     const links = page.links.map((l) => ({
       ...toView(l.link, l.tags, b),
       channel_links:
@@ -337,7 +344,7 @@ export function manageRoutes(app: AdminApp): void {
           ? (counts.get(l.link.group_id) ?? 0)
           : 0,
     }));
-    if (!withStats) return json({ links, nextCursor: page.nextCursor });
+    if (!withStats) return json({ links, nextCursor: page.nextCursor, broken });
     const [stats] = await runParts(c.env.DB, [
       listStatsPart(
         c.env.DB,
@@ -350,6 +357,7 @@ export function manageRoutes(app: AdminApp): void {
       links: links.map((l) => ({ ...l, stats: stats.links.get(l.id) ?? null })),
       nextCursor: page.nextCursor,
       statsRange: { from: stats.from, to: stats.to },
+      broken,
     });
   });
 
@@ -479,6 +487,26 @@ export function manageRoutes(app: AdminApp): void {
       link: toView(row, tags, base(c, domain), now),
       password_lock: passwordLockView(row, now),
     });
+  });
+
+  // "Check on the next run" (Q113): the link is first in the next checks run. It sends no
+  // request to the destination: no request to a link destination ever runs inside a user's
+  // request. 409 when `LINK_HEALTH` is off. (Task 9 also puts the link first for Safe Browsing.)
+  app.post("/domains/:domainId/links/:id/check", requireDomainRole("editor"), async (c) => {
+    // No field: a body with one is refused before anything is read or written.
+    await noFields(c.req.raw);
+    const domain = c.get("domain");
+    if (!readConfig(c.env).linkHealth) {
+      return jsonError(
+        409,
+        "health_off",
+        "Link health is off on this install (LINK_HEALTH). Nothing is checked.",
+      );
+    }
+    const id = Number(c.req.param("id"));
+    const queued = Number.isSafeInteger(id) && (await queueCheck(c.env.DB, domain.id, id));
+    if (!queued) return jsonError(404, "not_found", "There is no such link on this domain.");
+    return json({ queued: true });
   });
 
   app.delete("/domains/:domainId/links/:id", requireDomainRole("editor"), async (c) => {
