@@ -120,6 +120,12 @@ export type CheckStep = (typeof CHECK_STEPS)[number];
  * - `rate`: the service answered `429`.
  * - `error`: another failure of the service.
  * - `d1_error`: D1 refused a query.
+ * - `share`: work waits, and the share of the run had no room for it. For `safety`: a link
+ *   needs more hashes than the share, and the share is lower after a run that was ended, so the
+ *   link waits for a run with the full share. For `fathom_old`: the Fathom answers of the run
+ *   left no bytes for older days.
+ * - `too_large`: a link has more Safe Browsing hashes than one link may have, so it is never
+ *   checked. The other links were checked.
  */
 export const CHECK_CODES = [
   "ok",
@@ -132,6 +138,8 @@ export const CHECK_CODES = [
   "rate",
   "error",
   "d1_error",
+  "share",
+  "too_large",
 ] as const;
 export type CheckCode = (typeof CHECK_CODES)[number];
 export type CheckCodes = Record<CheckStep, CheckCode>;
@@ -140,6 +148,11 @@ export type CheckCodes = Record<CheckStep, CheckCode>;
 export interface ChecksCounts {
   /** Requests to other hosts that the run sent. */
   requests: number;
+  /**
+   * Requests that the sender refused to send, so nothing left the Worker: a Safe Browsing key
+   * that cannot go in a header. They are not in `requests`.
+   */
+  refused: number;
   /** Health requests: first requests and hops. */
   health_requests: number;
   /** Links that got a health result. */
@@ -171,6 +184,7 @@ export interface ChecksCounts {
 export function emptyCounts(): ChecksCounts {
   return {
     requests: 0,
+    refused: 0,
     health_requests: 0,
     links_checked: 0,
     links_broken: 0,

@@ -638,8 +638,26 @@ describe("the check before a write (Q115)", () => {
     await setSafety(pendingId, "pending", Date.now());
     const list = (await (
       await api(`/domains/${domainId}/links`, { cookie: owner.cookie, env: WITH_KEY })
-    ).json()) as { flagged: number; links: { slug: string; safety: unknown }[] };
+    ).json()) as {
+      flagged: number;
+      flagged_valid: number;
+      links: { slug: string; safety: unknown }[];
+    };
     expect(list.flagged).toBe(1);
+    // The flag has no validity of Google's answer, so the admin shows no advisory for it
+    // (follow-up 1). With one that has not ended, it counts.
+    expect(list.flagged_valid).toBe(0);
+    await setSafety(flaggedId, "flagged", Date.now(), "SOCIAL_ENGINEERING", Date.now() - 1);
+    const ended = (await (
+      await api(`/domains/${domainId}/links`, { cookie: owner.cookie })
+    ).json()) as { flagged: number; flagged_valid: number };
+    expect(ended).toMatchObject({ flagged: 1, flagged_valid: 0 });
+    await setSafety(flaggedId, "flagged", Date.now(), "SOCIAL_ENGINEERING", Date.now() + HOUR);
+    const valid = (await (
+      await api(`/domains/${domainId}/links?stats=1`, { cookie: owner.cookie })
+    ).json()) as { flagged: number; flagged_valid: number };
+    expect(valid).toMatchObject({ flagged: 1, flagged_valid: 1 });
+    await setSafety(flaggedId, "flagged", Date.now(), "SOCIAL_ENGINEERING");
     expect(list.links.find((l) => l.slug === "flag")?.safety).toMatchObject({
       status: "flagged",
       threat: "SOCIAL_ENGINEERING",
@@ -948,6 +966,142 @@ describe("the Safe Browsing step of the checks run (Q116)", () => {
     expect((await safety(small)).safety_status).toBeNull();
   });
 
+  // 4 hashes: two hosts (x.y.example and y.example) and two paths (/p and /).
+  const BIG = "https://x.y.example/p";
+  const BIG_2 = "https://v.w.example/p";
+
+  it("checks the first link of a run alone when its hashes do not fit the share, so it blocks no link (review K1)", async () => {
+    const big = await seedLink(domainId, "big", BIG);
+    const small = await seedLink(domainId, "small", "https://small.example/");
+    const first = await run({ limits: share(3) });
+    expect(first.result.steps.safety).toBe("ok");
+    expect(first.result.counts).toMatchObject({ safety_hashes: 4, safety_checked: 1 });
+    expect((await safety(big)).safety_status).toBe("ok");
+    expect((await safety(small)).safety_status).toBeNull();
+    // The next run goes on behind it.
+    const second = await run({ limits: share(3) });
+    expect(second.result.counts).toMatchObject({ safety_hashes: 1, safety_checked: 1 });
+    expect((await safety(small)).safety_status).toBe("ok");
+  });
+
+  it("checks a link that did not fit as the first link of the next run (review K1)", async () => {
+    const one = await seedLink(domainId, "one", "https://one.example/");
+    const big = await seedLink(domainId, "big", BIG);
+    const small = await seedLink(domainId, "small", "https://small.example/");
+    await run({ limits: share(3) });
+    expect((await safety(one)).safety_status).toBe("ok");
+    expect((await safety(big)).safety_status).toBeNull();
+    const { result } = await run({ limits: share(3) });
+    expect(result.steps.safety).toBe("ok");
+    expect((await safety(big)).safety_status).toBe("ok");
+    expect((await safety(small)).safety_status).toBeNull();
+    await run({ limits: share(3) });
+    expect((await safety(small)).safety_status).toBe("ok");
+  });
+
+  it("checks no link past the share after a run that was ended, so such a link cannot end every run (review K1)", async () => {
+    const big = await seedLink(domainId, "big", BIG);
+    const small = await seedLink(domainId, "small", "https://small.example/");
+    // The last run has a start and no end: Cloudflare ended it. This run has half of the share.
+    await env.DB.prepare(
+      "INSERT INTO settings (domain_id, key, value) VALUES (0, 'checks_status', ?)",
+    )
+      .bind(JSON.stringify({ started_at: AT - DAY, health_share: 20, safety_share: 4 }))
+      .run();
+    const limits = { safety: { full: 4, min: 1, step: 1 } };
+    const held = await run({ limits });
+    expect(held.result.shares?.safety).toBe(2);
+    // The link (4 hashes) is left out, with a code, and the link behind it is checked.
+    expect(held.result.steps.safety).toBe("share");
+    expect(held.result.counts).toMatchObject({ safety_hashes: 1, safety_checked: 1 });
+    expect((await safety(big)).safety_status).toBeNull();
+    expect((await safety(small)).safety_status).toBe("ok");
+    // Runs that end raise the share again. With the full share, the link is checked.
+    const third = await run({ limits, clock: () => AT + DAY });
+    expect(third.result.shares?.safety).toBe(3);
+    expect(third.result.steps.safety).toBe("share");
+    const full = await run({ limits, clock: () => AT + 2 * DAY });
+    expect(full.result.shares?.safety).toBe(4);
+    expect(full.result.steps.safety).toBe("ok");
+    expect((await safety(big)).safety_status).toBe("ok");
+  });
+
+  it("never checks a link with more hashes than a link may have, says too_large, and checks the links behind it (review K1)", async () => {
+    const big = await seedLink(domainId, "big", BIG);
+    const small = await seedLink(domainId, "small", "https://small.example/");
+    const { result, calls: sent } = await run({ limits: { ...share(40), safetyLinkMax: 3 } });
+    expect(result.steps.safety).toBe("too_large");
+    expect(result.counts).toMatchObject({ safety_hashes: 1, safety_checked: 1 });
+    expect(sent).toHaveLength(1);
+    expect((await safety(big)).safety_status).toBeNull();
+    expect((await safety(small)).safety_status).toBe("ok");
+    // Alone, it is still not `ok`: no request, and the code.
+    await env.DB.prepare("UPDATE links SET deleted_at = 1 WHERE id = ?").bind(small).run();
+    const alone = await run({ limits: { ...share(40), safetyLinkMax: 3 } });
+    expect(alone.result.steps.safety).toBe("too_large");
+    expect(alone.calls).toEqual([]);
+  });
+
+  it("gives flagged links at most half of the share, the oldest check first (review K1)", async () => {
+    const flaggedIds: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const id = await seedLink(domainId, `f${i}`, `https://f${i}.example/`);
+      await setSafety(id, "flagged", AT - (10 - i) * DAY, "MALWARE");
+      flaggedIds.push(id);
+    }
+    const others: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      others.push(await seedLink(domainId, `o${i}`, `https://o${i}.example/`));
+    }
+    // A read of 4 links: without the two lists, the 5 flagged links would fill it.
+    const { result } = await run({ limits: { ...share(4), safetyPage: 4 } });
+    expect(result.steps.safety).toBe("ok");
+    expect(result.counts).toMatchObject({ safety_hashes: 4, safety_checked: 4 });
+    const checked = async (ids: number[]) =>
+      (await Promise.all(ids.map((id) => safety(id)))).map((r) => r.safety_checked_at === AT);
+    expect(await checked(flaggedIds)).toEqual([true, true, false, false, false]);
+    expect(await checked(others)).toEqual([true, true, false]);
+  });
+
+  it("checks a first flagged link that needs more than half of the share, and the other links keep their half (review K1)", async () => {
+    const big = await seedLink(domainId, "big", BIG);
+    await setSafety(big, "flagged", AT - DAY, "MALWARE");
+    const f2 = await seedLink(domainId, "f2", "https://f2.example/");
+    await setSafety(f2, "flagged", AT - HOUR, "MALWARE");
+    const others: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      others.push(await seedLink(domainId, `o${i}`, `https://o${i}.example/`));
+    }
+    const { result } = await run({ limits: share(4) });
+    expect(result.steps.safety).toBe("ok");
+    // The flagged link (4 hashes, counted as the half), and 2 other links. The second flagged
+    // link waits: the half is used.
+    expect(result.counts).toMatchObject({ safety_hashes: 6, safety_checked: 3 });
+    expect((await safety(big)).safety_checked_at).toBe(AT);
+    expect((await safety(f2)).safety_checked_at).toBe(AT - HOUR);
+    expect((await safety(others[0] as number)).safety_status).toBe("ok");
+    expect((await safety(others[1] as number)).safety_status).toBe("ok");
+    expect((await safety(others[2] as number)).safety_status).toBeNull();
+  });
+
+  it("checks one link past the share in a run, the older check first, so a flagged link never starves another (review K1)", async () => {
+    const bigFlagged = await seedLink(domainId, "bf", BIG);
+    await setSafety(bigFlagged, "flagged", AT - DAY, "MALWARE");
+    const bigOther = await seedLink(domainId, "bo", BIG_2);
+    const small = await seedLink(domainId, "small", "https://small.example/");
+    // Run 1: the other link has no check, so it is the older one. It uses up the share.
+    const first = await run({ limits: share(2) });
+    expect(first.result.steps.safety).toBe("ok");
+    expect(first.result.counts).toMatchObject({ safety_hashes: 4, safety_checked: 1 });
+    expect((await safety(bigOther)).safety_checked_at).toBe(AT);
+    expect((await safety(bigFlagged)).safety_checked_at).toBe(AT - DAY);
+    // Run 2: now the flagged link, and the small link with the half that is left.
+    const second = await run({ limits: share(2), clock: () => AT + DAY });
+    expect(second.result.counts).toMatchObject({ safety_hashes: 5, safety_checked: 2 });
+    expect((await safety(bigFlagged)).safety_checked_at).toBe(AT + DAY);
+    expect((await safety(small)).safety_checked_at).toBe(AT + DAY);
+  });
+
   it("flags a link by its destination or by a variant, and clears a flag that Google no longer lists", async () => {
     const own = await seedLink(domainId, "own", EVIL);
     const variant = await seedLink(domainId, "variant", GOOD, {
@@ -1081,6 +1235,8 @@ describe("the Safe Browsing step of the checks run (Q116)", () => {
     const { result, calls: sent } = await run({ vars: { SAFE_BROWSING_API_KEY: "bad keyé" } });
     expect(result.steps.safety).toBe("auth");
     expect(sent).toEqual([]);
+    // Nothing was sent, so it is no request of the run (follow-up 3).
+    expect(result.counts).toMatchObject({ requests: 0, refused: 1 });
   });
 
   it("counts pending links older than 24 hours that the run did not reach", async () => {

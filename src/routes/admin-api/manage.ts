@@ -471,7 +471,7 @@ export function manageRoutes(app: AdminApp): void {
     // The number of channel links of each main link of the page: one query. The counts of the
     // "broken destinations" and "Flagged" filter buttons: index reads of those links only.
     const mains = page.links.filter((l) => l.link.group_id !== null && l.link.channel === null);
-    const [counts, broken, flagged] = await Promise.all([
+    const [counts, broken, flaggedCount] = await Promise.all([
       channelLinkCounts(
         c.env.DB,
         domain.id,
@@ -487,7 +487,13 @@ export function manageRoutes(app: AdminApp): void {
           ? (counts.get(l.link.group_id) ?? 0)
           : 0,
     }));
-    if (!withStats) return json({ links, nextCursor: page.nextCursor, broken, flagged });
+    // `flagged_valid`: the flagged links whose flag Google's answer still covers. The admin
+    // shows Google's advisory only for those (follow-up 1 of the Phase 4 review).
+    const flagged = flaggedCount.flagged;
+    const flagged_valid = flaggedCount.valid;
+    if (!withStats) {
+      return json({ links, nextCursor: page.nextCursor, broken, flagged, flagged_valid });
+    }
     const [stats] = await runParts(c.env.DB, [
       listStatsPart(
         c.env.DB,
@@ -502,6 +508,7 @@ export function manageRoutes(app: AdminApp): void {
       statsRange: { from: stats.from, to: stats.to },
       broken,
       flagged,
+      flagged_valid,
     });
   });
 

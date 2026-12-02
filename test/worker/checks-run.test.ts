@@ -425,8 +425,8 @@ describe("the warnings of the checks run in the admin", () => {
     await setChecksStatus({ ...good, started_at: old, ended_at: old - 1_000 });
     expect((await usage(owner.cookie, domainId)).checks_warnings).toEqual(["no_end", "late"]);
 
-    // A step with auth, error, or d1_error. budget, calls, late, and limit are not warnings.
-    for (const code of ["auth", "error", "d1_error"]) {
+    // A step with auth, error, d1_error, share, or too_large. budget, calls, late, and limit are not warnings.
+    for (const code of ["auth", "error", "d1_error", "share", "too_large"]) {
       await setChecksStatus({ ...good, steps: { ...good.steps, health: code } });
       expect((await usage(owner.cookie, domainId)).checks_warnings, code).toEqual(["step_failed"]);
     }

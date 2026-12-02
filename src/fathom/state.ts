@@ -27,6 +27,11 @@ export interface FathomState {
   code: FathomStateCode;
   /** The time of the last call. */
   at: number;
+  /**
+   * The most older days that one call reads for this domain, after an answer of more days was
+   * too long for the run (Phase 4 review, K3). Missing: no limit but the 31 days.
+   */
+  span?: number;
 }
 
 function dayOrNull(v: unknown): number | null {
@@ -52,5 +57,13 @@ export function parseFathomState(text: string | null | undefined): FathomState |
   if ((day === null) !== (from === null) || (day !== null && from !== null && from > day)) {
     return null;
   }
-  return { day, from, code: o.code as FathomStateCode, at };
+  const span =
+    typeof o.span === "number" && Number.isSafeInteger(o.span) && o.span >= 1 ? o.span : null;
+  return {
+    day,
+    from,
+    code: o.code as FathomStateCode,
+    at,
+    ...(span === null ? {} : { span }),
+  };
 }

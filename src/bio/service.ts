@@ -1,6 +1,7 @@
 import { type BioPage, checkBioPage } from "../../shared/bio";
 import { dayOf } from "../../shared/day";
 import { BioPageSchema } from "../../shared/schemas";
+import { bioUrlChecks } from "../budget";
 import { readConfig } from "../config";
 import {
   BIO_DELETE_ROWS,
@@ -174,35 +175,68 @@ async function firstUnknownLink(db: D1Database, domainId: number, page: BioPage)
 
 /**
  * The Safe Browsing check of the URL items, before the save (docs/plan-phase-4.md, "Safe
- * Browsing": "A bio item with a URL is checked when the page is saved"). Without a key, no
- * request is made and nothing is read. A match refuses the save (`422 unsafe_destination` with
- * the field of the item). A bio item has no stored result and the checks run does not check it
- * later, so a check that fails also refuses the save (`503`, lead's choice for the most secure
- * option): a URL that nobody checked never goes on the page.
+ * Browsing": "A bio item with a URL is checked when the page is saved"). Returns the time of the
+ * check of each URL that has one, for `bio_items.safety_checked_at`.
  *
- * Only the URLs that the page does not have now are checked (Task 15, lead's choice): new and
- * changed URLs. A URL that the page keeps, also at another place, was checked by the save that
- * stored it. Each URL costs up to 30 SHA-256 hashes, and a save of 50 URL items took about
- * 5 ms of CPU time (up to 10 ms with long hosts and paths) on a laptop, as the first work of a
- * new process: too much for the 10 ms of a request on the Free plan when it is done on every
- * save.
+ * - Without a key, no request is made. A URL that the page keeps also keeps the time of its
+ *   check. A new URL has none, so the first save with a key checks it (Phase 4 review, K5).
+ * - With a key, these URLs are checked: the new and changed ones (the page does not have them
+ *   now), and the ones that the page has without a check time (they were stored while no key
+ *   was set). A URL that the page keeps with a check time is not checked again: each URL costs
+ *   up to 30 SHA-256 hashes, and the CPU time of a request on the Free plan is 10 ms.
+ * - With the Free plan values, a save checks at most `BIO_URL_CHECKS_FREE` URLs (follow-up 2).
+ *   More new or changed URLs than that refuse the save (`400 too_many_urls`): the owner saves
+ *   in steps. Stored URLs without a check take what is left of that number, the first items
+ *   first, and the others wait for the next save.
+ * - A match refuses the save (`422 unsafe_destination` with the field of the item), for a new
+ *   URL and for a stored one.
+ * - A bio item has no stored result and the checks run does not check it later, so a check that
+ *   fails also refuses the save (`503`, lead's choice for the most secure option): a URL that
+ *   nobody checked never goes on the page. The one exception: a save with no new or changed
+ *   URL. Its URLs are on the page already, so it is saved, and they stay without a check time
+ *   for the next save. Else a failure of Google would stop a title change or an unpublish.
  */
-async function checkUrls(env: AppEnv, domainId: number, page: BioPage): Promise<void> {
-  const safety = requestSafety(env);
-  if (safety.key === null) return;
-  const all: SafetyTarget[] = page.items.flatMap((item, i) =>
-    item.url === null ? [] : [{ url: item.url, field: `items.${i}.url` }],
-  );
-  if (all.length === 0) return;
+async function checkUrls(
+  env: AppEnv,
+  domainId: number,
+  page: BioPage,
+  now: number,
+): Promise<Map<string, number>> {
+  const checkedAt = new Map<string, number>();
+  const all: SafetyTarget[] = [];
+  page.items.forEach((item, i) => {
+    // Each URL one time, with the field of its first item.
+    if (item.url !== null && !all.some((t) => t.url === item.url)) {
+      all.push({ url: item.url, field: `items.${i}.url` });
+    }
+  });
+  if (all.length === 0) return checkedAt;
   const stored = await bioStoredUrls(env.DB, domainId);
-  const targets = all.filter((t) => !stored.has(t.url));
-  if (targets.length === 0) return;
+  for (const t of all) {
+    const at = stored.get(t.url);
+    if (typeof at === "number") checkedAt.set(t.url, at);
+  }
+  const safety = requestSafety(env);
+  if (safety.key === null) return checkedAt;
+  const fresh = all.filter((t) => !stored.has(t.url));
+  const unchecked = all.filter((t) => stored.get(t.url) === null);
+  const max = bioUrlChecks(readConfig(env));
+  if (fresh.length > max) {
+    throw new ServiceError(
+      400,
+      "too_many_urls",
+      `This save has ${fresh.length} new or changed URLs. One save can check at most ${max} URLs with Google Safe Browsing. Add or change at most ${max} URLs, save the page, and then add the others.`,
+    );
+  }
+  const targets = [...fresh, ...unchecked.slice(0, max - fresh.length)];
+  if (targets.length === 0) return checkedAt;
   const outcome = await checkTargetLists(
     safety,
     targets.map((t) => [t]),
   );
-  if (outcome.kind === "off") return;
+  if (outcome.kind === "off") return checkedAt;
   if (outcome.kind === "failed") {
+    if (fresh.length === 0) return checkedAt;
     throw new ServiceError(
       503,
       "safety_unavailable",
@@ -213,6 +247,8 @@ async function checkUrls(env: AppEnv, domainId: number, page: BioPage): Promise<
   }
   const hit = outcome.hits.find((h) => h !== null);
   if (hit) throw new UnsafeDestinationError(hit.threat, hit.field);
+  for (const t of targets) checkedAt.set(t.url, now);
+  return checkedAt;
 }
 
 /** The count of the gate of the write budget (Q79), with the full `D1_WRITE_BUDGET`. */
@@ -227,8 +263,9 @@ function budgetCount(domainId: number, rows: number): ApiRows {
  *
  * Refused before anything is written: an item whose short link is not a link of this domain
  * that is not deleted (`400 unknown_link`), an unpublished page while the page is the root of
- * the domain (`409`), a new or changed URL item that Safe Browsing lists (`422`), and a save
- * that does not fit in today's write budget (`429`).
+ * the domain (`409`), a URL item that Safe Browsing lists (`422`), more new or changed URLs
+ * than one save can check with the Free plan values (`400 too_many_urls`), and a save that
+ * does not fit in today's write budget (`429`).
  */
 export async function saveBio(
   env: AppEnv,
@@ -240,14 +277,21 @@ export async function saveBio(
   if (!page.published && domain.root_mode === "bio") throw rootFirst();
   const unknown = await firstUnknownLink(db, domain.id, page);
   if (unknown !== -1) throw unknownLink(unknown);
-  await checkUrls(env, domain.id, page);
+  const checkedAt = await checkUrls(env, domain.id, page, actor.now);
   const day = dayOf(actor.now);
   const count = budgetCount(domain.id, bioSaveRows(page.items.length));
   try {
     await db.batch([
       apiBudgetGate(db, day, { kind: "full", budget: readConfig(env).d1WriteBudget }, count),
       addApiRows(db, day, count),
-      ...bioSaveStatements(db, domain.id, page, { ...actor, hostname: domain.hostname }, day),
+      ...bioSaveStatements(
+        db,
+        domain.id,
+        page,
+        { ...actor, hostname: domain.hostname },
+        day,
+        checkedAt,
+      ),
     ]);
   } catch (e) {
     if (!(e instanceof Error && /constraint failed/i.test(e.message))) throw e;

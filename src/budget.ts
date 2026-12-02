@@ -399,7 +399,7 @@ export function jobWebhookRounds(config: Pick<Config, "d1WriteBudget">): number 
  * | | Share | D1 calls |
  * |---|---|---|
  * | Start and end | | 2 |
- * | Fathom calls, bytes | 6, 96 KB | up to 8 |
+ * | Fathom calls, bytes | 6, 96 KB (older days: 32 KB) | up to 8 |
  * | Safety: hashes, requests | 40, 1 | 1 |
  * | Health: requests (first requests and hops) | 20 | 2 to 3 |
  * | In all | 27 of 50 requests | at most 14 of 50 |
@@ -464,6 +464,21 @@ export const CHECKS_SAFETY_HASHES_PAID = 100_000;
 export const CHECKS_SAFETY_MIN = 30;
 
 /**
+ * The most SHA-256 hashes of one link in the Safe Browsing step: 15 destinations (its own, 10
+ * targeting rules, 4 A/B variants, shared/targeting.ts) with 30 expressions each
+ * (`MAX_EXPRESSIONS` of shared/safe-browsing.ts). The first link of a run is checked also when
+ * its hashes do not fit the share of the run, so that it never blocks the links behind it
+ * (Phase 4 review, K1): this number bounds that one link. A link with more hashes is never
+ * checked (the step code `too_large`); the rules for destinations allow none. At 0.012 ms for
+ * each hash, 450 hashes are about 5.4 ms on a laptop, so a run with such a link can be ended by
+ * Cloudflare on the Free plan. So only a run with the full share checks a link past the share:
+ * after a run that was ended, the share is lower, such a link is left out (the step code
+ * `share`), and the links behind it are checked. It is tried again when the share is full
+ * again, so at most one run in three can be ended by it. Most links need 4 to 10 hashes.
+ */
+export const CHECKS_SAFETY_HASHES_PER_LINK = 450;
+
+/**
  * Fathom calls of a checks run: 6 with the Free plan values (yesterday of 3 domains with a
  * conversion event, or 6 without one; each call of a normal day took about 0.05 ms in the cold
  * run), 200 with the Paid plan values, because Fathom allows 600 calls an hour for the whole
@@ -485,6 +500,46 @@ export const CHECKS_FATHOM_CALLS_PAID = 200;
  * src/fathom/client.ts).
  */
 export const CHECKS_FATHOM_BYTES_FREE = 96 * 1024;
+
+/**
+ * URLs of a link-in-bio page that one save checks with Safe Browsing at most, with the Free plan
+ * values (follow-up 2 of the Phase 4 review). Each URL costs up to 30 SHA-256 hashes, and a save
+ * of 50 new URL items took about 5 ms of CPU time (up to 10 ms with long hosts and paths) on a
+ * laptop, as the first work of a new process: too much for the 10 ms of a request on the Free
+ * plan. 20 URLs stay near 2 to 4 ms. A save with more new or changed URLs is refused (`400`),
+ * and the owner saves in steps. With the Paid plan values (`D1_WRITE_BUDGET=0`) there is no
+ * limit.
+ */
+export const BIO_URL_CHECKS_FREE = 20;
+
+/** The most URLs that a save of a link-in-bio page checks (see `BIO_URL_CHECKS_FREE`). */
+export function bioUrlChecks(config: Pick<Config, "d1WriteBudget">): number {
+  return config.d1WriteBudget === 0 ? Number.POSITIVE_INFINITY : BIO_URL_CHECKS_FREE;
+}
+
+/**
+ * Bytes of Fathom answers that the older-days step of a checks run may read with the Free plan
+ * values, and the most bytes of one of its answers (Phase 4 review, K3). The step has a share of
+ * its own, so a long answer of the yesterday step can never stop the backfill for good. An
+ * answer of older days that is longer is asked again for half of the days, down to one day, so
+ * the step reads what fits. The step reads at most this share and one answer more (the
+ * conversions of the same days), and the whole run never reads more than twice
+ * `CHECKS_FATHOM_BYTES_FREE`, the most that the yesterday step alone could read before: the
+ * worst case of the CPU time of a run is the same as before. An answer that is cut off is not
+ * parsed, so it costs almost no CPU time; it costs one Fathom call.
+ */
+export const CHECKS_FATHOM_OLD_BYTES_FREE = 32 * 1024;
+
+/**
+ * Answers of older days that may be too long in one checks run: after this many, the older-days
+ * step ends for the run, and `fathom_state.span` keeps the smaller number of days for the next
+ * run. 2 with the Free plan values: each such answer is a Fathom call of the 6 of a run, and a
+ * request with its own small CPU time, so a domain with long answers cannot use the run up.
+ * From 30 days, a domain reaches 7 days in the first run, 1 day in the second, and the code
+ * `large` in the third at the latest. 10 with the Paid plan values (30 days reach 1 day in 5).
+ */
+export const CHECKS_FATHOM_SHORTER_FREE = 2;
+export const CHECKS_FATHOM_SHORTER_PAID = 10;
 
 /**
  * Days that the Fathom pull reads at most (Q119): yesterday and the 30 days before it. A day is
@@ -527,8 +582,10 @@ export const CHECKS_PAGE_PAID = 1_000;
 
 /**
  * No new chunk of health checks and no new Safe Browsing request starts more than this long
- * after the start of the run. A scheduled Worker has 15 minutes, and a chunk takes at most 30
- * seconds.
+ * after the start of the run. A scheduled Worker has 15 minutes. A chunk of health checks takes
+ * at most 30 seconds with the Free plan values (10 links, 5 at a time, at most 15 seconds for
+ * each link) and 75 seconds with the Paid plan values (25 links), so the last chunk ends well
+ * inside the 15 minutes.
  */
 export const CHECKS_WINDOW_MS = 10 * 60_000;
 
@@ -542,6 +599,10 @@ export interface ChecksLimits {
   fathomCalls: number;
   /** Bytes of Fathom answers that the run may read. `Infinity` with the Paid plan values. */
   fathomBytes: number;
+  /** Bytes of Fathom answers of the older-days step. `Infinity` with the Paid plan values. */
+  fathomOldBytes: number;
+  /** See `CHECKS_FATHOM_SHORTER_FREE`. */
+  fathomShorter: number;
   /** D1 calls of the run. */
   calls: number;
   /** Links whose health results are written with one D1 call. */
@@ -550,6 +611,8 @@ export interface ChecksLimits {
   page: number;
   /** Links read for the Safe Browsing step at a time. */
   safetyPage: number;
+  /** See `CHECKS_SAFETY_HASHES_PER_LINK`. */
+  safetyLinkMax: number;
   /** See `CHECKS_WINDOW_MS`. */
   windowMs: number;
 }
@@ -568,11 +631,14 @@ export function checksLimits(config: Pick<Config, "d1WriteBudget">): ChecksLimit
     safety: { full: safety, min: CHECKS_SAFETY_MIN, step: checksShareStep(safety) },
     fathomCalls: free ? CHECKS_FATHOM_CALLS_FREE : CHECKS_FATHOM_CALLS_PAID,
     fathomBytes: free ? CHECKS_FATHOM_BYTES_FREE : Number.POSITIVE_INFINITY,
+    fathomOldBytes: free ? CHECKS_FATHOM_OLD_BYTES_FREE : Number.POSITIVE_INFINITY,
+    fathomShorter: free ? CHECKS_FATHOM_SHORTER_FREE : CHECKS_FATHOM_SHORTER_PAID,
     calls: free ? CHECKS_CALLS_FREE : CHECKS_CALLS_PAID,
     chunk: free ? CHECKS_CHUNK_FREE : CHECKS_CHUNK_PAID,
     page: free ? health : CHECKS_PAGE_PAID,
     // With the Free plan values, the full share of hashes: a link needs one hash at least.
     safetyPage: free ? safety : CHECKS_PAGE_PAID,
+    safetyLinkMax: CHECKS_SAFETY_HASHES_PER_LINK,
     windowMs: CHECKS_WINDOW_MS,
   };
 }

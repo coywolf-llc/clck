@@ -46,7 +46,12 @@ export type SearchFailure = "auth" | "rate" | "limit" | "error";
  */
 export type SearchResult =
   | { ok: true; answer: SearchAnswer; cacheMs: number }
-  | { ok: false; code: SearchFailure };
+  | {
+      ok: false;
+      code: SearchFailure;
+      /** True when nothing was sent: the sender refused the request (the key, or the list). */
+      refused?: true;
+    };
 
 /** The URL of one search: only the prefixes, as URL-safe base64 (no escape needed). */
 export function searchUrl(prefixes: readonly string[]): string {
@@ -64,7 +69,7 @@ export async function searchHashes(
   timeoutMs: number,
 ): Promise<SearchResult> {
   if (prefixes.length === 0) return { ok: true, answer: new Map(), cacheMs: 0 };
-  if (prefixes.length > PREFIXES_PER_REQUEST) return { ok: false, code: "error" };
+  if (prefixes.length > PREFIXES_PER_REQUEST) return { ok: false, code: "error", refused: true };
   const answer = await sendOutbound(
     {
       kind: "safe_browsing",
@@ -78,7 +83,7 @@ export async function searchHashes(
   if (!answer.ok) {
     if (answer.code === "limit") return { ok: false, code: "limit" };
     // A key that is not visible ASCII is never sent (`blocked`): the key is not valid.
-    if (answer.code === "blocked") return { ok: false, code: "auth" };
+    if (answer.code === "blocked") return { ok: false, code: "auth", refused: true };
     return { ok: false, code: "error" };
   }
   if (answer.status === 400 || answer.status === 401 || answer.status === 403) {

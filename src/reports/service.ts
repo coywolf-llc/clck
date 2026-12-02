@@ -981,7 +981,13 @@ const CHECKS_RUN_MAX_MS = 15 * 60_000;
 export const CHECKS_LATE_MS = 36 * 60 * 60_000;
 
 /** Codes of a step of the checks run that the owner must look at (a key, a service, D1). */
-const CHECK_FAILED_CODES: readonly CheckCode[] = ["auth", "error", "d1_error"];
+const CHECK_FAILED_CODES: readonly CheckCode[] = [
+  "auth",
+  "error",
+  "d1_error",
+  "share",
+  "too_large",
+];
 
 /**
  * Why the checks run needs the owner's attention (docs/plan-phase-4.md, section 3, "The checks
@@ -991,7 +997,9 @@ const CHECK_FAILED_CODES: readonly CheckCode[] = ["auth", "error", "d1_error"];
  * - `no_end`: the last run has a start and no end, and started more than 15 minutes ago (the
  *   wall time of a scheduled Worker), so Cloudflare ended it.
  * - `late`: the last run started more than 36 hours ago.
- * - `step_failed`: a step of the last run has the code `auth`, `error`, or `d1_error`.
+ * - `step_failed`: a step of the last run has the code `auth`, `error`, `d1_error`, `share`
+ *   (work waits and the run had no room for any of it), or `too_large` (a link that Safe
+ *   Browsing can never check).
  * - `fathom_failed`: a Fathom step of the last run did not read every domain that was due,
  *   for another reason than its share: `budget`, `calls`, `late`, `limit`, or `rate` (Task 11).
  *   `auth`, `error`, and `d1_error` are `step_failed`. The domains that are left wait for the

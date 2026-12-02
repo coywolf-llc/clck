@@ -1,5 +1,6 @@
 import { dayOf } from "../../shared/day";
 import type { HealthFilter, HealthStatus } from "../../shared/health";
+import { LINK_PASSWORD_DAY_MAX } from "../../shared/link-rules";
 import type { AuthEventType } from "../auth/events";
 import type { ClickLimits } from "../budget";
 import {
@@ -762,7 +763,7 @@ export const PASSWORD_LOCK_MS = 15 * 60_000;
  * 00:00 UTC. A killed check never becomes a wrong one, so without this cap one link could start
  * 7,200 checks a day.
  */
-export const PASSWORD_DAY_MAX = 100;
+export const PASSWORD_DAY_MAX = LINK_PASSWORD_DAY_MAX;
 
 /**
  * SQL: the ID of the lock row of link `?1`.`?2` (see above), or NULL when the link is deleted,
@@ -1494,15 +1495,32 @@ export async function queueLinkCheck(
  * Safe Browsing (docs/plan-phase-4.md, section 3, "Safe Browsing", Q115, Q116).
  */
 
-/** The flagged links of a domain, for the "Flagged" filter: an index read. */
-export async function countFlaggedLinks(db: D1Database, domainId: number): Promise<number> {
-  const row = await first<{ n: number }>(
+/** The flagged links of a domain, and those whose flag Google's answer still covers at `now`. */
+export interface FlaggedCount {
+  /** Flagged links of the domain that are not deleted. */
+  flagged: number;
+  /** Those with `safety_valid_until` after `now`: a warning may be shown for them. */
+  valid: number;
+}
+
+/**
+ * The flagged links of a domain, for the "Flagged" filter and its warning: a read of those
+ * links only, through the index `links_safety_flagged`.
+ */
+export async function countFlaggedLinks(
+  db: D1Database,
+  domainId: number,
+  now: number = Date.now(),
+): Promise<FlaggedCount> {
+  const row = await first<{ n: number; valid: number }>(
     db,
-    `SELECT COUNT(*) AS n FROM links INDEXED BY links_safety_flagged
+    `SELECT COUNT(*) AS n, COALESCE(SUM(safety_valid_until > ?2), 0) AS valid
+     FROM links INDEXED BY links_safety_flagged
      WHERE domain_id = ?1 AND safety_status = 'flagged' AND deleted_at IS NULL`,
     domainId,
+    now,
   );
-  return row?.n ?? 0;
+  return { flagged: row?.n ?? 0, valid: row?.valid ?? 0 };
 }
 
 /** The flagged links of the install, for `checks_status`: an index read of those links only. */
@@ -1526,31 +1544,61 @@ export interface SafetyLink {
 }
 
 /**
- * The links of the Safe Browsing step, for the whole install: not deleted and not expired.
- * `flagged` first (a warning may be shown only while Google's answer is valid, so a flagged link
- * is checked again in each run, the oldest first), then `pending` (the oldest first), then the
- * links without a check time (never checked, or queued by "Check on the next run"), then the
- * oldest `safety_checked_at`. No index for this
- * order: the statement reads every link of the install and sorts (about 2 rows for each link,
- * as the health list). An index would add a written row to every new link and every check.
+ * The links of the Safe Browsing step, for the whole install: not deleted and not expired, in
+ * two lists. Each list keeps its own order (a `UNION ALL` of two sub-selects, each with its
+ * `ORDER BY` and `LIMIT`); the step tells them apart by `safety_status`.
+ *
+ * 1. The `flagged` links, the oldest check first, at most `safetyFlaggedPage(limit)`. A warning
+ *    may be shown only while Google's answer is valid, so flagged links are checked again in
+ *    each run. They are read with the index `links_safety_flagged`.
+ * 2. The other links, at most `limit`: `pending` first (the oldest first), then the links
+ *    without a check time (never checked, or queued by "Check on the next run"), then the
+ *    oldest `safety_checked_at`. No index for this order: the statement reads every link of the
+ *    install and sorts (about 2 rows for each link, as the health list). An index would add a
+ *    written row to every new link and every check.
+ *
+ * The lists are apart so that many flagged links can never fill the read: the other links are
+ * always in it (Phase 4 review, K1).
  */
 export function safetyListStatement(
   db: D1Database,
   now: number,
   limit: number,
 ): D1PreparedStatement {
+  // The domain filter is written out in both parts: the scope test reads the source.
   return stmt(
     db,
-    `SELECT l.domain_id, l.id, l.destination, l.targeting, l.safety_status, l.safety_checked_at
-     FROM links l
-     WHERE l.domain_id IN (SELECT d.id FROM domains d)
-       AND l.deleted_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > ?1)
-     ORDER BY l.safety_status IS NOT 'flagged', l.safety_status IS NOT 'pending',
-       l.safety_checked_at IS NOT NULL, l.safety_checked_at, l.id
-     LIMIT ?2`,
+    `SELECT * FROM (
+       SELECT f.domain_id, f.id, f.destination, f.targeting, f.safety_status,
+         f.safety_checked_at
+       FROM links f
+       WHERE f.domain_id IN (SELECT d.id FROM domains d) AND f.safety_status = 'flagged'
+         AND f.deleted_at IS NULL AND (f.expires_at IS NULL OR f.expires_at > ?1)
+       ORDER BY f.safety_checked_at IS NOT NULL, f.safety_checked_at, f.id
+       LIMIT ?3)
+     UNION ALL
+     SELECT * FROM (
+       SELECT l.domain_id, l.id, l.destination, l.targeting, l.safety_status,
+         l.safety_checked_at
+       FROM links l
+       WHERE l.domain_id IN (SELECT d.id FROM domains d) AND l.safety_status IS NOT 'flagged'
+         AND l.deleted_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > ?1)
+       ORDER BY l.safety_status IS NOT 'pending',
+         l.safety_checked_at IS NOT NULL, l.safety_checked_at, l.id
+       LIMIT ?2)`,
     now,
     limit,
+    safetyFlaggedPage(limit),
   );
+}
+
+/**
+ * The most flagged links that one read of `safetyListStatement()` returns, besides `limit`
+ * other links: half of `limit`. Flagged links use at most half of the hashes of a run, and a
+ * link needs one hash at least, so more flagged links could not be checked (Phase 4 review, K1).
+ */
+export function safetyFlaggedPage(limit: number): number {
+  return Math.max(1, Math.floor(limit / 2));
 }
 
 /** The values of one Safe Browsing result. Only a status, a threat name, and a time. */

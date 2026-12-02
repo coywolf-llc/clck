@@ -1016,7 +1016,10 @@ export async function changeLink(
   const changes: LinkChanges = {};
   // The admin form sends the destination with every save. The destination that the link
   // has is no change: no history row, no group statement, and no `destination` in the event.
-  if (patch.destination !== undefined) {
+  // A destination that was stored before a rule was added (a user name before the host, Phase
+  // 4 review, K2) is not checked again while it stays as it is: the link keeps working, and
+  // its other values can change.
+  if (patch.destination !== undefined && patch.destination !== before.destination) {
     const destination = checkDestination(patch.destination);
     if (destination !== before.destination) changes.destination = destination;
   }

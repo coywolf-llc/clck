@@ -14,7 +14,7 @@ import {
   ServiceError,
   searchLinks,
 } from "../../src/links/service";
-import { resetDb, seedDomain, setLinkTotals, sortClicksErrors } from "./helpers/db";
+import { resetDb, seedDomain, seedLink, setLinkTotals, sortClicksErrors } from "./helpers/db";
 
 const admin = { userId: null, source: "admin" as const };
 const api = { userId: null, source: "api" as const };
@@ -187,6 +187,31 @@ describe("links service", () => {
   it("uses the domain's default status code", async () => {
     const { link } = await createLink(env.DB, a, { destination: "https://example.com/" }, admin);
     expect(link.status_code).toBe(301);
+  });
+
+  it("refuses a user name in a new destination, and keeps a stored one working (review K2)", async () => {
+    const withUser = "https://user:pass@example.com/";
+    await expectError(
+      createLink(env.DB, a, { destination: withUser }, admin),
+      400,
+      "invalid_destination",
+    );
+    // A link from before the rule: its other values change, also when the form sends the
+    // destination again. A new destination with a user name is refused.
+    const id = await seedLink(a.id, "old", withUser);
+    const changed = await changeLink(
+      env.DB,
+      a,
+      id,
+      { destination: withUser, title: "Kept" },
+      admin,
+    );
+    expect(changed.link).toMatchObject({ destination: withUser, title: "Kept" });
+    await expectError(
+      changeLink(env.DB, a, id, { destination: "https://other@example.com/" }, admin),
+      400,
+      "invalid_destination",
+    );
   });
 
   it("writes one history row for a destination change, and none for other changes", async () => {
