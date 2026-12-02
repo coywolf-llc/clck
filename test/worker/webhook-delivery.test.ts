@@ -422,6 +422,17 @@ describe("webhook delivery", () => {
     }
   });
 
+  it("does not call PRIMARY_DOMAIN when it has no domains row", async () => {
+    // Review finding C5 (b): the send checks the URL against PRIMARY_DOMAIN too.
+    await makeWebhook(a.id, { url: "https://admin.example.org/hook" });
+    await event();
+    const other = { ...env, PRIMARY_DOMAIN: "admin.example.org" } as AppEnv;
+    const fake = receiver();
+    await deliverDue(other, a.id, testRuntime(fake));
+    expect(fake.sent).toEqual([]);
+    expect((await deliveryRows())[0]).toMatchObject({ status: "failed", last_code: "blocked_url" });
+  });
+
   it("keeps a row for a retry when the URL or the secret cannot be read (secret_error)", async () => {
     await makeWebhook(a.id);
     await event();

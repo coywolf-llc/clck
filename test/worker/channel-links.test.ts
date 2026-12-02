@@ -5,10 +5,12 @@ import { dayOf } from "../../shared/day";
 import { clickLimits } from "../../src/budget";
 import { insertClick } from "../../src/db/clicks";
 import { findDomainById } from "../../src/db/domains";
+import { insertMainLinksStatement, mainLinksGate } from "../../src/db/groups";
 import type { DomainRow, LinkRow } from "../../src/db/types";
 import {
   API_ROWS,
   addChannels,
+  createBulk,
   createLinks,
   type GroupRandom,
   type ManyOptions,
@@ -47,6 +49,16 @@ let b: DomainRow;
 async function domain(hostname: string): Promise<DomainRow> {
   const id = await seedDomain({ hostname });
   return (await findDomainById(env.DB, id)) as DomainRow;
+}
+
+async function failure(p: Promise<unknown>): Promise<ServiceError> {
+  try {
+    await p;
+  } catch (e) {
+    if (e instanceof ServiceError) return e;
+    throw e;
+  }
+  throw new Error("expected a ServiceError");
 }
 
 async function expectError(p: Promise<unknown>, status: number, code: string): Promise<void> {
@@ -696,16 +708,95 @@ describe("channel links at the same time", () => {
     const one = heldWrites();
     const two = heldWrites();
     const p1 = first(one.db);
-    const p2 = second(two.db);
+    const p2 = second(two.db).then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    );
     await Promise.all([one.atWrite, two.atWrite]);
     one.release();
     const r1 = await p1;
     two.release();
     const r2 = await p2;
+    // The invariants first, whatever the second request answered (review finding C5 (c)):
+    // a race that breaks a group must fail here, not only by its number of batches.
+    expect(await groupErrors()).toEqual([]);
+    expect(await sortClicksErrors()).toEqual([]);
+    if ("error" in r2) throw r2.error;
     expect(one.writeBatches()).toBe(1);
     expect(two.writeBatches()).toBe(secondBatches);
-    return [r1, r2];
+    return [r1, r2.value];
   }
+
+  it("makes a fixed main slug one time, and tells the request that lost (C5 a)", async () => {
+    // Two bulk requests for the same slug, without a key and without channels, both read
+    // before either writes. The insert of the main link of the second one must fail its
+    // batch: a statement that skipped the taken slug would answer with the link of the
+    // first request as its own, with `created: true`.
+    const bulkOptions = { config: { d1WriteBudget: 0, maxClicksPerDay: 0 } };
+    const bulk = (n: number, db: D1Database) =>
+      createBulk(
+        db,
+        a,
+        { links: [{ destination: `https://example.com/${n}`, slug: "fixed" }] },
+        () => api,
+        bulkOptions,
+      );
+    const one = heldWrites();
+    const two = heldWrites();
+    const p1 = bulk(1, one.db);
+    const p2 = failure(bulk(2, two.db));
+    await Promise.all([one.atWrite, two.atWrite]);
+    one.release();
+    const r1 = await p1;
+    two.release();
+    const e = await p2;
+    expect(r1.items[0]?.links.map((l) => [l.link.slug, l.created])).toEqual([["fixed", true]]);
+    expect([e.status, e.code]).toEqual([409, "slug_taken"]);
+    // The second request sent its batch one time, and it wrote nothing.
+    expect(two.writeBatches()).toBe(1);
+    expect(await linkTableCounts(a.id)).toMatchObject({ links: 1, link_totals: 1 });
+    const rows = await env.DB.prepare("SELECT slug, destination FROM links WHERE domain_id = ?")
+      .bind(a.id)
+      .all();
+    expect(rows.results).toEqual([{ slug: "fixed", destination: "https://example.com/1" }]);
+    expect(await groupErrors()).toEqual([]);
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
+  it("fails the batch when the insert of the main links made fewer rows (the gate)", async () => {
+    // The gate itself, without the UNIQUE index: a main link that the batch names but did
+    // not make. The slug exists with another destination, so the gate finds no such row.
+    await make({ destination: "https://example.com/other", slug: "taken" });
+    const now = Date.now();
+    const link = {
+      slug: "taken",
+      destination: "https://example.com/mine",
+      title: null,
+      status_code: 301 as const,
+      query_mode: "pass" as const,
+      utm_source: null,
+      utm_medium: null,
+      utm_campaign: null,
+      utm_term: null,
+      utm_content: null,
+      utm_extra: null,
+      note: null,
+      source: "api" as const,
+      external_key: null,
+      created_by: null,
+      group_id: null,
+    };
+    await expect(
+      env.DB.batch([mainLinksGate(env.DB, a.id, [link], dayOf(now), now)]),
+    ).rejects.toThrow(/constraint failed/i);
+    // It passes for the rows that the insert made.
+    const ok = { ...link, slug: "mine" };
+    await env.DB.batch([
+      insertMainLinksStatement(env.DB, a.id, [ok], now),
+      mainLinksGate(env.DB, a.id, [ok], dayOf(now), now),
+    ]);
+    expect(await rowCount("links", a.id)).toBe(2);
+  });
 
   it("makes one set of links for the same keys", async () => {
     const input = {

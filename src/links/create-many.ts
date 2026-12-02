@@ -29,6 +29,7 @@ import {
   linksByExternalKeyStatement,
   linksBySlugStatement,
   type MainRefs,
+  mainLinksGate,
   mainLinksStatement,
   mainTagCountsStatement,
   type NewChannelLink,
@@ -1082,7 +1083,12 @@ async function makeRound(
     addApiRows(db, day, count),
   ];
   if (groups.length > 0) statements.push(insertGroupsStatement(db, d, groups, now));
-  if (mains.length > 0) statements.push(insertMainLinksStatement(db, d, mains, now));
+  if (mains.length > 0) {
+    statements.push(
+      insertMainLinksStatement(db, d, mains, now),
+      mainLinksGate(db, d, mains, day, now),
+    );
+  }
   if (joins.length > 0) statements.push(...groupForMainsStatements(db, d, joins, day, now));
   if (channelLinks.length > 0) {
     statements.push(

@@ -102,6 +102,45 @@ export function insertMainLinksStatement(
   );
 }
 
+/**
+ * The gate after the insert of the main links: the batch fails unless every new main link
+ * exists now as this batch wrote it (its slug, with the time of the batch, its destination,
+ * its key, and its group). The UNIQUE indexes on the slug and the key already fail the
+ * insert of a link that exists. The gate keeps that true for any later form of the insert:
+ * a request never answers with the link of another request as a link that it made.
+ */
+export function mainLinksGate(
+  db: D1Database,
+  domainId: number,
+  links: Pick<NewMainLink, "slug" | "destination" | "external_key" | "group_id">[],
+  day: number,
+  now: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, clicks_stopped)
+     SELECT ?3, 2
+     WHERE (SELECT COUNT(*) FROM json_each(?2) j
+            CROSS JOIN links m
+            WHERE m.domain_id = ?1 AND m.slug = json_extract(j.value, '$.slug')
+              AND m.created_at = ?4 AND m.channel IS NULL AND m.deleted_at IS NULL
+              AND m.destination = json_extract(j.value, '$.destination')
+              AND m.external_key IS json_extract(j.value, '$.external_key')
+              AND m.group_id IS json_extract(j.value, '$.group_id')) <> json_array_length(?2)`,
+    domainId,
+    JSON.stringify(
+      links.map((l) => ({
+        slug: l.slug,
+        destination: l.destination,
+        external_key: l.external_key,
+        group_id: l.group_id,
+      })),
+    ),
+    day,
+    now,
+  );
+}
+
 /** A main link that exists, has no group, and gets one: its slug and the new group ID. */
 export interface GroupJoin {
   slug: string;

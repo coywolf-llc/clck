@@ -8,6 +8,7 @@ import type { AppEnv } from "../../src/env";
 import { createBulk, createLinks } from "../../src/links/create-many";
 import { changeLink, createLink, removeLink } from "../../src/links/service";
 import { webhookRuntime } from "../../src/webhooks/deliver";
+import { createWebhook } from "../../src/webhooks/service";
 import { sign } from "../../src/webhooks/sign";
 import { INSTALL_HOSTS, WEBHOOK_URL_CASES } from "../fixtures/webhook-url";
 import { wrapDb } from "./helpers/clicks";
@@ -298,6 +299,22 @@ describe("webhook routes (owner only)", () => {
     }
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM webhooks").first("n")).toBe(0);
     expect(await auditRows()).toEqual([]);
+  });
+
+  it("refuses PRIMARY_DOMAIN as a webhook host when it has no domains row", async () => {
+    // Review finding C5 (b). The hostnames of the install are the rows of `domains` and
+    // PRIMARY_DOMAIN. Here PRIMARY_DOMAIN names a host that no row has.
+    const other = { ...env, PRIMARY_DOMAIN: "Admin.example.org" } as AppEnv;
+    const audit = { userId: ownerId, ua: null, now: Date.now() };
+    const body = { ...HOOK, url: "https://admin.example.org/hook" };
+    await expect(createWebhook(other, a.id, body, audit)).rejects.toMatchObject({
+      status: 400,
+      code: "url_install_host",
+    });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM webhooks").first("n")).toBe(0);
+    // The same URL is fine for an install with another PRIMARY_DOMAIN.
+    const made = await createWebhook(env as AppEnv, a.id, body, audit);
+    expect(made.webhook.host).toBe("admin.example.org");
   });
 
   it("gives 409 for the sixth webhook of a domain, with no audit row", async () => {
