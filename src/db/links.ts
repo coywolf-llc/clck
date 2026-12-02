@@ -259,11 +259,12 @@ export async function tagsForLinks(
   if (linkIds.length === 0) return map;
   const rows = await all<{ link_id: number; tag: string }>(
     db,
-    `SELECT link_id, tag FROM link_tags
-     WHERE domain_id = ? AND link_id IN (${linkIds.map(() => "?").join(", ")})
-     ORDER BY tag`,
+    `SELECT t.link_id, t.tag FROM json_each(?2) j
+     CROSS JOIN link_tags t
+     WHERE +t.domain_id = ?1 AND t.link_id = j.value
+     ORDER BY t.tag`,
     domainId,
-    ...linkIds,
+    JSON.stringify(linkIds),
   );
   for (const r of rows) {
     const list = map.get(r.link_id) ?? [];
