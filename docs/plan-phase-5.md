@@ -964,3 +964,65 @@ Open questions:
 2. **Tags in Firefox and Safari PDFs.** Firefox 157 wrote none. If Firefox 158 or Safari writes none, the docs keep naming Chrome only; the tables keep every number as text.
 3. **"Run the dry run" is off until a file is chosen** (from Phase 2, for every source). The owner's web rules prefer a button that stays on and says what is missing. Small, and not changed here.
 4. **Still not verified** (section 6, "Not verified"): a real Bitly export and its older two-column form, the dialog of each browser, Claude Code with the script and the `${CLCK_API_TOKEN}` form of a client, file modes on Windows (the script refuses a token file there), CPU time of a links batch with tags on Cloudflare, and production D1 row counts.
+
+## Review fixes, round B (MCP, report views, docs)
+
+The review of Phase 5 (at `cf950dc`) found no blocker. Round B fixed the findings of the MCP script (S1 to S4, M1, M2, M4 to M8) and of the report views and the docs (F1, F3, F4, F5). Round A fixed the importers. Each finding was checked against the code first: all of them were real. Each fix has a test, and each test failed when its fix was taken out one time.
+
+The core keeps the legacy form inside one session; Phase 6 adds a per-request option. (M3, moved to Phase 6.)
+
+### The commits
+
+| Commit | Findings | What it does |
+|---|---|---|
+| `8fb432c` Make MCP results safe to cut, and take external_key out of create_link | S1, S2, S3 (`shared/mcp/text.ts`), S4, M1, M2, M4, M7, M8 | See the list below. |
+| `6dc411c` Correct the MCP docs: read costs, start codes, limits, and the owner checks | M5, M6, F5 | `docs/setup.md` ("Connect an AI tool (MCP)" and the owner-check sentence), spec section 11, and `AGENTS.md`. |
+| `ae4a74b` Keep the focus and say the range in report views, and give lazy screens a heading | F1, F3, F4 | See the list below. |
+
+### What changed, for each finding
+
+- **S1.** The cut of a result to 256 KB walks the answer one time and counts the bytes of every list and of each item. It drops items from the end of the largest list, then of the next largest, for at most 100 lists (`FIT_PASSES`). After that the result is `result_too_large`. Only a list that is not inside another list can lose items: a list inside a list is smaller than the outer one, so it goes with its item or stays whole. A value deeper than 32 levels becomes null, so no walk can be deep.
+- **S2.** Every nested object of an output schema names its fields: `totals`, `series`, `previous`, `fathom`, `breakdowns`, `variants`, `group`, `skipped`, `targeting`, and the `utm` of a template. A test compares every level with the OpenAPI document. Only `utm.extra` has free keys (the custom parameters of a link). A key is cut at 200 characters, and the cut is counted. `truncated` and `truncated_fields` of the server are deleted, so only the script sets them. A key named `__proto__` stays a plain field.
+- **S3.** `HIDDEN` in `shared/mcp/text.ts` also has `\p{Default_Ignorable_Code_Point}` and U+2800. Tests: U+3164, U+115F, U+1160, U+FFA0, U+034F, U+17B4, U+17B5, U+2800, and three more. The `safe()` part in `scripts/lib/import-run.mjs` belongs to round A.
+- **S4.** `create_link` has no `external_key`. A call with it is refused as a field that the tool does not take, before a request. A test shows that EmDash then gets its own link for the key. The tool's output still shows the `external_key` of a link. The test of section 17 "`external_key` through `create_link`" is now this refusal: the idempotent `external_key` is tested through the REST API.
+- **M1.** A page of `list_links` is never cut. A page that does not fit is `result_too_large` with the largest `limit` that fits, in the message ("Ask again with limit 38.") and in the field `limit`. An API answer over 1 MB (`too_large`) names half of the limit that was asked for. `list_links` is the only tool with a cursor.
+- **M2.** A text is cut at 2,048 characters (`TEXT_FIELD_MAX`), the same as `DESTINATION_MAX`, for every text field. So no stored URL is cut, also not one in a field that the schema does not mark as a URL. A cut result has `truncated_fields`: at most 20 places, for example `link.title` or `breakdowns.referrer_host`. A key in a place is shown with letters, digits, `_`, and `-` only, and cut at 40 characters.
+- **M4.** The 256 KB limit is the size of the JSON with its escapes, as `structuredContent` has it on the wire. The text block is that JSON as a JSON string, so it is at most two times as large. A line is at most three times 256 KB plus the envelope, which is under 1 MB. `shapeResult` also checks the real size of both parts against 1 MB minus 64 KB for the envelope.
+- **M5.** The docs and the description of `list_links` name the filters that can read every link of the domain: `tag`, `campaign`, `source`, `state`, and `health` except `broken` (checked in `src/db/links.ts`: only `health=broken` names an index).
+- **M6, F5.** `E_TOKEN_FILE_SIZE` and `E_START` are in the table of start codes. The docs say what `node: bad option: --experimental-strip-types` means. A test compares the codes of `scripts/mcp.mjs` with the table. The owner checks now say "Nothing in them writes to your database."
+- **M7.** A stored time in the future counts as now, and a stored day later than today keeps its count and its day. The reviewer's fix alone did not work: a refused call wrote nothing, so the times counted as now again at every call. A refusal now carries the count to store, and the script writes it. A test with the state file shows that calls run again after one minute.
+- **M8.** The message of `-32022` is "Unsupported protocol version. A request with _meta can use 2026-07-28. 2025-11-25 and 2025-06-18 are served after initialize." The code and `data` are the same.
+- **F1.** `ReportToolbar` has no `key`, so it stays on the page when the range changes, and "Show this range" keeps the focus while the report loads. Its fields follow the range of the address. When the new report is on the page, the focus moves to `#page-title`, and a `role="status"` region in the toolbar (not printed) says "Loading the report…" and then "The report of Nov 11, 2026 to Nov 21, 2026 is shown." The first report of a view says nothing: the route change moved the focus.
+- **F3.** `lazyScreen()` shows a `PageHeading` while the code loads ("Loading…", with a `role="status"` text) and when it cannot load ("This screen could not be loaded", with the alert and a **Reload the page** button). The loaded screen gets the title of the page before, so a report view still puts that one back. When the page was opened on the screen, no heading takes the focus.
+- **F4.** The test starts with the title "Before – CLCK" and ends with `cleanup()`, with no next heading. It fails without the restore in `page.tsx`.
+
+### Measurements
+
+| What | Before (`cf950dc`) | After |
+|---|---|---|
+| S1: cut of 8,000 one-item lists (413 KB) | 9,040 ms, and no `ping` or cancel is read in that time | 15 ms (`result_too_large` after 100 lists) |
+| S1: the same with 2,000 and 4,000 lists (102 and 206 KB, no cut needed) | 1.7 and 2.9 ms | 2.8 and 4.1 ms |
+| S1: 20,000 one-item lists (1,044 KB, the most that the REST client reads) | Not run (minutes on the curve) | 28 ms |
+| Shaping a plain page of 339 KB of links | 0.73 ms | 0.59 ms |
+| M4: a breakdown of tag characters, line on stdout | 1,492,488 bytes (`structuredContent` 262,073 bytes before escapes) | 559,084 bytes |
+| M4: a breakdown of quotes and backslashes, the worst case for the text block | 777,094 bytes | 764,784 bytes |
+| M4: a breakdown of plain ASCII | 549,002 bytes | 540,202 bytes |
+
+Measured in Node.js 26 on the build computer, with `shared/mcp/` of each commit. The test of S1 allows 200 ms for 8,000 lists.
+
+Tests: 2,322 in 95 files pass (2,303 before). `npm run typecheck`, `npm run lint`, and `npm run build` pass. The main script of the admin is 309.35 KB (308.29 KB before), `LinkReport` 6.76 KB, and `DomainReport` 3.63 KB.
+
+### Changes from the lead's choices
+
+- **M2.** The cut is 2,048 characters for every text, not only for URL fields. It is simpler, and a URL in any field is safe.
+- **M7.** A refusal also writes the state file when the clock went back (see above). Without this the choice did not work.
+- **S2.** `targeting` and the `utm` of a template also got their fields, besides the report objects.
+- **F3.** The loading state has the heading "Loading…" and the status text "The screen is loading.", so the text is not said two times.
+- Spec section 11 ("MCP script") changed with the code: the limits of a result, `truncated_fields`, the page rule, and `create_link` without `external_key`.
+
+### Not done, and open
+
+- F1 and F3 were tested in happy-dom only, not in a browser or with a screen reader.
+- A value with a wrong type in a field with a fixed form (a list where the API has a number) is still passed on, cut like every value. A strict type check of the answer would refuse it. The official client already refuses such a result against the `outputSchema`.
+- The ID of a request is echoed in the line as the client sent it. A client that sends an ID of more than 64 KB can get a line over 1 MB.
+- `truncated_fields` names at most 20 places. A result with more cuts has `truncated: true` and the first 20.
