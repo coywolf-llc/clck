@@ -924,3 +924,118 @@ So for one day on the Free plan:
 - The Phase 2 repair of missing `link_totals` rows (the reason Q94 was removed). The lead reported it. It was not in the `src/cron/` and `src/db/` files of the worktree when this plan was revised (the Phase 2 review fixes were still open). Task 1 reads the merged code first and puts the item back if it is missing.
 - `Ctrl+K` in each browser and with a screen reader. Task 12 and the keyboard pass of Task 13 check it. A screen reader was not used in Phase 1 or Phase 2 either.
 - That the three new migrations apply to an install that has Phase 2 in production. They add tables, two columns with a NULL or constant default, and one partial index, so no problem is expected. They applied on a local database with 5,000 links.
+
+## Phase 3 report
+
+Written at the end of Task 13, on 2026-12-02. Branch `phase-3`, 12 task commits plus fix commits, on top of `19dfb4d` (the approved plan). The `phase-2` branch was merged in two times during the build (`f513027`, `c57bd82`).
+
+What was built:
+
+- Schema (Tasks 1, 3, 9): migrations `0007` (channels, UTM templates, destination groups, `links.channel`, the unique group index), `0008` (`write_usage.api_rows`), and `0009` (webhooks and the outbox). They match section 2 of this plan exactly. No released migration changed.
+- UTM templates and channels (Tasks 2 and 6): admin routes (members read, editors change, Q88), `GET /api/v1/utm-templates` with `links:read` (Q80), and the **UTM templates** screen with "Add suggested channels".
+- Channel links and groups (Task 3): `POST /links` with `template` and `channels` in the REST API and the admin, get or create for each key, the kind checks, `skipped`, up to 3 rounds, "Add channel", a destination change that moves the whole group with one history row for each link (Q77), and the delete of a main link with its channel links (Q98). Every group statement finds its group inside SQL. The redirect is still one query (Q72).
+- Bulk create (Task 4): `POST /links/bulk`, up to 100 links with channel links counted, all or nothing, one gate statement with the budget of an import (Q78, Q79).
+- Reports (Task 5): `group` in the link report of the admin and the REST API. Each link keeps its own clicks (Q93).
+- The admin (Tasks 7, 8, 11, 12): the new-link form with three UTM modes, channels, "Links to create", and "Save as template"; channel links folded in the links list (Q92); the "Channel links" card; "Quick shorten" (Q90); QR codes with SVG and PNG downloads and "Customize" (Q91), and the display-only code for TOTP; the "Webhooks" card in Domains and API; the command palette with "Jump to", ⌘K and Ctrl+K (Q89).
+- Webhooks (Tasks 9 and 10): the URL rules (Q85), Standard Webhooks signatures (Q82), the secret and the URL stored encrypted (Q86), the outbox in the batch of each change (Q84), the first attempt in `ctx.waitUntil()`, retries by later changes and by the daily job (Q83), turning off after `410` or 3 days of failures (Q87), the typed host for a delete (Q95), click thresholds in the rollup, the step `webhooks` of the daily job, and its numbers in `cron_status`.
+- Task 13: the CPU limit of webhook sends in the daily job on the Free plan values, a deploy check for `global_fetch_strictly_public`, the focus after a delete, the palette's first keys, and docs (below).
+
+Not built in Phase 3:
+
+- Conversions in the "Channel links" card and in the EmDash panel, and the Fathom funnel (Phase 4).
+- The slug styles "From title" and "Words" of `Create.dc.html`, the "Domain" list in the form, and the page title (the app never fetches the destination).
+- "Restore" in the destination history (Q53), a "Campaigns" screen (Q96, option B), colors or a logo in a QR code (Q91), thresholds for each webhook (Q81, option B), two signatures during a secret change (Q86, option C), and a second Cron Trigger for retries (Q83, option B).
+
+Test results:
+
+- 1,173 tests in 58 files (Phase 2 ended with 726 in 43). `npm run typecheck` and `npm run lint` pass.
+- The whole suite ran 3 times in a row at the end of Task 13: 1,173 passed each time. No test was flaky in these runs.
+- One flaky test was found and fixed during the build: a forged-cookie test changed the last two characters of a real cookie to `xx`, which was the cookie itself when it already ended in `xx` (`c76012c`, also on `phase-2`).
+- A Phase 2 bug was found while building Task 4 and fixed on both branches: a REST page of 100 links bound 101 parameters in the tag read and failed with `500` (`3c4e3d3`).
+
+CPU time of the daily job's webhook sends (Task 13, as the lead asked). Measured in Node.js 26.13.1 on this computer with a `node:sqlite` D1 shim, the CPU time inside SQLite measured around every SQLite call and subtracted, `fetch` replaced by a stub that returns `200` at once, and a garbage collection before each run. The script ran in a copy of the repository in the scratch folder, not in the test globs. Worst case: 60 domains with 100 clicks each to roll up, one webhook on each domain (so each send decrypts the URL and the secret of another webhook), and 25-link `links.created` bodies of about 64 KB (67,482 bytes). "Warm" is the median of 8 to 14 runs after the first. The job's own JavaScript:
+
+| Sends in the run | Bodies | First run | Warm median | Warm maximum |
+|---|---|---|---|---|
+| 0 (no webhook) | — | 2.2 ms | 0.4 ms | 0.5 ms |
+| 3 | 64 KB | 3.6 ms | 1.4 ms | 2.2 ms |
+| 4 | 64 KB | 3.8 ms | 1.7 to 1.9 ms | 2.5 to 3.1 ms |
+| 4 | 15 KB | 1.3 ms | 1.2 ms | 1.5 ms |
+| 8 | 64 KB | 5.0 ms | 3.1 ms | 5.5 ms |
+| 10 | 64 KB | 6.3 ms | 3.1 ms | 3.7 ms |
+| 40 | 64 KB | 25.8 ms | 9.9 ms | 21.9 ms |
+| 40 | 15 KB | 5.6 ms | 5.7 ms | 7.0 ms |
+| 200 (Paid values, 5 rounds) | 64 KB | 66 ms | 59 ms | 63 ms |
+
+- One send costs about 0.2 ms here: two AES-GCM decrypts (0.065 ms), the HMAC key import and signature (0.045 to 0.1 ms, by body size), and `JSON.stringify` of 25 links (0.06 ms). Node.js adds JavaScript around each Web Crypto call, so the Workers runtime may be faster for that part. Cloudflare's servers can be 2 to 3 times slower overall.
+- The lead's choice: with a write budget (the Free plan values), the job now sends at most 4 events in a run (`JOB_WEBHOOK_SENDS_FREE` in `src/budget.ts`, commit `859d455`). The warm median of the worst case is under 2 ms. Without a budget (the Paid plan values), it keeps 40 for each round and up to 5 rounds.
+- The first run of a fresh process is 2 to 4 ms higher in every row (compiling, and the HKDF of the encryption key). A Cron Trigger can run in a fresh isolate.
+- A request round has the same cost (open question 1 below): `deliverDue()` with 20 sends to 5 webhooks of one domain, each with another 64 KB body, took 4.4 ms (warm median, 6.1 ms maximum) and 9.1 to 9.6 ms in the first run. It runs in `ctx.waitUntil()` of the request that made the change, and the Free plan's 10 ms of CPU time counts it.
+
+Manual check in `npm run dev` with `localhost` and `two.localhost` (Task 13). A new local D1 was made for the check (`npm run db:migrate:local`), with a test owner and a session signed by the local `SESSION_SECRET`, and an API token made in the admin API. After the check, the dev server was stopped, the cookie was expired in the browser pane, and the local database (`.wrangler/`, which did not exist before the check) was deleted.
+
+| Checked | Result |
+|---|---|
+| Channels and templates in the admin API | "Add suggested channels" made 6. A template "Article launch" with `campaign={slug}` and 4 channels. A template name in another case gets `409` at the field, with the error summary and "Error:" in the title. |
+| A link with four channels (admin API, then the form) | 5 links in one group, slugs `-bs`, `-ma`, `-nl`, `-li`, channel source and medium over the template, `{slug}` in the campaign. The form said "Create 5 links", "Links to create" listed every short and final URL, and the toast said "Made … and 4 channel links." "Add channel" in the link analytics made `-th`. |
+| EmDash with `curl` and a token (`links:read`, `links:write`, `stats:read`), as in `docs/setup.md` | Publish `201` (3 links), publish again `200` (same IDs, `created: false`), again with one more channel `201` (one new link, the group's destination, not the request's). A `PATCH` of each of the 4 links: all `200`, the group and every link have the new destination, each link has exactly 1 history row. A deleted channel link is in `skipped`. A deleted main link deletes its channel links (their redirects get `404`), and a publish again gets `409` (`external_key_deleted`). |
+| Bulk create | 10 items with 3 channel links: `201`, 13 links. The same body again: `200`, 0 made. An item with the slug `Admin` at index 3: `400` with `index: 3`, nothing written. `write_usage.api_rows` had 178 rows after the requests with channels and the bulk request. |
+| Redirects of a group | Every link `301` to the group's destination with its own UTM values, `Cache-Control: private, max-age=90`, no `Referrer-Policy`. The same before and after the permalink change. |
+| Two domains | A `localhost` token gets `403` (`wrong_domain`) on `two.localhost`. Domain 2 has its own (empty) channels and templates; template 1 of domain 1 gets `400` (`unknown_template`) there. A group on `two.localhost` redirects there, and `/winter-sale` of `localhost` is `404` there. `/admin/templates` on `two.localhost` is `302` to the primary domain. |
+| Reports | `GET /links/7/stats`: `group` with each link and its own clicks, `total_clicks` 4, bots not counted. The "Channel links" card has a Total row and the share of each link. |
+| YOURLS `shorturl`, `openapi.json` | OK. The OpenAPI document has `/links/bulk` and `/utm-templates`. |
+| QR codes | The dialog of link analytics, keyboard only: "Download SVG" and "Download PNG" (the Blob of each file was read in the page instead of saved), "Customize" with arrow keys. File names `localhost-winter-sale.svg` and `.png`. PNG 999 × 999 at the default and 2,009 × 2,009 with High and 2,048 px. `BarcodeDetector` in the browser pane (Chrome on macOS) read `http://localhost:8787/winter-sale` from both PNG files, from the SVG file, and from the code on the screen. The new-link form shows the code only for an "Available" slug, with both downloads `aria-disabled` and the hint "Save the link to download its QR code." |
+| Command palette | ⌘K in the pane (macOS) opens a modal dialog with a name, the focus in the combobox, groups with labels, a status line ("9 results"), `aria-activedescendant` that follows Down, End, and Home, and Enter on a link opens its analytics. A pasted URL gives "Shorten …", which opens the form with the destination, not in the address bar. Found and fixed: keys typed right after ⌘K were lost (`4bae5b7`). |
+| Quick shorten | Keyboard only: made `/quick-check`. The pane refuses clipboard writes, so the status said "Copying did not work: copy it from the list." The tests cover a good copy. |
+| Webhooks, admin API | The URL rules refused `https://localhost/`, `http://`, `127.0.0.1`, `0x7f.1`, port 8443, `two.localhost`, `localhost.`, `a..b`, `.internal`, user info, a fragment, and a name without a dot, each with its own code. A webhook to `https://hooks.clck-devcheck.zz/…` (a top-level domain that does not exist, so no request can reach a server): the secret one time, the list with the host only, the full URL with a fresh session, "Send test event" `network`, a link change made an event and an attempt in `waitUntil()` (`network`), the daily job (`/__scheduled`) sent the retry (attempt 2), turned off: test `409`, delete with a wrong or empty host `400`, audit rows with the host only. No full URL and no secret in clear text in D1. |
+| Webhooks, admin screen | Keyboard only: the URL field shows the rule at the field when it loses focus, "Add webhook", the secret with "Copy secret", "Send test event" ("Test event not delivered: Network error (network)."), "Show the URL", the last 20 events, and the delete with the typed host (the button stays off until the host is typed). |
+| A send that is delivered (`2xx`) | Not in the dev server: the URL rules refuse every local receiver, and no public endpoint was opened. Covered by the Worker tests with the fake receiver (`test/worker/webhook-delivery.test.ts`, `webhook-privacy.test.ts`, `cron.test.ts`). |
+| Keyboard only: Links (Quick shorten), new link (modes, template, channels, custom slug), link analytics (QR dialog, "Add channel"), UTM templates (add, edit, delete confirm, a server error), Domains and API (webhooks), and the palette | Every control in order, with a visible 3 px focus ring (the slug field draws it on its group), `Escape` closes each dialog and the focus goes back. Found and fixed: after a delete (channel, template, webhook, link), the focus fell to the page (`de91ed4`). |
+| Contrast (computed from the rendered colors) | No text under 4.5:1 on Links, new link, link analytics, UTM templates, Domains and API with the webhooks card, the QR dialog, and the palette (lowest 5.6:1). QR modules 21:1. The palette's active option has a 2 px outline at about 7:1 against the dialog. The admin has a light theme only. |
+| 375 px | UTM templates, new link with "Links to create", link analytics, the QR dialog (it scrolls inside), the palette, the webhooks card, and Links with Quick shorten: no page gets wider than the screen. Wide tables scroll inside their own box. |
+
+Not checked by hand: a phone that reads a printed or shown PNG (the browser's own QR reader read every file), a successful copy to the clipboard, Safari, a screen reader, a webhook delivered to a real receiver, R33 and the `X-Real-IP` address in production (both need a deploy), the native select menus with the keyboard (the pane does not drive them; the selects are native elements), and the remote D1.
+
+`npm run deploy` for an install with Phase 2 in production, read step by step:
+
+1. `check-config.mjs`: now also stops when `compatibility_flags` has no `global_fetch_strictly_public` (`893246a`). A `git pull` merge can drop the line from an owner's `wrangler.jsonc`, and without it a webhook to a host of the Worker's own zone skips the zone's security settings.
+2. `sync-routes.mjs`: no change in Phase 3. It edits `wrangler.jsonc` as text, so the flag and the comments stay.
+3. `npm run build`.
+4. `db:migrate:remote`: `0007` to `0009` apply before the deploy. They add tables, two columns with a NULL or constant default, and one partial index. The local migration test applies them on top of rows in every Phase 1 and Phase 2 table.
+5. `wrangler deploy`: the new code and the compatibility flag.
+
+Between steps 4 and 5 the Phase 2 Worker runs on the new schema. A link that it makes has `channel` NULL (the column default) and no `group_id` (Phase 2 never sets one), so it is a plain link and not in `links_group_channel`. It has its `link_totals` row (Phase 2 writes it with the link). Phase 2 sums `click_rows + import_rows + cron_rows` without `api_rows`, which is 0 until the Phase 3 Worker runs. No webhook exists before the Phase 3 Worker, so no outbox row is missing. `npm install` adds no package. After the first deploy with webhooks, the owner runs "Check after a deploy" in `docs/setup.md` (R33). `docs/setup.md` ("Update") and the deploy skill say so.
+
+Phase 2 items carried over (Task 13 checked that the Phase 2 review fixed them on this branch, so Task 13 did no work on them): the `link_totals` rows of links of the last 3 days (`src/cron/housekeeping.ts`), the invite token read again on `hashchange` (`admin/src/screens/Invite.tsx`), and the scrolling tables with `tabindex="0"`, `role="region"` (a named `section`), and a label (`admin/src/components/table.tsx`, used by every table, also the Phase 3 tables).
+
+Decisions made during the build (lead, under the owner's standing instruction):
+
+1. Q79 = A, C, and F: `write_usage.api_rows`; bulk create has the budget of an import; requests with channels, "Add channel", and webhook sends in a request are counted and may use the reserve. The migration and the count moved from Task 4 to Task 3.
+2. Q80 = B: `GET /utm-templates` needs `links:read`. The EmDash token has `links:read`, `links:write`, and `stats:read`.
+3. Q86 = A and D: the server makes the secret; the URL is stored encrypted, with the host in clear text.
+4. Q95 = B: deleting a webhook needs the typed host. Templates and channels have a confirm dialog.
+5. Q98 = A: deleting a main link deletes its channel links, with one `links.deleted` event for all.
+6. Task 9: every webhook request sets `X-Real-IP` to Cloudflare's Workers address `2a06:98c0:3600::103`, so a receiver in the Worker's own zone never gets the address of the person whose request started the send. The IP-header guard test allows only this constant in `src/webhooks/deliver.ts`. Not verified on a deploy.
+7. Task 13: with the Free plan values, the daily job sends at most 4 webhook events in a run (CPU time, see above). The Paid values keep 40 a round.
+
+Deviations from the plan:
+
+- Task 3 built the `api_rows` part of Q79 (migration `0008`, every used-rows sum, the gate of a request with channels), as the lead asked, so Task 4 built bulk create on it.
+- Task 4: one code path for every request that makes more than one link (`src/links/create-many.ts`): a request is a list of items, and `POST /links` with channels is one item. 100 links take 3 D1 calls (the plan allowed 4). Two read fixes found while measuring: a tag read by link ID used the index on `(domain_id, tag)` (now `+domain_id`), and the tag read of a REST page bound one parameter for each link (now one JSON list).
+- Task 8: every row of the links list also has a "QR code" button, which opens the dialog.
+- Task 9: the URL rules also refuse names that end in `.intranet`, `.private`, `.corp`, `.home`, `.localdomain`, and `.alt`. Two more fixed codes: `webhook_off` and `not_sent` (a test event that could not be sent). `X-Real-IP` (decision 6).
+- Task 10: a round of the job starts only in the first 8 minutes of a run. All claims of a run use its start time, so an event that only the job sends gets 4 attempts on 4 days. The first claim batch also expires rows, at most 1,000 in a run.
+- Task 11: the DNS label rule of `shared/webhook-url.ts` has no regex lookbehind, which Safari before 16.4 cannot parse in the admin bundle. The typed confirm keeps its button `aria-disabled` until the text matches.
+- Task 12: the jump read reads 11 rows for a request with 8 results (the plan said 8 or 9): the session and the domain are read too.
+- Task 13 code fixes: the Free plan send limit (`859d455`), the deploy check of the compatibility flag (`893246a`), the focus after a delete, also in the Phase 1 links list (`de91ed4`), and the palette opened in the same task as the key (`4bae5b7`).
+- Task 13 changed `docs/spec.md` to match the approved answers and the built app: section 4 (who checks the write budget), section 6 (`api_rows`, the indexes of `webhook_deliveries`), section 11 (`GET /links/{id}/stats` with `group`, the scope and the answer of `GET /utm-templates`, the token of the EmDash contract, bulk create for old posts, and a new "Webhooks" part with Q81 to Q87, Q95, and Q97), section 12 (the UTM templates screen, the webhooks card, "Quick shorten" (Q90), the palette, channels in the form, channel links in the list and the analytics, and QR codes), section 13 (the click-threshold events in the rollup, the webhook step with its send limits, now step 6 before the housekeeping, the step code `late` and the three numbers, 140 domain-days, and the link health and Fathom steps marked Phase 4), section 14 (each link has its own clicks, Q93), and section 16 (Phase 3 built). Section 4 never had "150 domain-days"; only section 13 had it. `AGENTS.md`: webhook sends are in the write budget rule.
+
+Open questions and findings for Phase 4:
+
+1. **CPU time of the first webhook attempt in a request.** A change that makes many events (a bulk request with 5 webhooks, or a change on a domain with due retries) sends up to 20 events in `ctx.waitUntil()`. The worst case measured 4.4 ms (warm) and 9.6 ms (first run) of JavaScript on this computer, and the Free plan gives the whole request 10 ms. When the limit stops it, the events were sent or not, but no result is written: the rows wait for their retry (1 minute later) and can be sent again (receivers drop a repeat by `webhook-id`). Options: lower `REQUEST_SEND_LIMIT` and `PER_WEBHOOK_LIMIT` with the Free plan values, as the job does, or measure on a deploy first.
+2. **R38, the outbound share of the daily job.** With the Free plan values, the webhook step now uses 4 of the 50 requests to other hosts, but CPU time is the tighter limit. Link health checks (40 requests and their redirect chains) and Fathom calls also cost CPU time. Phase 4 must measure the whole job again the same way (a Vitest file in the `node` environment that runs `runDailyJob()` on a `node:sqlite` shim, outside the repository's test globs).
+3. **Click-threshold events on the Free plan.** The daily job is the only sender for a domain with no other changes, and it now sends 4 events a run. A domain with many threshold events can wait days, and `webhooks_due` and the step code `late` show it every day. Options: a second Cron Trigger (Q83, option B), a cheaper send (one decrypt for each webhook in a run is already the case; the worst case is one event to each of many webhooks), or accept it on Free.
+4. **R33 and `X-Real-IP`, after the first deploy.** The owner's check is in `docs/setup.md` ("Webhooks", "Check after a deploy"). That `CF-Connecting-IP` of a receiver in the Worker's own zone is the Workers address needs a receiver in that zone that shows its headers; `docs/setup.md` has no steps for it yet.
+5. **The secret note is a live region.** After "Add webhook" or "New secret", the note with the secret has `role="status"`, so a screen reader reads the secret aloud (the API token panel of Phase 1 does the same). The focus stays on the button below it. Consider moving the focus to the note without a live region.
+6. **Unknown fields are ignored.** The admin API saved a template from `{"name", "source", "medium", "campaign"}` (the values belong in `utm`) with no UTM values and `201`. A strict object schema would refuse unknown fields with `400`. The REST API was not checked for this.
+7. **Still not verified** (from "Not verified" above): CPU time on Cloudflare's servers, production D1 row counts, the `CHECK` and expression index of `0007` on production D1, iPadOS keyboard detection for ⌘K, and what the Coywolf Pack plugin sends today.

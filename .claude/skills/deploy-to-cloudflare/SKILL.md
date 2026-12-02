@@ -107,6 +107,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
    - Other values: the user chose them. Keep them, and tell the user what they are.
 4. Run `npm run deploy`. It applies new D1 migrations before it deploys. It prints a line that starts with `Daily limits:`. Show that line to the user, with any `WARNING` line.
 5. Run `curl -sI https://<primary domain>/_health`. It must return `200`.
+6. If this update is the first one with webhooks (the deploy applied the migration `0009_webhooks.sql`), tell the user to run "Check after a deploy" in the "Webhooks" section of `docs/setup.md` one time, before they add a webhook of their own. It makes and deletes two DNS records with the setup token, so the user runs it. Do not run it for them.
 
 ## Add a domain
 
