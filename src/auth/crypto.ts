@@ -156,6 +156,15 @@ export function visitorKey(env: AppEnv): Promise<CryptoKey> {
   return derivedKey(env, "ENCRYPTION_KEY", "clck:visitor-hash:v1", "HMAC");
 }
 
+/**
+ * HMAC key for the A/B bucket of a visitor (src/clicks/split.ts, Q109). For this use only, so
+ * a bucket cannot be compared with a uniques hash or another signed value. A new
+ * ENCRYPTION_KEY gives every visitor a new bucket.
+ */
+export function splitKey(env: AppEnv): Promise<CryptoKey> {
+  return derivedKey(env, "ENCRYPTION_KEY", "clck:ab-split:v1", "HMAC");
+}
+
 function encryptionKey(env: AppEnv): Promise<CryptoKey> {
   return derivedKey(env, "ENCRYPTION_KEY", "clck:aes-gcm:v1", "AES-GCM");
 }

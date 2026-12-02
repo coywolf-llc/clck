@@ -3,11 +3,15 @@ import {
   checkTargeting,
   matchRule,
   parseTargeting,
+  parseVariant,
   pickTarget,
   pickVariant,
   type SplitVariant,
   TARGETING_BYTES_MAX,
   type Targeting,
+  targetDestinations,
+  variantInfo,
+  variantTexts,
 } from "../../shared/targeting";
 
 const rule = (id: string, extra: Record<string, unknown>) => ({
@@ -356,5 +360,55 @@ describe("pickTarget() (Q108)", () => {
     }
     expect(Object.fromEntries(counts)).toEqual({ a: 700, b: 1_300, c: 8_000 });
     expect(pickVariant([], 5)).toBeNull();
+  });
+});
+
+describe("the variants of a link (Task 5)", () => {
+  const targeting = ok({
+    rules: [
+      rule("de", { countries: ["DE", "AT"], devices: ["mobile"] }),
+      rule("mob", { devices: ["mobile", "tablet"] }),
+      rule("us", { countries: ["US"], destination: "https://example.com/b" }),
+    ],
+    split: [
+      { id: "a", weight: 1, destination: null },
+      { id: "b", weight: 2, destination: "https://example.com/b" },
+    ],
+  });
+
+  it("lists every destination of the rules and variants one time, for Safe Browsing", () => {
+    expect(targetDestinations(targeting)).toEqual([
+      "https://example.com/de",
+      "https://example.com/mob",
+      "https://example.com/b",
+    ]);
+    expect(targetDestinations(null)).toEqual([]);
+  });
+
+  it("reads a variant text back, and nothing else", () => {
+    expect(parseVariant("r:de")).toEqual({ kind: "rule", id: "de" });
+    expect(parseVariant("s:a1")).toEqual({ kind: "split", id: "a1" });
+    for (const text of ["", "r:", "x:a", "s:ABC", "s:a:b", "r:123456789", null, 3]) {
+      expect(parseVariant(text), String(text)).toBeNull();
+    }
+  });
+
+  it("names the rules and variants of the link as it is now, and nothing for a removed one", () => {
+    expect(variantTexts(targeting)).toEqual(["r:de", "r:mob", "r:us", "s:a", "s:b"]);
+    expect(variantInfo(targeting, "r:de")).toEqual({
+      name: "Rule de: DE, AT; mobile",
+      destination: "https://example.com/de",
+    });
+    expect(variantInfo(targeting, "r:mob")?.name).toBe("Rule mob: mobile, tablet");
+    expect(variantInfo(targeting, "s:a")).toEqual({ name: "Variant a: 33%", destination: null });
+    expect(variantInfo(targeting, "s:b")).toEqual({
+      name: "Variant b: 67%",
+      destination: "https://example.com/b",
+    });
+    // A rule ID is not a variant ID.
+    expect(variantInfo(targeting, "s:de")).toBeNull();
+    expect(variantInfo(targeting, "r:gone")).toBeNull();
+    expect(variantInfo(null, "r:de")).toBeNull();
+    expect(variantTexts(null)).toEqual([]);
   });
 });

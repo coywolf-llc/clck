@@ -29,9 +29,10 @@ export function statsRoutes(
     const bots = parseBots(c.req.query("bots"));
     // A link in a group also has `group`: each link of the group with its own clicks, and
     // the total (Q93). The report of a main link does not add the clicks of its channel links.
+    // `variants` has the clicks of each targeting rule and A/B variant (Phase 4).
     const base = domainBaseUrl(c.env, new URL(c.req.url), domain);
     const [r, g] = await runParts(c.env.DB, [
-      linkReportPart(c.env.DB, domain.id, link.id, range, bots),
+      linkReportPart(c.env.DB, domain.id, link, range, bots),
       groupPart(c.env.DB, domain.id, link, range, bots, base),
     ] as const);
     return json({ link_id: link.id, ...r, group: g });

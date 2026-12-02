@@ -490,7 +490,7 @@ The admin never changes the Worker's code, secrets, or variables. Run these comm
 
 These changes need you to type the name first (or `--confirm <NAME>` without a terminal):
 
-- `ENCRYPTION_KEY`: a new value makes every authenticator app and every password stop working, link passwords too: set the password of each such link again. Every webhook stops too: its sends end with the code `secret_error`. For each webhook, make a new secret and type its URL again (see [Webhooks](#webhooks)).
+- `ENCRYPTION_KEY`: a new value makes every authenticator app and every password stop working, link passwords too: set the password of each such link again. Every webhook stops too: its sends end with the code `secret_error`. For each webhook, make a new secret and type its URL again (see [Webhooks](#webhooks)). Visitors of a link with an A/B split can get another variant (see [Targeting and A/B tests](#targeting-and-ab-tests)).
 - `SESSION_SECRET`: a new value signs everyone out, ends every "Trust this browser", and ends the cookies of link passwords: visitors type the password of a link again.
 - `CF_API_TOKEN`: the Cloudflare screen uses it. The command stores only a token that passes the [admin token check](#the-admin-token-stored-in-the-worker-as-cf_api_token) and that is not your setup token.
 - `PRIMARY_DOMAIN`: every passkey stops working, and sign-in moves to the new domain. The new domain must be attached first.
@@ -517,7 +517,7 @@ A link can have rules for its redirect. Editors of the domain and the owner set 
 | `password` | Visitors type the password before the redirect. | 12 to 256 characters. Not taken by `POST /links/bulk`. |
 | `preview` | Visitors see a page with the destination first, and go on with a link. | `true` or `false`. |
 | `path_passthrough` | The rest of the request path goes to the end of the destination's path. | `true` or `false`. |
-| `targeting` | Rules by country and device, and an A/B split, each with its own destination. | At most 10 rules, 4 variants, and 16 KB. |
+| `targeting` | Rules by country and device, and an A/B split, each with its own destination. See [Targeting and A/B tests](#targeting-and-ab-tests). | At most 10 rules, 4 variants, and 16 KB. |
 
 The status code of a link can be `301`, `302`, `307`, or `308` in the APIs.
 
@@ -566,6 +566,44 @@ An error of a rule has the code and the field, for example `{ "error": { "code":
 | `invalid_password` | `password` |
 | `invalid_targeting` | The place of the problem in `targeting` |
 | `password_in_bulk` | `password`, in an item of `POST /links/bulk` |
+
+## Targeting and A/B tests
+
+A link can send visitors to other destinations by their country and their device, and split them between up to 4 destinations (an A/B test). Editors of the domain and the owner set it in the `targeting` field of a link, in the REST API (`POST /links`, `PATCH /links/{id}`, and `POST /links/bulk`) and in the admin API. `null` removes it. For example:
+
+```json
+{
+  "rules": [
+    { "id": "de", "countries": ["DE", "AT"], "destination": "https://example.com/de" },
+    { "id": "app", "devices": ["mobile", "tablet"], "destination": "https://example.com/app" }
+  ],
+  "split": [
+    { "id": "a", "weight": 50, "destination": null },
+    { "id": "b", "weight": 50, "destination": "https://example.com/new" }
+  ]
+}
+```
+
+How a request gets its destination:
+
+1. The first rule that matches gives the destination. A rule has countries, devices, or both. With both, both must match. The country comes from Cloudflare (`request.cf.country`), never from the IP address, so a request without a country matches no rule with countries. The device (`desktop`, `mobile`, or `tablet`) comes from the user agent.
+2. When no rule matches and the link has a split, the split picks a variant by its weight. The weights are shares of their sum: `1` and `3` send a quarter and three quarters. A variant with `"destination": null` uses the link's own destination.
+3. Else the link's own destination.
+
+Limits: at most 10 rules with at most 50 countries each, 2 to 4 variants with a weight from 1 to 100, and 16 KB of JSON. A country is a two-character code as Cloudflare sends it, for example `DE`. Each rule and variant has an ID of 1 to 8 lowercase letters and digits, used one time in the link. Clicks store the ID, so do not give an ID to another rule or variant later: the reports would add up the clicks of both.
+
+The other [link rules](#link-rules) apply to every destination of a rule or a variant: path passthrough, the query mode, the UTM values of the link, the expiry, the click limit, and the password (the form comes first). The preview page shows the destination that the request got. The destinations of rules and variants belong to the link: a new destination of a [group](#utm-templates-and-channels), and a permalink change from EmDash, do not change them.
+
+**Who gets which variant.**
+
+- With `UNIQUE_VISITORS` on, a visitor keeps one variant for a UTC day, while the IP address and the browser stay the same. The app picks it with a hash of the IP address, the user agent, the link, and the day, with a key from `ENCRYPTION_KEY`, in memory. It stores only the ID of the variant in the click. The next day is a new draw, so the variants of two days cannot connect the clicks of one visitor.
+- With `UNIQUE_VISITORS` off, for bots, and for a request without an address, each request gets a random variant. The app does not read the IP address.
+- No cookie is set, and nothing else about the visitor is stored.
+- A new `ENCRYPTION_KEY` gives visitors new variants.
+
+**Reports.** Each click stores the rule (`r:<id>`) or the variant (`s:<id>`) that sent it. Link analytics has the clicks of each one, without bot clicks: `variants` in `GET /api/v1/links/{id}/stats` and in the admin, and the CSV file with `report=variants`. A rule or variant that the link no longer has shows with its ID only. A click that no rule matched, on a link without a split, has no variant: it is in the totals only.
+
+**Cost.** The targeting comes with the link row, so a redirect still reads 2 rows. Measured on a laptop, the redirect's own code took about 0.04 ms with 16 KB of targeting and a split, and 0.02 ms for a link without targeting. A click that a rule or a variant sent writes 1 more row in the daily totals, so it counts as two clicks toward `MAX_CLICKS_PER_DAY` (see [Plan limits](#plan-limits)). A click that no rule matched counts as one.
 
 ## UTM templates and channels
 
@@ -1213,6 +1251,7 @@ Do not commit backup files. They contain your link data.
 - The app never stores or logs IP addresses.
 - Country comes from Cloudflare's request data. The app does not read the IP address to get it.
 - For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt, with a key from `ENCRYPTION_KEY`. It does this in memory. It stores only the first 8 bytes of the hash. The salt changes each day and the old salt is deleted. The daily job deletes the hashes of a day when it adds the day to the daily totals. To turn this off, set `vars.UNIQUE_VISITORS` to `off`. Then the app does not read the IP address at all.
+- For a link with an A/B split, with `UNIQUE_VISITORS` on, the app picks the variant of a visitor with a hash of the IP address, user agent, link, and UTC day, with a key from `ENCRYPTION_KEY`. It does this in memory, and only when the split decides. It stores only the ID of the variant in the click, never the hash or the address. Because the day is in the hash, the variants of two days cannot connect the clicks of one visitor. With `UNIQUE_VISITORS` off, for bots, and for a request without an address, each request gets a random variant, and the app does not read the IP address. No cookie is set (see [Targeting and A/B tests](#targeting-and-ab-tests)).
 - The app keeps the referrer for reports, up to 1,024 characters, in the raw clicks. The daily totals keep the referrer host only: the 20 hosts with the most clicks for each link and day, and `(other)` for the rest. A YOURLS import keeps the referrer host only.
 - The app does not count your own clicks while you are signed in to the admin. This works on the primary domain only. The sign-in cookie belongs to the primary domain, so the browser does not send it to your other domains. Your clicks on short links of other domains are counted.
 - A webhook body has link data and numbers only. It never has an IP address, a user agent, a referrer, a country, or the private note of a link (see [Webhooks](#webhooks)).
@@ -1230,7 +1269,7 @@ These are the Workers Free plan limits that apply to this app:
 | Requests to other hosts | 50 for each request or job run | A webhook send is one. A request sends at most 4 (20 with `D1_WRITE_BUDGET=0`), and a run of the daily job at most 4 (200 with `D1_WRITE_BUDGET=0`). |
 | D1 queries | 50 for each request or job run | The daily job makes at most 40. |
 | D1 rows read | 5 million each day | A redirect and its click read about 3 rows. The lookup of a redirect reads 2 rows, and 3 for a link with a click limit (it also reads the usage row of the day). A page of the links list with its click numbers reads a few hundred rows, also when it is sorted by clicks. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. |
-| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A click on a link with a click limit writes 1 more row, its count, so it counts as two clicks toward `MAX_CLICKS_PER_DAY`. A password check of a link writes 2 or 3 rows and counts 3 (see below). A new link writes 5 or 6 rows, and 3 more for each tag. In a group, a link writes 1 more row, and a channel link 2 more. A changed link and a sign-in write a few rows. |
+| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A click on a link with a click limit writes 1 more row, its count, and a click on a link with targeting that a rule or an A/B variant sent writes 1 more row in the daily totals, so each of them counts as two clicks toward `MAX_CLICKS_PER_DAY`. A password check of a link writes 2 or 3 rows and counts 3 (see below). A new link writes 5 or 6 rows, and 3 more for each tag. In a group, a link writes 1 more row, and a channel link 2 more. A changed link and a sign-in write a few rows. |
 | D1 storage | 500 MB for one database (5 GB for the account) | A raw click uses about 130 bytes, and up to 1.2 KB with a long referrer. At 7,500 clicks each day, 90 days of raw clicks use about 90 MB. Daily totals are kept permanently: 20 to 230 bytes for each click. The storage guard (`STORAGE_GUARD_MB`) acts at 400 MB. |
 
 The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the password form of links, the daily job, imports, bulk create, and requests that make channel links check it. 5,000 rows of it are kept for the admin and the APIs.
@@ -1347,10 +1386,10 @@ The value has these fields. Times are milliseconds since 1970-01-01 UTC.
 
 The app records only as many clicks in a day as the budget pays for, so this does not happen with settings that stay the same. It can happen after you lower `D1_WRITE_BUDGET`: a day that was recorded with the higher budget can need more rows than the new budget allows. Then `rollup` has the code `budget` every day and `lag_days` grows for that domain. A lower `MAX_CLICKS_PER_DAY` does not help, because the day is already recorded.
 
-Raise the budget for one run of the daily job. The day needs 5,000 rows plus 10 rows for each of its clicks. For a day with 7,500 clicks, that is `80000`:
+Raise the budget for one run of the daily job. The day needs 5,000 rows plus 11 rows for each of its clicks (the job plans 10 rows for the rollup of a click, the most that a click with a [targeting variant](#targeting-and-ab-tests) can write, and keeps 1 for each click that can still come today). For a day with 7,500 clicks, that is `87500`:
 
 ```sh
-npm run cf -- vars set D1_WRITE_BUDGET 80000 --deploy
+npm run cf -- vars set D1_WRITE_BUDGET 87500 --deploy
 ```
 
 Wait for the next run of the daily job (06:17 UTC), and check that `lag_days` went down. Then set your own value again with the same command. The D1 limit of 100,000 rows each day is for the whole account, so on that day the other D1 databases in the account must write less. Raw clicks of a day that is not rolled up are never deleted.

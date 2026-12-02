@@ -18,7 +18,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
   const targeting = {
     type: ["object", "null"],
     description:
-      "Targeting rules and an A/B split. The first rule whose countries and devices both match gives the destination. When no rule matches, the split picks a variant by the visitor. Else the link's own destination. At most 16 KB of JSON. null removes it.",
+      "Targeting rules and an A/B split. The first rule whose countries and devices both match gives the destination. When no rule matches, the split picks a variant by its weight: with UNIQUE_VISITORS on, a visitor keeps one variant for a UTC day; else each request is random. Else the link's own destination. Path passthrough, the query mode, and the UTM values apply to every destination. Each click stores the rule (r:<id>) or variant (s:<id>) that it got. At most 16 KB of JSON. null removes it.",
     properties: {
       rules: {
         type: "array",
@@ -449,12 +449,41 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
     },
   };
+  const variants = {
+    type: "array",
+    description:
+      "The clicks of each targeting rule and A/B variant of the link in the range, without bot clicks: every rule and variant that the link has now, in order (also with 0 clicks), then each one that clicks name and the link no longer has, most clicks first. Empty for a link that never had targeting.",
+    items: {
+      type: "object",
+      properties: {
+        variant: {
+          type: "string",
+          description: "As the clicks store it: r:<id> for a rule, s:<id> for a variant",
+        },
+        kind: { enum: ["rule", "split"] },
+        id: { type: "string" },
+        name: {
+          type: ["string", "null"],
+          description:
+            "For example 'Rule de: DE, AT; mobile' or 'Variant b: 50%' (its share of the weights). Null for a rule or variant that the link no longer has.",
+        },
+        destination: {
+          type: ["string", "null"],
+          description:
+            "The destination now. Null for the link's own destination and for a removed rule or variant.",
+        },
+        removed: { type: "boolean" },
+        clicks: count,
+      },
+    },
+  };
   const linkReport = {
     allOf: [{ $ref: "#/components/schemas/Report" }],
     type: "object",
     properties: {
       link_id: { type: "integer" },
       group,
+      variants,
       breakdowns: {
         type: "object",
         properties: {
@@ -695,7 +724,8 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
       "/links/{id}/stats": {
         get: {
-          summary: "Clicks of one link: totals, daily series, previous period, breakdowns",
+          summary:
+            "Clicks of one link: totals, daily series, previous period, breakdowns, variants",
           description: statsNote,
           parameters: [id, ...rangeParams],
           responses: {

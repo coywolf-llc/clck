@@ -22,9 +22,11 @@ import type { Device } from "./user-agent.ts";
  *   A split has 2 to 4 variants. A `destination` of `null` is the link's own destination.
  *   Every other destination passes `checkDestination()`.
  *
- * The redirect (src/links/resolve.ts) calls `pickTarget()`: the first rule that matches wins,
- * then the split, then the link's own destination. No runtime APIs other than `URL` and
- * `TextEncoder`, so the Worker, the admin, and Node.js load this file.
+ * The first rule that matches wins, then the split, then the link's own destination
+ * (`pickTarget()`). The redirect (src/links/resolve.ts) runs the same steps with `matchRule()`
+ * and `pickVariant()`, so it makes the A/B bucket of a visitor only when the split decides. No
+ * runtime APIs other than `URL` and `TextEncoder`, so the Worker, the admin, and Node.js load
+ * this file.
  */
 
 export const TARGETING_RULES_MAX = 10;
@@ -313,19 +315,96 @@ export function pickVariant(split: readonly SplitVariant[], bucket: number): Spl
   return split[split.length - 1] ?? null;
 }
 
+/** The choice of a rule: its destination, and `r:<id>`. */
+export function ruleChoice(rule: TargetRule): TargetChoice {
+  return { destination: rule.destination, variant: `r:${rule.id}` };
+}
+
+/** The choice of a variant of the split: its destination (null: the link's own), and `s:<id>`. */
+export function variantChoice(variant: SplitVariant): TargetChoice {
+  return { destination: variant.destination, variant: `s:${variant.id}` };
+}
+
+/** The choice of no rule and no variant: the link's own destination. */
+export const NO_TARGET: TargetChoice = Object.freeze({ destination: null, variant: null });
+
 /**
  * The destination of a request: the first rule that matches the country and the device,
  * else the variant of the visitor's bucket when the link has a split, else the link's own
  * destination (`destination: null`, `variant: null`).
  */
 export function pickTarget(targeting: Targeting | null, input: TargetInput): TargetChoice {
-  if (!targeting) return { destination: null, variant: null };
+  if (!targeting) return NO_TARGET;
   const rule = matchRule(targeting, input.country, input.device);
-  if (rule) return { destination: rule.destination, variant: `r:${rule.id}` };
+  if (rule) return ruleChoice(rule);
   const variant = pickVariant(
     targeting.split,
     targeting.split.length > 0 ? lazyValue(input.bucket) : 0,
   );
-  if (variant) return { destination: variant.destination, variant: `s:${variant.id}` };
-  return { destination: null, variant: null };
+  return variant ? variantChoice(variant) : NO_TARGET;
+}
+
+/**
+ * Every destination of the rules and the variants of a link, each one time, in their order.
+ * A variant with the link's own destination (`null`) adds none. Safe Browsing (Task 9) checks
+ * these with the link's own destination: a redirect can send a visitor to any of them.
+ */
+export function targetDestinations(targeting: Targeting | null): string[] {
+  if (!targeting) return [];
+  const out: string[] = [];
+  for (const d of [...targeting.rules, ...targeting.split].map((t) => t.destination)) {
+    if (d !== null && !out.includes(d)) out.push(d);
+  }
+  return out;
+}
+
+/** A variant text of a click (`r:<id>` or `s:<id>`), read back. Null for any other text. */
+export function parseVariant(text: unknown): { kind: "rule" | "split"; id: string } | null {
+  if (typeof text !== "string") return null;
+  const m = /^([rs]):([a-z0-9]{1,8})$/.exec(text);
+  if (!m) return null;
+  return { kind: m[1] === "r" ? "rule" : "split", id: m[2] as string };
+}
+
+/** What the reports show for a variant text of a click in the targeting of the link now. */
+export interface VariantInfo {
+  /**
+   * A short name: `Rule de: DE, AT; mobile` for a rule, `Variant b: 50%` for a variant of the
+   * split (its share of the sum of the weights, rounded).
+   */
+  name: string;
+  /** The destination of the rule or the variant, or null for the link's own destination. */
+  destination: string | null;
+}
+
+/**
+ * The name and destination of a variant text (`r:<id>` or `s:<id>`) in the link's targeting as
+ * it is now. Null when the link no longer has that rule or variant: then the ID alone names it.
+ */
+export function variantInfo(targeting: Targeting | null, text: string): VariantInfo | null {
+  const v = parseVariant(text);
+  if (!v || !targeting) return null;
+  if (v.kind === "rule") {
+    const rule = targeting.rules.find((r) => r.id === v.id);
+    if (!rule) return null;
+    const parts = [rule.countries.join(", "), rule.devices.join(", ")].filter((p) => p !== "");
+    return { name: `Rule ${rule.id}: ${parts.join("; ")}`, destination: rule.destination };
+  }
+  const variant = targeting.split.find((s) => s.id === v.id);
+  if (!variant) return null;
+  const sum = targeting.split.reduce((n, s) => n + s.weight, 0);
+  const share = sum > 0 ? Math.round((variant.weight * 100) / sum) : 0;
+  return { name: `Variant ${variant.id}: ${share}%`, destination: variant.destination };
+}
+
+/**
+ * The variant texts of a link's targeting as it is now, in order: the rules, then the variants
+ * of the split.
+ */
+export function variantTexts(targeting: Targeting | null): string[] {
+  if (!targeting) return [];
+  return [
+    ...targeting.rules.map((r) => ruleChoice(r).variant as string),
+    ...targeting.split.map((v) => variantChoice(v).variant as string),
+  ];
 }

@@ -317,7 +317,10 @@ export interface DimRow {
   imported: number;
 }
 
-/** The breakdowns of one link from `daily_dim_stats`, `?3` to `?4`, summed over the days. */
+/**
+ * The breakdowns of one link from `daily_dim_stats`, `?3` to `?4`, summed over the days. With
+ * the `variant` rows (Phase 4): the clicks of each targeting rule and A/B variant.
+ */
 export function linkDailyDims(
   db: D1Database,
   domainId: number,
@@ -345,7 +348,8 @@ export function linkDailyDims(
  * `?3` to `?4`, in one statement. Bot clicks are not counted, as in `daily_dim_stats`. A
  * click with no value counts as ''. Referrer hosts follow the rule of the rollup (Q69):
  * for each day, the `?5` hosts with the most clicks, and `?6` for the others. So the
- * numbers do not change when the day is rolled up.
+ * numbers do not change when the day is rolled up. (D1 allows at most 5 terms in a compound
+ * SELECT, so the variants have their own statement: `linkRawVariants()`.)
  */
 export function linkRawDims(
   db: D1Database,
@@ -430,7 +434,8 @@ export function linkHourRows(
 /**
  * The five breakdowns of one link from its raw clicks from `start` to `end` (`range=24h`).
  * Bot clicks are not counted. Referrer hosts: the `?6` hosts with the most clicks in these
- * hours, and `?7` for the others.
+ * hours, and `?7` for the others. The variants have their own statement:
+ * `linkHourVariants()`.
  */
 export function linkHourDims(
   db: D1Database,
@@ -475,6 +480,58 @@ export function linkHourDims(
     JSON.stringify(days),
     topHosts,
     otherHosts,
+  );
+}
+
+/**
+ * The `variant` rows of one link from the raw clicks of the days after `rollup_day`, `?3` to
+ * `?4` (Phase 4): the clicks of each targeting rule (`r:<id>`) and A/B variant (`s:<id>`), as
+ * the rollup writes them. Bot clicks and clicks without a variant are not counted. Each day is
+ * one seek. With `linkDailyDims()`, which has the rows of the days up to `rollup_day`.
+ */
+export function linkRawVariants(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH RECURSIVE ${rawDays("?3", "?4")}
+     SELECT 'variant' AS dim, c.variant AS value, COUNT(*) AS clicks, 0 AS imported
+     FROM days d
+     CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.day AND c.link_id = ?2
+     WHERE c.is_bot = 0 AND c.variant IS NOT NULL
+     GROUP BY c.variant`,
+    domainId,
+    linkId,
+    from,
+    to,
+  );
+}
+
+/** The `variant` rows of one link from its raw clicks from `start` to `end` (`range=24h`). */
+export function linkHourVariants(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  start: number,
+  end: number,
+  days: number[],
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT 'variant' AS dim, c.variant AS value, COUNT(*) AS clicks, 0 AS imported
+     FROM json_each(?5) d
+     CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.value AND c.link_id = ?2
+     WHERE c.ts >= ?3 AND c.ts < ?4 AND c.is_bot = 0 AND c.variant IS NOT NULL
+     GROUP BY c.variant`,
+    domainId,
+    linkId,
+    start,
+    end,
+    JSON.stringify(days),
   );
 }
 

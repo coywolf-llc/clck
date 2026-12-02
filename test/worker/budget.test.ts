@@ -16,8 +16,8 @@ import { api, type Owner, PRIMARY, setupOwner } from "./helpers/request";
  * the history of a domain.
  *
  * The seeded domain: 5,000 links, 90 days of totals (1,000 links with clicks each day,
- * five breakdown rows for each), `link_totals` for every link, the daily job done up to
- * yesterday, and 3,000 raw clicks today. The first 11 links are one destination group: a
+ * five breakdown rows and two variant rows for each), `link_totals` for every link, the daily
+ * job done up to yesterday, and 3,000 raw clicks today, two thirds with a variant. The first 11 links are one destination group: a
  * main link and 10 channel links (docs/plan-phase-3.md, Task 5). Each call is measured with
  * `meta.rows_read`.
  */
@@ -108,7 +108,8 @@ async function seed(): Promise<void> {
       .prepare(
         `WITH RECURSIVE d (day) AS (SELECT ?2 UNION ALL SELECT day + 1 FROM d WHERE day < ?3),
          v (dim, value) AS (VALUES ('referrer_host', 'news.example'), ('country', 'US'),
-           ('device', 'desktop'), ('browser', 'Chrome'), ('os', 'macOS'))
+           ('device', 'desktop'), ('browser', 'Chrome'), ('os', 'macOS'),
+           ('variant', 's:a'), ('variant', 'r:de'))
          INSERT INTO daily_dim_stats (domain_id, link_id, day, dim, value, clicks)
          SELECT ?1, l.id, d.day, v.dim, v.value, 3
          FROM d JOIN links l ON l.domain_id = ?1 AND (l.id + d.day) % 5 = 0 JOIN v`,
@@ -125,10 +126,11 @@ async function seed(): Promise<void> {
       .prepare(
         `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?4)
          INSERT INTO clicks (domain_id, day, link_id, id, ts, referrer, referrer_host, country,
-           device, browser, os, is_bot, visitor_hash)
+           device, browser, os, is_bot, visitor_hash, variant)
          SELECT ?1, ?2, ?3 + (i * i) % 2000, i, ?2 * 86400000 + i, 'https://news.example/a',
            'news.example', 'US', 'mobile', 'Safari', 'iOS', i % 10 = 0,
-           CASE WHEN i % 10 = 0 THEN NULL ELSE randomblob(8) END
+           CASE WHEN i % 10 = 0 THEN NULL ELSE randomblob(8) END,
+           CASE i % 3 WHEN 0 THEN 's:a' WHEN 1 THEN 's:b' END
          FROM seq`,
       )
       .bind(domainId, T, firstLink, CLICKS_TODAY),
@@ -265,9 +267,11 @@ describe("rows read by the reports", () => {
     expect(rowsRead).toBeLessThan(BUDGET.dashboard);
   });
 
-  it("link analytics for 30 days, and for 24 hours", async () => {
+  it("link analytics for 30 days, and for 24 hours, with the variants (Phase 4)", async () => {
     const { rowsRead, body } = await measure(`/domains/${domainId}/links/${busyLink}/stats`);
     expect((body as { series: unknown[] }).series).toHaveLength(30);
+    const variants = (body as { variants: { variant: string; clicks: number }[] }).variants;
+    expect(variants.map((v) => v.variant).sort()).toEqual(["r:de", "s:a", "s:b"]);
     expect(rowsRead).toBeLessThan(BUDGET.linkAnalytics30);
     const hours = await measure(`/domains/${domainId}/links/${busyLink}/stats?range=24h`);
     expect(hours.rowsRead).toBeLessThan(BUDGET.linkAnalytics30);
@@ -359,7 +363,7 @@ describe("rows read by the reports", () => {
         .bind(T),
     ]);
     // No click is written, so the report tests do not change.
-    const noClicks = { now: () => Date.now(), record: async () => {} };
+    const noClicks = { now: () => Date.now(), randomBucket: () => 0, record: async () => {} };
     const open = async (slug: string) => {
       const meter = readMeter();
       const ctx = createExecutionContext();

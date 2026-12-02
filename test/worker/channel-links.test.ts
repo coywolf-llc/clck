@@ -1140,6 +1140,7 @@ describe("the write budget of channel links (Q79)", () => {
           os: null,
           isBot: false,
           visitorHash: null,
+          variant: null,
         },
         limits,
       ).run();

@@ -145,6 +145,24 @@ describe("IP headers in the source", () => {
     expect(readerNames).toEqual(["cf-connecting-ip"]);
   });
 
+  it("only the uniques hash and the A/B bucket call readVisitor(), the one reader of the address (Q109)", () => {
+    const callers: string[] = [];
+    for (const dir of ["src", "shared", "admin/src"]) {
+      for (const file of files(dir)) {
+        if (file === READER) continue;
+        if (/\breadVisitor\b/.test(withoutComments(readFileSync(file, "utf8")))) callers.push(file);
+      }
+    }
+    expect(callers.sort()).toEqual(
+      [join("src", "clicks", "split.ts"), join("src", "clicks", "visitor-hash.ts")].sort(),
+    );
+    // Both pass the result straight to one HMAC in memory: neither file stores, logs, or sends.
+    for (const file of callers) {
+      const code = withoutComments(readFileSync(file, "utf8"));
+      expect(code, file).not.toMatch(/console\.|fetch\(|\.prepare\(|\.batch\(|env\.DB/);
+    }
+  });
+
   it("the webhook sender only writes the fixed address of Cloudflare's Workers into X-Real-IP, and never sets CF-Connecting-IP", () => {
     expect(senderProblems(readFileSync(WEBHOOK_SENDER, "utf8"))).toEqual([]);
   });

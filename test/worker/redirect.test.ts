@@ -77,9 +77,11 @@ async function seedGroup(
 
 /**
  * Targeting JSON of almost 16 KB that passes `checkTargeting()`: 8 rules with long
- * destinations. The redirect lookup reads it with the link row (Phase 4).
+ * destinations, for a country that the hot-path requests do not have. The redirect lookup
+ * reads it with the link row (Phase 4). With `split`, also an A/B split of 4 variants, which
+ * then decides: the bucket is an HMAC of the address in memory (Task 5).
  */
-function bigTargeting(): string {
+function bigTargeting(split = false): string {
   for (let n = 2_000; n > 0; n -= 10) {
     const r = checkTargeting({
       rules: Array.from({ length: 8 }, (_, i) => ({
@@ -87,17 +89,23 @@ function bigTargeting(): string {
         countries: ["DE"],
         destination: `https://example.com/${"p".repeat(n)}${i}`,
       })),
+      split: split ? ["a", "b", "c", "d"].map((id) => ({ id, weight: 25, destination: null })) : [],
     });
     if (r.ok && r.json) return r.json;
   }
   throw new Error("no targeting fits");
 }
 const BIG_TARGETING = bigTargeting();
+const BIG_SPLIT = bigTargeting(true);
+
+/** The headers of a hot-path request: a person with an address (for the uniques hash). */
+const HOT_HEADERS = { "User-Agent": CHROME_UA, "CF-Connecting-IP": "203.0.113.195" };
 
 /**
- * The path that a hot-path test opens: a link without a group, a channel link (Q72), and a
- * link with every rule of Phase 4 Task 3 (an expiry, a limit, path passthrough, and 16 KB of
- * targeting), opened with a rest of the path. The last value is true for a limited link.
+ * The path that a hot-path test opens: a link without a group, a channel link (Q72), a link
+ * with every rule of Phase 4 Task 3 (an expiry, a limit, path passthrough, and 16 KB of
+ * targeting), opened with a rest of the path, and a link with 16 KB of targeting whose A/B
+ * split decides (Task 5). The last value is true for a limited link.
  */
 const KINDS = [
   [
@@ -120,6 +128,12 @@ const KINDS = [
         targeting: BIG_TARGETING,
       }).then(() => `${slug}/a/b`),
     true,
+  ],
+  [
+    "a link with an A/B split and 16 KB of targeting (Task 5)",
+    (slug: string, to: string) =>
+      seedLink(domainId, slug, to, { targeting: BIG_SPLIT }).then(() => slug),
+    false,
   ],
 ] as const;
 
@@ -290,7 +304,7 @@ describe("redirect path", () => {
         waitUntil(promise);
       };
       const res = await handleRequest(
-        new Request(`${HOST}/${path}`, { headers: { "User-Agent": CHROME_UA } }),
+        new Request(`${HOST}/${path}`, { headers: HOT_HEADERS }),
         { ...env, DB: db } as AppEnv,
         ctx,
         isolate(fixedSource({ now: Date.now(), sample: "always" })),
@@ -336,9 +350,7 @@ describe("redirect path", () => {
       const ctx = createExecutionContext();
       const referrer = "https://gate.example/section-17";
       const pending = handleRequest(
-        new Request(`${HOST}/${path}`, {
-          headers: { "User-Agent": CHROME_UA, Referer: referrer },
-        }),
+        new Request(`${HOST}/${path}`, { headers: { ...HOT_HEADERS, Referer: referrer } }),
         { ...env, DB: db } as AppEnv,
         ctx,
         isolate(fixedSource({ now: Date.now() })),

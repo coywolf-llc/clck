@@ -8,6 +8,7 @@ import { addClickRows, markClicksStopped } from "../db/write-usage";
 import type { AppEnv } from "../env";
 import { readClickInput } from "./input";
 import { createDailyKeys } from "./salt";
+import { bucketOf } from "./split";
 import { visitorHash } from "./visitor-hash";
 
 /**
@@ -19,9 +20,11 @@ import { visitorHash } from "./visitor-hash";
  * redirect still works.
  *
  * Phase 4 (Q100, Q110): for a link with a click limit, the same batch also adds 1 to the
- * link's `counted_clicks` (`countClickStatement()`), with the stop test of the click insert,
- * and a sampled click adds twice as much to `click_rows` (`clickWeight()`). A failed batch
- * loses the click and its count. The redirect was already sent.
+ * link's `counted_clicks` (`countClickStatement()`), with the stop test of the click insert.
+ * The click stores the targeting rule or A/B variant that sent it (`variant`, Q108). A
+ * sampled click on a limited link, or with a variant, adds twice as much to `click_rows`
+ * (`clickWeight()`). A failed batch loses the click and its count. The redirect was already
+ * sent.
  */
 
 /** The link that was opened. It was just read by the redirect lookup. */
@@ -30,6 +33,11 @@ export interface ClickTarget {
   linkId: number;
   /** The link has a click limit (`max_clicks`): the click is counted, and it weighs 2 (Q110). */
   limited: boolean;
+  /**
+   * The targeting rule (`r:<id>`) or A/B variant (`s:<id>`) that chose the destination
+   * (`pickTarget()` in shared/targeting.ts), or null. A click with a variant weighs 2 (Q110).
+   */
+  variant: string | null;
 }
 
 /**
@@ -45,6 +53,11 @@ export interface ClickSource {
   sample(): number;
   /** 32 random bytes: a new salt. */
   salt(): Uint8Array<ArrayBuffer>;
+  /**
+   * A random A/B bucket, 0 to 9,999: the bucket of a request without a visitor (Q109), with
+   * `UNIQUE_VISITORS=off`, for a bot, or without an address (src/clicks/split.ts).
+   */
+  bucket(): number;
 }
 
 export const randomSource: ClickSource = {
@@ -55,6 +68,7 @@ export const randomSource: ClickSource = {
   },
   sample: () => (crypto.getRandomValues(new Uint8Array(1))[0] ?? 0) % CLICK_USAGE_SAMPLE,
   salt: () => crypto.getRandomValues(new Uint8Array(32)),
+  bucket: () => bucketOf(crypto.getRandomValues(new Uint32Array(1))[0] ?? 0),
 };
 
 export interface ClickRecorder {
@@ -64,6 +78,8 @@ export interface ClickRecorder {
    * the click.
    */
   now(): number;
+  /** A random A/B bucket from the source (`ClickSource.bucket()`), so tests set it. */
+  randomBucket(): number;
   /** Records one click. Never throws, never logs. */
   record(request: Request, env: AppEnv, target: ClickTarget): Promise<void>;
 }
@@ -116,6 +132,7 @@ export function createClickRecorder(source: ClickSource = randomSource): ClickRe
           os: click.os,
           isBot: click.isBot,
           visitorHash: hash,
+          variant: target.variant,
         },
         limits,
       ),
@@ -126,7 +143,7 @@ export function createClickRecorder(source: ClickSource = randomSource): ClickRe
       statements.push(countClickStatement(env.DB, target.domainId, target.linkId, day, limits));
     }
     if (source.sample() === 0) {
-      const rows = clickWeight({ limited: target.limited }) * CLICK_USAGE_SAMPLE;
+      const rows = clickWeight(target) * CLICK_USAGE_SAMPLE;
       statements.push(addClickRows(env.DB, day, rows, limits));
     }
     const [inserted] = await env.DB.batch(statements);
@@ -135,6 +152,7 @@ export function createClickRecorder(source: ClickSource = randomSource): ClickRe
 
   return {
     now: () => source.now(),
+    randomBucket: () => source.bucket(),
     async record(request, env, target) {
       try {
         await write(request, env, target);

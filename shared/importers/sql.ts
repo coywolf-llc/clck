@@ -64,10 +64,12 @@ export const OPEN_STATUSES: readonly RunStatus[] = ["running", "paused"];
 export const CLEARING = "clearing";
 
 /**
- * Rows that the daily job writes for each click of yesterday (src/budget.ts,
- * `ROLLUP_ROWS_PER_CLICK`). A test checks that the two numbers are the same.
+ * Rows that the daily job plans for each click of yesterday (src/budget.ts,
+ * `ROLLUP_ESTIMATE_PER_CLICK`): 9, and 1 more for the `variant` row of a click that a
+ * targeting rule or an A/B variant sent (Phase 4). A test checks that the two numbers are the
+ * same.
  */
-export const CRON_ROWS_PER_CLICK = 9;
+export const CRON_ROWS_PER_CLICK = 10;
 
 /** Written rows, measured on the local D1 (docs/plan-phase-2.md, Q52). */
 export const ROWS = {
@@ -136,10 +138,10 @@ const RUN_MAX = `(SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INT
 /**
  * The rows that an import may still write today (docs/plan-phase-2.md, "Write budget"):
  * `D1_WRITE_BUDGET` minus the reserve, minus the rows used today, minus the clicks that can
- * still come today (`MAX_CLICKS_PER_DAY - click_rows`), and minus 9 rows for each click of
- * yesterday when the daily job has not run today. With `D1_WRITE_BUDGET = 0` there is no
- * budget. The run's own limit (Q64, `maxRowsPerDay` in its settings; 0 or none: no limit)
- * counts the import rows of the day. Can be below 0.
+ * still come today (`MAX_CLICKS_PER_DAY - click_rows`), and minus `CRON_ROWS_PER_CLICK` (10)
+ * rows for each click of yesterday when the daily job has not run today. With
+ * `D1_WRITE_BUDGET = 0` there is no budget. The run's own limit (Q64, `maxRowsPerDay` in its
+ * settings; 0 or none: no limit) counts the import rows of the day. Can be below 0.
  *
  * Parameters: ?1 the domain, ?2 the run, ?4 today, ?5 yesterday, ?6 the start of today in
  * ms, ?7 the budget, ?8 the reserve, ?9 the click limit.

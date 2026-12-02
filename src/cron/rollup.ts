@@ -11,9 +11,10 @@ import type { RunCounts } from "./status";
  * - The work list has, for each domain, up to `DAYS_PER_BATCH` days that have raw clicks
  *   and are not rolled up, oldest first. So the domain that is the most days behind comes
  *   first. Today is never rolled up.
- * - Before each domain-day, the job estimates its rows: 9 for each raw click, plus 3
- *   (src/budget.ts). When that does not fit in what is left of the budget, it counts the
- *   rows that the day really writes (one read). When that does not fit either, that domain
+ * - Before each domain-day, the job estimates its rows: 10 for each raw click (9, and 1 for
+ *   the `variant` row of a click with a targeting variant, Phase 4), plus 3 (src/budget.ts).
+ *   When that does not fit in what is left of the budget, it counts the rows that the day
+ *   really writes (one read). When that does not fit either, that domain
  *   is skipped for the rest of the run (its days go in order), the other domains go on, and
  *   the step ends with `budget`. The click limit of a day is capped by the budget
  *   (`effectiveMaxClicks()` in src/budget.ts), so a day that was recorded with the current

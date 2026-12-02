@@ -22,7 +22,7 @@ import {
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { handleRequest } from "../../src/app";
 import { createSession } from "../../src/auth/sessions";
-import { ADMIN_RESERVE_ROWS, clickLimits, ROLLUP_ROWS_PER_CLICK } from "../../src/budget";
+import { ADMIN_RESERVE_ROWS, clickLimits, ROLLUP_ESTIMATE_PER_CLICK } from "../../src/budget";
 import { readConfig } from "../../src/config";
 import { runDailyJob } from "../../src/cron/index";
 import type { DomainRow } from "../../src/db/types";
@@ -1369,7 +1369,7 @@ describe("YOURLS import through the admin API", () => {
     // but a budget of 1,000 rows after the reserve pays for 90 clicks at 11 rows each.
     expect(clickLimits(readConfig(limits)).maxClicks).toBe(90);
     // 6,000 - 5,000 reserved - 42 used today (4 of them by the API writers, Q79) - 58 clicks
-    // that can still come today - 9 rows for each of the 16 clicks of yesterday (the daily
+    // that can still come today - 10 rows for each of the 16 clicks of yesterday (the daily
     // job has not run today).
     const expected = 6000 - ADMIN_RESERVE_ROWS - 42 - (90 - 32) - CRON_ROWS_PER_CLICK * 16;
     expect(await budget()).toEqual({
@@ -1703,7 +1703,7 @@ describe("YOURLS import through the admin API", () => {
   it("keeps the build rules: worker-src 'self' in the admin CSP, the daily job's rows", () => {
     expect(ADMIN_CSP).toContain("worker-src 'self'");
     expect(ADMIN_CSP).not.toMatch(/worker-src[^;]*blob:/);
-    expect(CRON_ROWS_PER_CLICK).toBe(ROLLUP_ROWS_PER_CLICK);
+    expect(CRON_ROWS_PER_CLICK).toBe(ROLLUP_ESTIMATE_PER_CLICK);
   });
 
   it("removes the import runs with a domain that has no links", async () => {

@@ -785,6 +785,234 @@ describe("reports", () => {
   });
 });
 
+describe("the variants of a link (Phase 4, Task 5, Q108 to Q110)", () => {
+  interface Variant {
+    variant: string;
+    kind: "rule" | "split";
+    id: string;
+    name: string | null;
+    destination: string | null;
+    removed: boolean;
+    clicks: number;
+  }
+  type WithVariants = Report & { variants: Variant[] };
+
+  const TARGETING = JSON.stringify({
+    rules: [
+      { id: "de", countries: ["DE"], devices: [], destination: "https://example.com/de" },
+      { id: "mob", countries: [], devices: ["mobile"], destination: "https://example.com/m" },
+    ],
+    split: [
+      { id: "a", weight: 30, destination: null },
+      { id: "b", weight: 70, destination: "https://example.com/b" },
+    ],
+  });
+
+  beforeEach(async () => {
+    await resetDb();
+    owner = await setupOwner();
+    primaryId = (await env.DB.prepare("SELECT id FROM domains WHERE is_primary = 1").first<number>(
+      "id",
+    )) as number;
+    a1 = await seedLink(primaryId, "a1", "https://example.com/1");
+    a2 = await seedLink(primaryId, "a2", "https://example.com/2");
+    await env.DB.prepare("UPDATE links SET targeting = ? WHERE id = ?").bind(TARGETING, a1).run();
+    const on = (day: number, variant: string | null, n: number, isBot = false) =>
+      Array.from({ length: n }, () => ({ domainId: primaryId, linkId: a1, day, variant, isBot }));
+    await addClicks([
+      ...on(T - 2, "r:de", 2),
+      ...on(T - 2, "s:a", 3),
+      ...on(T - 2, "s:b", 1),
+      ...on(T - 2, null, 4),
+      // Bot clicks keep their variant, and the variants do not count them.
+      ...on(T - 2, "s:a", 2, true),
+      ...on(T - 1, "s:b", 2),
+      // A variant and a rule that the link no longer has.
+      ...on(T - 1, "s:old", 1),
+      ...on(T - 1, "r:gone", 1),
+      ...on(T, "s:a", 1),
+      ...on(T, "s:b", 1),
+      // Another link: never in the variants of a1.
+      { domainId: primaryId, linkId: a2, day: T, variant: "s:a" },
+    ]);
+  });
+
+  const EXPECTED: Variant[] = [
+    {
+      variant: "r:de",
+      kind: "rule",
+      id: "de",
+      name: "Rule de: DE",
+      destination: "https://example.com/de",
+      removed: false,
+      clicks: 2,
+    },
+    {
+      variant: "r:mob",
+      kind: "rule",
+      id: "mob",
+      name: "Rule mob: mobile",
+      destination: "https://example.com/m",
+      removed: false,
+      clicks: 0,
+    },
+    {
+      variant: "s:a",
+      kind: "split",
+      id: "a",
+      name: "Variant a: 30%",
+      destination: null,
+      removed: false,
+      clicks: 4,
+    },
+    {
+      variant: "s:b",
+      kind: "split",
+      id: "b",
+      name: "Variant b: 70%",
+      destination: "https://example.com/b",
+      removed: false,
+      clicks: 4,
+    },
+    {
+      variant: "r:gone",
+      kind: "rule",
+      id: "gone",
+      name: null,
+      destination: null,
+      removed: true,
+      clicks: 1,
+    },
+    {
+      variant: "s:old",
+      kind: "split",
+      id: "old",
+      name: null,
+      destination: null,
+      removed: true,
+      clicks: 1,
+    },
+  ];
+
+  it("counts the clicks of each rule and variant, named from the link as it is now", async () => {
+    const range = `from=${d(T - 2)}&to=${d(T)}`;
+    const r = await get<WithVariants>(`/domains/${primaryId}/links/${a1}/stats?${range}`);
+    expect(r.variants).toEqual(EXPECTED);
+    // The breakdowns are the five of Phase 2: no variant there.
+    expect(Object.keys(r.breakdowns).sort()).toEqual([
+      "browser",
+      "country",
+      "device",
+      "os",
+      "referrer_host",
+    ]);
+    // A link without targeting has none, and a link with clicks of a variant but no
+    // targeting now shows them by ID.
+    const other = await get<WithVariants>(`/domains/${primaryId}/links/${a2}/stats?${range}`);
+    expect(other.variants).toEqual([
+      {
+        variant: "s:a",
+        kind: "split",
+        id: "a",
+        name: null,
+        destination: null,
+        removed: true,
+        clicks: 1,
+      },
+    ]);
+    // The range limits the days: only today.
+    const today = await get<WithVariants>(
+      `/domains/${primaryId}/links/${a1}/stats?from=${d(T)}&to=${d(T)}`,
+    );
+    expect(today.variants.map((v) => [v.variant, v.clicks])).toEqual([
+      ["r:de", 0],
+      ["r:mob", 0],
+      ["s:a", 1],
+      ["s:b", 1],
+    ]);
+  });
+
+  it("gives the same variants before and after the daily job rolls up the days", async () => {
+    const tok = await token(primaryId, ["stats:read"]);
+    const range = `from=${d(T - 2)}&to=${d(T)}`;
+    const snapshot = async () => ({
+      days: (await get<WithVariants>(`/domains/${primaryId}/links/${a1}/stats?${range}`)).variants,
+      bots: (await get<WithVariants>(`/domains/${primaryId}/links/${a1}/stats?${range}&bots=1`))
+        .variants,
+      rest: (
+        (await (await rest(PRIMARY, `/links/${a1}/stats?${range}`, tok)).json()) as {
+          variants: Variant[];
+        }
+      ).variants,
+      csv: await (
+        await api(`/domains/${primaryId}/links/${a1}/stats.csv?report=variants&${range}`, {
+          cookie: owner.cookie,
+        })
+      ).text(),
+    });
+    const before = await snapshot();
+    expect(before.days).toEqual(EXPECTED);
+    expect(before.bots).toEqual(EXPECTED);
+    expect(before.rest).toEqual(EXPECTED);
+    await rollUp();
+    const rows = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM daily_dim_stats WHERE domain_id = ? AND dim = 'variant'",
+    )
+      .bind(primaryId)
+      .first<number>("n");
+    // T-2: r:de, s:a, s:b. T-1: s:b, s:old, r:gone. Today is not rolled up.
+    expect(rows).toBe(6);
+    expect(await snapshot()).toEqual(before);
+    expect(await orphanRows()).toEqual([]);
+  });
+
+  it("exports the variants as CSV", async () => {
+    const range = `from=${d(T - 2)}&to=${d(T)}`;
+    const res = await api(`/domains/${primaryId}/links/${a1}/stats.csv?report=variants&${range}`, {
+      cookie: owner.cookie,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Disposition")).toBe(
+      `attachment; filename="links.example.com-a1-variants-${d(T - 2)}-${d(T)}.csv"`,
+    );
+    expect(await res.text()).toBe(
+      [
+        '"variant","kind","id","name","destination","clicks"',
+        '"r:de","rule","de","Rule de: DE","https://example.com/de",2',
+        '"r:mob","rule","mob","Rule mob: mobile","https://example.com/m",0',
+        '"s:a","split","a","Variant a: 30%",,4',
+        '"s:b","split","b","Variant b: 70%","https://example.com/b",4',
+        '"r:gone","rule","gone",,,1',
+        '"s:old","split","old",,,1',
+        "",
+      ].join("\r\n"),
+    );
+  });
+
+  it("gives the variants of the last 24 hours from the raw clicks", async () => {
+    const hourStart = Math.floor(NOW / 3_600_000) * 3_600_000;
+    await addClicks([
+      { domainId: primaryId, linkId: a1, day: T, ts: hourStart - 3_600_000, variant: "r:mob" },
+      // 25 hours ago: not in the range.
+      {
+        domainId: primaryId,
+        linkId: a1,
+        day: T - 1,
+        ts: hourStart - 24 * 3_600_000,
+        variant: "r:mob",
+      },
+    ]);
+    const r = await get<WithVariants>(`/domains/${primaryId}/links/${a1}/stats?range=24h`);
+    // The clicks of today before 12:00, and the one of 11:00.
+    expect(r.variants.map((v) => [v.variant, v.clicks])).toEqual([
+      ["r:de", 0],
+      ["r:mob", 1],
+      ["s:a", 1],
+      ["s:b", 1],
+    ]);
+  });
+});
+
 describe("the numbers of a group (Task 5, Q93)", () => {
   interface GroupLink {
     id: number;

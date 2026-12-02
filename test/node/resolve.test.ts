@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { FINAL_URL_MAX } from "../../shared/build-url";
+import { checkTargeting } from "../../shared/targeting";
 import { normalizeUtm } from "../../shared/utm";
 import {
   ADMIN_RESERVE_ROWS,
@@ -11,13 +12,19 @@ import {
   type DayUsage,
   RULE_CLICK_WEIGHT,
 } from "../../src/budget";
-import { type ResolveInput, type ResolveLink, resolve, resolvePost } from "../../src/links/resolve";
+import {
+  type Outcome,
+  type ResolveInput,
+  type ResolveLink,
+  resolve,
+  resolvePost,
+} from "../../src/links/resolve";
 import { PATH_DESTINATION, PATH_REST_CASES } from "../fixtures/path-rest";
 
 /**
- * The rules of the redirect in Node.js (docs/plan-phase-4.md, Tasks 3 and 4): expiry, click
+ * The rules of the redirect in Node.js (docs/plan-phase-4.md, Tasks 3 to 5): expiry, click
  * limit, the fail-closed rule of a limited link (Q127), path passthrough (Q107), the password
- * form (Q103), and the preview page (Q106). The router tests are in
+ * form (Q103), the preview page (Q106), and targeting with the A/B split (Q108, Q109). The router tests are in
  * test/worker/redirect.test.ts and test/worker/link-password.test.ts.
  */
 
@@ -60,6 +67,8 @@ function input(extra: Partial<ResolveInput> = {}): ResolveInput {
     isBot: () => false,
     granted: false,
     tilde: false,
+    country: null,
+    device: () => null,
     ...extra,
   };
 }
@@ -78,6 +87,7 @@ describe("resolve: expiry and the click limit (Q125)", () => {
       location: `${PATH_DESTINATION}?x=1&utm_source=news`,
       status: 302,
       limited: false,
+      variant: null,
     });
   });
 
@@ -190,6 +200,7 @@ describe("resolve: a link with a password (Q103)", () => {
       location: PATH_DESTINATION,
       status: 301,
       limited: false,
+      variant: null,
     });
   });
 
@@ -217,6 +228,7 @@ describe("resolve: the preview page (Q106)", () => {
       kind: "preview",
       location: `${PATH_DESTINATION}/a?x=1&utm_source=news`,
       limited: false,
+      variant: null,
     };
     const on = link({ preview: 1, utm, path_passthrough: 1 });
     expect(resolve(on, input({ rest: "a", search: "?x=1" }))).toEqual(expected);
@@ -360,5 +372,140 @@ describe("the stop test and the click weight (src/budget.ts)", () => {
     expect(clickWeight({ limited: true })).toBe(2);
     expect(clickWeight({ limited: false, variant: "s:a" })).toBe(2);
     expect(clickWeight({ limited: true, variant: "r:r1" })).toBe(2);
+  });
+});
+
+describe("resolve: targeting and the A/B split (Q108, Q109)", () => {
+  const json = (value: unknown): string => {
+    const r = checkTargeting(value);
+    if (!r.ok || r.json === null) throw new Error("bad targeting");
+    return r.json;
+  };
+  const rules = json({
+    rules: [
+      { id: "de", countries: ["DE"], destination: "https://example.com/de" },
+      { id: "mob", devices: ["mobile"], destination: "https://example.com/m" },
+    ],
+  });
+  const split = json({
+    rules: [{ id: "de", countries: ["DE"], destination: "https://example.com/de" }],
+    split: [
+      { id: "a", weight: 1, destination: null },
+      { id: "b", weight: 1, destination: "https://example.com/b" },
+    ],
+  });
+  const never = () => {
+    throw new Error("read when it is not needed");
+  };
+  /** The outcome of a split for a bucket. */
+  const pick = (l: ResolveLink, i: ResolveInput, bucket: number): Outcome => {
+    const r = resolve(l, i);
+    if (r.kind !== "split") throw new Error(`no split: ${r.kind}`);
+    return r.pick(bucket);
+  };
+
+  it("a rule gives its destination, with the rest of the path, the query, and the UTM values", () => {
+    const utm = normalizeUtm({ source: "news" });
+    const l = link({ targeting: rules, path_passthrough: 1, utm });
+    expect(resolve(l, input({ country: "DE", rest: "a", search: "?x=1", device: never }))).toEqual({
+      kind: "redirect",
+      location: "https://example.com/de/a?x=1&utm_source=news",
+      status: 301,
+      limited: false,
+      variant: "r:de",
+    });
+    expect(resolve(l, input({ country: "US", device: () => "mobile" }))).toMatchObject({
+      location: "https://example.com/m?utm_source=news",
+      variant: "r:mob",
+    });
+    // No rule matches: the link's own destination, and no variant.
+    expect(resolve(l, input({ country: "US", device: () => "desktop" }))).toMatchObject({
+      location: `${PATH_DESTINATION}?utm_source=news`,
+      variant: null,
+    });
+    // A rest that path passthrough refuses: not found, for a rule too.
+    expect(resolve(l, input({ country: "DE", rest: "a%2fb" }))).toEqual({
+      kind: "not_found",
+      reason: "path",
+    });
+  });
+
+  it("the split decides when no rule matches: the caller gives the bucket", () => {
+    const l = link({ targeting: split });
+    expect(resolve(l, input({ country: "DE" }))).toMatchObject({ variant: "r:de" });
+    expect(resolve(l, input({ country: "US" })).kind).toBe("split");
+    expect(pick(l, input(), 0)).toEqual({
+      kind: "redirect",
+      location: PATH_DESTINATION,
+      status: 301,
+      limited: false,
+      variant: "s:a",
+    });
+    expect(pick(l, input(), 9_999)).toMatchObject({
+      location: "https://example.com/b",
+      variant: "s:b",
+    });
+    // The preview page and the ~ suffix show the destination of the variant.
+    expect(pick(l, input({ tilde: true }), 9_999)).toEqual({
+      kind: "preview",
+      location: "https://example.com/b",
+      limited: false,
+      variant: "s:b",
+    });
+    expect(pick(link({ targeting: split, preview: 1 }), input(), 0)).toMatchObject({
+      kind: "preview",
+      variant: "s:a",
+    });
+    // A limited link keeps its rules.
+    expect(pick(link({ targeting: split, max_clicks: 5 }), input(), 0)).toMatchObject({
+      limited: true,
+      variant: "s:a",
+    });
+  });
+
+  it("no bucket is asked for a link that does not redirect, the password form, or a rule", () => {
+    const cases: [ResolveLink, Partial<ResolveInput>][] = [
+      [link({ targeting: split, deleted_at: 1 }), {}],
+      [link({ targeting: split, expires_at: NOW }), {}],
+      [link({ targeting: split, max_clicks: 1, counted_clicks: 1 }), {}],
+      [link({ targeting: split, max_clicks: 5 }), { method: "HEAD" }],
+      [link({ targeting: split, max_clicks: 5 }), { isBot: () => true }],
+      [link({ targeting: split, password_hash: "x" }), {}],
+      [link({ targeting: split }), { country: "DE" }],
+    ];
+    for (const [l, extra] of cases) {
+      expect(resolve(l, input(extra)).kind).not.toBe("split");
+    }
+    // With a grant, the password form gives way to the split.
+    expect(
+      resolve(link({ targeting: split, password_hash: "x" }), input({ granted: true })).kind,
+    ).toBe("split");
+  });
+
+  it("reads the device only for a rule that names one", () => {
+    let reads = 0;
+    const device = () => {
+      reads += 1;
+      return "mobile" as const;
+    };
+    resolve(link({ targeting: split }), input({ country: "US", device }));
+    expect(reads).toBe(0);
+    resolve(link({ targeting: rules }), input({ country: "DE", device }));
+    expect(reads).toBe(0);
+    resolve(link({ targeting: rules }), input({ country: "US", device }));
+    expect(reads).toBe(1);
+  });
+
+  it("targeting JSON that cannot be read is no targeting", () => {
+    expect(resolve(link({ targeting: "{" }), input({ country: "DE" }))).toMatchObject({
+      kind: "redirect",
+      location: PATH_DESTINATION,
+      variant: null,
+    });
+  });
+
+  it("a POST checks the rest with the link's own destination, and chooses no target", () => {
+    const l = link({ targeting: split, password_hash: "x" });
+    expect(resolvePost(l, input())).toEqual({ kind: "check" });
   });
 });

@@ -827,6 +827,7 @@ describe("recording clicks", () => {
         domainId,
         linkId: linkA,
         limited: false,
+        variant: null,
       }),
     ).resolves.toBeUndefined();
     expect(await storedClicks()).toEqual([]);

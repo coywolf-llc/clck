@@ -18,6 +18,8 @@ export interface ClickSeed {
   isBot?: boolean;
   /** Default: no hash for a bot, else 8 bytes of `0xa1`. */
   hash?: Uint8Array | null;
+  /** The targeting rule or A/B variant of the click (Phase 4). Default: none. */
+  variant?: string | null;
 }
 
 let nextClickId = 1;
@@ -28,8 +30,8 @@ export async function addClicks(clicks: ClickSeed[]): Promise<void> {
     const id = nextClickId++;
     return env.DB.prepare(
       `INSERT INTO clicks (domain_id, day, link_id, id, ts, referrer, referrer_host, country,
-         device, browser, os, is_bot, visitor_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         device, browser, os, is_bot, visitor_hash, variant)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       c.domainId,
       c.day,
@@ -48,6 +50,7 @@ export async function addClicks(clicks: ClickSeed[]): Promise<void> {
       c.os === undefined ? "macOS" : c.os,
       c.isBot ? 1 : 0,
       c.hash === undefined ? (c.isBot ? null : new Uint8Array(8).fill(0xa1)) : c.hash,
+      c.variant ?? null,
     );
   });
   for (let i = 0; i < statements.length; i += 50) {

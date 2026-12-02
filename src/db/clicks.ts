@@ -21,6 +21,8 @@ export interface NewClick {
   isBot: boolean;
   /** The first 8 bytes of the uniques hash, or null. */
   visitorHash: Uint8Array | null;
+  /** The targeting rule (`r:<id>`) or A/B variant (`s:<id>`) of the click, or null (Phase 4). */
+  variant: string | null;
 }
 
 /**
@@ -34,8 +36,8 @@ export function insertClick(db: D1Database, c: NewClick, limits: ClickLimits): D
   return stmt(
     db,
     `INSERT OR IGNORE INTO clicks (domain_id, day, link_id, id, ts, referrer, referrer_host,
-       country, device, browser, os, is_bot, visitor_hash)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+       country, device, browser, os, is_bot, visitor_hash, variant)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?18
      WHERE ${clicksGoOnSql({ day: 2, maxClicks: 14, budget: 15, reserve: 16, off: 17 })}`,
     c.domainId,
     c.day,
@@ -54,5 +56,6 @@ export function insertClick(db: D1Database, c: NewClick, limits: ClickLimits): D
     limits.budget,
     limits.reserve,
     limits.off ? 1 : 0,
+    c.variant,
   );
 }

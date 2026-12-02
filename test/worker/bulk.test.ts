@@ -514,8 +514,8 @@ describe("the budget of bulk create (Q79)", () => {
   });
 
   it("has the budget of an import: it keeps room for today's clicks and the daily job", async () => {
-    // 20,000 - 5,000 reserved - 1,000 clicks that can still come - 9 rows for each of the
-    // 500 clicks of yesterday (the daily job has not run today) = 9,500, minus the rows used.
+    // 20,000 - 5,000 reserved - 1,000 clicks that can still come - 10 rows for each of the
+    // 500 clicks of yesterday (the daily job has not run today) = 9,000, minus the rows used.
     const room = config.d1WriteBudget - ADMIN_RESERVE_ROWS - 1_000 - CRON_ROWS_PER_CLICK * 500;
     await usage({ click_rows: 500 }, today - 1);
     await usage({ import_rows: room - cost + 1 });
@@ -613,6 +613,7 @@ describe("the budget of bulk create (Q79)", () => {
           os: null,
           isBot: false,
           visitorHash: null,
+          variant: null,
         },
         limits,
       ).run();

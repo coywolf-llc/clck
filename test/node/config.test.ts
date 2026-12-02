@@ -18,9 +18,13 @@ import {
   effectiveMaxClicks,
   jobRowsLeft,
   maxClicksInBudget,
+  ROLLUP_ESTIMATE_PER_CLICK,
   ROLLUP_ROWS_PER_CLICK,
+  ROLLUP_ROWS_PER_DAY,
   ROWS_PER_CLICK,
+  RULE_CLICK_WEIGHT,
   rollupEstimate,
+  VARIANT_ROLLUP_ROWS,
 } from "../../src/budget";
 import { CONFIG_DEFAULTS, CONFIG_RANGES, numberVar, readConfig } from "../../src/config";
 
@@ -205,6 +209,16 @@ describe("the write budget (src/budget.ts)", () => {
     expect(ROWS_PER_CLICK).toBe(11);
   });
 
+  it("a click with a variant or a counter costs up to 13 rows and weighs 2, so 2 clicks pay for it (Q110)", () => {
+    // Its row, 9 + 1 for the rollup (the variant row), its delete, and the counter of a limit.
+    const worst = 1 + ROLLUP_ROWS_PER_CLICK + VARIANT_ROLLUP_ROWS + 1 + 1;
+    expect(worst).toBe(13);
+    expect(RULE_CLICK_WEIGHT * ROWS_PER_CLICK).toBeGreaterThanOrEqual(worst);
+    // The job plans each raw click with a variant: 10 rows.
+    expect(ROLLUP_ESTIMATE_PER_CLICK).toBe(10);
+    expect(rollupEstimate(7)).toBe(7 * 10 + ROLLUP_ROWS_PER_DAY);
+  });
+
   it("the Free plan defaults keep their click limit, and no budget means no cap", () => {
     expect(effectiveMaxClicks(vars(90_000, 7_500))).toBe(7_500);
     expect(clickLimits(vars(90_000, 7_500))).toEqual({
@@ -226,9 +240,15 @@ describe("the write budget (src/budget.ts)", () => {
         const limit = effectiveMaxClicks(vars(budget, max));
         expect(limit).toBeGreaterThan(0);
         if (max > 0) expect(limit).toBeLessThanOrEqual(max);
-        // The rows that the job may write on a day with no click yet fit the worst rollup.
+        // The rows that the job may write on a day with no click yet fit the worst rollup of a
+        // full day: every click on another link (9 rows each), or every click with a variant
+        // (10 rows each, but each weighs 2, so half as many clicks fit in the day). When the
+        // estimate of 10 rows a click does not fit, the job counts the rows of the day.
         const left = jobRowsLeft(vars(budget, max), null);
-        expect(rollupEstimate(limit)).toBeLessThanOrEqual(Math.max(left, rollupEstimate(1)));
+        const plain = ROLLUP_ROWS_PER_CLICK * limit + ROLLUP_ROWS_PER_DAY;
+        const variants =
+          ROLLUP_ESTIMATE_PER_CLICK * Math.floor(limit / RULE_CLICK_WEIGHT) + ROLLUP_ROWS_PER_DAY;
+        expect(Math.max(plain, variants)).toBeLessThanOrEqual(Math.max(left, rollupEstimate(1)));
         expect(limit * ROWS_PER_CLICK).toBeLessThanOrEqual(budget - ADMIN_RESERVE_ROWS);
       }
     }
@@ -260,8 +280,11 @@ describe("the write budget (src/budget.ts)", () => {
     const none = { click_rows: 0, import_rows: 0, cron_rows: 0, api_rows: 0 };
     expect(jobRowsLeft(config, { ...none, click_rows: 7_504 })).toBe(77_496);
     expect(jobRowsLeft(config, { ...none, import_rows: 90_000 })).toBe(0);
-    // The steady worst case fits: the rollup of a full day, then its delete.
-    expect(rollupEstimate(7_500) + 7_500).toBeLessThanOrEqual(jobRowsLeft(config, null));
+    // The steady worst case fits: the rollup of a full day, then the delete of an old one.
+    const fullDay = ROLLUP_ROWS_PER_CLICK * 7_500 + ROLLUP_ROWS_PER_DAY;
+    expect(fullDay + 7_500).toBeLessThanOrEqual(jobRowsLeft(config, null));
+    // The estimate of a full day (10 rows a click) fits too, so the job needs no count.
+    expect(rollupEstimate(7_500)).toBeLessThanOrEqual(jobRowsLeft(config, null));
   });
 
   it("the commands use the same numbers as the Worker", () => {

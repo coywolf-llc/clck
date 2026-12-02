@@ -37,7 +37,7 @@ const GUARD = `?2 > COALESCE(${ROLLUP_DAY}, -1)
       WHERE p.domain_id = ?1 AND p.day < ?2 AND p.day > COALESCE(${ROLLUP_DAY}, -1))`;
 
 /** The four breakdowns that are one row for each value. Fixed names, never user input. */
-const PLAIN_DIMS: readonly Exclude<StatsDim, "referrer_host">[] = [
+const PLAIN_DIMS: readonly Exclude<StatsDim, "referrer_host" | "variant">[] = [
   "country",
   "device",
   "browser",
@@ -59,16 +59,19 @@ export { OTHER_HOSTS, TOP_REFERRER_HOSTS };
  * 3. `daily_dim_stats` for `referrer_host`: the 20 hosts with the most clicks for each link,
  *    and one `(other)` row for the rest (Q69). '' (no referrer) is not a host: it always
  *    keeps its own row.
- * 4. `daily_domain_stats`: the sums over the links. Uniques are the sum of the link uniques.
- * 5. `link_totals`: adds the day to the all-time totals and to `sort_clicks`, the column of
+ * 4. `daily_dim_stats` for `variant` (Phase 4, Q110): one row for each targeting rule
+ *    (`r:<id>`) and A/B variant (`s:<id>`) of each link, only for clicks with a variant. Bot
+ *    clicks are not counted. A day without such clicks writes no row.
+ * 5. `daily_domain_stats`: the sums over the links. Uniques are the sum of the link uniques.
+ * 6. `link_totals`: adds the day to the all-time totals and to `sort_clicks`, the column of
  *    the index for the order "Clicks, all time" (Q52). So this row also writes an index row.
- * 6. Only with `thresholdsAt` (the domain has a webhook that is on and has
+ * 7. Only with `thresholdsAt` (the domain has a webhook that is on and has
  *    `link.click_threshold`): the click-threshold events of the day, with this time
  *    (`clickThresholdStatement()` in src/webhooks/events.ts, at most `THRESHOLD_EVENTS_MAX`
  *    rows), and a read that says whether events were cut (`thresholdsCutStatement()`).
- * 7. Sets `visitor_hash` to NULL on the raw clicks of the day, after the uniques are
+ * 8. Sets `visitor_hash` to NULL on the raw clicks of the day, after the uniques are
  *    counted (Q70).
- * 8. `rollup_day`.
+ * 9. `rollup_day`.
  */
 export function rollupStatements(
   db: D1Database,
@@ -134,6 +137,21 @@ export function rollupStatements(
       day,
       TOP_REFERRER_HOSTS,
       OTHER_HOSTS,
+    ),
+  );
+
+  out.push(
+    stmt(
+      db,
+      `INSERT INTO daily_dim_stats (domain_id, link_id, day, dim, value, clicks)
+       SELECT ?1, c.link_id, ?2, 'variant', c.variant, COUNT(*)
+       FROM clicks c
+       WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0 AND c.variant IS NOT NULL
+         AND ${GUARD}
+       GROUP BY c.link_id, c.variant
+       ON CONFLICT (domain_id, link_id, day, dim, value) DO UPDATE SET clicks = excluded.clicks`,
+      domainId,
+      day,
     ),
   );
 
@@ -264,11 +282,12 @@ export function pendingDays(db: D1Database, today: number, perDomain: number): D
 /**
  * The rows that the rollup of one domain-day writes, counted from its raw clicks, without
  * the rows of every day (`ROLLUP_ROWS_PER_DAY`: the domain row and `rollup_day`). The job
- * asks for it only when the worst case (`ROLLUP_ROWS_PER_CLICK` rows for each click) does
+ * asks for it only when the estimate (`ROLLUP_ESTIMATE_PER_CLICK` rows for each click) does
  * not fit in the budget. Each upsert writes one row, and the `link_totals` upsert writes one
  * more for the index on `sort_clicks` (also when the day adds 0 to it), so each link of the
- * day counts 3: its link row, its `link_totals` row, and the index row. This is the number
- * that `meta.rows_written` shows.
+ * day counts 3: its link row, its `link_totals` row, and the index row. The `variant` rows
+ * (Phase 4) count one for each rule and variant of each link. This is the number that
+ * `meta.rows_written` shows.
  */
 export function exactRollupRows(
   db: D1Database,
@@ -292,6 +311,9 @@ export function exactRollupRows(
                   WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0
                   GROUP BY c.link_id, COALESCE(c.referrer_host, '')) g
             GROUP BY g.link_id) h)
+       + (SELECT COUNT(*) FROM (SELECT 1 FROM clicks c
+              WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0 AND c.variant IS NOT NULL
+              GROUP BY c.link_id, c.variant))
        + (SELECT COUNT(*) FROM clicks c
            WHERE c.domain_id = ?1 AND c.day = ?2 AND c.visitor_hash IS NOT NULL)
        AS row_count`,

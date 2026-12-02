@@ -1,11 +1,11 @@
 import { dayOf, formatDay } from "../../../shared/day";
 import { findLinkById } from "../../db/links";
-import type { StatsDim } from "../../db/types";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
 import { getLink, toView } from "../../links/service";
 import { last24Hours, parseBots, parseRange } from "../../reports/range";
 import {
+  type BreakdownDim,
   breakdownCsv,
   CSV_REPORTS,
   type CsvReport,
@@ -17,6 +17,7 @@ import {
   linkReportPart,
   runParts,
   usagePart,
+  variantsCsv,
 } from "../../reports/service";
 import type { AdminApp } from "./index";
 import { isOwner } from "./index";
@@ -82,9 +83,10 @@ export function reportRoutes(app: AdminApp): void {
     return csvResponse(dailyCsv(r), `${domain.hostname}-daily-${r.from}-${r.to}.csv`);
   });
 
-  // Link analytics: totals, series, previous period, breakdowns, and destination history.
-  // `range=24h` gives hours from the raw clicks (Q53). A link in a group also has `group`:
-  // each link of the group with its own clicks, and the total (Q93).
+  // Link analytics: totals, series, previous period, breakdowns, the clicks of each targeting
+  // rule and A/B variant (`variants`, Phase 4), and destination history. `range=24h` gives
+  // hours from the raw clicks (Q53). A link in a group also has `group`: each link of the
+  // group with its own clicks, and the total (Q93).
   app.get("/domains/:domainId/links/:id/stats", async (c) => {
     const domain = c.get("domain");
     const found = await getLink(c.env.DB, domain.id, linkId(c.req.param("id")));
@@ -100,7 +102,7 @@ export function reportRoutes(app: AdminApp): void {
     if (rangeParam === "24h") {
       const hours = last24Hours(now);
       const [r, h, g] = await runParts(c.env.DB, [
-        linkHourPart(c.env.DB, domain.id, found.link.id, hours, bots),
+        linkHourPart(c.env.DB, domain.id, found.link, hours, bots),
         history,
         group(hours),
       ] as const);
@@ -112,14 +114,14 @@ export function reportRoutes(app: AdminApp): void {
     const today = dayOf(now);
     const range = parseRange({ from: c.req.query("from"), to: c.req.query("to") }, today);
     const [r, h, g] = await runParts(c.env.DB, [
-      linkReportPart(c.env.DB, domain.id, found.link.id, range, bots),
+      linkReportPart(c.env.DB, domain.id, found.link, range, bots),
       history,
       group(range),
     ] as const);
     return json({ link, ...r, group: g, today: formatDay(today), destination_history: h });
   });
 
-  // CSV of one report of a link: the daily series or one breakdown.
+  // CSV of one report of a link: the daily series, one breakdown, or the variants.
   app.get("/domains/:domainId/links/:id/stats.csv", async (c) => {
     const domain = c.get("domain");
     const report = (c.req.query("report") ?? "daily") as CsvReport;
@@ -134,9 +136,14 @@ export function reportRoutes(app: AdminApp): void {
     );
     const bots = parseBots(c.req.query("bots"));
     const [r] = await runParts(c.env.DB, [
-      linkReportPart(c.env.DB, domain.id, link.id, range, bots),
+      linkReportPart(c.env.DB, domain.id, link, range, bots),
     ] as const);
-    const body = report === "daily" ? dailyCsv(r) : breakdownCsv(r, report as StatsDim);
+    const body =
+      report === "daily"
+        ? dailyCsv(r)
+        : report === "variants"
+          ? variantsCsv(r)
+          : breakdownCsv(r, report as BreakdownDim);
     return csvResponse(body, `${domain.hostname}-${link.slug}-${report}-${r.from}-${r.to}.csv`);
   });
 }

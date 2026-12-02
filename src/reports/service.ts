@@ -1,5 +1,6 @@
 import { toCsv } from "../../shared/csv";
 import { formatDay } from "../../shared/day";
+import { parseTargeting, parseVariant, variantInfo, variantTexts } from "../../shared/targeting";
 import {
   type DailyRow,
   type DimRow,
@@ -23,9 +24,11 @@ import {
   linkDailyRows,
   linkHourDims,
   linkHourRows,
+  linkHourVariants,
   linkRawDayRows,
   linkRawDims,
   linkRawRows,
+  linkRawVariants,
   linksDailyRows,
   linkTotalRows,
   type RawDayRow,
@@ -63,11 +66,21 @@ import {
  * - `estimated_uniques` is the sum of the unique visitors of each link and day. A visitor
  *   on two links or two days counts more than once, so it is an estimate.
  * - `imported` is the clicks of an import (YOURLS), which have no uniques.
- * - Breakdowns never count bot clicks: the daily breakdowns do not keep them.
+ * - Breakdowns never count bot clicks: the daily breakdowns do not keep them. Nor do the
+ *   `variants` of a link (Phase 4): the clicks of each targeting rule and A/B variant.
  */
 
+/** A breakdown of the reports: the five of `daily_dim_stats` without `variant`. */
+export type BreakdownDim = Exclude<StatsDim, "variant">;
+
 /** The five breakdowns, in the order of the admin screen. */
-export const DIMS: readonly StatsDim[] = ["referrer_host", "country", "device", "browser", "os"];
+export const DIMS: readonly BreakdownDim[] = [
+  "referrer_host",
+  "country",
+  "device",
+  "browser",
+  "os",
+];
 
 export interface Totals {
   clicks: number;
@@ -95,7 +108,33 @@ export interface BreakdownRow {
   imported: number;
 }
 
-export type Breakdowns = Record<StatsDim, BreakdownRow[]>;
+export type Breakdowns = Record<BreakdownDim, BreakdownRow[]>;
+
+/**
+ * The clicks of one targeting rule or A/B variant of a link in the range (Phase 4, Q108,
+ * Q110), from the `variant` value of the clicks. Bot clicks are not counted, as in the
+ * breakdowns, and imported clicks have no variant.
+ */
+export interface VariantNumbers {
+  /** As the clicks store it: `r:<id>` for a rule, `s:<id>` for a variant of the split. */
+  variant: string;
+  kind: "rule" | "split";
+  id: string;
+  /**
+   * The name in the link's targeting as it is now: `Rule de: DE, AT; mobile`, or
+   * `Variant b: 50%` (its share of the weights). Null when the link no longer has it: then the
+   * ID alone names it.
+   */
+  name: string | null;
+  /**
+   * The destination of the rule or the variant now. Null for the link's own destination, and
+   * for one that was removed.
+   */
+  destination: string | null;
+  /** True when the link no longer has this rule or variant. */
+  removed: boolean;
+  clicks: number;
+}
 
 export interface DayReport {
   from: string;
@@ -109,6 +148,7 @@ export interface DayReport {
 
 export interface LinkDayReport extends DayReport {
   breakdowns: Breakdowns;
+  variants: VariantNumbers[];
 }
 
 export interface HourReport {
@@ -121,6 +161,7 @@ export interface HourReport {
   series: SeriesHour[];
   previous: { from: string; to: string; hours: number; totals: Totals; series: SeriesHour[] };
   breakdowns: Breakdowns;
+  variants: VariantNumbers[];
 }
 
 /**
@@ -290,28 +331,74 @@ export function domainReportPart(
 }
 
 /**
+ * The `variants` of a link: every rule and variant of its targeting now, in order, with its
+ * clicks (also 0), then each rule or variant that clicks name and the link no longer has (the
+ * ID alone), most clicks first. Rows of other dimensions are left out. A value that is not a
+ * variant text is left out.
+ */
+function buildVariants(rows: DimRow[], targetingJson: string | null): VariantNumbers[] {
+  const targeting = parseTargeting(targetingJson);
+  const clicks = new Map<string, number>();
+  for (const r of rows) {
+    if (r.dim !== "variant" || parseVariant(r.value) === null) continue;
+    clicks.set(r.value, (clicks.get(r.value) ?? 0) + num(r.clicks));
+  }
+  const entry = (text: string): VariantNumbers => {
+    const v = parseVariant(text) as { kind: "rule" | "split"; id: string };
+    const info = variantInfo(targeting, text);
+    return {
+      variant: text,
+      kind: v.kind,
+      id: v.id,
+      name: info?.name ?? null,
+      destination: info?.destination ?? null,
+      removed: info === null,
+      clicks: clicks.get(text) ?? 0,
+    };
+  };
+  const current = variantTexts(targeting);
+  const removed = [...clicks.keys()]
+    .filter((t) => !current.includes(t) && (clicks.get(t) ?? 0) > 0)
+    .sort((a, b) => (clicks.get(b) ?? 0) - (clicks.get(a) ?? 0) || (a < b ? -1 : a > b ? 1 : 0));
+  return [...current, ...removed].map(entry);
+}
+
+/** The link of a report: its ID, and its targeting now, which names the variants. */
+export interface ReportLink {
+  id: number;
+  targeting: string | null;
+}
+
+/**
  * Link analytics: the series of `range` and of the period before it, and the five
- * breakdowns of `range`. Call it only for a link of this domain (the routes check it).
+ * breakdowns and the variants of `range`. Call it only for a link of this domain (the routes
+ * check it).
  */
 export function linkReportPart(
   db: D1Database,
   domainId: number,
-  linkId: number,
+  link: ReportLink,
   range: DayRange,
   bots: boolean,
 ): Part<LinkDayReport> {
   const from = previousRange(range).from;
+  const linkId = link.id;
   return {
     statements: [
       linkDailyRows(db, domainId, linkId, from, range.to),
       linkRawRows(db, domainId, linkId, from, range.to),
       linkDailyDims(db, domainId, linkId, range.from, range.to),
       linkRawDims(db, domainId, linkId, range.from, range.to, TOP_REFERRER_HOSTS, OTHER_HOSTS),
+      linkRawVariants(db, domainId, linkId, range.from, range.to),
     ],
-    read: ([daily, raw, dailyDims, rawDims]) => ({
-      ...buildDays(range, rowsOf<DailyRow>(daily), rowsOf<RawDayRow>(raw), bots),
-      breakdowns: buildBreakdowns([...rowsOf<DimRow>(dailyDims), ...rowsOf<DimRow>(rawDims)]),
-    }),
+    read: ([daily, raw, dailyDims, rawDims, rawVariants]) => {
+      const dims = [...rowsOf<DimRow>(dailyDims), ...rowsOf<DimRow>(rawDims)];
+      return {
+        ...buildDays(range, rowsOf<DailyRow>(daily), rowsOf<RawDayRow>(raw), bots),
+        breakdowns: buildBreakdowns(dims),
+        variants: buildVariants([...dims, ...rowsOf<DimRow>(rawVariants)], link.targeting),
+      };
+    },
   };
 }
 
@@ -324,10 +411,11 @@ export function linkReportPart(
 export function linkHourPart(
   db: D1Database,
   domainId: number,
-  linkId: number,
+  link: ReportLink,
   range: HourRange,
   bots: boolean,
 ): Part<HourReport> {
+  const linkId = link.id;
   const prev = previousHours(range);
   const both: HourRange = { start: prev.start, end: range.end };
   return {
@@ -343,8 +431,9 @@ export function linkHourPart(
         TOP_REFERRER_HOSTS,
         OTHER_HOSTS,
       ),
+      linkHourVariants(db, domainId, linkId, range.start, range.end, daysOfHours(range)),
     ],
-    read: ([hours, dims]) => {
+    read: ([hours, dims, variants]) => {
       const byHour = new Map<number, HourRow>();
       for (const r of rowsOf<HourRow>(hours)) byHour.set(num(r.hour), r);
       const series = (offset: number): SeriesHour[] => {
@@ -378,6 +467,7 @@ export function linkHourPart(
         series: current,
         previous: { ...view(prev), totals: sumTotals(before), series: before },
         breakdowns: buildBreakdowns(rowsOf<DimRow>(dims)),
+        variants: buildVariants(rowsOf<DimRow>(variants), link.targeting),
       };
     },
   };
@@ -724,7 +814,7 @@ export function usagePart(db: D1Database, domainId: number, today: number): Part
 
 /* CSV (shared/csv.ts guards every text cell). */
 
-export const CSV_REPORTS = ["daily", ...DIMS] as const;
+export const CSV_REPORTS = ["daily", ...DIMS, "variants"] as const;
 export type CsvReport = (typeof CSV_REPORTS)[number];
 
 /** The daily series as CSV. With bots, the click columns include the bot clicks. */
@@ -751,9 +841,20 @@ export function dailyCsv(report: DayReport): string {
 }
 
 /** One breakdown as CSV. Breakdowns never count bot clicks. */
-export function breakdownCsv(report: LinkDayReport, dim: StatsDim): string {
+export function breakdownCsv(report: LinkDayReport, dim: BreakdownDim): string {
   return toCsv(
     [dim, "clicks", "imported_clicks"],
     report.breakdowns[dim].map((r) => [r.value, r.clicks, r.imported]),
+  );
+}
+
+/**
+ * The clicks of each targeting rule and A/B variant of a link as CSV (Phase 4). Bot clicks are
+ * not counted. A rule or variant that the link no longer has has its ID and no name.
+ */
+export function variantsCsv(report: LinkDayReport): string {
+  return toCsv(
+    ["variant", "kind", "id", "name", "destination", "clicks"],
+    report.variants.map((v) => [v.variant, v.kind, v.id, v.name, v.destination, v.clicks]),
   );
 }

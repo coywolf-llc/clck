@@ -4,7 +4,9 @@ import { slugProblem } from "../shared/slug";
 import { hasGrant } from "./auth/link-password";
 import { clickLimits, clicksCanStop } from "./budget";
 import { isBotClick } from "./clicks/bot";
+import { readCountry, readDevice } from "./clicks/input";
 import { type ClickRecorder, clickRecorder } from "./clicks/record";
+import { splitBucket } from "./clicks/split";
 import { readConfig } from "./config";
 import { findDomainByHostname } from "./db/domains";
 import { markClicksStopped } from "./db/write-usage";
@@ -176,7 +178,8 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
   // One clock for the lookup and the click: the expiry and the day of the usage row.
   const now = clicks.now();
   const day = dayOf(now);
-  const limits = clickLimits(readConfig(env));
+  const config = readConfig(env);
+  const limits = clickLimits(config);
   const found = await lookupRedirect(env.DB, hostname, slug, day, clicksCanStop(limits));
   if (found.kind === "unknown_host") return plainNotFound();
   // 8. No link: the not-found behavior of the domain.
@@ -193,7 +196,7 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
       { id: link.id, password_hash: link.password_hash },
       now,
     ));
-  const result = resolve(link, {
+  const resolution = resolve(link, {
     now,
     method: request.method,
     rest,
@@ -203,7 +206,22 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
     isBot: () => isBotClick(request.headers.get("User-Agent"), request.headers),
     granted,
     tilde,
+    country: readCountry(request.cf),
+    device: () => readDevice(request),
   });
+  // Step 4: the A/B split decides. The bucket is one HMAC in memory, or a random number
+  // (src/clicks/split.ts), and needs no query.
+  const result =
+    resolution.kind === "split"
+      ? resolution.pick(
+          await splitBucket(env, request, {
+            linkId: link.id,
+            day,
+            uniqueVisitors: config.uniqueVisitors,
+            random: () => clicks.randomBucket(),
+          }),
+        )
+      : resolution;
   if (result.kind === "not_found") {
     // A limited link on a day when clicks are stopped (Q127). No click insert runs for it, so
     // set `clicks_stopped` here, after the response, for the note in the admin. One write a
@@ -224,7 +242,12 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
   // preview page. The response needs only the lookup query. The click function starts in a
   // later microtask, never throws, and never logs. HEAD records no click (Q50).
   if (request.method === "GET") {
-    const target = { domainId: found.domain.id, linkId: link.id, limited: result.limited };
+    const target = {
+      domainId: found.domain.id,
+      linkId: link.id,
+      limited: result.limited,
+      variant: result.variant,
+    };
     ctx.waitUntil(
       Promise.resolve()
         .then(() => clicks.record(request, env, target))

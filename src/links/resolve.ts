@@ -1,4 +1,14 @@
 import { finalUrl } from "../../shared/build-url";
+import {
+  matchRule,
+  NO_TARGET,
+  parseTargeting,
+  pickVariant,
+  ruleChoice,
+  type TargetChoice,
+  variantChoice,
+} from "../../shared/targeting";
+import type { Device } from "../../shared/user-agent";
 import type { Utm } from "../../shared/utm";
 import { type ClickLimits, clicksStopped, type DayUsage } from "../budget";
 import type { LinkRow, StatusCode } from "../db/types";
@@ -10,9 +20,9 @@ import type { LinkRow, StatusCode } from "../db/types";
  * the link in one query and src/app.ts builds the response, so every rule of the redirect is
  * tested in Node.js (test/node/resolve.test.ts).
  *
- * Phase 4 has the expiry, the click limit, and path passthrough (Task 3), and the password
- * form and the preview page (Task 4). Targeting and the Safe Browsing pages come in later
- * tasks.
+ * Phase 4 has the expiry, the click limit, and path passthrough (Task 3), the password form
+ * and the preview page (Task 4), and targeting with the A/B split (Task 5). The Safe Browsing
+ * pages come in Task 9.
  */
 
 /** The columns of a link that the redirect lookup reads, with its UTM values. */
@@ -61,6 +71,16 @@ export interface ResolveInput {
   granted: boolean;
   /** The slug segment ended with `~` (`/slug~`, `/slug~/rest`): the preview page (Q106). */
   tilde: boolean;
+  /**
+   * `request.cf.country`, as the click reads it (`readCountry()` of src/clicks/input.ts). Never
+   * from the IP address. A request without a country matches no targeting rule with countries.
+   */
+  country: string | null;
+  /**
+   * The device from the user agent (`readDevice()` of src/clicks/input.ts). Called only when a
+   * targeting rule names a device, at most one time.
+   */
+  device: () => Device | null;
 }
 
 /** The parts of a `POST` (the password form) that the rules read. */
@@ -83,7 +103,8 @@ export type NotFoundReason =
   /** Path passthrough: the rest is refused, or the final URL is longer than 8,192 characters (Q107). */
   | "path";
 
-export type Resolution =
+/** What a request for a link gets, once the destination is chosen. */
+export type Outcome =
   | { kind: "not_found"; reason: NotFoundReason }
   /** The link has a password and the request has no grant: the form, status 401. No click. */
   | { kind: "password" }
@@ -93,13 +114,34 @@ export type Resolution =
       status: StatusCode;
       /** The link has a click limit: the click write counts it, with the weight 2 (Q110). */
       limited: boolean;
+      /**
+       * The targeting rule (`r:<id>`) or A/B variant (`s:<id>`) whose destination the request
+       * got, or null. The click stores it, and a click with a variant weighs 2 (Q110).
+       */
+      variant: string | null;
     }
   | {
       /** The preview page (`preview` is on, or the slug segment ended with `~`). A click. */
       kind: "preview";
-      /** The final URL, as the redirect would send it. */
+      /** The final URL, as the redirect would send it: the chosen destination. */
       location: string;
       limited: boolean;
+      variant: string | null;
+    };
+
+export type Resolution =
+  | Outcome
+  | {
+      /**
+       * Step 4: no targeting rule matched, and the link's A/B split decides. The caller makes
+       * the bucket of the visitor (`splitBucket()` of src/clicks/split.ts) and calls `pick()`
+       * with it. So the bucket, and with `UNIQUE_VISITORS=on` the read of the address, happen
+       * only for a request that the split decides: never for the password form, a link that
+       * does not redirect, or a rule.
+       */
+      kind: "split";
+      /** The outcome for the bucket (0 to 9,999) of the visitor. */
+      pick(bucket: number): Outcome;
     };
 
 /** What a `POST` on a link gets: the not-found behavior, `405` (no password), or the check. */
@@ -127,10 +169,38 @@ function unavailable(
   return null;
 }
 
-/** The final URL of a link for this request, or null (path passthrough refused it, Q107). */
-function locationOf(link: ResolveLink, input: Pick<ResolveInput, "rest" | "search">) {
+/**
+ * The final URL of a link for this request, or null (path passthrough refused it, Q107). The
+ * destination is the one of a targeting rule or a variant, or else the link's own. The rest of
+ * the path, the query mode, and the UTM values apply to each of them.
+ */
+function locationOf(
+  link: ResolveLink,
+  input: Pick<ResolveInput, "rest" | "search">,
+  destination: string | null = null,
+) {
   const rest = link.path_passthrough === 1 ? input.rest : "";
-  return finalUrl(link.destination, link.query_mode, link.utm, input.search, rest);
+  return finalUrl(destination ?? link.destination, link.query_mode, link.utm, input.search, rest);
+}
+
+/**
+ * Steps 5 and 6 for the chosen destination: the final URL (null is the not-found behavior),
+ * then the preview page or the redirect.
+ */
+function finish(
+  link: ResolveLink,
+  input: ResolveInput,
+  choice: TargetChoice,
+  limited: boolean,
+): Outcome {
+  const location = locationOf(link, input, choice.destination);
+  if (location === null) return notFound("path");
+  const { variant } = choice;
+  // Step 6. Task 9 puts the two Safe Browsing pages here, before the preview page (a flagged
+  // link, and a link not checked for 24 hours). `safety_status` covers every destination of
+  // the link: its own, and each one of `targetDestinations()` in shared/targeting.ts.
+  if (link.preview === 1 || input.tilde) return { kind: "preview", location, limited, variant };
+  return { kind: "redirect", location, status: link.status_code, limited, variant };
 }
 
 /**
@@ -143,12 +213,16 @@ function locationOf(link: ResolveLink, input: Pick<ResolveInput, "rest" | "searc
  *    them may read the destination. A link without a limit is not affected.
  * 3. A link with a password and a request without a valid grant: the password form (Q103).
  *    `GET` and `HEAD` get it, also a bot. No click is recorded for it.
- * 4. The final URL: the destination, then the rest of the path with path passthrough on
+ * 4. The destination (Q108): the first targeting rule whose countries and devices match the
+ *    request gives it (`r:<id>`). Else, for a link with an A/B split, the bucket of the
+ *    visitor picks a variant (`s:<id>`): `resolve()` returns `split`, and the caller calls
+ *    `pick()` with the bucket. Else the link's own destination.
+ * 5. The final URL: the destination, then the rest of the path with path passthrough on
  *    (`joinRest()`, which refuses an encoded `/` or `\`, a `.` or `..` part, and an empty
  *    part, and never changes the host), then the query mode and the UTM values. Null (a rest
  *    that is refused, or more than 8,192 characters) is the not-found behavior. With path
  *    passthrough off, the rest is ignored, as before Phase 4.
- * 5. `preview` is on, or the slug segment ended with `~`: the preview page with the final URL
+ * 6. `preview` is on, or the slug segment ended with `~`: the preview page with the final URL
  *    (Q106). Else the redirect with the link's status code.
  */
 export function resolve(link: ResolveLink, input: ResolveInput): Resolution {
@@ -160,10 +234,22 @@ export function resolve(link: ResolveLink, input: ResolveInput): Resolution {
     if (input.isBot()) return notFound("bot");
   }
   if (link.password_hash !== null && !input.granted) return { kind: "password" };
-  const location = locationOf(link, input);
-  if (location === null) return notFound("path");
-  if (link.preview === 1 || input.tilde) return { kind: "preview", location, limited };
-  return { kind: "redirect", location, status: link.status_code, limited };
+  const targeting = parseTargeting(link.targeting);
+  if (targeting) {
+    const rule = matchRule(targeting, input.country, input.device);
+    if (rule) return finish(link, input, ruleChoice(rule), limited);
+    const { split } = targeting;
+    if (split.length > 0) {
+      return {
+        kind: "split",
+        pick: (bucket) => {
+          const variant = pickVariant(split, bucket);
+          return finish(link, input, variant ? variantChoice(variant) : NO_TARGET, limited);
+        },
+      };
+    }
+  }
+  return finish(link, input, NO_TARGET, limited);
 }
 
 /**
@@ -172,6 +258,11 @@ export function resolve(link: ResolveLink, input: ResolveInput): Resolution {
  * and a rest of the path that the `GET` would refuse get the not-found behavior, so no
  * password is checked for a link that would not redirect. A link without a password gets
  * `405`, as every `POST` on a link did before Phase 4. Else the check.
+ *
+ * The rest is checked with the link's own destination: the `POST` chooses no targeting rule
+ * or variant. Its "Continue" link goes back to the short URL, and the `GET` that follows
+ * chooses the destination (step 4 of `resolve()`), so the visitor gets the destination of
+ * the rule or the variant there, or on the preview page.
  */
 export function resolvePost(link: ResolveLink, input: ResolvePostInput): PostResolution {
   const gone = unavailable(link, input);

@@ -160,8 +160,12 @@ export interface ApiTokenRow {
 /** The device of a click (shared/user-agent.ts). */
 export type { Device };
 
-/** A breakdown in daily_dim_stats. The column has no CHECK list. The code checks the value. */
-export type StatsDim = "referrer_host" | "country" | "device" | "browser" | "os";
+/**
+ * A breakdown in daily_dim_stats. The column has no CHECK list. The code checks the value.
+ * `variant` (Phase 4, Q110) holds the clicks of each targeting rule (`r:<id>`) and A/B variant
+ * (`s:<id>`) of a link. The reports show it as `variants`, not with the five breakdowns.
+ */
+export type StatsDim = "referrer_host" | "country" | "device" | "browser" | "os" | "variant";
 
 export interface ClickRow {
   domain_id: number;

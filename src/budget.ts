@@ -45,12 +45,28 @@ export const ADMIN_RESERVE_ROWS = 5_000;
 export const CLICK_USAGE_SAMPLE = 16;
 
 /**
- * The rows that the rollup of one raw click can write, in the worst case (each click on
- * another link, measured on the local D1): 1 link row, 5 breakdown rows, 1 `link_totals`
- * row and 1 row of its index on `sort_clicks` (Q52, changed by the owner), and 1 for the
- * hash clear (Q70).
+ * The rows that the rollup of one raw click without a targeting variant can write, in the
+ * worst case (each click on another link, measured on the local D1): 1 link row, 5 breakdown
+ * rows, 1 `link_totals` row and 1 row of its index on `sort_clicks` (Q52, changed by the
+ * owner), and 1 for the hash clear (Q70).
  */
 export const ROLLUP_ROWS_PER_CLICK = 9;
+
+/**
+ * The one more row that the rollup writes for a click with a targeting rule or an A/B
+ * variant: its row of the `variant` breakdown (Phase 4, Q110). Such a click weighs 2
+ * (`clickWeight()`), so its rows are paid for in `click_rows`.
+ */
+export const VARIANT_ROLLUP_ROWS = 1;
+
+/**
+ * The rows that the daily job plans for each raw click before it rolls up a domain-day
+ * (`rollupEstimate()`), and that the import gate keeps for each click of yesterday
+ * (`CRON_ROWS_PER_CLICK` in shared/importers/sql.ts): the worst case of a click with a variant.
+ * When the estimate does not fit, the job counts the rows of the day (`exactRollupRows()` in
+ * src/db/stats.ts), which has the variant rows too.
+ */
+export const ROLLUP_ESTIMATE_PER_CLICK = ROLLUP_ROWS_PER_CLICK + VARIANT_ROLLUP_ROWS;
 
 /**
  * The rows of one domain-day that do not depend on the clicks: 1 domain row, and 2 for
@@ -59,8 +75,9 @@ export const ROLLUP_ROWS_PER_CLICK = 9;
 export const ROLLUP_ROWS_PER_DAY = 3;
 
 /**
- * The rows that one recorded click can cost over its life, in the worst case: its own row,
- * the rows of its rollup, and 1 for the delete of the raw click.
+ * The rows that one recorded click of weight 1 can cost over its life, in the worst case: its
+ * own row, the rows of its rollup, and 1 for the delete of the raw click. A click on a limited
+ * link or with a variant weighs 2 (`clickWeight()`), so it has twice this.
  */
 export const ROWS_PER_CLICK = 1 + ROLLUP_ROWS_PER_CLICK + 1;
 
@@ -155,16 +172,19 @@ export function clicksCanStop(limits: ClickLimits): boolean {
 }
 
 /**
- * What a click on a link with a click limit (Phase 4, Q110), or with a targeting variant,
- * counts toward `MAX_CLICKS_PER_DAY`: 2, not 1. Such a click can cost 13 rows over its life:
- * the 11 of `ROWS_PER_CLICK`, 1 for the counter of a limited link, and 1 for the variant row
- * of the rollup. Two clicks pay for 22, so these rows are inside `click_rows` and the write
- * budget holds for them. Other clicks keep the weight 1, so installs that do not use these
- * rules lose nothing.
+ * What a click on a link with a click limit (Phase 4, Q110), or with a targeting variant (a
+ * rule or a variant of the A/B split sent it), counts toward `MAX_CLICKS_PER_DAY`: 2, not 1.
+ * Such a click can cost 13 rows over its life: the 11 of `ROWS_PER_CLICK`, 1 for the counter
+ * of a limited link, and 1 for the variant row of the rollup (`VARIANT_ROLLUP_ROWS`). Two
+ * clicks pay for 22, so these rows are inside `click_rows` and the write budget holds for
+ * them. Other clicks keep the weight 1, so installs that do not use these rules lose nothing.
  */
 export const RULE_CLICK_WEIGHT = 2;
 
-/** The weight of one click toward `MAX_CLICKS_PER_DAY` (see `RULE_CLICK_WEIGHT`). */
+/**
+ * The weight of one click toward `MAX_CLICKS_PER_DAY` (see `RULE_CLICK_WEIGHT`). A bot click
+ * with a variant weighs 2 too: it costs no variant row, and the weight stays on the safe side.
+ */
 export function clickWeight(click: { limited: boolean; variant?: string | null }): number {
   return click.limited || (click.variant ?? null) !== null ? RULE_CLICK_WEIGHT : 1;
 }
@@ -224,13 +244,14 @@ export function jobRowsLeft(
 }
 
 /**
- * The rows that the rollup of one domain-day may write, from its number of raw clicks. With
- * `thresholds` (the domain has a webhook that is on and has `link.click_threshold`), also
- * the outbox rows of the click thresholds (`THRESHOLD_ROWS`).
+ * The rows that the rollup of one domain-day may write, from its number of raw clicks:
+ * `ROLLUP_ESTIMATE_PER_CLICK` for each, as if each click had a variant. With `thresholds` (the
+ * domain has a webhook that is on and has `link.click_threshold`), also the outbox rows of the
+ * click thresholds (`THRESHOLD_ROWS`).
  */
 export function rollupEstimate(rawClicks: number, thresholds = false): number {
   return (
-    ROLLUP_ROWS_PER_CLICK * rawClicks + ROLLUP_ROWS_PER_DAY + (thresholds ? THRESHOLD_ROWS : 0)
+    ROLLUP_ESTIMATE_PER_CLICK * rawClicks + ROLLUP_ROWS_PER_DAY + (thresholds ? THRESHOLD_ROWS : 0)
   );
 }
 
