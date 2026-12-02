@@ -127,7 +127,9 @@ export type CheckCode =
   | "auth"
   | "rate"
   | "error"
-  | "d1_error";
+  | "d1_error"
+  | "share"
+  | "too_large";
 export type ChecksWarning = "never_ran" | "no_end" | "late" | "step_failed" | "fathom_failed";
 
 /**

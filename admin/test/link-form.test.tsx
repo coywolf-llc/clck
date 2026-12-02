@@ -877,7 +877,10 @@ describe("redirect rules of a link that exists (Task 6)", () => {
     render(<App />);
     expect(await screen.findByText(/The password form is locked/)).toBeTruthy();
     expect(
-      screen.getByText(/until Dec 3, 00:00 UTC, after 100 tries today that were not the right/),
+      // The day of the count is the UTC day, as the end of the lock: never "today".
+      screen.getByText(
+        /until Dec 3, 00:00 UTC, after 100 tries since 00:00 UTC that were not the right/,
+      ),
     ).toBeTruthy();
     expect(screen.queryByText(/wrong passwords in a row/)).toBeNull();
     expect(screen.getByRole("button", { name: "Unlock now" })).toBeTruthy();
@@ -985,10 +988,20 @@ describe("destination checks: link health and Safe Browsing (Task 10)", () => {
       text: "Safe Browsing: no match",
       tone: "ok",
     });
-    expect(sb({ status: "flagged", threat: "SOCIAL_ENGINEERING" })).toEqual({
+    const later = new Date(now + HOUR).toISOString();
+    expect(sb({ status: "flagged", threat: "SOCIAL_ENGINEERING", valid_until: later })).toEqual({
       text: "Safe Browsing: may be unsafe (suspected phishing (social engineering))",
       tone: "danger",
     });
+    // Google's answer is no longer valid, or the flag has no validity: no threat type.
+    for (const validUntil of [new Date(now).toISOString(), null, undefined, "nonsense"]) {
+      expect(
+        sb({ status: "flagged", threat: "SOCIAL_ENGINEERING", valid_until: validUntil }),
+      ).toEqual({
+        text: "Safe Browsing: flagged at the last check, a new check is due",
+        tone: "warn",
+      });
+    }
     const young = new Date(now - 23 * HOUR).toISOString();
     const old = new Date(now - 25 * HOUR).toISOString();
     expect(sb({ status: "pending", checked_at: young }).text).toBe(
@@ -1070,7 +1083,12 @@ describe("destination checks: link health and Safe Browsing (Task 10)", () => {
     mockApi(
       editRoutes(KEY_ME, {
         ...CHECKED,
-        safety: { status: "flagged", threat: "MALWARE", checked_at: AT },
+        safety: {
+          status: "flagged",
+          threat: "MALWARE",
+          checked_at: AT,
+          valid_until: "2099-01-01T00:00:00.000Z",
+        },
       }),
     );
     render(<App />);

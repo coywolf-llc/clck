@@ -1,9 +1,13 @@
 import { vi } from "vitest";
 
-export type Handler = (
-  body: unknown,
-  init: RequestInit,
-) => { status?: number; body?: unknown; headers?: Record<string, string> };
+interface Answer {
+  status?: number;
+  body?: unknown;
+  headers?: Record<string, string>;
+}
+
+/** The answer of a route. A promise holds the answer back until the test lets it go. */
+export type Handler = (body: unknown, init: RequestInit) => Answer | Promise<Answer>;
 
 /** Replaces fetch with a table of admin API routes: "METHOD /path" or "METHOD /path?query". */
 export function mockApi(routes: Record<string, Handler>) {
@@ -26,7 +30,7 @@ export function mockApi(routes: Record<string, Handler>) {
         },
       );
     }
-    const out = handler(body, init);
+    const out = await handler(body, init);
     const status = out.status ?? 200;
     if (status === 204) return new Response(null, { status });
     return new Response(JSON.stringify(out.body ?? {}), {

@@ -2,6 +2,7 @@ import { useState } from "preact/hooks";
 import {
   checkExpiresAt,
   checkMaxClicks,
+  LINK_PASSWORD_DAY_MAX,
   LinkRuleError,
   MAX_CLICKS_LIMIT,
   PASSWORD_MAX,
@@ -746,9 +747,10 @@ export function PasswordLockNote(props: LockProps & { canEdit: boolean }) {
       <div class="note warn stack-sm">
         {lock.daily_limit ? (
           <p>
-            <strong>The password form is locked</strong> until {dateTime(lock.locked_until)}, after
-            100 tries today that were not the right password. Visitors who typed the right password
-            in the last 24 hours can still open the link.
+            <strong>The password form is locked</strong> until {dateTime(lock.locked_until)}, after{" "}
+            {formatNumber(LINK_PASSWORD_DAY_MAX)} tries since 00:00 UTC that were not the right
+            password. Visitors who typed the right password in the last 24 hours can still open the
+            link.
           </p>
         ) : (
           <p>

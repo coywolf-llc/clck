@@ -995,7 +995,12 @@ describe("links list: link health and Safe Browsing (Task 10)", () => {
       },
     }),
     row(3, "bad", {
-      safety: { status: "flagged", threat: "MALWARE", checked_at: "2026-12-01T06:47:00.000Z" },
+      safety: {
+        status: "flagged",
+        threat: "MALWARE",
+        checked_at: "2026-12-01T06:47:00.000Z",
+        valid_until: "2099-01-01T00:00:00.000Z",
+      },
     }),
     row(4, "waiting", {
       safety: {
@@ -1124,9 +1129,11 @@ describe("links list: link health and Safe Browsing (Task 10)", () => {
   it("warns every member about flagged links, with Google's line, and shows them on request", async () => {
     const { calls } = mockApi({
       "GET /me": () => ({ body: { ...memberMe({ 1: "viewer" }), safeBrowsing: true } }),
-      "GET /domains/1/links": () => ({ body: { links: ROWS, nextCursor: null, flagged: 1 } }),
+      "GET /domains/1/links": () => ({
+        body: { links: ROWS, nextCursor: null, flagged: 1, flagged_valid: 1 },
+      }),
       "GET /domains/1/links?stats=1&safety=flagged": () => ({
-        body: { links: [ROWS[2]], nextCursor: null, flagged: 1 },
+        body: { links: [ROWS[2]], nextCursor: null, flagged: 1, flagged_valid: 1 },
       }),
       "GET /domains/1/stats": () => ({ body: domainStats() }),
     });
@@ -1149,6 +1156,49 @@ describe("links list: link health and Safe Browsing (Task 10)", () => {
     const chip = screen.getByRole("button", { name: "1 flagged" });
     await waitFor(() => expect(document.activeElement).toBe(chip));
     expect(chip.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("says only that links were flagged at the last check once Google's answer is no longer valid (follow-up 1)", async () => {
+    const stale = ROWS.map((row) =>
+      row.safety?.status === "flagged"
+        ? { ...row, safety: { ...row.safety, valid_until: "2026-12-01T07:00:00.000Z" } }
+        : row,
+    );
+    mockApi({
+      "GET /me": () => ({ body: KEY_ME }),
+      "GET /domains/1/links": () => ({
+        body: { links: stale, nextCursor: null, flagged: 1, flagged_valid: 0 },
+      }),
+      "GET /domains/1/stats": () => ({ body: domainStats() }),
+    });
+    render(<App />);
+    const note = await screen.findByText(
+      /1 link was flagged at the last check\. A new check is due/,
+    );
+    expect(note.closest(".note")?.className).toBe("note warn stack-sm");
+    expect(screen.getByRole("button", { name: "Show flagged links" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Advisory provided by Google" })).toBeNull();
+    expect(document.body.textContent).not.toMatch(/may have an unsafe|suspected|malware/i);
+    const row = (
+      screen.getByRole("link", { name: "/bad" }).closest("td") as HTMLElement
+    ).querySelector(".tags .badge") as HTMLElement;
+    expect(row.textContent).toBe("Flagged at the last check");
+    expect(row.className).toBe("badge warn");
+    cleanup();
+    // Both kinds: the red warning for the valid one, and a plain line for the other.
+    mockApi({
+      "GET /me": () => ({ body: KEY_ME }),
+      "GET /domains/1/links": () => ({
+        body: { links: ROWS, nextCursor: null, flagged: 3, flagged_valid: 1 },
+      }),
+      "GET /domains/1/stats": () => ({ body: domainStats() }),
+    });
+    render(<App />);
+    expect(await screen.findByText("1 link may have an unsafe destination.")).toBeTruthy();
+    expect(
+      screen.getByText(/2 more links were flagged at the last check\. A new check is due/),
+    ).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Advisory provided by Google" })).toBeTruthy();
   });
 
   it("shows the owner the warnings of the checks run and the links that wait for 24 hours", async () => {
@@ -1213,6 +1263,20 @@ describe("links list: link health and Safe Browsing (Task 10)", () => {
     expect(list).toEqual([
       "In its last run, these steps failed: Link health: d1_error (the database refused a query).",
       '1 or more links were not checked by Safe Browsing for more than 24 hours. Visitors see a "not checked yet" page before their destinations until the checks run reaches them.',
+    ]);
+    // The codes of the round 2 review fixes (K1, K3) have words too.
+    expect(
+      checksProblems({
+        ...base,
+        checks_status: {
+          ...status,
+          steps: { safety: "too_large" as const, fathom_old: "share" as const },
+          counts: {},
+        },
+        checks_warnings: ["step_failed"],
+      }),
+    ).toEqual([
+      "In its last run, these steps failed: Safe Browsing: too_large (a link has too many destinations to check); Fathom, older days: share (the run had no room left for work that waits).",
     ]);
     // A good run with nothing to say.
     expect(
