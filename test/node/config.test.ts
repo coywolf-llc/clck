@@ -594,7 +594,7 @@ describe("package.json", () => {
   it("checks the config before it deploys", () => {
     expect(pkg.scripts.deploy).toMatch(/^node scripts\/check-config\.mjs && /);
     expect(pkg.scripts.deploy.indexOf("db:migrate:remote")).toBeLessThan(
-      pkg.scripts.deploy.indexOf("wrangler deploy"),
+      pkg.scripts.deploy.indexOf("node scripts/deploy-worker.mjs"),
     );
   });
 
