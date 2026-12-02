@@ -64,6 +64,13 @@ export interface SlugPlanEntry {
   note?: string | null;
   /** A tombstone: made as a deleted link, only on a free slug. */
   deleted?: boolean;
+  /**
+   * The importer skips the row for a reason of its own (a cell that breaks a rule, a Bitly
+   * link that is deleted and the setting "Skip"). The row is planned as `skip` with no reason
+   * (the importer gives its own). Its key is still taken, so no renamed slug lands on it, and
+   * it is in no case collision group.
+   */
+  skip?: boolean;
 }
 
 /** The owner's choices for the rows that need one. */
@@ -201,7 +208,10 @@ export function planSlugs(
   const collisions: PlanCollision[] = [];
   let unresolvedCollisions = false;
   for (const g of caseCollisionGroups(
-    entries.map((e, i) => ({ key: e.key, skip: duplicate.has(i) || !e.destination.ok })),
+    entries.map((e, i) => ({
+      key: e.key,
+      skip: duplicate.has(i) || !e.destination.ok || e.skip === true,
+    })),
     cs,
   )) {
     const choice = choices.caseCollisions?.[g.slug];
@@ -225,7 +235,9 @@ export function planSlugs(
     const group = !cs && problem === null ? collisionOf.get(e.key.toLowerCase()) : undefined;
     const tombstone = e.deleted === true;
 
-    if (duplicate.has(i)) {
+    if (e.skip === true) {
+      action = "skip";
+    } else if (duplicate.has(i)) {
       action = "skip";
       reason = "duplicate";
     } else if (!e.destination.ok) {

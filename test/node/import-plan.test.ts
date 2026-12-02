@@ -308,6 +308,26 @@ describe("the slug plan", () => {
     expect(actions(plan([entry(used)]))).toEqual([["create", null, "1a"]]);
   });
 
+  it("skips a row that the importer skips, keeps its key taken, and leaves it out of collisions", () => {
+    const p = plan(
+      [
+        entry("admin"),
+        entry("admin-1", { skip: true }),
+        entry("Promo"),
+        entry("promo", { skip: true }),
+      ],
+      { choices: { reserved: "rename" } },
+    );
+    expect(actions(p)).toEqual([
+      ["rename", "reserved", "admin-2"],
+      ["skip", null, null],
+      ["create", null, "promo"],
+      ["skip", null, null],
+    ]);
+    expect(p.collisions).toEqual([]);
+    expect(p.unresolvedCollisions).toBe(false);
+  });
+
   it("skips a link that breaks another rule of every link", () => {
     expect(actions(plan([entry("t", { title: "x".repeat(201) })]))).toEqual([
       ["skip", "rule", null],

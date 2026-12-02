@@ -2,15 +2,27 @@ import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { dayOf } from "../../shared/day";
+import {
+  dryRun as csvDryRun,
+  DEFAULT_CSV_SETTINGS,
+  writeLinksImport,
+} from "../../shared/importers/csv/index";
+import type { LinksDryRun } from "../../shared/importers/csv/report";
 import { checkImportLink, type ImportLinkInput } from "../../shared/importers/link-row";
 import {
+  existingLinksStatement,
   type GateMode,
   gateStatement,
   type LinkRowJson,
   type NewRun,
   ROWS,
 } from "../../shared/importers/sql";
-import type { ImportKind, LinkWriteResult } from "../../shared/importers/types";
+import type {
+  ExistingLink,
+  ImportKind,
+  ImportWriter,
+  LinkWriteResult,
+} from "../../shared/importers/types";
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { ADMIN_RESERVE_ROWS } from "../../src/budget";
 import {
@@ -1229,4 +1241,178 @@ describe("rows read by a links batch", () => {
       });
     });
   }
+});
+
+describe("the batches of the file importers", () => {
+  /** The links of the domain as a dry run reads them: the CLI's statement, page by page. */
+  async function existingLinks(): Promise<Map<string, ExistingLink>> {
+    const out = new Map<string, ExistingLink>();
+    let after = "";
+    for (;;) {
+      const s = existingLinksStatement(domainId, after, 1000);
+      const page = await all<{
+        slug: string;
+        destination: string;
+        source: string;
+        deleted: number;
+        import_kind: string | null;
+        offset: number;
+      }>(s.sql, ...s.params);
+      for (const r of page) {
+        out.set(r.slug, {
+          destination: r.destination,
+          source: r.source,
+          deleted: r.deleted === 1,
+          importKind: r.import_kind,
+          offset: r.offset,
+        });
+      }
+      if (page.length < 1000) return out;
+      after = (page[page.length - 1] as { slug: string }).slug;
+    }
+  }
+
+  /** A domain with `size` links of the kind `kind`, `s1` to `s<size>`, each with one tag. */
+  async function seedDomain(size: number, kind: "csv" | "bitly"): Promise<void> {
+    await resetDb();
+    owner = await setupOwner();
+    domainId = (await one<{ id: number }>("SELECT id FROM domains WHERE hostname = ?", HOST)).id;
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+       INSERT INTO links (domain_id, slug, destination, status_code, source, import_kind,
+         created_at, updated_at)
+       SELECT ?1, 's' || i, 'https://example.com/' || i, 301, 'csv-import', ?3, i, i FROM n`,
+    )
+      .bind(domainId, size, kind)
+      .run();
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO link_totals (domain_id, link_id, sort_clicks) SELECT domain_id, id, 0 FROM links",
+      ),
+      env.DB.prepare(
+        "INSERT INTO link_tags (domain_id, link_id, tag) SELECT domain_id, id, 'old' FROM links",
+      ),
+    ]);
+  }
+
+  interface BatchMeasure {
+    written: number;
+    counted: number;
+    reads: { sql: string; read: number }[];
+  }
+
+  /** Writes a dry run with the importer's own batches, as the admin route sends them. */
+  async function importDry(dry: LinksDryRun, runId: number) {
+    const m = meter();
+    const batches: BatchMeasure[] = [];
+    const writer: ImportWriter = {
+      writeLinks: async (batch) => {
+        const before = await counted(runId);
+        const calls = m.batches.length;
+        const rows = rowsOf(batch.links);
+        const r = await writeLinkBatch(
+          ctxOf(runId, { db: m.db }),
+          rows,
+          batch.start + rows.length,
+          owner.userId,
+        );
+        batches.push({
+          written: m.written(),
+          counted: (await counted(runId)) - before,
+          // Every statement of the batch: the run state, the plan, and the write.
+          reads: m.batches
+            .slice(calls)
+            .flat()
+            .map((s) => ({ sql: s.sql.trim().slice(0, 40), read: s.read })),
+        });
+        return r;
+      },
+      writeTotals: async () => {
+        throw new Error("A link-only run sends no totals.");
+      },
+    };
+    const summary = await writeLinksImport(dry, writer);
+    return { summary, batches };
+  }
+
+  /** 100 matched links with a new offset and date, 100 new links with 3 tags, 50 without. */
+  function csvFile(): string {
+    const lines = ["slug,destination,tags,clicks,created_at"];
+    for (let i = 1; i <= 100; i++) lines.push(`s${i},https://example.com/${i},,5,2026-01-02`);
+    for (let i = 1; i <= 100; i++) lines.push(`n${i},https://example.com/n${i},a;b;c,2,`);
+    for (let i = 1; i <= 50; i++) lines.push(`t${i},https://example.com/t${i},,,`);
+    lines.push("ADMIN,https://example.com/admin,,,");
+    return lines.join("\n");
+  }
+
+  async function csvAt(size: number) {
+    await seedDomain(size, "csv");
+    const csvSettings = { ...DEFAULT_CSV_SETTINGS, clicks: "import" as const };
+    const context = { caseSensitive: false, now: Date.now(), existing: await existingLinks() };
+    const dry = await csvDryRun(() => [csvFile()], csvSettings, context);
+    expect(dry.report.blockers).toEqual([]);
+    const run = await start("csv", fp("a"), csvSettings);
+    const result = await importDry(dry, run.id);
+    await finishRun(ctxOf(run.id), parseFinishCursor(null), ev);
+    return { dry, run, ...result };
+  }
+
+  it("count exactly the rows that D1 writes, and the dry run's estimate is the run's total", async () => {
+    const { dry, run, summary, batches } = await csvAt(100);
+    expect(summary.links).toEqual({ created: 150, matched: 100, kept: 0, refused: 0 });
+    expect(batches).toHaveLength(3);
+    for (const b of batches) {
+      expect(b.counted).toBe(b.written);
+      expect(b.reads.length).toBeGreaterThanOrEqual(8);
+    }
+    const total = (
+      await one<{ rows_written: number }>(
+        "SELECT rows_written FROM import_runs WHERE id = ?",
+        run.id,
+      )
+    ).rows_written;
+    expect(total).toBe(dry.report.writes.rows);
+    expect(await tagsOf("n1")).toEqual(["a", "b", "c"]);
+    expect(await tagsOf("s1")).toEqual(["old"]);
+    expect(await linkRow("s1")).toMatchObject({
+      imported_click_offset: 5,
+      created_at: Date.UTC(2026, 0, 2),
+    });
+    expect(await linkRow("t1")).toMatchObject({ imported_click_offset: 0, created_at: T0 });
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
+  it("read the same rows for each batch at 5,000 links as at 100", async () => {
+    const small = await csvAt(100);
+    const large = await csvAt(5000);
+    const reads = (x: typeof small) => x.batches.flatMap((b) => b.reads);
+    expect(reads(large).map((s) => s.sql)).toEqual(reads(small).map((s) => s.sql));
+    reads(large).forEach((s, i) => {
+      expect(s.read - (reads(small)[i]?.read ?? 0), s.sql).toBeLessThanOrEqual(10);
+      expect(s.read, s.sql).toBeLessThan(3000);
+    });
+    // And the rows written do not grow with the domain either.
+    expect(large.batches.map((b) => b.written)).toEqual(small.batches.map((b) => b.written));
+  });
+
+  it("plan only `match` the second time, and those batches write no link, tag, or offset", async () => {
+    const first = await csvAt(100);
+    const context = { caseSensitive: false, now: Date.now(), existing: await existingLinks() };
+    const csvSettings = { ...DEFAULT_CSV_SETTINGS, clicks: "import" as const };
+    const again = await csvDryRun(() => [csvFile()], csvSettings, context);
+    expect(new Set(again.rows.filter((r) => r.reason !== "reserved").map((r) => r.action))).toEqual(
+      new Set(["match"]),
+    );
+    expect(again.report.offsets.total).toBe(0);
+    const before = await tables();
+    const run = await start("csv", fp("b"), csvSettings);
+    const { summary, batches } = await importDry(again, run.id);
+    expect(summary.links.matched).toBe(first.summary.links.created + first.summary.links.matched);
+    for (const b of batches) expect(b.written).toBe(ROWS.call);
+    const strip = (t: string) => {
+      const o = JSON.parse(t) as Record<string, unknown>;
+      return JSON.stringify([o.links, o.link_tags, o.link_totals, o.destination_history]);
+    };
+    expect(strip(await tables())).toBe(strip(before));
+  });
 });

@@ -392,9 +392,11 @@ describe("one CSV reader", () => {
 
   it("no other file splits text on commas (docs/plan-phase-5.md, section 1)", () => {
     // Two fields of the admin are lists that the user types, not a CSV: the tags of the link
-    // form, and the country codes of a targeting rule.
+    // form, and the country codes of a targeting rule. The generic CSV importer splits the
+    // tags of one cell (Q133), which the reader has read.
     const allowed = new Set([
       join("shared", "importers", "csv-reader.ts"),
+      join("shared", "importers", "csv", "index.ts"),
       join("admin", "src", "screens", "LinkForm.tsx"),
       join("admin", "src", "components", "targeting-editor.tsx"),
     ]);

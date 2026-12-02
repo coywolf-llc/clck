@@ -4,6 +4,7 @@ import {
   DESTINATION_MAX,
   fitText,
   LinkRuleError,
+  NOTE_MAX,
   TITLE_MAX,
 } from "../link-rules.ts";
 import { normalizeUtmValue, UTM_FIELDS, UTM_VALUE_MAX, type Utm } from "../utm.ts";
@@ -18,6 +19,7 @@ import { normalizeUtmValue, UTM_FIELDS, UTM_VALUE_MAX, type Utm } from "../utm.t
  *   of every link). `utm_*` values move to the UTM fields when the redirect then sends the
  *   visitor to exactly the same URL.
  * - `title`: trimmed, and cut to 200 characters.
+ * - `note` (the generic CSV): trimmed, and cut to 1,000 characters.
  */
 
 export type DestinationReason = "empty" | "too_long" | "not_url" | "not_http" | "no_host";
@@ -126,4 +128,12 @@ export function mapTitle(title: string | null): { title: string | null; shortene
   if (text === "") return { title: null, shortened: false };
   const fitted = fitText(text, TITLE_MAX).trim();
   return { title: fitted || null, shortened: fitted.length < text.length };
+}
+
+/** The note, trimmed and cut to 1,000 characters. `shortened` when it was longer. */
+export function mapNote(note: string | null): { note: string | null; shortened: boolean } {
+  const text = (note ?? "").trim();
+  if (text === "") return { note: null, shortened: false };
+  const fitted = fitText(text, NOTE_MAX).trim();
+  return { note: fitted || null, shortened: fitted.length < text.length };
 }

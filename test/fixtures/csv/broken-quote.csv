@@ -1,0 +1,4 @@
+slug,destination,title
+ok,https://example.com/ok,"fine"
+bad,https://example.com/bad,"open "quote" here"
+later,https://example.com/later,x

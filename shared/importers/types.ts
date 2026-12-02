@@ -38,6 +38,17 @@ export interface ExistingLink {
   importKind?: string | null;
   /** `links.imported_click_offset`, when the reader has it. */
   offset?: number;
+  /**
+   * `links.created_at`, when the reader has it. A CSV or Bitly dry run uses it to count the
+   * rows of a date that changes; without it, every matched link with a date is counted.
+   */
+  createdAt?: number;
+  /**
+   * The tags of the link, when the reader has them. A CSV dry run with "Add tags to links that
+   * exist" uses them to count the new tag rows and to list the links that would go over 20
+   * tags; without them, every tag of the file is counted and no link is listed.
+   */
+  tags?: readonly string[];
 }
 
 /** The links of the domain by stored slug. A `Map` fits this type. */
@@ -59,6 +70,11 @@ export interface ImportContext {
   existing?: ExistingLinks;
   /** The time of the run, for a link whose time cannot be read and that has no clicks. */
   now: number;
+  /**
+   * The hostname of the domain. A Bitly import with no host in its settings imports the links
+   * of this host (docs/plan-phase-5.md, section 3).
+   */
+  hostname?: string;
   /**
    * The YOURLS keyword numbers of the domain (Q54), for a link-only run: a slug that YOURLS
    * gave out and that is not a link is skipped. The YOURLS importer does not read it.
