@@ -1,6 +1,7 @@
 import { createExecutionContext, env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BIO_ITEMS_MAX } from "../../shared/bio";
+import { expressionHashes, urlExpressions } from "../../shared/safe-browsing";
 import { handleRequest } from "../../src/app";
 import { BIO_DELETE_ROWS, bioSaveRows, bioSaveStatements } from "../../src/db/bio";
 import { updateDomain } from "../../src/db/domains";
@@ -814,6 +815,83 @@ describe("Safe Browsing on a save", () => {
     vi.spyOn(outboundRuntime, "fetch").mockImplementation(noRequests().fetch);
     const noKey = await save(twoId, { title: "Two", items: [{ label: "Bad", url: EVIL }] });
     expect(noKey.status).toBe(200);
+  });
+
+  it("checks only new and changed URLs: the URLs that the page keeps were checked when stored", async () => {
+    const A = "https://a.example/";
+    const B = "https://b.example/";
+    const C = "https://c.example/";
+    const first = await save(
+      twoId,
+      {
+        title: "Two",
+        items: [
+          { label: "A", url: A },
+          { label: "B", url: B },
+        ],
+      },
+      { env: withKey },
+    );
+    expect(first.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    // Each host has one expression (the host and the path /), so one prefix for each URL.
+    expect(prefixesOf((calls[0] as OutboundCall).url)).toHaveLength(2);
+    // The same URLs in another order, a new label, and the title: no request.
+    const moved = await save(
+      twoId,
+      {
+        title: "Two again",
+        items: [
+          { label: "B2", url: B },
+          { label: "A", url: A },
+        ],
+      },
+      { env: withKey },
+    );
+    expect(moved.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    // A new URL: only its prefix is sent.
+    const added = await save(
+      twoId,
+      {
+        title: "Two",
+        items: [
+          { label: "A", url: A },
+          { label: "C", url: C },
+        ],
+      },
+      { env: withKey },
+    );
+    expect(added.status).toBe(200);
+    expect(calls).toHaveLength(2);
+    const sent = prefixesOf((calls[1] as OutboundCall).url);
+    expect(sent).toHaveLength(1);
+    expect(sent).toEqual((await expressionHashes(urlExpressions(C))).prefixes);
+    // A changed URL that Google lists is refused, and the page stays as it was.
+    const bad = await save(
+      twoId,
+      {
+        title: "Two",
+        items: [
+          { label: "A", url: A },
+          { label: "C", url: EVIL },
+        ],
+      },
+      { env: withKey },
+    );
+    expect(bad.status).toBe(422);
+    expect(((await bad.json()) as { error: { field: string } }).error.field).toBe("items.1.url");
+    expect(calls).toHaveLength(3);
+    // The URLs of another domain's page do not count as checked for this one.
+    const other = await save(
+      primaryId,
+      { title: "One", items: [{ label: "C", url: C }] },
+      {
+        env: withKey,
+      },
+    );
+    expect(other.status).toBe(200);
+    expect(calls).toHaveLength(4);
   });
 
   it("refuses the save when the check fails, so no URL goes on the page unchecked", async () => {

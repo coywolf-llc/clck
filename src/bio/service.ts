@@ -12,6 +12,7 @@ import {
   bioPublished,
   bioSaveRows,
   bioSaveStatements,
+  bioStoredUrls,
 } from "../db/bio";
 import { findDomainById } from "../db/domains";
 import type { DomainRow } from "../db/types";
@@ -174,18 +175,30 @@ async function firstUnknownLink(db: D1Database, domainId: number, page: BioPage)
 /**
  * The Safe Browsing check of the URL items, before the save (docs/plan-phase-4.md, "Safe
  * Browsing": "A bio item with a URL is checked when the page is saved"). Without a key, no
- * request is made. A match refuses the save (`422 unsafe_destination` with the field of the
- * item). A bio item has no stored result and the checks run does not check it later, so a
- * check that fails also refuses the save (`503`, lead's choice for the most secure option):
- * a URL that nobody checked never goes on the page.
+ * request is made and nothing is read. A match refuses the save (`422 unsafe_destination` with
+ * the field of the item). A bio item has no stored result and the checks run does not check it
+ * later, so a check that fails also refuses the save (`503`, lead's choice for the most secure
+ * option): a URL that nobody checked never goes on the page.
+ *
+ * Only the URLs that the page does not have now are checked (Task 15, lead's choice): new and
+ * changed URLs. A URL that the page keeps, also at another place, was checked by the save that
+ * stored it. Each URL costs up to 30 SHA-256 hashes, and a save of 50 URL items took about
+ * 5 ms of CPU time (up to 10 ms with long hosts and paths) on a laptop, as the first work of a
+ * new process: too much for the 10 ms of a request on the Free plan when it is done on every
+ * save.
  */
-async function checkUrls(env: AppEnv, page: BioPage): Promise<void> {
-  const targets: SafetyTarget[] = page.items.flatMap((item, i) =>
+async function checkUrls(env: AppEnv, domainId: number, page: BioPage): Promise<void> {
+  const safety = requestSafety(env);
+  if (safety.key === null) return;
+  const all: SafetyTarget[] = page.items.flatMap((item, i) =>
     item.url === null ? [] : [{ url: item.url, field: `items.${i}.url` }],
   );
+  if (all.length === 0) return;
+  const stored = await bioStoredUrls(env.DB, domainId);
+  const targets = all.filter((t) => !stored.has(t.url));
   if (targets.length === 0) return;
   const outcome = await checkTargetLists(
-    requestSafety(env),
+    safety,
     targets.map((t) => [t]),
   );
   if (outcome.kind === "off") return;
@@ -214,8 +227,8 @@ function budgetCount(domainId: number, rows: number): ApiRows {
  *
  * Refused before anything is written: an item whose short link is not a link of this domain
  * that is not deleted (`400 unknown_link`), an unpublished page while the page is the root of
- * the domain (`409`), a URL item that Safe Browsing lists (`422`), and a save that does not fit
- * in today's write budget (`429`).
+ * the domain (`409`), a new or changed URL item that Safe Browsing lists (`422`), and a save
+ * that does not fit in today's write budget (`429`).
  */
 export async function saveBio(
   env: AppEnv,
@@ -227,7 +240,7 @@ export async function saveBio(
   if (!page.published && domain.root_mode === "bio") throw rootFirst();
   const unknown = await firstUnknownLink(db, domain.id, page);
   if (unknown !== -1) throw unknownLink(unknown);
-  await checkUrls(env, page);
+  await checkUrls(env, domain.id, page);
   const day = dayOf(actor.now);
   const count = budgetCount(domain.id, bioSaveRows(page.items.length));
   try {

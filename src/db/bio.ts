@@ -154,6 +154,20 @@ export async function bioLinkIds(
 }
 
 /**
+ * The URLs of the URL items that a domain's page has now (at most `BIO_ITEMS_MAX` rows, read
+ * with the index `bio_items_domain`). A save checks only the URLs that are not among them with
+ * Safe Browsing: the others were checked by the save that stored them.
+ */
+export async function bioStoredUrls(db: D1Database, domainId: number): Promise<Set<string>> {
+  const rows = await all<{ url: string }>(
+    db,
+    "SELECT url FROM bio_items WHERE domain_id = ? AND url IS NOT NULL",
+    domainId,
+  );
+  return new Set(rows.map((r) => r.url));
+}
+
+/**
  * A statement that fails the batch when `failWhen` (SQL, with `?2` and on as its parameters) is
  * true: it then tries to write `clicks_stopped = 2`, which the CHECK of that column refuses, so
  * D1 rolls back the batch. The same trick as the gate of the write budget (`apiBudgetGate()`).

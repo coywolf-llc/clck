@@ -361,7 +361,7 @@ What the page does:
 - A short link that is deleted, expired, at its click limit, or flagged by Safe Browsing is left out of the page until it works again.
 - The page counts no views and sets no cookie. Search engines may index it. Browsers may keep it for 60 seconds, so a change can take up to a minute to show.
 - The page has no script and loads nothing from another host.
-- With a Safe Browsing key, every URL on the page is checked when you save it. A URL that Google lists is refused. When Google does not answer, nothing is saved: try again in a minute.
+- With a Safe Browsing key, each new or changed URL on the page is checked when you save it. A URL that the page already has is not checked again: it was checked when it was saved. A URL that Google lists is refused. When Google does not answer, nothing is saved: try again in a minute. URLs that you saved before you set the key stay unchecked until you change them. On the Workers Free plan, add many URLs over a few saves: a save that checks 50 new URLs took about 5 ms of CPU time on a laptop (up to 10 ms with long hosts and paths), and Cloudflare can refuse a request over 10 ms. Then the save fails and you can try again with fewer new URLs.
 - While the page is the root of the domain, you cannot unpublish or delete it. Change the root first.
 - Each save is counted in the daily write budget: up to 204 rows for a page with 50 links.
 
