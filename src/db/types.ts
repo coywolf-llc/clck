@@ -241,3 +241,23 @@ export interface InviteDomainRow {
   domain_id: number;
   role: MemberRole;
 }
+
+/** A row of `import_runs` (migrations/0006_import_runs.sql). */
+export interface ImportRunRow {
+  id: number;
+  domain_id: number;
+  kind: string;
+  source: string;
+  status: string;
+  fingerprint: string;
+  settings: string;
+  report: string | null;
+  links_total: number;
+  links_done: number;
+  totals_total: number;
+  totals_done: number;
+  rows_written: number;
+  created_by: number | null;
+  created_at: number;
+  updated_at: number;
+}

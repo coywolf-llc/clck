@@ -8,6 +8,9 @@ export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
   base: "/admin/",
   plugins: [preact()],
+  // The YOURLS import runs in a module Web Worker. Vite writes it as a file of
+  // dist/admin/assets/ (never inline as a blob: or data: URL; scripts/check-build.mjs checks).
+  worker: { format: "es" },
   build: {
     outDir: fileURLToPath(new URL("../dist/admin", import.meta.url)),
     emptyOutDir: true,

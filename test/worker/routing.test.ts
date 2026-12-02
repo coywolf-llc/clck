@@ -46,13 +46,16 @@ describe("routing", () => {
 
   describe("admin shell", () => {
     it("serves the shell with security headers on the primary domain", async () => {
-      for (const path of ["/login", "/admin", "/admin/links/new"]) {
+      for (const path of ["/login", "/admin", "/admin/links/new", "/admin/import"]) {
         const res = await get(`${PRIMARY}${path}`);
         expect(res.status).toBe(200);
         expect(res.headers.get("Content-Type")).toMatch(/^text\/html/);
         expect(await res.text()).toContain('<div id="app">');
         const csp = res.headers.get("Content-Security-Policy") ?? "";
         expect(csp).toContain("script-src 'self'");
+        // The import screen's Web Worker is a same-origin file, never a blob: URL (Task 12).
+        expect(csp).toContain("worker-src 'self'");
+        expect(csp).not.toMatch(/worker-src[^;]*(blob|data):/);
         expect(csp).toContain("frame-ancestors 'none'");
         expect(csp).not.toMatch(/https?:/);
         expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");

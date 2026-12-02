@@ -52,6 +52,12 @@ const OWNER_ONLY = new Set([
   "DELETE /domains/:domainId",
   "POST /domains/:domainId/tokens",
   "DELETE /domains/:domainId/tokens/:id",
+  // The YOURLS import (Task 12).
+  "POST /domains/:domainId/import/runs",
+  "POST /domains/:domainId/import/runs/:runId/links",
+  "POST /domains/:domainId/import/runs/:runId/totals",
+  "POST /domains/:domainId/import/runs/:runId/finish",
+  "POST /domains/:domainId/import/runs/:runId/clear",
 ]);
 
 /** Bodies that make the routes for editors work. */

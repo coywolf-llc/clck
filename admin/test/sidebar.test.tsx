@@ -119,6 +119,8 @@ describe("navigation", () => {
     expect(await screen.findByRole("link", { name: "Links" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Domains and API" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Add or manage domains" })).toBeNull();
+    // Import is for the owner only too (Task 12).
+    expect(screen.queryByRole("link", { name: "Import" })).toBeNull();
     expect(screen.getByRole("link", { name: "Account" })).toBeTruthy();
     // The screen itself is not there for a user who is not the owner.
     expect(screen.queryByRole("heading", { name: "Domains and API" })).toBeNull();
@@ -135,6 +137,7 @@ describe("navigation", () => {
       "/admin/links",
       "/admin/domains",
       "/admin/users",
+      "/admin/import",
       "/admin/cloudflare",
       "/admin/account",
     ]);

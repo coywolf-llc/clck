@@ -4,6 +4,7 @@ import { inviteRoutes } from "./auth-invite";
 import { passwordRoutes } from "./auth-password";
 import { recoveryRoutes } from "./auth-recovery";
 import { cloudflareRoutes } from "./cloudflare";
+import { importRoutes } from "./import";
 import { createAdminApi } from "./index";
 import { manageRoutes } from "./manage";
 import { reportRoutes } from "./reports";
@@ -24,3 +25,5 @@ manageRoutes(adminApi);
 reportRoutes(adminApi);
 cloudflareRoutes(adminApi);
 userRoutes(adminApi);
+// After manageRoutes(): the import routes are under /domains/:domainId.
+importRoutes(adminApi);

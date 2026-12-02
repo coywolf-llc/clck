@@ -83,12 +83,16 @@ export interface DimTotal<L = number> {
 
 export interface LinkBatch {
   index: number;
+  /** The position of the first link of the batch among all links that are sent. */
+  start: number;
   links: ImportLink[];
 }
 
 /** Totals by link ID. Only for links that are `created` or `matched`. */
 export interface TotalsBatch {
   index: number;
+  /** The position of the first row of the batch among all total rows that are sent. */
+  start: number;
   days: DayTotal[];
   dims: DimTotal[];
 }
@@ -103,6 +107,11 @@ export interface ImportWriter {
 export interface ImportOptions {
   /** Totals batches that a run already wrote (resume). They are not sent again. */
   skipTotalsBatches?: number;
+  /**
+   * Total rows that a run already wrote (resume, the run's `totals_done`). A batch that ends
+   * at or before this row is not sent again.
+   */
+  skipTotalsRows?: number;
 }
 
 export interface ImportSummary {

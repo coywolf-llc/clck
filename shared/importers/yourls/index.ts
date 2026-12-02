@@ -385,15 +385,29 @@ function planLinks(
   });
   const isTaken = (slug: string) => taken.has(slug) || context.existing?.get(slug) !== undefined;
 
-  /** `keyword-1`, `keyword-2`, … : the first that is free and valid. */
-  const rename = (keyword: string): string | null => {
+  /**
+   * `keyword-1`, `keyword-2`, … : the first that is free and valid. A link of an earlier
+   * import of the same keyword (the source `yourls-import` and the same destination) is not
+   * taken: the import matches it, so a second import does not make `keyword-2`.
+   */
+  const rename = (
+    keyword: string,
+    destination: string,
+  ): { slug: string; earlier: boolean } | null => {
     for (let n = 1; n <= 1000; n++) {
       const candidate = `${keyword}-${n}`;
       if (slugProblem(candidate) !== null) return null;
       const slug = normalizeSlug(candidate, cs);
-      if (!isTaken(slug)) {
+      if (taken.has(slug)) continue;
+      const existing = context.existing?.get(slug);
+      const earlier =
+        existing !== undefined &&
+        !existing.deleted &&
+        existing.source === "yourls-import" &&
+        existing.destination === destination;
+      if (!isTaken(slug) || earlier) {
         taken.add(slug);
-        return slug;
+        return { slug, earlier };
       }
     }
     return null;
@@ -444,25 +458,32 @@ function planLinks(
     } else if (problem !== null) {
       reason = problem === "reserved" ? "reserved" : "invalid_slug";
       const choice = (problem === "reserved" ? choices.reserved : choices.invalid) ?? "skip";
+      let earlier = false;
       if (choice === "rename") {
-        slug = rename(e.keyword);
+        const r = rename(e.keyword, e.destination.destination);
+        slug = r?.slug ?? null;
+        earlier = r?.earlier ?? false;
         renamed = slug !== null;
         if (!slug) reason = "cannot_rename";
       }
-      action = slug ? "rename" : "skip";
+      action = slug ? (earlier ? "match" : "rename") : "skip";
     } else if (group && group.keep !== e.keyword) {
       reason = "case_collision";
+      let earlier = false;
       if (group.keep !== null && group.others === "rename") {
-        slug = rename(e.keyword);
+        const r = rename(e.keyword, e.destination.destination);
+        slug = r?.slug ?? null;
+        earlier = r?.earlier ?? false;
         renamed = slug !== null;
         if (!slug) reason = "cannot_rename";
       }
-      action = slug ? "rename" : "skip";
+      action = slug ? (earlier ? "match" : "rename") : "skip";
     } else {
       slug = normalizeSlug(e.keyword, cs);
     }
 
-    // A slug that is a CLCK link already. A renamed slug is never one.
+    // A slug that is a CLCK link already. A renamed slug is a free slug, or the link of an
+    // earlier import of this keyword (matched above).
     if (slug !== null && !renamed && e.destination.ok) {
       const existing = context.existing?.get(slug);
       if (existing?.deleted) {
@@ -720,7 +741,8 @@ function importLink(link: PlannedLink): ImportLink {
  * Writes a dry run: the links in batches of 100, then the totals in batches of 1,000 rows,
  * by link ID, only for links that the writer reports as `created` or `matched`. Refuses a
  * dry run with a blocker. A batch that the run already wrote is skipped with
- * `skipTotalsBatches` (links are sent again: the writer finds them as `matched`).
+ * `skipTotalsBatches` or `skipTotalsRows` (links are sent again: the writer finds them as
+ * `matched`).
  */
 export async function writeImport(
   dry: YourlsDryRun,
@@ -739,8 +761,10 @@ export async function writeImport(
 
   const ids = new Map<string, number>();
   const batches = linkBatches(planned.map(importLink));
+  let linkStart = 0;
   for (const [index, links] of batches.entries()) {
-    const results: LinkWriteResult[] = await writer.writeLinks({ index, links });
+    const results: LinkWriteResult[] = await writer.writeLinks({ index, start: linkStart, links });
+    linkStart += links.length;
     if (results.length !== links.length) {
       throw new Error("The writer must give one result for each link of a batch.");
     }
@@ -756,6 +780,7 @@ export async function writeImport(
   }
 
   const skip = options.skipTotalsBatches ?? 0;
+  const skipRows = options.skipTotalsRows ?? 0;
   const linkTotals = function* () {
     for (const link of planned) {
       const id = ids.get(link.slug as string);
@@ -764,10 +789,11 @@ export async function writeImport(
   };
   for (const batch of totalsBatches(linkTotals())) {
     const index = summary.totalsBatches;
+    const start = summary.totalsRows;
     summary.totalsBatches += 1;
     summary.totalsRows += batch.days.length + batch.dims.length;
-    if (index < skip) continue;
-    await writer.writeTotals({ index, days: batch.days, dims: batch.dims });
+    if (index < skip || summary.totalsRows <= skipRows) continue;
+    await writer.writeTotals({ index, start, days: batch.days, dims: batch.dims });
     summary.totalsBatchesSent += 1;
   }
   return summary;

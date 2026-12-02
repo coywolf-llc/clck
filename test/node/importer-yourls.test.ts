@@ -938,6 +938,47 @@ describe("YOURLS importer: writing", () => {
     expect(again.sent.links).toEqual(first.sent.links);
   });
 
+  it("goes on after the total rows that a run wrote (skipTotalsRows)", async () => {
+    const dry = await dryRun(input(bigDump(40, 30)), settings(), context());
+    const first = fakeWriter();
+    await writeImport(dry, first.writer);
+    // 40 links × 30 days × 3 rows = 3,600 rows.
+    expect(first.sent.totals.map((b) => b.start)).toEqual([0, 1000, 2000, 3000]);
+    expect(first.sent.links.map((b) => b.start)).toEqual([0]);
+    const again = fakeWriter();
+    await writeImport(dry, again.writer, { skipTotalsRows: 2000 });
+    expect(again.sent.totals.map((b) => b.index)).toEqual([2, 3]);
+    // A batch that is not complete is sent again.
+    const partly = fakeWriter();
+    await writeImport(dry, partly.writer, { skipTotalsRows: 1999 });
+    expect(partly.sent.totals.map((b) => b.index)).toEqual([1, 2, 3]);
+  });
+
+  it("matches the renamed link of an earlier import, so a second import makes no -2", async () => {
+    const s = settings({ choices: { reserved: "rename" } });
+    const first = await dryRun(input(BASIC), s, context());
+    const admin = planned(first, "admin");
+    expect(admin).toMatchObject({ action: "rename", slug: "admin-1" });
+    const ours = new Map([
+      [
+        "admin-1",
+        { destination: admin.destination as string, source: "yourls-import", deleted: false },
+      ],
+    ]);
+    const second = await dryRun(input(BASIC), s, context({ existing: ours }));
+    expect(planned(second, "admin")).toMatchObject({ action: "match", slug: "admin-1" });
+    expect(second.report.counts.match).toBe(first.report.counts.match + 1);
+    // Another link with that slug, or a deleted one, is taken: the rename goes on to -2.
+    for (const taken of [
+      { destination: "https://elsewhere.example/", source: "admin", deleted: false },
+      { destination: admin.destination as string, source: "yourls-import", deleted: true },
+    ]) {
+      const other = new Map([["admin-1", taken]]);
+      const third = await dryRun(input(BASIC), s, context({ existing: other }));
+      expect(planned(third, "admin")).toMatchObject({ action: "rename", slug: "admin-2" });
+    }
+  });
+
   it("refuses a writer that loses a result, and runs import and sync from the file", async () => {
     const dry = await dryRun(input(BASIC), settings(), context());
     const broken: ImportWriter = { writeLinks: async () => [], writeTotals: async () => {} };

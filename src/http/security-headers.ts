@@ -15,6 +15,9 @@ const COMMON: Record<string, string> = {
 export const ADMIN_CSP = [
   "default-src 'self'",
   "script-src 'self'",
+  // The YOURLS import parses the dump in a module Web Worker, a file of /admin/assets/.
+  // Never blob: (scripts/check-build.mjs checks the build).
+  "worker-src 'self'",
   "style-src 'self'",
   "img-src 'self' data: blob:",
   "font-src 'self'",

@@ -172,6 +172,13 @@ export function deleteDomainStatements(db: D1Database, domainId: number): D1Prep
     stmt(db, `DELETE FROM settings WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
     stmt(
       db,
+      `DELETE FROM import_runs WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(
+      db,
       `DELETE FROM domains WHERE id = ? AND is_primary = 0
        AND NOT EXISTS (SELECT 1 FROM links WHERE domain_id = ?)`,
       domainId,
@@ -182,7 +189,7 @@ export function deleteDomainStatements(db: D1Database, domainId: number): D1Prep
 
 /**
  * Deletes a domain that has no links (deleted links count too): its API tokens, its
- * settings, its memberships and invite roles, and the domain row. Returns false when the domain has links or is primary.
+ * settings, its memberships and invite roles, its import runs, and the domain row. Returns false when the domain has links or is primary.
  */
 export async function deleteDomainWithoutLinks(db: D1Database, domainId: number): Promise<boolean> {
   if (await domainHasLinks(db, domainId)) return false;

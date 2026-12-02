@@ -442,6 +442,46 @@ const SEED: Record<string, Row[]> = {
     { invite_id: 2, domain_id: 1, role: "editor" },
     { invite_id: 2, domain_id: 2, role: "viewer" },
   ],
+
+  // migrations/0006_import_runs.sql
+  import_runs: [
+    {
+      id: 1,
+      domain_id: 1,
+      kind: "yourls",
+      source: "admin",
+      status: "done",
+      fingerprint: "a".repeat(64),
+      settings: '{"prefix":"yourls_","convert":62}',
+      report: '{"counts":{"links":1}}',
+      links_total: 1,
+      links_done: 1,
+      totals_total: 4,
+      totals_done: 4,
+      rows_written: 13,
+      created_by: 1,
+      created_at: T + 5,
+      updated_at: T + 6,
+    },
+    {
+      id: 2,
+      domain_id: 2,
+      kind: "yourls",
+      source: "cli",
+      status: "paused",
+      fingerprint: "b".repeat(64),
+      settings: '{"prefix":"yo_","convert":36}',
+      report: null,
+      links_total: 2,
+      links_done: 0,
+      totals_total: 0,
+      totals_done: 0,
+      rows_written: 0,
+      created_by: null,
+      created_at: T + 7,
+      updated_at: T + 7,
+    },
+  ],
 };
 
 /**

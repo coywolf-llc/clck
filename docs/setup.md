@@ -532,19 +532,72 @@ Each `stats` or `db-stats` call reads about two rows for each link of the domain
 
 ## Import from YOURLS
 
-> This section describes Phase 2. The import screen in the admin and the import script (`npm run import:yourls`) arrive in Phase 2. They do not work yet.
+Only the owner imports. Import YOURLS into a domain before the domain points to CLCK, so the old short links keep working when you switch.
 
-For a small database, use **Import** in the admin. Upload a `mysqldump` file.
+### 1. Make a dump of the YOURLS database
 
-For a large database, use the command line:
+On the YOURLS server, make a `mysqldump` file of the three YOURLS tables. Use your own database user and name. If your table prefix is not `yourls_`, change the table names.
 
 ```sh
-npm run import:yourls -- --file yourls.sql --prefix yourls_ --timezone America/Chicago --dry-run
+mysqldump --single-transaction --no-tablespaces --default-character-set=utf8mb4 \
+  -u USER -p DATABASE yourls_url yourls_log yourls_options > yourls.sql
 ```
 
-Read the dry-run report. Then run the command again without `--dry-run`.
+Then find the time zone of the YOURLS database:
 
-IP address columns are not read.
+```sh
+mysql -u USER -p -e "SELECT @@global.time_zone, @@system_time_zone;"
+```
+
+If the first value is `SYSTEM`, the time zone is the second value. Note it. For example `America/Chicago`, or `UTC`.
+
+### 2. Run the dry run in the admin
+
+1. Open **Import** in the admin.
+2. Choose the domain in **Import into**.
+3. Choose the `yourls.sql` file. The file is read in your browser. It is not uploaded, so the IP address columns of YOURLS never leave your computer.
+4. Check the settings:
+   - **Table prefix**: as found in the dump.
+   - **YOURLS_URL_CONVERT**: the value in the `config.php` of YOURLS. `36` means lowercase slugs, `62` means case-sensitive slugs.
+   - **PHP time zone**: `UTC`. YOURLS sets PHP to UTC. Change it only when a plugin changed the time zone of YOURLS.
+   - **MySQL time zone**: the time zone from step 1. It sets the dates of the links.
+   - **Also import devices, browsers, and operating systems**: optional. Referrer hosts and countries are always imported.
+   - **Rows to write each day**: optional. Leave it empty to use what the write budget of the day allows.
+5. Select **Run the dry run**. The dry run writes nothing.
+
+Read the report:
+
+- **Needs a decision**: slugs that are reserved paths (for example `admin`), and slugs with characters that CLCK does not allow. Choose **Skip these** or **Rename with a -1 suffix**. On a domain that is not case-sensitive, two keywords that are the same in lowercase (for example `Abc` and `abc`) need a choice too: choose the keyword that keeps the slug. To import both, make the domain case-sensitive in **Domains and API** before it has links.
+- Destinations that are not `http` or `https` are skipped. A slug that is already a CLCK link keeps the CLCK link, and it gets no imported clicks.
+- **Dates and times**: check that the times in UTC are right. A wrong MySQL time zone moves the date of every link.
+- **Active YOURLS plugins**: what CLCK does instead of each plugin.
+
+After you change a choice or a setting, select **Run the dry run again**. **Download dry-run report (CSV)** saves the report with one line for each link.
+
+### 3. Import
+
+Select **Import**. The admin asks you to sign in again when your sign-in is older than 15 minutes.
+
+- The links are made with the source `yourls-import`. The click log becomes daily click totals for each link. Raw clicks are not imported. IP addresses are not read, and user agents are read only to find bots.
+- The YOURLS click counter of a link minus its log rows is kept as a starting number, so the all-time clicks of each link stay the same.
+- Slugs that YOURLS gave out before (below `next_id`) and that are no longer links are never given to a new link.
+- The import writes inside the write budget of the day (see [Plan limits](#plan-limits)). On the Free plan, a large import takes more than one day. When the limit of the day is reached, the screen says so. After 00:00 UTC, open **Import**, choose the same file with the same settings, run the dry run, and select **Resume the import**.
+
+The import is safe to run again. Links are matched on the domain and the slug, and the numbers are set, not added. A second import of the same file changes nothing.
+
+An import of another file, or of the same file with other settings, first removes the imported clicks of the earlier import. You type the domain name to confirm.
+
+### 4. Verify and cut over
+
+Check a few links in the links list and their reports. Then point the domain to CLCK (see [Add more domains](#add-more-domains)). YOURLS users are not imported. Invite them in **Users** (see [Invite users](#invite-users)).
+
+### Remove imported clicks
+
+**Import** shows **Remove imported clicks** when a domain has imported clicks. Type the domain name to confirm. Every imported click number of the domain becomes 0. The imported links stay, and the clicks that CLCK recorded stay.
+
+### Large databases
+
+The command-line importer (`npm run import:yourls`) for large dumps is not built yet. The admin import reads a dump of about 50 MB in the browser.
 
 ## Update
 
@@ -654,7 +707,9 @@ npm run deploy
 | The domain shows a certificate error | The certificate is not issued yet | Wait 5 minutes. |
 | Passkey sign-in fails | You opened the sign-in page on a different domain | Use `https://<primary-domain>/login`. |
 | The root of a domain redirects to an old URL | The browser keeps 301 redirects in its cache | Change the root redirect to 302. Clear the browser cache. |
-| (Phase 2) An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | Rename the slug in the import dry run. |
+| An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | In the dry run, choose **Rename with a -1 suffix**, or **Skip these**. |
+| The import says "Today's limit is reached" | The import reached the write budget of the day | After 00:00 UTC, choose the same file with the same settings and select **Resume the import**. See [Import from YOURLS](#import-from-yourls). |
+| The import asks to remove the clicks of an earlier import | The domain has the imported clicks of another file, or of other settings | Type the domain name. The old numbers are removed first, so no old number stays. |
 | Clicks of today are not counted after some time | The click limit (`MAX_CLICKS_PER_DAY`) or the write budget (`D1_WRITE_BUDGET`) was reached. Redirects still work. | Wait until 00:00 UTC. If it happens often, see [Plan limits](#plan-limits). |
 | Every redirect fails until 00:00 UTC | The account reached a D1 daily limit. The writes and reads of other D1 databases in the account count too. | Lower `D1_WRITE_BUDGET` by the rows that the other databases write each day. Or use the Workers Paid plan. |
 | The admin says that the daily job is late, behind, or has a step that failed | The daily job stopped at a limit, D1 refused a query, or the job did not run | Read the result of the last run. See [The daily job](#the-daily-job). |

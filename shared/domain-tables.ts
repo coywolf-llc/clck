@@ -10,4 +10,5 @@ export const DOMAIN_TABLES = [
   "daily_dim_stats",
   "daily_domain_stats",
   "link_totals",
+  "import_runs",
 ] as const;

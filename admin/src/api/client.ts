@@ -5,6 +5,8 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** For `429`: when to try again (ISO 8601), from the answer. */
+    readonly retryAt: string | null = null,
   ) {
     super(message);
   }
@@ -39,11 +41,14 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     data = null;
   }
   if (!res.ok) {
-    const error = (data as { error?: { code?: string; message?: string } } | null)?.error;
+    const error = (
+      data as { error?: { code?: string; message?: string; retryAt?: unknown } } | null
+    )?.error;
     throw new ApiError(
       res.status,
       error?.code ?? "error",
       error?.message ?? "Something went wrong. Try again.",
+      typeof error?.retryAt === "string" ? error.retryAt : null,
     );
   }
   return data as T;

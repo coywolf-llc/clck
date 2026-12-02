@@ -6,6 +6,7 @@ import { Sidebar } from "./components/sidebar";
 import { Account } from "./screens/Account";
 import { Cloudflare } from "./screens/Cloudflare";
 import { Domains } from "./screens/Domains";
+import { Import } from "./screens/Import";
 import { Invite } from "./screens/Invite";
 import { LinkDetail } from "./screens/LinkDetail";
 import { LinkForm } from "./screens/LinkForm";
@@ -115,6 +116,12 @@ function Screen() {
     return (
       <OwnerOnly>
         <Users />
+      </OwnerOnly>
+    );
+  if (path === "/admin/import")
+    return (
+      <OwnerOnly>
+        <Import />
       </OwnerOnly>
     );
   if (path === "/admin/account") return <Account />;

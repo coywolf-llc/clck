@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import { isSequentialKeyword } from "../../shared/importers/yourls/keywords";
 import {
   checkDestination as checkDestinationRule,
   checkUtm,
@@ -20,6 +21,7 @@ import {
   slugProblem,
 } from "../../shared/slug";
 import { UTM_FIELDS, type Utm, type UtmInput } from "../../shared/utm";
+import { yourlsReservation } from "../db/import-runs";
 import {
   findLinkByExternalKey,
   findLinkById,
@@ -192,9 +194,29 @@ export type SlugCheck =
   | { available: true; slug: string }
   | {
       available: false;
-      reason: "taken" | "taken_deleted" | "reserved" | "invalid";
+      reason: "taken" | "taken_deleted" | "taken_yourls" | "reserved" | "invalid";
       message: string;
     };
+
+/** The text for a slug that YOURLS gave out before (Q54). */
+export const YOURLS_KEYWORD_TEXT =
+  "The YOURLS install of this domain gave out this slug before. It cannot be used again.";
+
+/**
+ * True when YOURLS could have given out the slug before an import (its number is below the
+ * stored `next_id`, Q54). Such a slug that is not a link stays unused, so an old short link
+ * never points to a new place. Domains without an import have no numbers.
+ */
+async function isYourlsKeyword(db: D1Database, domain: DomainRow, slug: string): Promise<boolean> {
+  const reservation = await yourlsReservation(db, domain.id);
+  if (!reservation) return false;
+  return isSequentialKeyword(
+    slug,
+    reservation.nextId,
+    reservation.convert,
+    domain.case_sensitive === 1,
+  );
+}
 
 /** "Available", or the reason a slug cannot be used on this domain. */
 export async function checkSlug(
@@ -217,6 +239,9 @@ export async function checkSlug(
           reason: "taken_deleted",
           message: "This slug belonged to a deleted link. It cannot be used again.",
         };
+  }
+  if (await isYourlsKeyword(db, domain, normalized)) {
+    return { available: false, reason: "taken_yourls", message: YOURLS_KEYWORD_TEXT };
   }
   return { available: true, slug: normalized };
 }
@@ -274,14 +299,32 @@ export async function createLink(
   if (wanted !== null) {
     const check = await checkSlug(db, domain, wanted);
     if (!check.available) {
-      const status = check.reason === "taken" || check.reason === "taken_deleted" ? 409 : 400;
+      const status =
+        check.reason === "taken" ||
+        check.reason === "taken_deleted" ||
+        check.reason === "taken_yourls"
+          ? 409
+          : 400;
       throw new ServiceError(status, `slug_${check.reason}`, check.message, "slug");
     }
   }
 
+  // A random slug that YOURLS gave out before (Q54) is not used: another one is tried.
+  const reservation = wanted === null ? await yourlsReservation(db, domain.id) : null;
   for (let attempt = 0; attempt < 5; attempt++) {
     const slug =
       wanted !== null ? normalizeSlug(wanted, domain.case_sensitive === 1) : randomSlug();
+    if (
+      reservation &&
+      isSequentialKeyword(
+        slug,
+        reservation.nextId,
+        reservation.convert,
+        domain.case_sensitive === 1,
+      )
+    ) {
+      continue;
+    }
     try {
       const link = await insertLink(db, domain.id, { ...base, slug }, tags, Date.now());
       return { link, tags, created: true };
