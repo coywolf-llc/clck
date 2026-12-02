@@ -8,6 +8,7 @@ import { CopyButton, copyWhenReady } from "../components/copy";
 import { ConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { QrDialog, type QrTarget } from "../components/qr";
 import { TableWrap } from "../components/table";
 import { type LinkItem, type MadeLinks, makeLinksMessage, SOURCE_LABELS } from "../links";
 import {
@@ -70,6 +71,8 @@ export function Links() {
   const requestId = useRef(0);
   const [failed, setFailed] = useState<string | null>(null);
   const [toDelete, setToDelete] = useState<LinkItem | null>(null);
+  // The link whose QR code the dialog shows (Main.dc.html).
+  const [qrFor, setQrFor] = useState<QrTarget | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const all = active === "all";
   const query = q.trim().length >= SEARCH_MIN ? q.trim() : "";
@@ -342,7 +345,17 @@ export function Links() {
                           /{link.slug}
                         </a>
                       )}
-                      <CopyButton text={link.short_url} label="Copy" small />
+                      <div class="cluster-sm">
+                        <CopyButton text={link.short_url} label="Copy" small />
+                        <button
+                          type="button"
+                          class="button small"
+                          aria-haspopup="dialog"
+                          onClick={() => setQrFor({ url: link.short_url, slug: link.slug })}
+                        >
+                          QR code<span class="visually-hidden"> for /{link.slug}</span>
+                        </button>
+                      </div>
                       {link.channel ? (
                         <span class="small muted">Channel link: {link.channel}</span>
                       ) : null}
@@ -408,6 +421,8 @@ export function Links() {
           {loadingMore ? "Loading more links…" : "Show more links"}
         </button>
       ) : null}
+
+      <QrDialog link={qrFor} onClose={() => setQrFor(null)} />
 
       <ConfirmDialog
         open={toDelete !== null}

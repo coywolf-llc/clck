@@ -1031,13 +1031,51 @@
     background: var(--surface-sunk);
     border-radius: var(--radius-control);
   }
+
+  /* QR codes (Q91): the drawing beside its buttons when there is room, and "Customize"
+     below. The code is black on white in every theme and in forced colors, so it always
+     scans. Its quiet zone is part of the drawing. */
   .qr {
-    inline-size: 12rem;
-    block-size: 12rem;
-    image-rendering: pixelated;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-4);
+  }
+  .qr-code {
+    display: block;
+    flex: none;
+    max-inline-size: 100%;
+    block-size: auto;
     background: #fff;
-    padding: var(--space-2);
     border: 1px solid var(--border);
     border-radius: var(--radius-control);
+    forced-color-adjust: none;
+  }
+  .qr-actions {
+    flex: 1 1 9rem;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
+  }
+  /* Off until the link is saved: still focusable, so the hint is read (aria-disabled). */
+  .qr-actions .button[aria-disabled="true"] {
+    cursor: not-allowed;
+    color: var(--text-muted);
+    background: var(--surface-sunk);
+    border-style: dashed;
+  }
+  .qr-options {
+    flex: 1 1 100%;
+  }
+  .qr-options > summary {
+    inline-size: fit-content;
+    min-block-size: 1.5rem;
+    color: var(--accent);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .qr-options[open] > summary {
+    margin-block-end: var(--space-3);
   }
 }

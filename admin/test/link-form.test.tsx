@@ -83,8 +83,8 @@ async function fillBasics(slug: string | null) {
 
 /** The short links of "Links to create", in order. */
 function previewShorts(): string[] {
-  const aside = screen.getByRole("complementary", { name: "Links to create" });
-  return [...aside.querySelectorAll(".preview-item .slug")].map((e) => e.textContent ?? "");
+  const card = screen.getByRole("region", { name: "Links to create" });
+  return [...card.querySelectorAll(".preview-item .slug")].map((e) => e.textContent ?? "");
 }
 
 describe("the preview of the new-link form matches the server (test/fixtures/channel-links.ts)", () => {
@@ -412,7 +412,8 @@ describe("edit a link in a group", () => {
     expect(screen.getByLabelText("None")).toBeTruthy();
     expect(screen.getByLabelText("Manual")).toBeTruthy();
     expect(screen.queryByRole("group", { name: /Also make one link/ })).toBeNull();
-    expect(screen.queryByRole("complementary", { name: "Links to create" })).toBeNull();
+    expect(screen.queryByRole("complementary", { name: "Preview" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Links to create" })).toBeNull();
     // An edit needs no templates.
     expect(calls.some((c) => c.path.includes("utm-templates"))).toBe(false);
   });

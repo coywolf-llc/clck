@@ -541,6 +541,32 @@ A domain can have at most 20 channels and 50 templates. When you delete a channe
 
 The REST API lists the templates and channels of a domain at `GET https://<domain>/api/v1/utm-templates`. The token needs the `links:read` scope.
 
+## QR codes
+
+Every link has a QR code. The admin makes it in your browser: no request leaves the browser for it, and no other service sees the link. The code holds the short URL, for example `https://clck.io/emdash-review`.
+
+Where to find it:
+
+- **Links**: select **QR code** in the row of a link.
+- **Link analytics**: select **QR code** next to **Copy short link**. In the **Channel links** card, each link of the group has its own **QR code** button.
+- **New link**: the side column shows the code while the custom slug is **Available**. It is a preview: the download buttons work only after you save the link, so a printed code never points to a slug that is not saved. A random slug is made when you save, so its code is in **Links** after the save.
+
+**Download SVG** saves a vector file, for print. **Download PNG** saves an image. The file name is `<domain>-<slug>.svg` or `.png`, for example `clck.io-emdash-review.png`.
+
+**Customize** has three settings:
+
+| Setting | Choices | Default |
+|---|---|---|
+| Error correction | Low (7%), Medium (15%), Quartile (25%), High (30%). A higher level still scans when part of the code is covered or damaged. The code gets more modules. | Medium |
+| PNG size | 256, 512, 1,024, or 2,048 pixels | 1,024 |
+| Quiet zone | 4 to 10 modules: the white margin around the code. Scanners need at least 4. | 4 |
+
+The PNG size is a target. Each module is a whole number of pixels, so the image is never blurred, and the file can be a little smaller than the size you chose. The text next to **Download PNG** shows the real size, for example "PNG, 1,014 × 1,014 pixels". A code is always black on white, with no colors and no logo, so that phones can read it. Scan a code with a phone before you print it.
+
+The PNG file needs a current browser (it uses `CompressionStream`). In an older browser, the admin says that it cannot make a PNG file, and the SVG file still works.
+
+The QR code of the authenticator app on the **Account** screen only shows on the screen. It has no download, because it holds the secret of the app.
+
 ## Connect EmDash (Coywolf Pack)
 
 1. In the admin, go to **Domains and API** and select **Settings** for the domain.

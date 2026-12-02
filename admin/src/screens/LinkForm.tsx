@@ -10,6 +10,7 @@ import { ChannelPicker, channelBoxId } from "../components/channel-picker";
 import { FormDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { QrCode } from "../components/qr";
 import {
   checkDraft,
   draftFromUtm,
@@ -408,6 +409,11 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
 
   const base = shortBase(me, domain.hostname);
   const count = preview.length;
+  // The QR preview (Q91): only for a custom slug that the slug check says is available.
+  const qrSlug =
+    customSlug && slugState.state === "ok"
+      ? normalizeSlug(slug.trim(), domain.caseSensitive)
+      : null;
   const modes: [UtmMode, string][] = editing
     ? [
         ["none", "None"],
@@ -711,7 +717,13 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
           ) : null}
         </div>
 
-        {editing ? null : <LinksToCreate hostname={domain.hostname} links={preview} />}
+        {editing ? null : (
+          <LinksToCreate
+            hostname={domain.hostname}
+            links={preview}
+            qr={qrSlug === null ? null : { url: `${base}/${qrSlug}`, slug: qrSlug }}
+          />
+        )}
 
         <div class="link-form-actions cluster">
           <button type="submit" class="button primary" aria-disabled={busy ? "true" : undefined}>
@@ -838,12 +850,20 @@ function TemplateChoice(props: {
   );
 }
 
-/** "Links to create" (Create.dc.html): the short and the final URL of every new link. */
-function LinksToCreate(props: { hostname: string; links: PreviewLink[] }) {
+/**
+ * The side column of a new link (Create.dc.html): "Links to create", with the short and the
+ * final URL of every new link, and the QR code of the main link as a preview.
+ */
+function LinksToCreate(props: {
+  hostname: string;
+  links: PreviewLink[];
+  /** The main link when its custom slug is available, or null. */
+  qr: { url: string; slug: string } | null;
+}) {
   const random = props.links[0]?.random ?? false;
   return (
-    <aside class="link-form-side" aria-labelledby="preview-title">
-      <section class="card stack-sm">
+    <aside class="link-form-side stack" aria-label="Preview">
+      <section class="card stack-sm" aria-labelledby="preview-title">
         <h2 id="preview-title">Links to create</h2>
         <ul class="preview-list">
           {props.links.map((l) => (
@@ -870,6 +890,19 @@ function LinksToCreate(props: { hostname: string; links: PreviewLink[] }) {
             <code>{"{slug}"}</code> stands for the random slug. It is made when you save.
           </p>
         ) : null}
+      </section>
+      <section class="card stack-sm" aria-labelledby="qr-title">
+        <h2 id="qr-title">QR code</h2>
+        {props.qr ? (
+          // A preview: the downloads work after the save, so nobody prints a code for a
+          // slug that is not saved yet (Q91).
+          <QrCode mode="link" url={props.qr.url} slug={props.qr.slug} saved={false} />
+        ) : (
+          <p class="muted small">
+            The QR code of the link shows here when you type a custom slug that is available. After
+            the save, every link has its QR code in Links and in its report.
+          </p>
+        )}
       </section>
     </aside>
   );

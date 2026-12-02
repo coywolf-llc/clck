@@ -528,12 +528,21 @@ describe("channel links card (Q93)", () => {
     expect(calls.some((c) => c.method === "POST")).toBe(false);
   });
 
-  it("shows a viewer the card and no buttons", async () => {
+  it("shows a viewer the card with no change buttons, and a QR code for each link", async () => {
     const { calls } = mockApi(groupRoutes(memberMe({ 1: "viewer" })));
     render(<App />);
     const card = await screen.findByRole("region", { name: "Channel links" });
     expect(within(card).getAllByRole("row")).toHaveLength(5);
-    expect(within(card).queryByRole("button")).toBeNull();
+    // A QR code only reads the short link, so a viewer has it too (Task 8).
+    expect(
+      within(card)
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual([
+      "QR code for links.example.com/spring",
+      "QR code for links.example.com/spring-bs",
+      "QR code for links.example.com/spring-nl",
+    ]);
     expect(calls.some((c) => c.path === "/domains/1/channels")).toBe(false);
   });
 

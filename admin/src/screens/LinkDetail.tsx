@@ -16,6 +16,7 @@ import { DateRange, presetRange, type RangeChoice } from "../components/date-ran
 import { FormDialog } from "../components/dialog";
 import { ErrorSummary, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { QrDialog, type QrTarget } from "../components/qr";
 import { TableWrap } from "../components/table";
 import {
   type LinkItem,
@@ -160,6 +161,8 @@ export function LinkDetail(props: { id: number }) {
   const [failed, setFailed] = useState<{ status: number; message: string } | null>(null);
   // Goes up after "Add channel", so the report reads again (a change clears its memory).
   const [version, setVersion] = useState(0);
+  // The link whose QR code the dialog shows: this link or a link of its group.
+  const [qrFor, setQrFor] = useState<QrTarget | null>(null);
 
   const base = active === "all" ? null : `/domains/${active}/links/${props.id}`;
   const days = choice === "24h" ? null : choice === "custom" ? custom : presetRange(choice, today);
@@ -209,7 +212,7 @@ export function LinkDetail(props: { id: number }) {
   return (
     <section class="stack" aria-labelledby="page-title">
       <BackLink />
-      <LinkHeader link={report?.link ?? null} canEdit={canEditLinks} />
+      <LinkHeader link={report?.link ?? null} canEdit={canEditLinks} onQr={setQrFor} />
 
       {failed ? (
         <p class="error-text" role="alert">
@@ -260,6 +263,7 @@ export function LinkDetail(props: { id: number }) {
                 canEdit={canEditLinks}
                 period={isHours(report) ? "the last 24 hours" : `these ${report.days} days`}
                 withBots={report.bots_included}
+                onQr={setQrFor}
                 onAdded={(text) => {
                   setVersion((v) => v + 1);
                   toast(text);
@@ -277,6 +281,7 @@ export function LinkDetail(props: { id: number }) {
       ) : !failed ? (
         <p class="muted">Loading the report…</p>
       ) : null}
+      <QrDialog link={qrFor} onClose={() => setQrFor(null)} />
     </section>
   );
 }
@@ -293,7 +298,11 @@ function BackLink() {
  * The heading and the facts of the link. The heading is one element from the first render
  * on, so focus moves to it one time on a route change, not again when the report arrives.
  */
-function LinkHeader(props: { link: LinkItem | null; canEdit: boolean }) {
+function LinkHeader(props: {
+  link: LinkItem | null;
+  canEdit: boolean;
+  onQr: (link: QrTarget) => void;
+}) {
   const { link } = props;
   if (!link) {
     return (
@@ -327,6 +336,14 @@ function LinkHeader(props: { link: LinkItem | null; canEdit: boolean }) {
       </div>
       <div class="cluster">
         <CopyButton text={link.short_url} label="Copy short link" />
+        <button
+          type="button"
+          class="button"
+          aria-haspopup="dialog"
+          onClick={() => props.onQr({ url: link.short_url, slug: link.slug })}
+        >
+          QR code
+        </button>
         {props.canEdit ? (
           <a class="button primary" href={`/admin/links/${link.id}`}>
             Edit link
@@ -531,6 +548,7 @@ function ChannelLinks(props: {
   canEdit: boolean;
   period: string;
   withBots: boolean;
+  onQr: (link: QrTarget) => void;
   onAdded: (text: string) => void;
 }) {
   const { group, link, canEdit, domainId } = props;
@@ -646,6 +664,17 @@ function ChannelLinks(props: {
                             {l.channel === null ? "Main link" : (l.channel_name ?? l.channel)}
                             {l.id === link.id ? " · this report" : ""}
                           </span>
+                          <div>
+                            <button
+                              type="button"
+                              class="button small"
+                              aria-haspopup="dialog"
+                              onClick={() => props.onQr({ url: l.short_url, slug: l.slug })}
+                            >
+                              QR code
+                              <span class="visually-hidden"> for {shortText(l.short_url)}</span>
+                            </button>
+                          </div>
                         </div>
                       </td>
                       <td>
