@@ -2048,6 +2048,18 @@ describe("daily job: ended app grants (Phase 6, Task 14)", () => {
     expect([grantEnded, refreshEnded, codeEnded].some((id) => left.some((r) => r.id === id))).toBe(
       false,
     );
+    // The live grant whose code was exchanged and expired long ago keeps its tokens and loses
+    // the code (review O3). A code that expired less than a day ago stays for now.
+    expect(
+      await rows(
+        "SELECT id, code_hash, code_challenge, access_hash FROM oauth_grants WHERE id IN (?, ?) ORDER BY id",
+        live,
+        usedCode,
+      ),
+    ).toEqual([
+      { id: live, code_hash: "code-k1", code_challenge: "challenge", access_hash: "at-k1" },
+      { id: usedCode, code_hash: null, code_challenge: null, access_hash: "at-k4" },
+    ]);
     expect((await cronStatus())?.steps).toEqual(ALL_OK);
     // The usage rows stay (they belong to the user and the domain, not to a grant). No audit row:
     // a grant that ended by itself is not an event.

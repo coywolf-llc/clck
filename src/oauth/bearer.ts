@@ -93,7 +93,12 @@ export interface CallNeeds {
   now: number;
 }
 
-/** The role of the user of a grant now, or null when the user may not use it (Q161). */
+/**
+ * The role of the user of a grant now, or null when the user may not use it (Q161).
+ * `member_role` is null too when the role row is newer than the grant (Phase 6 review, O1,
+ * `roleBeforeGrantSql()` in src/db/oauth-grants.ts): a role that came back does not revive a
+ * grant. The REST API and the MCP endpoint both decide with this function.
+ */
 function roleOf(g: AccessCheck): GrantRole | null {
   if (g.user_role === "owner") return "owner";
   if (g.app_members !== 1) return null;

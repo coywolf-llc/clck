@@ -1,6 +1,7 @@
 import {
   type AccessCheck,
   accessCheckStatement,
+  roleBeforeGrantSql,
   type SwitchKey,
   switchOnSql,
 } from "./oauth-grants";
@@ -127,6 +128,7 @@ const LIMIT_SQL = `UPDATE oauth_usage
              OR (c.members = 1
                  AND EXISTS (SELECT 1 FROM user_domains ud
                              WHERE ud.user_id = g.user_id AND ud.domain_id = ?1
+                               AND ${roleBeforeGrantSql("ud", "g.created_at")}
                                AND (?5 <> 'links:write' OR ud.role = 'editor')))))
     AND ${switchOnSql("0", "oauth")}
     AND (?4 <> 'mcp' OR ${switchOnSql("?1", "mcp")})

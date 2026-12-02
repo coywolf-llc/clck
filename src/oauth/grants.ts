@@ -10,15 +10,17 @@ import {
   updateClientStatement,
 } from "../db/oauth-clients";
 import {
-  type DomainGrantCount,
   domainsWithClientGrants,
   endGrantSetStatements,
+  endUserGrantsStatements,
   GRANT_DELETE_STEP,
   type GrantSet,
   grantRedirects,
+  type UserGrantReads,
 } from "../db/oauth-grants";
 import type { OAuthClientRow } from "../db/types";
 import { budgetReached } from "../links/create-many";
+import { ServiceError } from "../links/service";
 
 /*
  * The steps that end many grants of an app (docs/plan-phase-6.md, "Deletes of many grants"):
@@ -36,7 +38,33 @@ import { budgetReached } from "../links/create-many";
 /** The answer of one request of a step: the work is done, or grants are left. */
 export type StepResult<T> = { done: true; value: T } | { done: false; left: number };
 
-/** Runs a batch whose first statement may be the budget gate: a refused gate is `429`. */
+/**
+ * A batch failed at a constraint that is not the budget gate (Phase 6 review, O4): a foreign
+ * key or a unique index, because a row changed between the caller's read and its batch. D1
+ * rolled the batch back, so nothing was written. A caller that can read why catches it and
+ * gives the reason (`202` while grants are left); else this `409` is the answer.
+ */
+export class StepRace extends ServiceError {
+  constructor() {
+    super(
+      409,
+      "changed",
+      "Something changed at the same time, and nothing was written. Run the step again.",
+    );
+  }
+}
+
+/**
+ * The constraint that the budget gate fails at: the CHECK of `write_usage.clicks_stopped`
+ * (`apiBudgetGate()` tries to write `2`). No other statement of a step writes that column.
+ */
+const GATE_FAILED = /CHECK constraint failed: clicks_stopped/i;
+
+/**
+ * Runs a batch whose first statement may be the budget gate. Only the gate's own constraint is
+ * `429 budget_reached`. Any other constraint is a `StepRace`: never the budget text, and never
+ * a `Retry-After` of tomorrow.
+ */
 export async function runGated(
   db: D1Database,
   statements: D1PreparedStatement[],
@@ -45,7 +73,8 @@ export async function runGated(
   try {
     return await db.batch(statements);
   } catch (e) {
-    if (e instanceof Error && /constraint failed/i.test(e.message)) throw budgetReached(now);
+    if (e instanceof Error && GATE_FAILED.test(e.message)) throw budgetReached(now);
+    if (e instanceof Error && /constraint failed/i.test(e.message)) throw new StepRace();
     throw e;
   }
 }
@@ -215,48 +244,41 @@ export async function changeAppStep(
   return { done: true, value: row };
 }
 
-/** One request of a step that ends the grants of a user on some domains. */
-export interface UserGrantStep {
-  /** The counted steps, each with its budget gate, for the caller's batch. */
-  statements: D1PreparedStatement[];
-  /** The grants that the statements end, and the grants that are left for the next request. */
-  ended: number;
-  left: number;
-}
-
 /**
- * The statements that end the grants of a user on the domains of `pending` (from
- * `domainsWithUserGrants()`), one domain after the other, at most `GRANT_DELETE_STEP` grants in
- * one request ("Deletes of many grants"): the removal of a user, and the removal of the user's
- * role on a domain. Each domain is one counted step (`endGrantSetStatements()`: the budget gate,
- * one `oauth_grants_ended` row with the user's email address and the hostname, the delete, and
- * the rows in `api_rows`). A domain has at most `GRANTS_PER_USER_DOMAIN` grants of a user, so a
- * request takes whole domains. The caller runs them with `runGated()`.
+ * The statements that end the grants of a user when roles go (Phase 6 review, O1 and O2), for
+ * the caller's batch, with what the caller read before: the domains of the user's role rows
+ * (`roleDomains`) and the domains that have grants of the user (`withGrants`), from
+ * `userGrantReads()`.
+ *
+ * - `kept` is the list of the domains that keep a role (a role change). The grants end on every
+ *   domain that loses its role row, and on every domain where a grant has no role row that
+ *   covers it: a leftover of a removal that did not finish, which a role that comes back must
+ *   never revive. The caller deletes the role rows first, and inserts new ones after.
+ * - `kept` null: the user is removed, and every grant of the user ends.
+ *
+ * A grant that is approved between the caller's read and the batch is on a domain with a role
+ * row, so it is in the list and ends too. All domains are one counted step: the gate counts
+ * the most that the domains with grants can have (20 grants each).
  */
-export function userGrantSteps(
+export function userGrantEndStatements(
   db: D1Database,
-  pending: readonly DomainGrantCount[],
   user: { id: number; email: string },
+  read: UserGrantReads,
+  kept: ReadonlySet<number> | null,
   d1WriteBudget: number,
   audit: AppAudit,
-): UserGrantStep {
-  const statements: D1PreparedStatement[] = [];
-  let ended = 0;
-  const total = pending.reduce((sum, d) => sum + d.n, 0);
-  for (const domain of pending) {
-    const n = Math.min(domain.n, GRANT_DELETE_STEP);
-    if (ended > 0 && ended + n > GRANT_DELETE_STEP) break;
-    statements.push(
-      ...endGrantSetStatements(
-        db,
-        domain.domain_id,
-        { kind: "user", userId: user.id },
-        n,
-        { day: dayOf(audit.now), d1WriteBudget },
-        { ...audit, target: `${user.email} on ${domain.hostname}` },
-      ),
-    );
-    ended += n;
-  }
-  return { statements, ended, left: Math.max(0, total - ended) };
+): D1PreparedStatement[] {
+  const hasGrants = new Set(read.withGrants.map((d) => d.domain_id));
+  const ids = new Set<number>();
+  for (const id of read.roleDomains) if (kept === null || !kept.has(id)) ids.add(id);
+  for (const d of read.withGrants) if (kept === null || d.dead > 0) ids.add(d.domain_id);
+  const list = [...ids].sort((a, b) => a - b);
+  return endUserGrantsStatements(
+    db,
+    user,
+    list,
+    { gatedDomains: list.filter((id) => hasGrants.has(id)).length, onlyDead: kept !== null },
+    { day: dayOf(audit.now), d1WriteBudget },
+    audit,
+  );
 }

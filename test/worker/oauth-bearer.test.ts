@@ -420,7 +420,7 @@ describe("roles and members (Q161, Q164)", () => {
     ).toBe(2);
   });
 
-  it("removes a user's grants first, in counted steps, and then the user", async () => {
+  it("removes a user with every grant in one counted batch", async () => {
     // 150 grants of the user on many domains (each domain holds at most 20).
     const domains: number[] = [primaryId, twoId];
     for (let i = 0; i < 6; i++) domains.push(await seedDomain({ hostname: `d${i}.example.org` }));
@@ -447,35 +447,32 @@ describe("roles and members (Q161, Q164)", () => {
         .bind(editor.userId)
         .first("n"),
     ).toBe(150);
-    const remove = () =>
-      api(`/users/${editor.userId}`, {
-        method: "DELETE",
-        body: { confirm: "editor@example.com" },
-        cookie: owner.cookie,
-      });
-    const first = await remove();
-    expect(first.status).toBe(202);
-    const left = ((await first.json()) as { grantsLeft: number }).grantsLeft;
-    expect(left).toBeGreaterThan(0);
-    expect(left).toBeLessThan(150);
-    // The user cannot sign in or call while the steps run: no session, no passkey, no role.
-    for (const table of ["sessions", "passkeys", "user_domains"]) {
-      expect(
-        await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE user_id = ?`)
-          .bind(editor.userId)
-          .first("n"),
-        table,
-      ).toBe(0);
-    }
-    expect((await api("/me", { cookie: editor.cookie })).status).toBe(401);
-    await expectStatus(await rest("/links", editorGrant.accessToken), 401, "unauthorized");
-    expect((await remove()).status).toBe(204);
+    const day = Math.floor(Date.now() / 86_400_000);
+    const res = await api(`/users/${editor.userId}`, {
+      method: "DELETE",
+      body: { confirm: "editor@example.com" },
+      cookie: owner.cookie,
+    });
+    expect(res.status).toBe(204);
     expect(
       await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE id = ?")
         .bind(editor.userId)
         .first("n"),
     ).toBe(0);
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM oauth_grants").first("n")).toBe(1);
+    // The rows of the grants that ended, counted from D1, and one audit row for each domain.
+    expect(
+      await env.DB.prepare("SELECT api_rows FROM write_usage WHERE day = ?")
+        .bind(day)
+        .first("api_rows"),
+    ).toBe(150 * 8);
+    expect(
+      await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM auth_events WHERE type = 'oauth_grants_ended'",
+      ).first("n"),
+    ).toBe(8);
+    expect((await api("/me", { cookie: editor.cookie })).status).toBe(401);
+    await expectStatus(await rest("/links", editorGrant.accessToken), 401, "unauthorized");
   });
 
   it("answers 429 and changes nothing when the rows of a removed user do not fit", async () => {

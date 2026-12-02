@@ -398,6 +398,41 @@ describe("the code exchange", () => {
     await expectError(await refreshWith(first.refresh_token), "invalid_grant");
   });
 
+  it("ends the grant when a code is used again after a refresh, within the life of the code (O3)", async () => {
+    const code = await codeFor();
+    // Someone with the code and the verifier exchanges and refreshes at once.
+    const first = await tokens(await send(oauthPost(TOKEN, exchangeFields(code))));
+    const second = await tokens(await refreshWith(first.refresh_token));
+    expect(await works(second.access_token)).toBe(true);
+    // The refresh kept the code, because it still lives.
+    expect(
+      await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM oauth_grants WHERE code_hash IS NOT NULL AND code_challenge IS NOT NULL",
+      ).first("n"),
+    ).toBe(1);
+    // The real app sends the same code: the grant ends, with its tokens.
+    await expectError(await send(oauthPost(TOKEN, exchangeFields(code))), "invalid_grant");
+    expect(await grantCount()).toBe(0);
+    expect(await events("oauth_code_reused")).toHaveLength(1);
+    expect(await works(second.access_token)).toBe(false);
+    await expectError(await refreshWith(second.refresh_token), "invalid_grant");
+  });
+
+  it("clears the code in the first refresh after its life has passed", async () => {
+    const code = await codeFor();
+    const first = await tokens(await send(oauthPost(TOKEN, exchangeFields(code))));
+    await env.DB.prepare("UPDATE oauth_grants SET code_expires_at = ?")
+      .bind(Date.now() - 1)
+      .run();
+    await tokens(await refreshWith(first.refresh_token));
+    expect(
+      await env.DB.prepare("SELECT code_hash, code_challenge FROM oauth_grants").first(),
+    ).toEqual({ code_hash: null, code_challenge: null });
+    // The code is unknown now: nothing ends.
+    await expectError(await send(oauthPost(TOKEN, exchangeFields(code))), "invalid_grant");
+    expect(await grantCount()).toBe(1);
+  });
+
   it("lets one of two exchanges at the same time win", async () => {
     const code = await codeFor();
     const answers = await Promise.all([

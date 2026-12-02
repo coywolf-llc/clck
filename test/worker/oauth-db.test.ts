@@ -416,7 +416,8 @@ describe("the code exchange and the refresh", () => {
       access_hash: "at-2",
       prev_access_hash: "at-r",
       prev_access_expires_at: NOW + 3_600_000,
-      code_hash: null,
+      // The code still lives (60 seconds): a refresh keeps it (review O3).
+      code_hash: "code-r",
       day_refreshes: 1,
     });
     // The old refresh token changes nothing.
@@ -433,6 +434,12 @@ describe("the code exchange and the refresh", () => {
       .first<string>("refresh_hash")) as string;
     expect(await refresh(current, "6")).toBeNull();
     expect(await refresh(current, "7", NOW + DAY_MS)).not.toBeNull();
+    // The life of the code has passed: this refresh cleared it.
+    expect(
+      await env.DB.prepare("SELECT code_hash, code_challenge FROM oauth_grants WHERE id = ?")
+        .bind(id)
+        .first(),
+    ).toEqual({ code_hash: null, code_challenge: null });
   });
 
   it("refuses a refresh for a member whose app was closed or whose role was removed", async () => {
@@ -460,6 +467,23 @@ describe("the code exchange and the refresh", () => {
       .bind(editor, d1)
       .run();
     expect(await refresh("rt-m", "2")).toBeNull();
+    // The role comes back with a new row: it is newer than the grant, so the grant stays
+    // dead in the statement and in the read of the route (review O1).
+    await env.DB.prepare(
+      "INSERT INTO user_domains (user_id, domain_id, role, created_at) VALUES (?, ?, 'editor', ?)",
+    )
+      .bind(editor, d1, NOW + 1)
+      .run();
+    expect(await refresh("rt-m", "3")).toBeNull();
+    expect((await findGrantByRefreshHandle(env.DB, "rh-m"))?.member_role).toBeNull();
+    // A role row as old as the grant covers it.
+    await env.DB.prepare(
+      "UPDATE user_domains SET created_at = ? WHERE user_id = ? AND domain_id = ?",
+    )
+      .bind(NOW, editor, d1)
+      .run();
+    expect((await findGrantByRefreshHandle(env.DB, "rh-m"))?.member_role).toBe("editor");
+    expect(await refresh("rt-m", "4")).not.toBeNull();
     // The owner's grant of a closed app goes on.
     const own = await seedGrant({
       domainId: d1,

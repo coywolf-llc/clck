@@ -502,7 +502,7 @@ describe("rows read by the daily job's delete of ended app grants (Phase 6, Task
     const meter = readMeter();
     const result = await endedGrantTurn(meter.db, NOW, DAY).all<{ domain_id: number; n: number }>();
     const counts = result.results.filter((r) => r.n > 0);
-    expect(counts).toEqual([{ domain_id: domains[0], n: 150 }]);
+    expect(counts).toEqual([{ domain_id: domains[0], n: 150, codes: 0 }]);
     expect(result.results).toHaveLength(JOB_GRANT_DOMAINS);
     // About 7 rows for each domain (the order of the turn: measured 412 at 60 domains and 1,252
     // at 200 domains with no grant), and 1 for each grant of a domain in the turn: the 550 of

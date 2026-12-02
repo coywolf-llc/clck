@@ -9,8 +9,10 @@ import {
   approvalCounts,
   approveGrant,
   countGrantSet,
+  deadUserGrantsStatement,
   endGrantSetStatements,
   endGrantStatements,
+  endUserGrantsStatements,
   exchangeCode,
   findGrantByAccessHandle,
   findGrantByCode,
@@ -18,6 +20,7 @@ import {
   listUserGrants,
   refreshGrant,
   revokeGrant,
+  userGrantReads,
 } from "../../src/db/oauth-grants";
 import { afterCountStatements, callLimits, countCall } from "../../src/db/oauth-usage";
 import type { AppEnv } from "../../src/env";
@@ -736,6 +739,43 @@ describe("rows read by the OAuth statements (Phase 6, Task 2)", () => {
         ),
       ),
     );
+    // A role change and the removal of a user (review O1 and O2): the reads of the user's
+    // roles and grants, the grants that no role covers, and every grant on a list of domains.
+    await seedGrant({ domainId: d1, userId: editor, clientId: app, name: "e9", now: NOW });
+    const person = { id: editor, email: "editor@example.com" };
+    const budget = { day: DAY, d1WriteBudget: 90_000 };
+    const actor = { userId: owner, ua: null, now: NOW };
+    await measure("a user's roles and grants", () => userGrantReads(db, editor));
+    await measure("end a user's uncovered grants on two domains", () =>
+      db.batch([
+        ...endUserGrantsStatements(
+          db,
+          person,
+          [d1, d2],
+          { gatedDomains: 1, onlyDead: true },
+          budget,
+          actor,
+        ),
+        deadUserGrantsStatement(db, editor),
+      ]),
+    );
+    await measure("end every grant of a user on two domains", () =>
+      db.batch(
+        endUserGrantsStatements(
+          db,
+          person,
+          [d1, d2],
+          { gatedDomains: 1, onlyDead: false },
+          budget,
+          actor,
+        ),
+      ),
+    );
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM oauth_grants WHERE user_id = ?")
+        .bind(editor)
+        .first("n"),
+    ).toBe(0);
     return reads;
   }
 

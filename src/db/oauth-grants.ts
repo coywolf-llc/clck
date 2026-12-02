@@ -65,14 +65,37 @@ export function switchOnSql(domain: string, key: SwitchKey): string {
  * SQL: true when the user `u` may hold a grant of the app `c` on the domain `domain` with the
  * scopes `scopes` (a space-separated list): the owner always; another user only for an app with
  * `members` on, with a role on the domain, and `links:write` only as an editor (Q161, Q164).
+ *
+ * `granted` is when the grant was approved (`oauth_grants.created_at`, an SQL expression). The
+ * role row must be as old as the grant or older (`roleBeforeGrantSql()`).
  */
-function holderSql(u: string, c: string, domain: string, scopes: string): string {
+function holderSql(u: string, c: string, domain: string, scopes: string, granted: string): string {
   return `(${u}.role = 'owner'
            OR (${c}.members = 1
                AND EXISTS (SELECT 1 FROM user_domains ud
                            WHERE ud.user_id = ${u}.id AND ud.domain_id = ${domain}
+                             AND ${roleBeforeGrantSql("ud", granted)}
                              AND (instr(' ' || ${scopes} || ' ', ' links:write ') = 0
                                   OR ud.role = 'editor'))))`;
+}
+
+/**
+ * SQL: the invariant of a grant's holder (Phase 6 review, O1). A grant of a user who is not the
+ * owner counts only while the user's role row on the domain (`ud`) was made before the grant or
+ * with it: `user_domains.created_at <= oauth_grants.created_at`. A role that is taken away
+ * deletes the row, and a role that is given back makes a new row with a new time. So a grant
+ * that outlived a role removal (a step that did not finish, a race) never works again, and the
+ * user must approve the app again. A change of the role on a kept row (editor to viewer, and
+ * back) keeps `created_at` (`replaceUserDomains()`), so the grant goes on with the scopes that
+ * the role of now allows. The owner has no role rows and is checked by `users.role`.
+ *
+ * Every check of a grant's holder has it: `holderSql()` (approve, exchange, refresh), the
+ * `member_role` of the reason row (`ACCESS_CHECK_SQL`, which `roleOf()` in src/oauth/bearer.ts
+ * reads for the REST API and the MCP endpoint), the read of a refresh, the lists of the Apps
+ * screen, and the limit statement (`LIMIT_SQL` in src/db/oauth-usage.ts).
+ */
+export function roleBeforeGrantSql(ud: string, granted: string): string {
+  return `${ud}.created_at <= ${granted}`;
 }
 
 /** The text of an audit row: the name of the app and the hostname ("Claude on clck.io"). */
@@ -150,7 +173,7 @@ export async function approveGrant(
        WHERE d.id = ?1 AND u.id = ?2 AND c.id = ?3 AND c.disabled_at IS NULL
          AND ${switchOnSql("0", "oauth")}
          AND (?4 = 'api' OR (?4 = 'mcp' AND ${switchOnSql("d.id", "mcp")}))
-         AND ${holderSql("u", "c", "d.id", "?5")}
+         AND ${holderSql("u", "c", "d.id", "?5", "?10")}
          AND (SELECT COUNT(*) FROM oauth_grants x WHERE x.domain_id = ?1 AND x.user_id = ?2)
              - (CASE WHEN ${appGrants} >= ?12 THEN 1 ELSE 0 END) < ?13
        RETURNING id`,
@@ -332,9 +355,10 @@ export interface TokenGrant {
 
 /**
  * The exchange of a code (step 6): one statement with the code in its `WHERE`, so of two
- * exchanges at the same time one wins. It also needs the app not disabled and the `oauth`
- * switch on. Null: no row changed (the code was used, expired, or the app or the switch
- * changed at the same time). The handles are new; a refresh never changes them.
+ * exchanges at the same time one wins. It also needs the app not disabled, the `oauth` switch
+ * on, and a user who may still hold the grant (`holderSql()`, as a refresh: a code of a user
+ * whose role went after the approval gives no tokens). Null: no row changed (the code was used,
+ * expired, or the app, the switch, or the role changed at the same time). The handles are new; a refresh never changes them.
  */
 export async function exchangeCode(
   db: D1Database,
@@ -356,8 +380,9 @@ export async function exchangeCode(
          refresh_expires_at = min(?10, expires_at)
      WHERE domain_id = ?1 AND id = ?2 AND code_hash = ?3 AND code_used_at IS NULL
        AND code_expires_at > ?4 AND expires_at > ?4
-       AND EXISTS (SELECT 1 FROM oauth_clients c
-                   WHERE c.id = oauth_grants.client_id AND c.disabled_at IS NULL)
+       AND EXISTS (SELECT 1 FROM oauth_clients c JOIN users u ON u.id = oauth_grants.user_id
+                   WHERE c.id = oauth_grants.client_id AND c.disabled_at IS NULL
+                     AND ${holderSql("u", "c", "?1", "''", "oauth_grants.created_at")})
        AND ${switchOnSql("0", "oauth")}
      RETURNING id, scopes, access_expires_at, refresh_expires_at`,
     e.domainId,
@@ -394,7 +419,8 @@ export function findGrantByRefreshHandle(
     db,
     `SELECT g.*, ${APP_COLUMNS}, u.role AS user_role,
        (SELECT ud.role FROM user_domains ud
-        WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id) AS member_role,
+        WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id
+          AND ${roleBeforeGrantSql("ud", "g.created_at")}) AS member_role,
        ${switchOnSql("0", "oauth")} AS oauth_on,
        ${switchOnSql("g.domain_id", "mcp")} AS mcp_on
      FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
@@ -409,7 +435,9 @@ export function findGrantByRefreshHandle(
  * A refresh (step 7): one statement with the old refresh hash in its `WHERE`, so of two
  * refreshes with the same token one wins. New access and refresh hashes; the access token of
  * before moves to `prev_access_hash` with its own end (Q177), and the one before that stops;
- * the code is cleared; `scopes` is the narrowed list (Q178). It also needs: both ends not
+ * the code is cleared only when its life has passed (Phase 6 review, O3: until then a second
+ * use of the code must still find the grant and end it, also after a refresh; the daily job
+ * clears a code that no refresh cleared); `scopes` is the narrowed list (Q178). It also needs: both ends not
  * passed, fewer than `MAX_DAY_REFRESHES` refreshes today (Q180), the app not disabled, the
  * `oauth` switch on, and a user who may still hold the grant (the owner, or a member with a
  * role on the domain while the app has `members` on). Null: no row changed.
@@ -424,15 +452,25 @@ export async function refreshGrant(
     now: number;
     day: number;
     tokens: IssuedTokens;
+    /** When the code of the grant ends, as the caller read it (it never changes). */
+    codeExpiresAt?: number | null;
   },
 ): Promise<TokenGrant | null> {
+  // A code that lives is not in the SET list at all: SQLite would write its index row again.
+  // The CASE holds the rule by itself, whatever the caller read.
+  const clearCode =
+    typeof r.codeExpiresAt === "number" && r.codeExpiresAt > r.now
+      ? ""
+      : `code_hash = CASE WHEN code_expires_at > ?10 THEN code_hash ELSE NULL END,
+         code_challenge = CASE WHEN code_expires_at > ?10 THEN code_challenge ELSE NULL END,
+         `;
   return first<TokenGrant>(
     db,
     `UPDATE oauth_grants
      SET prev_access_hash = access_hash, prev_access_expires_at = access_expires_at,
          access_hash = ?4, access_expires_at = min(?5, expires_at),
          refresh_hash = ?6, refresh_expires_at = min(?7, expires_at),
-         code_hash = NULL, code_challenge = NULL, scopes = ?8,
+         ${clearCode}scopes = ?8,
          day_refreshes = CASE WHEN refresh_day = ?9 THEN day_refreshes + 1 ELSE 1 END,
          refresh_day = ?9
      WHERE domain_id = ?1 AND id = ?2 AND refresh_hash = ?3
@@ -440,7 +478,7 @@ export async function refreshGrant(
        AND (refresh_day <> ?9 OR day_refreshes < ?11)
        AND EXISTS (SELECT 1 FROM oauth_clients c JOIN users u ON u.id = oauth_grants.user_id
                    WHERE c.id = oauth_grants.client_id AND c.disabled_at IS NULL
-                     AND ${holderSql("u", "c", "?1", "''")})
+                     AND ${holderSql("u", "c", "?1", "''", "oauth_grants.created_at")})
        AND ${switchOnSql("0", "oauth")}
      RETURNING id, scopes, access_expires_at, refresh_expires_at`,
     r.domainId,
@@ -504,7 +542,8 @@ export const ACCESS_CHECK_SQL = `SELECT g.id, g.domain_id, g.user_id, g.client_i
     c.name AS app_name, c.members AS app_members, c.disabled_at AS app_disabled_at,
     u.role AS user_role,
     (SELECT ud.role FROM user_domains ud
-     WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id) AS member_role,
+     WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id
+       AND ${roleBeforeGrantSql("ud", "g.created_at")}) AS member_role,
     ${switchOnSql("0", "oauth")} AS oauth_on,
     ${switchOnSql("g.domain_id", "mcp")} AS mcp_on,
     ${switchOnSql("g.domain_id", "mcp_create")} AS mcp_create_on,
@@ -658,7 +697,8 @@ const LIST_COLUMNS = `g.id, g.domain_id, g.user_id, g.client_id, c.name AS app_n
 /** The user of a grant and the user's role on the grant's domain (one row of each, by key). */
 const LIST_JOINS = `JOIN oauth_clients c ON c.id = g.client_id
   JOIN users u ON u.id = g.user_id
-  LEFT JOIN user_domains ud ON ud.user_id = g.user_id AND ud.domain_id = g.domain_id`;
+  LEFT JOIN user_domains ud ON ud.user_id = g.user_id AND ud.domain_id = g.domain_id
+    AND ${roleBeforeGrantSql("ud", "g.created_at")}`;
 
 /** The grants of one user on one domain, newest first. At most `GRANTS_PER_USER_DOMAIN`. */
 export function listUserGrants(
@@ -826,19 +866,149 @@ export function domainsWithClientGrants(
   );
 }
 
+/** A domain with grants of one user: how many, and how many of them the role does not cover. */
+export interface UserDomainGrants extends DomainGrantCount {
+  /** Grants with no role row that is as old as the grant (`roleBeforeGrantSql()`). */
+  dead: number;
+}
+
+/** What a role change or the removal of a user reads first (`userGrantReads()`). */
+export interface UserGrantReads {
+  /** The domains of the user's role rows. */
+  roleDomains: number[];
+  /** The domains that have grants of the user. */
+  withGrants: UserDomainGrants[];
+}
+
+/** The role rows and the grants of a user, by domain. One D1 call. */
+export async function userGrantReads(db: D1Database, userId: number): Promise<UserGrantReads> {
+  const [roles, grants] = await db.batch([
+    db.prepare("SELECT domain_id FROM user_domains WHERE user_id = ?1").bind(userId),
+    db
+      .prepare(
+        `SELECT d.id AS domain_id, d.hostname, COUNT(g.id) AS n,
+           COALESCE(SUM(NOT EXISTS (SELECT 1 FROM user_domains ud
+                                    WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id
+                                      AND ${roleBeforeGrantSql("ud", "g.created_at")})), 0) AS dead
+         FROM domains d JOIN oauth_grants g ON g.domain_id = d.id AND g.user_id = ?1
+         GROUP BY d.id ORDER BY d.id`,
+      )
+      .bind(userId),
+  ]);
+  return {
+    roleDomains: ((roles?.results ?? []) as { domain_id: number }[]).map((r) => r.domain_id),
+    withGrants: (grants?.results ?? []) as UserDomainGrants[],
+  };
+}
+
 /**
- * The domains that have grants of a user, each with its count, in the order of their IDs. One
- * read of the domains and of the user's own grants (the index `oauth_grants_domain_user`). At
- * most `GRANTS_PER_USER_DOMAIN` grants on each domain.
+ * Ends the grants of one user on a list of domains, in the caller's batch (the removal of a
+ * role, and the removal of a user; Phase 6 review, O2). No count of an earlier read limits the
+ * delete: a grant that was approved after the caller's read ends too.
+ *
+ * 1. The gate of the write budget (kind `full`): `GRANTS_PER_USER_DOMAIN` × `GRANT_DELETE_ROWS`
+ *    rows for each of `gatedDomains`, the domains that had grants when the caller read them.
+ *    A domain can have no more (Q176). When the rows do not fit, the whole batch is rolled
+ *    back. No gate when no domain had grants: a role removal is never refused for rows that it
+ *    does not write.
+ * 2. One `oauth_grants_ended` row for each domain that has such a grant, with the email address
+ *    and the hostname.
+ * 3. The rows of the grants that end, counted from D1, in `write_usage.api_rows`.
+ * 4. The delete.
+ *
+ * `onlyDead`: end only the grants that no role row covers (`roleBeforeGrantSql()`). The caller
+ * deletes the role rows first in the same batch. Else every grant of the user on the domains.
  */
-export function domainsWithUserGrants(db: D1Database, userId: number): Promise<DomainGrantCount[]> {
-  return all<DomainGrantCount>(
-    db,
-    `SELECT d.id AS domain_id, d.hostname, COUNT(g.id) AS n
-     FROM domains d JOIN oauth_grants g ON g.domain_id = d.id AND g.user_id = ?1
-     GROUP BY d.id ORDER BY d.id`,
-    userId,
-  );
+export function endUserGrantsStatements(
+  db: D1Database,
+  user: { id: number; email: string },
+  domainIds: readonly number[],
+  o: { gatedDomains: number; onlyDead: boolean },
+  budget: { day: number; d1WriteBudget: number },
+  audit: { userId: number; ua: string | null; now: number },
+): D1PreparedStatement[] {
+  if (domainIds.length === 0) return [];
+  const dead = o.onlyDead
+    ? `AND NOT EXISTS (SELECT 1 FROM user_domains ud
+                       WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id
+                         AND ${roleBeforeGrantSql("ud", "g.created_at")})`
+    : "";
+  // `?1` the user, `?2` the domains as a JSON list.
+  const values: Param[] = [
+    user.id,
+    JSON.stringify(domainIds),
+    audit.userId,
+    audit.now,
+    audit.ua,
+    user.email,
+    budget.day,
+    GRANT_DELETE_ROWS,
+  ];
+  const gated = Math.max(0, Math.trunc(o.gatedDomains));
+  const gate =
+    gated === 0
+      ? []
+      : [
+          apiBudgetGate(
+            db,
+            budget.day,
+            { kind: "full", budget: budget.d1WriteBudget },
+            {
+              rows: gated * GRANTS_PER_USER_DOMAIN * GRANT_DELETE_ROWS,
+              copies: [],
+              domainId: domainIds[0] as number,
+            },
+          ),
+        ];
+  return [
+    ...gate,
+    numbered(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT ?3, 'oauth_grants_ended', ?4, ?5, substr(?6 || ' on ' || d.hostname, 1, 200)
+       FROM domains d
+       WHERE d.id IN (SELECT value FROM json_each(?2))
+         AND EXISTS (SELECT 1 FROM oauth_grants g
+                     WHERE g.domain_id = d.id AND g.user_id = ?1 ${dead})
+       ORDER BY d.id`,
+      values,
+    ),
+    numbered(
+      db,
+      `INSERT INTO write_usage (day, api_rows)
+       SELECT ?7, ?8 * COUNT(*) FROM oauth_grants g
+       WHERE g.user_id = ?1 AND g.domain_id IN (SELECT value FROM json_each(?2)) ${dead}
+       HAVING COUNT(*) > 0
+       ON CONFLICT (day) DO UPDATE SET api_rows = api_rows + excluded.api_rows`,
+      values,
+    ),
+    numbered(
+      db,
+      `DELETE FROM oauth_grants
+       WHERE domain_id IN (SELECT value FROM json_each(?2))
+         AND id IN (SELECT g.id FROM oauth_grants g
+                    WHERE g.user_id = ?1 AND g.domain_id IN (SELECT value FROM json_each(?2))
+                      ${dead})`,
+      values,
+    ),
+  ];
+}
+
+/**
+ * How many grants of a user no role row covers, over every domain: what is left after a role
+ * change (0, but for a grant on a domain that the change did not name). One read of the user's
+ * own grants. For the last statement of the caller's batch.
+ */
+export function deadUserGrantsStatement(db: D1Database, userId: number): D1PreparedStatement {
+  return db
+    .prepare(
+      `SELECT COUNT(*) AS n
+       FROM domains d JOIN oauth_grants g ON g.domain_id = d.id AND g.user_id = ?1
+       WHERE NOT EXISTS (SELECT 1 FROM user_domains ud
+                         WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id
+                           AND ${roleBeforeGrantSql("ud", "g.created_at")})`,
+    )
+    .bind(userId);
 }
 
 /**
@@ -889,6 +1059,28 @@ function endedBeforeSql(before: string): string {
 export interface EndedGrantCount {
   domain_id: number;
   n: number;
+  /** The grants that are not ended and still hold the hash of a used code that has expired. */
+  codes: number;
+}
+
+/** The most used codes that one run of the daily job clears on one domain, and in all. */
+export const JOB_CODES_PER_DOMAIN = GRANT_DELETE_STEP;
+export const JOB_CODES_PER_RUN = 500;
+/** The rows that the job plans for one cleared code: the row and its row in `oauth_grants_code`. */
+export const CODE_CLEAR_ROWS = 2;
+
+/**
+ * SQL: true when the grant `g` holds the hash of a code that was exchanged and whose life
+ * passed before `before` (a parameter), and the grant itself has not ended before it (an ended
+ * grant is deleted as a whole). A refresh clears such a code too; this is for a grant that was
+ * never refreshed after the code expired.
+ */
+/** Two counts of one domain in one integer: more grants than this are not on one domain. */
+const COUNT_PACK = 1_000_000_000;
+
+function usedCodeSql(before: string): string {
+  return `(g.code_hash IS NOT NULL AND g.code_used_at IS NOT NULL
+           AND g.code_expires_at < ${before} AND NOT ${endedBeforeSql(before)})`;
 }
 
 /**
@@ -901,17 +1093,23 @@ export interface EndedGrantCount {
  * no read walks the grants of the install.
  */
 export function endedGrantTurn(db: D1Database, before: number, today: number): D1PreparedStatement {
+  // One read of the grants of each domain gives both counts, packed in one number: a second
+  // subquery would read the same grants again. The CTE is materialized, so the two columns of
+  // the answer do not run it two times.
   return numbered(
     db,
-    `SELECT t.id AS domain_id,
-       (SELECT COUNT(*) FROM oauth_grants g
-        WHERE g.domain_id = t.id AND ${endedBeforeSql("?1")}) AS n
-     FROM (SELECT id,
-             (ROW_NUMBER() OVER (ORDER BY id) - 1 - ?2 % COUNT(*) OVER () + COUNT(*) OVER ())
-               % COUNT(*) OVER () AS turn
-           FROM domains) t
-     WHERE t.turn < ?3
-     ORDER BY t.turn`,
+    `WITH turn AS MATERIALIZED (
+       SELECT t.id, t.turn,
+         COALESCE((SELECT SUM(${endedBeforeSql("?1")}) * ${COUNT_PACK}
+                     + SUM(${usedCodeSql("?1")})
+                   FROM oauth_grants g WHERE g.domain_id = t.id), 0) AS packed
+       FROM (SELECT id,
+               (ROW_NUMBER() OVER (ORDER BY id) - 1 - ?2 % COUNT(*) OVER () + COUNT(*) OVER ())
+                 % COUNT(*) OVER () AS turn
+             FROM domains) t
+       WHERE t.turn < ?3)
+     SELECT id AS domain_id, packed / ${COUNT_PACK} AS n, packed % ${COUNT_PACK} AS codes
+     FROM turn ORDER BY turn`,
     [before, today * JOB_GRANT_DOMAINS, JOB_GRANT_DOMAINS],
   );
 }
@@ -935,5 +1133,26 @@ export function deleteEndedGrants(
                   WHERE g.domain_id = ?1 AND ${endedBeforeSql("?2")}
                   ORDER BY g.id LIMIT ?3)`,
     [domainId, before, Math.max(0, Math.min(Math.trunc(limit), JOB_GRANTS_PER_DOMAIN))],
+  );
+}
+
+/**
+ * Clears the code of at most `limit` grants of one domain: a code that was exchanged and
+ * expired before `before` (Phase 6 review, O3). Oldest ID first. The grant goes on.
+ */
+export function clearUsedCodes(
+  db: D1Database,
+  domainId: number,
+  before: number,
+  limit: number,
+): D1PreparedStatement {
+  return numbered(
+    db,
+    `UPDATE oauth_grants SET code_hash = NULL, code_challenge = NULL
+     WHERE +domain_id = ?1
+       AND id IN (SELECT g.id FROM oauth_grants g
+                  WHERE g.domain_id = ?1 AND ${usedCodeSql("?2")}
+                  ORDER BY g.id LIMIT ?3)`,
+    [domainId, before, Math.max(0, Math.min(Math.trunc(limit), JOB_CODES_PER_DOMAIN))],
   );
 }

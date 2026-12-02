@@ -4,11 +4,15 @@ import { deleteExpiredChallenges } from "../db/auth-challenges";
 import { deleteOldInvites } from "../db/invites";
 import { insertMissingLinkTotals } from "../db/links";
 import {
+  CODE_CLEAR_ROWS,
+  clearUsedCodes,
   deleteEndedGrants,
   ENDED_GRANT_KEEP_MS,
   type EndedGrantCount,
   endedGrantTurn,
   GRANT_DELETE_ROWS,
+  JOB_CODES_PER_DOMAIN,
+  JOB_CODES_PER_RUN,
   JOB_GRANTS_PER_DOMAIN,
   JOB_GRANTS_PER_RUN,
 } from "../db/oauth-grants";
@@ -38,6 +42,10 @@ import type { Job, StepCode } from "./job";
  * are for grants that are there. So the grants are planned first, and the `link_totals` rows
  * (planned for the most links, and nearly always none) get what is left after them. The rest
  * waits for the next run.
+ *
+ * The same read counts the grants that still hold the hash of a code that was exchanged and
+ * expired a day ago or more (Phase 6 review, O3: a refresh keeps the code while it lives, so a
+ * second use ends the grant). The step clears them after the deletes, planned in the same way.
  *
  * Then it deletes webhook deliveries `DELIVERY_KEEP_DAYS` days after they finished
  * (docs/plan-phase-3.md, section 3, "Delivery", step 12), with what the budget has left after
@@ -95,9 +103,14 @@ export function endedGrantsRead(
     statement: endedGrantTurn(job.db, before, job.today),
     take: (result) => ({
       before,
-      domains: ((result?.results ?? []) as EndedGrantCount[]).filter(
-        (r) => Number.isSafeInteger(r.domain_id) && Number.isSafeInteger(r.n) && r.n > 0,
-      ),
+      domains: ((result?.results ?? []) as EndedGrantCount[])
+        .map((r) => ({ ...r, codes: Number.isSafeInteger(r.codes) ? r.codes : 0 }))
+        .filter(
+          (r) =>
+            Number.isSafeInteger(r.domain_id) &&
+            Number.isSafeInteger(r.n) &&
+            (r.n > 0 || r.codes > 0),
+        ),
     }),
   };
 }
@@ -108,7 +121,7 @@ export function endedGrantsRead(
  * `rows` pays for at `GRANT_DELETE_ROWS` each. `rows` is `Infinity` without a budget.
  */
 export function planGrantDeletes(
-  domains: readonly EndedGrantCount[],
+  domains: readonly Pick<EndedGrantCount, "domain_id" | "n">[],
   rows: number,
 ): { domainId: number; n: number }[] {
   let left = Math.min(JOB_GRANTS_PER_RUN, Math.floor(Math.max(0, rows) / GRANT_DELETE_ROWS));
@@ -116,6 +129,27 @@ export function planGrantDeletes(
   for (const d of domains) {
     if (left <= 0) break;
     const n = Math.min(d.n, JOB_GRANTS_PER_DOMAIN, left);
+    if (n <= 0) continue;
+    plan.push({ domainId: d.domain_id, n });
+    left -= n;
+  }
+  return plan;
+}
+
+/**
+ * The used codes to clear on each domain (Phase 6 review, O3), planned as the grant deletes:
+ * at most `JOB_CODES_PER_DOMAIN` on one domain, `JOB_CODES_PER_RUN` in all, and only as many
+ * as `rows` pays for at `CODE_CLEAR_ROWS` each.
+ */
+export function planCodeClears(
+  domains: readonly Pick<EndedGrantCount, "domain_id" | "codes">[],
+  rows: number,
+): { domainId: number; n: number }[] {
+  let left = Math.min(JOB_CODES_PER_RUN, Math.floor(Math.max(0, rows) / CODE_CLEAR_ROWS));
+  const plan: { domainId: number; n: number }[] = [];
+  for (const d of domains) {
+    if (left <= 0) break;
+    const n = Math.min(d.codes, JOB_CODES_PER_DOMAIN, left);
     if (n <= 0) continue;
     plan.push({ domainId: d.domain_id, n });
     left -= n;
@@ -131,7 +165,9 @@ export async function housekeeping(
   if (!job.canCall(1, CALLS_AFTER_HOUSEKEEPING)) return "calls";
   const { db } = job;
   const ended = planGrantDeletes(grants.domains, job.rowsLeft());
-  const afterGrants = job.rowsLeft() - ended.reduce((sum, d) => sum + d.n * GRANT_DELETE_ROWS, 0);
+  const afterEnded = job.rowsLeft() - ended.reduce((sum, d) => sum + d.n * GRANT_DELETE_ROWS, 0);
+  const codes = planCodeClears(grants.domains, afterEnded);
+  const afterGrants = afterEnded - codes.reduce((sum, d) => sum + d.n * CODE_CLEAR_ROWS, 0);
   const fill = Math.min(TOTALS_FILL_LIMIT, Math.floor(afterGrants / TOTALS_ROWS));
   const deliveries = Math.min(
     DELIVERY_DELETE_LIMIT,
@@ -139,6 +175,7 @@ export async function housekeeping(
   );
   await job.batch([
     ...ended.map((d) => deleteEndedGrants(db, d.domainId, grants.before, d.n)),
+    ...codes.map((d) => clearUsedCodes(db, d.domainId, grants.before, d.n)),
     ...(fill > 0 ? [insertMissingLinkTotals(db, now - TOTALS_FILL_DAYS * DAY_MS, fill)] : []),
     ...(deliveries > 0
       ? [deleteFinishedStatement(db, now - DELIVERY_KEEP_DAYS * DAY_MS, deliveries)]

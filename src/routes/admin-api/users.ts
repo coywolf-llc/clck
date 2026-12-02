@@ -11,7 +11,11 @@ import {
   listPendingInvites,
   revokeInvite,
 } from "../../db/invites";
-import { domainsWithUserGrants } from "../../db/oauth-grants";
+import {
+  deadUserGrantsStatement,
+  type UserGrantReads,
+  userGrantReads,
+} from "../../db/oauth-grants";
 import { all, stmt } from "../../db/query";
 import type { MemberRole } from "../../db/types";
 import { listAllMemberships, replaceUserDomains } from "../../db/user-domains";
@@ -19,7 +23,7 @@ import { findUserByEmail, findUserById } from "../../db/users";
 import { json, jsonError } from "../../http/errors";
 import { adminOrigin } from "../../http/host";
 import { ServiceError } from "../../links/service";
-import { runGated, userGrantSteps } from "../../oauth/grants";
+import { runGated, StepRace, userGrantEndStatements } from "../../oauth/grants";
 import type { AdminApp } from "./index";
 import { jsonBody, requireFresh, requireSession } from "./index";
 
@@ -71,6 +75,85 @@ async function parseRoles(
 const isConstraintError = (error: unknown) =>
   error instanceof Error && /constraint failed/i.test(error.message);
 
+/**
+ * The batch of a role change, with what the route read before (`userGrantReads()`): the role
+ * rows that go, the grants that no role row covers then, the new role rows, the audit row, and
+ * the count of the grants that are left. Returns that count (0: done).
+ */
+export async function changeUserRoles(
+  db: D1Database,
+  user: { id: number; email: string },
+  roles: { domainId: number; role: MemberRole }[],
+  read: UserGrantReads,
+  config: { d1WriteBudget: number },
+  audit: { userId: number; ua: string | null; now: number },
+): Promise<number> {
+  const kept = new Set(roles.map((r) => r.domainId));
+  const [dropRoles, ...newRoles] = replaceUserDomains(db, user.id, roles, audit.now);
+  const results = await runGated(
+    db,
+    [
+      dropRoles as D1PreparedStatement,
+      ...userGrantEndStatements(db, user, read, kept, config.d1WriteBudget, audit),
+      ...newRoles,
+      stmt(
+        db,
+        `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+         VALUES (?, 'user_roles_changed', ?, ?, ?)`,
+        audit.userId,
+        audit.now,
+        audit.ua,
+        user.email,
+      ),
+      deadUserGrantsStatement(db, user.id),
+    ],
+    audit.now,
+  );
+  return (results[results.length - 1]?.results[0] as { n?: number } | undefined)?.n ?? 0;
+}
+
+/**
+ * The batch of the removal of a user, with what the route read before: the audit row, every
+ * grant of the user, and the user. `removed`, `gone` (no such user), or the grants that are
+ * left when a grant arrived after the read and the foreign key rolled the batch back.
+ */
+export async function removeUser(
+  db: D1Database,
+  user: { id: number; email: string },
+  read: UserGrantReads,
+  config: { d1WriteBudget: number },
+  audit: { userId: number; ua: string | null; now: number },
+): Promise<"removed" | "gone" | { left: number }> {
+  try {
+    const results = await runGated(
+      db,
+      [
+        // The audit event first, in the same batch. The guard keeps the owner's row.
+        stmt(
+          db,
+          `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+           SELECT ?, 'user_removed', ?, ?, email FROM users WHERE id = ? AND role <> 'owner'`,
+          audit.userId,
+          audit.now,
+          audit.ua,
+          user.id,
+        ),
+        ...userGrantEndStatements(db, user, read, null, config.d1WriteBudget, audit),
+        // RETURNING: D1 also counts the rows that the foreign keys delete in `meta.changes`.
+        stmt(db, "DELETE FROM users WHERE id = ? AND role <> 'owner' RETURNING id", user.id),
+      ],
+      audit.now,
+    );
+    return results[results.length - 1]?.results.length === 1 ? "removed" : "gone";
+  } catch (e) {
+    if (!(e instanceof StepRace)) throw e;
+    // Nothing was written. A grant that the batch did not name: the next request reads it.
+    const left = (await userGrantReads(db, user.id)).withGrants.reduce((sum, d) => sum + d.n, 0);
+    if (left === 0) throw e;
+    return { left };
+  }
+}
+
 export function userRoutes(app: AdminApp): void {
   for (const path of ["/users", "/users/*", "/invites", "/invites/*"]) {
     app.use(path, requireSession("owner"));
@@ -99,12 +182,15 @@ export function userRoutes(app: AdminApp): void {
   });
 
   // Sets every role of a user: domains that are not in the list lose their row. An empty
-  // list takes all access away. The change applies on the user's next request. A domain that
-  // the user loses also loses the user's app grants (Phase 6, "Deletes of many grants"): they
-  // end in counted steps, in the batch of the change, behind the budget gate (`429` and no
-  // change when the rows do not fit). At most 100 grants in one request: while grants of
-  // removed domains are left, the answer is `202` and the same request goes on. The roles
-  // change in the first request, so the user has no access from then on.
+  // list takes all access away. The change applies on the user's next request.
+  //
+  // A domain that the user loses also loses the user's app grants (Phase 6, "Deletes of many
+  // grants"; review O1 and O2), in the batch of the change, behind the budget gate (`429` and
+  // no change when the rows do not fit). The role rows go first, then every grant of the user
+  // that no role row covers ends, on the domains that lost a row and on the domains where an
+  // earlier removal left grants. New role rows come after, so a role that is given back never
+  // finds an old grant. The last statement counts what is left: `202` while it is not 0, and
+  // the same request goes on.
   app.patch("/users/:id", requireFresh, async (c) => {
     const user = await findUserById(c.env.DB, idOf(c.req.param("id")));
     if (!user) return jsonError(404, "not_found", "There is no such user.");
@@ -112,31 +198,10 @@ export function userRoutes(app: AdminApp): void {
       return jsonError(409, "owner", "The owner has every domain. The owner's role cannot change.");
     }
     const roles = await parseRoles(c.env.DB, (await jsonBody(c.req.raw)).domains);
-    const now = Date.now();
-    const audit = { userId: c.get("session").user_id, ua: c.get("ua"), now };
-    const kept = new Set(roles.map((r) => r.domainId));
-    const pending = (await domainsWithUserGrants(c.env.DB, user.id)).filter(
-      (d) => !kept.has(d.domain_id),
-    );
-    const step = userGrantSteps(c.env.DB, pending, user, readConfig(c.env).d1WriteBudget, audit);
-    await runGated(
-      c.env.DB,
-      [
-        ...step.statements,
-        ...replaceUserDomains(c.env.DB, user.id, roles, now),
-        stmt(
-          c.env.DB,
-          `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
-           VALUES (?, 'user_roles_changed', ?, ?, ?)`,
-          audit.userId,
-          now,
-          audit.ua,
-          user.email,
-        ),
-      ],
-      now,
-    );
-    if (step.left > 0) return json({ done: false, grantsLeft: step.left }, 202);
+    const audit = { userId: c.get("session").user_id, ua: c.get("ua"), now: Date.now() };
+    const read = await userGrantReads(c.env.DB, user.id);
+    const left = await changeUserRoles(c.env.DB, user, roles, read, readConfig(c.env), audit);
+    if (left > 0) return json({ done: false, grantsLeft: left }, 202);
     return json({ ok: true });
   });
 
@@ -144,13 +209,11 @@ export function userRoutes(app: AdminApp): void {
   // delete the passkeys, sessions, trusted browsers, recovery codes, TOTP, and memberships,
   // and set `created_by` to NULL on links and tokens. The user's links stay.
   //
-  // A user with app grants (Phase 6, "Deletes of many grants"): the grants end first, one
-  // domain after the other, at most 100 in one request, in counted steps behind the budget
-  // gate (`429` and no change when the rows do not fit). While grants are left, the answer is
-  // `202` and the same request goes on. The first request also takes every way in away: the
-  // sessions, the trusted browsers, the passkeys, TOTP, the recovery codes, and the
-  // memberships, so the user cannot sign in or use a grant while the steps run. The audit row
-  // `user_removed` is written first in each request, as before.
+  // A user with app grants (Phase 6, "Deletes of many grants"; review O2 and O4): every grant
+  // of the user ends in the same batch, behind the budget gate (`429` and no change when the
+  // rows do not fit), with the audit row `user_removed` first. No foreign key deletes a grant.
+  // So when a grant is left that the batch did not name (it arrived after the read), D1 rolls
+  // the batch back: the answer is `202`, and the same request goes on.
   app.delete("/users/:id", requireFresh, async (c) => {
     const user = await findUserById(c.env.DB, idOf(c.req.param("id")));
     if (!user) return jsonError(404, "not_found", "There is no such user.");
@@ -162,56 +225,12 @@ export function userRoutes(app: AdminApp): void {
     if (typed === "" || typed !== user.email) {
       return jsonError(400, "confirm_mismatch", `To confirm, type ${user.email} exactly.`);
     }
-    const now = Date.now();
     const db = c.env.DB;
-    const audit = { userId: c.get("session").user_id, ua: c.get("ua"), now };
-    const pending = await domainsWithUserGrants(db, user.id);
-    const step = userGrantSteps(db, pending, user, readConfig(c.env).d1WriteBudget, audit);
-    // The guard keeps the owner's row in every statement.
-    const notOwner = "EXISTS (SELECT 1 FROM users WHERE id = ?1 AND role <> 'owner')";
-    const lockOut =
-      pending.length === 0
-        ? []
-        : [
-            "sessions",
-            "trusted_browsers",
-            "passkeys",
-            "totp",
-            "recovery_codes",
-            "user_domains",
-          ].map((table) =>
-            stmt(db, `DELETE FROM ${table} WHERE user_id = ?1 AND ${notOwner}`, user.id),
-          );
-    const statements = [
-      // The audit event first, in the same batch.
-      stmt(
-        db,
-        `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
-         SELECT ?, 'user_removed', ?, ?, email FROM users WHERE id = ? AND role <> 'owner'`,
-        audit.userId,
-        now,
-        audit.ua,
-        user.id,
-      ),
-      ...lockOut,
-      ...step.statements,
-    ];
-    if (step.left > 0) {
-      await runGated(db, statements, now);
-      return json({ done: false, grantsLeft: step.left }, 202);
-    }
-    // RETURNING: D1 also counts the rows that the foreign keys delete in `meta.changes`.
-    const results = await runGated(
-      db,
-      [
-        ...statements,
-        stmt(db, "DELETE FROM users WHERE id = ? AND role <> 'owner' RETURNING id", user.id),
-      ],
-      now,
-    );
-    if (results[results.length - 1]?.results.length !== 1) {
-      return jsonError(404, "not_found", "There is no such user.");
-    }
+    const audit = { userId: c.get("session").user_id, ua: c.get("ua"), now: Date.now() };
+    const read = await userGrantReads(db, user.id);
+    const result = await removeUser(db, user, read, readConfig(c.env), audit);
+    if (result === "gone") return jsonError(404, "not_found", "There is no such user.");
+    if (result !== "removed") return json({ done: false, grantsLeft: result.left }, 202);
     return new Response(null, { status: 204 });
   });
 

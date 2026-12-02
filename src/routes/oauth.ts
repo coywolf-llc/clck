@@ -373,6 +373,7 @@ async function refresh(ctx: EndpointContext, client: OAuthClientRow): Promise<Re
     scopes: scopeText(scopes),
     now: ctx.now,
     day,
+    codeExpiresAt: grant.code_expires_at,
     tokens: {
       accessHash: accessToken.hash,
       accessExpiresAt: ctx.now + ACCESS_TTL_MS,

@@ -66,7 +66,7 @@ import {
   searchLinks,
   toView,
 } from "../../links/service";
-import { runGated } from "../../oauth/grants";
+import { runGated, StepRace } from "../../oauth/grants";
 import { listStatsPart, runParts } from "../../reports/service";
 import { requestSafety, safetyKey } from "../../safety/service";
 import { deliverAfterResponse } from "../../webhooks/deliver";
@@ -455,7 +455,14 @@ export function manageRoutes(app: AdminApp): void {
       [...steps, ...deleteDomainStatements(c.env.DB, domain.id, actor)],
       actor.now,
     );
-    if (await findDomainById(c.env.DB, domain.id)) return hasLinks();
+    if (await findDomainById(c.env.DB, domain.id)) {
+      // The guards of the batch kept the domain (Phase 6 review, O4). Read why: a link, or a
+      // grant that was approved after the count. A grant is not a link: the step goes on.
+      if (await domainHasLinks(c.env.DB, domain.id)) return hasLinks();
+      const left = await countGrantSet(c.env.DB, domain.id, { kind: "domain" });
+      if (left > 0) return json({ done: false, grantsLeft: left }, 202);
+      throw new StepRace();
+    }
     await logEvent(
       c.env.DB,
       c.get("session").user_id,
