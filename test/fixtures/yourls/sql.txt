@@ -593,6 +593,9 @@ params: [20000]
 
 ## existingLinksStatement
 SELECT slug, destination, source, deleted_at IS NOT NULL AS deleted, import_kind,
-imported_click_offset AS offset FROM links
+imported_click_offset AS offset, created_at,
+CASE WHEN import_kind IS NOT NULL THEN (SELECT json_group_array(t.tag) FROM link_tags t
+WHERE +t.domain_id = ?1 AND t.link_id = links.id) END AS tags
+FROM links
 WHERE domain_id = ?1 AND slug > ?2 ORDER BY slug LIMIT ?3
 params: [7,"",1001]

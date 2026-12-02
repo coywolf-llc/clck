@@ -1,14 +1,22 @@
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
-import { dayOf } from "../../shared/day";
-import { dryRun as bitlyDryRun, DEFAULT_BITLY_SETTINGS } from "../../shared/importers/bitly/index";
+import { dayOf, dayStart } from "../../shared/day";
 import {
+  type BitlySettings,
+  dryRun as bitlyDryRun,
+  fingerprintSettings as bitlyFingerprintSettings,
+  DEFAULT_BITLY_SETTINGS,
+} from "../../shared/importers/bitly/index";
+import {
+  type CsvSettings,
   dryRun as csvDryRun,
+  fingerprintSettings as csvFingerprintSettings,
   DEFAULT_CSV_SETTINGS,
   writeLinksImport,
 } from "../../shared/importers/csv/index";
-import type { LinksDryRun } from "../../shared/importers/csv/report";
+import { type LinksDryRun, linksRunReport } from "../../shared/importers/csv/report";
+import { fingerprint } from "../../shared/importers/fingerprint";
 import { checkImportLink, type ImportLinkInput } from "../../shared/importers/link-row";
 import {
   existingLinksStatement,
@@ -25,7 +33,9 @@ import type {
   LinkWriteResult,
 } from "../../shared/importers/types";
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
+import { createSession } from "../../src/auth/sessions";
 import { ADMIN_RESERVE_ROWS } from "../../src/budget";
+import type { AppEnv } from "../../src/env";
 import {
   beginRun,
   ConfirmMismatch,
@@ -39,7 +49,15 @@ import {
   writeLinkBatch,
   writeTotalsBatch,
 } from "../../src/importers/write";
-import { orphanRows, resetDb, seedLink, sortClicksErrors } from "./helpers/db";
+import BITLY_CURRENT from "../fixtures/bitly/current.csv?raw";
+import GENERIC_CSV from "../fixtures/csv/generic.csv?raw";
+import {
+  orphanRows,
+  resetDb,
+  seedLink,
+  seedDomain as seedOtherDomain,
+  sortClicksErrors,
+} from "./helpers/db";
 import { api, type Owner, setupOwner } from "./helpers/request";
 import { apiToken, deliveryRows, makeWebhook } from "./helpers/webhooks";
 
@@ -1496,5 +1514,829 @@ describe("the batches of the file importers", () => {
       return JSON.stringify([o.links, o.link_tags, o.link_totals, o.destination_history]);
     };
     expect(strip(await tables())).toBe(strip(before));
+  });
+});
+
+describe("the admin routes of a CSV or Bitly run (Task 5)", () => {
+  type LinksSettings = CsvSettings | BitlySettings;
+
+  interface RunView {
+    id: number;
+    kind: string;
+    status: string;
+    fingerprint: string;
+    linksDone: number;
+    rowsWritten: number;
+    createdAt: string;
+    settings: Record<string, unknown> | null;
+    report: Record<string, unknown> | null;
+  }
+
+  /**
+   * A client like the import screen, through the admin API: it reads the domain's links,
+   * runs the importer's dry run, starts (or resumes) a run, sends the importer's own batches,
+   * and finishes. Every request body and every answer is kept, for the privacy checks.
+   */
+  class LinksClient {
+    sent: string[] = [];
+    answers: string[] = [];
+    constructor(
+      readonly cookie: string,
+      readonly envOverride: Partial<AppEnv> = {},
+      readonly domain: () => number = () => domainId,
+    ) {}
+
+    async call(method: string, path: string, body?: unknown): Promise<Response> {
+      this.sent.push(JSON.stringify(body ?? null));
+      const res = await api(`/domains/${this.domain()}/import${path}`, {
+        method,
+        cookie: this.cookie,
+        ...(body === undefined ? {} : { body }),
+        ...(Object.keys(this.envOverride).length > 0 ? { env: this.envOverride } : {}),
+      });
+      this.answers.push(await res.clone().text());
+      return res;
+    }
+
+    async existing(): Promise<Map<string, ExistingLink>> {
+      const out = new Map<string, ExistingLink>();
+      let after = "";
+      for (;;) {
+        const res = await this.call("GET", `/links?after=${encodeURIComponent(after)}`);
+        const page = (await res.json()) as {
+          links: (ExistingLink & { slug: string })[];
+          next: string | null;
+        };
+        for (const { slug, ...l } of page.links) out.set(slug, l);
+        if (!page.next) return out;
+        after = page.next;
+      }
+    }
+
+    async dry(kind: "csv" | "bitly", file: string, settings: LinksSettings) {
+      const context = {
+        caseSensitive: false,
+        now: Date.now(),
+        hostname: HOST,
+        existing: await this.existing(),
+      };
+      const dry =
+        kind === "csv"
+          ? await csvDryRun(() => [file], settings as CsvSettings, context)
+          : await bitlyDryRun(() => [file], settings as BitlySettings, context);
+      const fpSettings =
+        kind === "csv"
+          ? csvFingerprintSettings(settings as CsvSettings, context)
+          : bitlyFingerprintSettings(settings as BitlySettings, context);
+      const fpHex = await fingerprint([new TextEncoder().encode(file)], fpSettings);
+      return { dry, fp: fpHex };
+    }
+
+    startBody(
+      kind: "csv" | "bitly",
+      dry: LinksDryRun,
+      fpHex: string,
+      settings: LinksSettings,
+      extra: Record<string, unknown> = {},
+    ) {
+      return {
+        kind,
+        fingerprint: fpHex,
+        settings,
+        report: linksRunReport(dry.report),
+        linksTotal: dry.links.length,
+        totalsTotal: 0,
+        ...extra,
+      };
+    }
+
+    writer(runId: number): ImportWriter {
+      return {
+        writeLinks: async (batch) => {
+          const res = await this.call("POST", `/runs/${runId}/links`, {
+            start: batch.start,
+            links: batch.links,
+          });
+          if (res.status !== 200) throw new Error(`links: ${res.status} ${await res.text()}`);
+          return ((await res.json()) as { results: LinkWriteResult[] }).results;
+        },
+        writeTotals: async () => {
+          throw new Error("A link-only run sends no totals.");
+        },
+      };
+    }
+
+    /** The whole import: dry run, start or resume, the batches, and finish. */
+    async importAll(
+      kind: "csv" | "bitly",
+      file: string,
+      settings: LinksSettings,
+      confirm?: string,
+    ) {
+      const { dry, fp: fpHex } = await this.dry(kind, file, settings);
+      expect(dry.report.blockers).toEqual([]);
+      const started = await this.call(
+        "POST",
+        "/runs",
+        this.startBody(kind, dry, fpHex, settings, confirm === undefined ? {} : { confirm }),
+      );
+      if (started.status >= 300)
+        throw new Error(`start: ${started.status} ${await started.text()}`);
+      const { run } = (await started.json()) as { run: RunView };
+      const summary = await writeLinksImport(dry, this.writer(run.id));
+      const finished = await this.call("POST", `/runs/${run.id}/finish`, { cursor: null });
+      expect(finished.status).toBe(200);
+      return { dry, fp: fpHex, run, summary };
+    }
+  }
+
+  const csvSettings = (extra: Partial<CsvSettings> = {}): CsvSettings => ({
+    ...DEFAULT_CSV_SETTINGS,
+    ...extra,
+  });
+
+  /** A small CSV file: tags, a note, a date, a count, an empty date and count, a bad count. */
+  const SMALL = [
+    "slug,destination,title,tags,created_at,clicks,note,ip",
+    'c1,https://example.com/1,One,"a;b",2026-01-02,5,first note,192.0.2.10',
+    "c2,https://example.com/2,,,,,,198.51.100.7",
+    "c3,https://example.com/3,,x,,abc,,2001:db8::1",
+  ].join("\n");
+
+  async function staleCookie(): Promise<string> {
+    const old = await createSession(env as AppEnv, owner.userId, null, Date.now() - 16 * 60_000);
+    return old.setCookie.split(";")[0] as string;
+  }
+
+  const runRows = () => all("SELECT * FROM import_runs ORDER BY id");
+
+  it("imports a CSV file and a Bitly export with tags, notes, null counts, and tombstones", async () => {
+    const client = new LinksClient(owner.cookie);
+    const csv = await client.importAll("csv", SMALL, csvSettings());
+    expect(csv.summary.links).toEqual({ created: 3, matched: 0, kept: 0, refused: 0 });
+    expect(await linkRow("c1")).toMatchObject({
+      source: "csv-import",
+      import_kind: "csv",
+      imported_click_offset: 5,
+      created_at: Date.UTC(2026, 0, 2),
+    });
+    expect(await one("SELECT note, title FROM links WHERE slug = 'c1'")).toEqual({
+      note: "first note",
+      title: "One",
+    });
+    expect(await tagsOf("c1")).toEqual(["a", "b"]);
+    // An empty date and an empty or bad count are null: the run's date, and 0.
+    const runCreated = (
+      await one<{ created_at: number }>(
+        "SELECT created_at FROM import_runs WHERE id = ?",
+        csv.run.id,
+      )
+    ).created_at;
+    expect(await linkRow("c2")).toMatchObject({ imported_click_offset: 0, created_at: runCreated });
+    expect(await linkRow("c3")).toMatchObject({ imported_click_offset: 0 });
+    expect(await tagsOf("c3")).toEqual(["x"]);
+    expect(await counted(csv.run.id)).toBe(csv.dry.report.writes.rows);
+    expect(await one("SELECT status FROM import_runs WHERE id = ?", csv.run.id)).toEqual({
+      status: "done",
+    });
+
+    // Bitly: a `Deleted` row is two tombstones; a collision is decided by the owner.
+    const bitlySettings: BitlySettings = {
+      ...DEFAULT_BITLY_SETTINGS,
+      host: "brand.example",
+      choices: { caseCollisions: { promo: { keep: "Promo", others: "skip" } } },
+    };
+    const bitly = await client.importAll("bitly", BITLY_CURRENT, bitlySettings);
+    expect(bitly.dry.report.counts.tombstones).toBe(2);
+    for (const slug of ["7gone00", "old-promo"]) {
+      const row = await linkRow(slug);
+      expect(row, slug).toMatchObject({ import_kind: "bitly", imported_click_offset: 0 });
+      expect(row.deleted_at, slug).not.toBeNull();
+      const redirect = await exports.default.fetch(`${ORIGIN}/${slug}`, { redirect: "manual" });
+      expect(redirect.status, slug).toBe(404);
+    }
+    expect(await linkRow("launch")).toMatchObject({
+      import_kind: "bitly",
+      imported_click_offset: 120,
+      deleted_at: null,
+    });
+    expect(await counted(bitly.run.id)).toBe(bitly.dry.report.writes.rows);
+    // No IP address of either file went to the Worker.
+    for (const ip of ["192.0.2.", "198.51.100.", "2001:db8", "203.0.113."]) {
+      expect(client.sent.join("\n")).not.toContain(ip);
+    }
+    expect(await sortClicksErrors()).toEqual([]);
+    expect(await orphanRows()).toEqual([]);
+  });
+
+  it("gives the dry run each link's kind, offset, date, and tags, so its counts are exact", async () => {
+    const client = new LinksClient(owner.cookie);
+    await seedLink(domainId, "admin1", "https://example.com/admin1");
+    await client.importAll("csv", SMALL, csvSettings());
+    const existing = await client.existing();
+    expect(existing.get("admin1")).toEqual({
+      destination: "https://example.com/admin1",
+      source: "admin",
+      deleted: false,
+      importKind: null,
+      offset: 0,
+      createdAt: expect.any(Number),
+    });
+    expect(existing.get("c1")).toEqual({
+      destination: "https://example.com/1",
+      source: "csv-import",
+      deleted: false,
+      importKind: "csv",
+      offset: 5,
+      createdAt: Date.UTC(2026, 0, 2),
+      tags: ["a", "b"],
+    });
+    expect(existing.get("c2")?.tags).toEqual([]);
+
+    // The same links with new tags, a new date, and a new count, with "Add tags to links that
+    // exist": the dry run counts the rows that D1 writes, exactly.
+    const tagged = Array.from({ length: 19 }, (_, i) => `t${i}`).join(";");
+    const twenty = Array.from({ length: 20 }, (_, i) => `u${i}`).join(";");
+    const second = [
+      "slug,destination,tags,created_at,clicks",
+      "c1,https://example.com/1,a;z,2026-01-03,7",
+      `c2,https://example.com/2,${tagged},,`,
+      `c3,https://example.com/3,${twenty},,9`,
+    ].join("\n");
+    const again = await client.importAll("csv", second, csvSettings({ addTags: true }));
+    expect(again.summary.links).toEqual({ created: 0, matched: 3, kept: 0, refused: 0 });
+    // c3 (tag x) would have 21 tags: it gets none, and the dry run lists it.
+    expect(again.dry.report.tagsOverLimit.items.map((t) => t.slug)).toEqual(["c3"]);
+    expect(await counted(again.run.id)).toBe(again.dry.report.writes.rows);
+    expect(await tagsOf("c1")).toEqual(["a", "b", "z"]);
+    expect(await tagsOf("c2")).toHaveLength(19);
+    expect(await tagsOf("c3")).toEqual(["x"]);
+    expect(await linkRow("c3")).toMatchObject({ imported_click_offset: 9 });
+  });
+
+  it("refuses an unknown key in the start, its settings, its report, or a link, and writes nothing", async () => {
+    const client = new LinksClient(owner.cookie);
+    const { dry, fp: fpHex } = await client.dry("csv", SMALL, csvSettings());
+    const good = client.startBody("csv", dry, fpHex, csvSettings());
+    const bitly = await client.dry("bitly", BITLY_CURRENT, DEFAULT_BITLY_SETTINGS);
+    const goodBitly = client.startBody("bitly", bitly.dry, bitly.fp, DEFAULT_BITLY_SETTINGS);
+    const before = await tables();
+    const cases: [string, Record<string, unknown>, string][] = [
+      ["a YOURLS key at the top", { ...good, nextId: "123" }, "unknown_field"],
+      [
+        "YOURLS settings",
+        { ...good, settings: { ...good.settings, convert: 62 } },
+        "unknown_field",
+      ],
+      [
+        "a YOURLS report",
+        { ...good, report: { ...good.report, sequential: { nextId: "9" } } },
+        "unknown_field",
+      ],
+      [
+        "a count of another kind",
+        { ...good, report: { ...good.report, counts: { ...good.report.counts, logRows: 1 } } },
+        "unknown_field",
+      ],
+      [
+        "a cell in the report",
+        { ...good, report: { ...good.report, writes: { rows: 1, ip: "192.0.2.10" } } },
+        "unknown_field",
+      ],
+      [
+        "an unknown choice",
+        { ...good, settings: { ...good.settings, choices: { reserved: "skip", extra: 1 } } },
+        "unknown_field",
+      ],
+      [
+        "a collision choice with a key more",
+        {
+          ...good,
+          settings: {
+            ...good.settings,
+            choices: { caseCollisions: { a: { keep: "A", others: "skip", note: "x" } } },
+          },
+        },
+        "unknown_field",
+      ],
+      [
+        "a Bitly setting for a CSV run",
+        { ...good, settings: { ...good.settings, host: "bit.ly" } },
+        "unknown_field",
+      ],
+      [
+        "a CSV setting for a Bitly run",
+        { ...goodBitly, settings: { ...goodBitly.settings, timeZone: "UTC" } },
+        "unknown_field",
+      ],
+      [
+        "no addTags",
+        { ...good, settings: { ...good.settings, addTags: undefined } },
+        "invalid_request",
+      ],
+      [
+        "a bad click setting",
+        { ...good, settings: { ...good.settings, clicks: "zero" } },
+        "invalid_request",
+      ],
+      [
+        "a bad time zone",
+        { ...good, settings: { ...good.settings, timeZone: "Mars/Base" } },
+        "invalid_request",
+      ],
+      [
+        "a short domain that is not a host",
+        { ...goodBitly, settings: { ...goodBitly.settings, host: "bit.ly/abc" } },
+        "invalid_request",
+      ],
+      ["click totals", { ...good, totalsTotal: 5 }, "invalid_request"],
+      ["another kind", { ...good, kind: "bitly-api" }, "invalid_kind"],
+    ];
+    for (const [name, body, code] of cases) {
+      const res = await client.call("POST", "/runs", body);
+      expect(res.status, name).toBe(400);
+      expect(await res.json(), name).toMatchObject({ error: { code } });
+    }
+    expect(await tables()).toBe(before);
+
+    // A link with an unknown key, or a UTM value with one.
+    const started = await client.call("POST", "/runs", good);
+    expect(started.status).toBe(201);
+    const { run } = (await started.json()) as { run: RunView };
+    const afterStart = await tables();
+    const sendOne = (l: Record<string, unknown>) =>
+      client.call("POST", `/runs/${run.id}/links`, { start: 0, links: [l] });
+    const base = {
+      slug: "k1",
+      destination: "https://example.com/k1",
+      title: null,
+      created_at: null,
+      imported_click_offset: null,
+    };
+    for (const l of [
+      { ...base, ip: "192.0.2.10" },
+      { ...base, utm: { source: "a", ip: "192.0.2.10" } },
+      { ...base, deleted: "yes" },
+      { ...base, tags: "a;b" },
+    ]) {
+      const res = await sendOne(l);
+      expect(res.status, JSON.stringify(l)).toBe(400);
+    }
+    expect(await tables()).toBe(afterStart);
+  });
+
+  it("never writes the YOURLS keyword numbers, also with them in the body", async () => {
+    const client = new LinksClient(owner.cookie);
+    const keys = () =>
+      all("SELECT key, value FROM settings WHERE domain_id = ? ORDER BY key", domainId);
+    const { dry, fp: fpHex } = await client.dry("csv", SMALL, csvSettings());
+    const body = client.startBody("csv", dry, fpHex, csvSettings());
+    // With the YOURLS numbers in its body, the start is refused (strict keys).
+    for (const extra of [
+      { settings: { ...body.settings, convert: 62 } },
+      { report: { ...body.report, sequential: { nextId: "99999", reservedWithoutLink: null } } },
+    ]) {
+      expect((await client.call("POST", "/runs", { ...body, ...extra })).status).toBe(400);
+    }
+    expect(await keys()).toEqual([]);
+    const first = await client.call("POST", "/runs", body);
+    expect(first.status).toBe(201);
+    expect(await keys()).toEqual([]);
+    // When they exist, they stay as they are.
+    const { run } = (await first.json()) as { run: RunView };
+    expect((await client.call("POST", `/runs/${run.id}/stop`, {})).status).toBe(200);
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO settings (domain_id, key, value) VALUES (?, 'yourls_next_id', '50')",
+      ).bind(domainId),
+      env.DB.prepare(
+        "INSERT INTO settings (domain_id, key, value) VALUES (?, 'yourls_convert', '36')",
+      ).bind(domainId),
+    ]);
+    const other = await client.dry("bitly", BITLY_CURRENT, DEFAULT_BITLY_SETTINGS);
+    const bitlyBody = client.startBody("bitly", other.dry, other.fp, DEFAULT_BITLY_SETTINGS);
+    expect((await client.call("POST", "/runs", bitlyBody)).status).toBe(201);
+    expect(await keys()).toEqual([
+      { key: "yourls_convert", value: "36" },
+      { key: "yourls_next_id", value: "50" },
+    ]);
+  });
+
+  it("needs a fresh session to start and to stop, and refuses a second open run (409)", async () => {
+    const client = new LinksClient(owner.cookie);
+    const stale = new LinksClient(await staleCookie());
+    const a = await client.dry("csv", SMALL, csvSettings());
+    const bodyA = client.startBody("csv", a.dry, a.fp, csvSettings());
+    const refused = await stale.call("POST", "/runs", bodyA);
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ error: { code: "reauth_required" } });
+    expect(await runRows()).toEqual([]);
+    expect(await all("SELECT * FROM auth_events WHERE type LIKE 'import_%'")).toEqual([]);
+
+    const startedA = await client.call("POST", "/runs", bodyA);
+    expect(startedA.status).toBe(201);
+    const runA = ((await startedA.json()) as { run: RunView }).run;
+    const before = await tables();
+    // Another file, another kind, or the same fingerprint with another kind: 409, and run A
+    // does not change.
+    const b = await client.dry("csv", `${SMALL}\nc4,https://example.com/4,,,,,,`, csvSettings());
+    const bitly = await client.dry("bitly", BITLY_CURRENT, DEFAULT_BITLY_SETTINGS);
+    for (const body of [
+      client.startBody("csv", b.dry, b.fp, csvSettings()),
+      client.startBody("bitly", bitly.dry, bitly.fp, DEFAULT_BITLY_SETTINGS),
+      client.startBody("bitly", bitly.dry, a.fp, DEFAULT_BITLY_SETTINGS),
+      {
+        kind: "yourls",
+        fingerprint: fp("7"),
+        settings: {
+          prefix: "yourls_",
+          convert: 36,
+          phpTimeZone: "UTC",
+          mysqlTimeZone: "UTC",
+          dims: "basic",
+          choices: {},
+          maxRowsPerDay: 0,
+        },
+        report: {
+          yourlsVersion: null,
+          counts: Object.fromEntries(
+            [
+              "links",
+              "create",
+              "rename",
+              "match",
+              "keep",
+              "skip",
+              "logRows",
+              "logRowsImported",
+              "logRowsBots",
+              "dayRows",
+              "dimRows",
+            ].map((k) => [k, 0]),
+          ),
+          span: { first: null, last: null, days: 0 },
+          writes: { rows: 0 },
+          sequential: { nextId: null, reservedWithoutLink: null },
+        },
+        linksTotal: 1,
+        totalsTotal: 1,
+      },
+    ]) {
+      const res = await client.call("POST", "/runs", body);
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({
+        error: { code: "import_open" },
+        run: { id: runA.id, kind: "csv", status: "running" },
+      });
+    }
+    expect(await tables()).toBe(before);
+    // The same file and settings: the open run goes on.
+    const again = await client.call("POST", "/runs", bodyA);
+    expect(again.status).toBe(200);
+    expect(await again.json()).toMatchObject({
+      resumed: true,
+      needsClear: false,
+      run: { id: runA.id },
+    });
+
+    // Stop: a fresh session, the audit row first, then the status.
+    const staleStop = await stale.call("POST", `/runs/${runA.id}/stop`, {});
+    expect(staleStop.status).toBe(403);
+    expect(await tables()).toBe(before);
+    const stopped = await client.call("POST", `/runs/${runA.id}/stop`, {});
+    expect(stopped.status).toBe(200);
+    expect(await stopped.json()).toMatchObject({ run: { id: runA.id, status: "stopped" } });
+    const events = await all<{ type: string; target: string; created_at: number; user_id: number }>(
+      "SELECT type, target, created_at, user_id FROM auth_events WHERE type LIKE 'import_%' ORDER BY id",
+    );
+    expect(events.map((e) => [e.type, e.target, e.user_id])).toEqual([
+      ["import_started", HOST, owner.userId],
+      ["import_stopped", HOST, owner.userId],
+    ]);
+    const row = await one<{ updated_at: number }>(
+      "SELECT updated_at FROM import_runs WHERE id = ?",
+      runA.id,
+    );
+    expect((events[1] as { created_at: number }).created_at).toBeLessThanOrEqual(row.updated_at);
+    // A stopped run takes no batch, and stops one time only.
+    const afterStop = await tables();
+    const late = await client.call("POST", `/runs/${runA.id}/links`, {
+      start: 0,
+      links: [
+        {
+          slug: "late",
+          destination: "https://example.com/late",
+          title: null,
+          created_at: null,
+          imported_click_offset: null,
+        },
+      ],
+    });
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({ error: { code: "run_closed" } });
+    const twice = await client.call("POST", `/runs/${runA.id}/stop`, {});
+    expect(twice.status).toBe(409);
+    expect(await twice.json()).toMatchObject({ error: { code: "run_closed" } });
+    expect((await client.call("POST", "/runs/999999/stop", {})).status).toBe(404);
+    expect((await client.call("POST", `/runs/${runA.id}/stop`, { confirm: HOST })).status).toBe(
+      400,
+    );
+    expect(await tables()).toBe(afterStop);
+    // A run of another domain is not found through this domain.
+    const otherId = await seedOtherDomain({ hostname: "b.example.net" });
+    const otherRun = await startRun(env.DB, { ...newRun("csv", fp("9")), domainId: otherId });
+    expect((await client.call("POST", `/runs/${otherRun.id}/stop`, {})).status).toBe(404);
+    expect(await one("SELECT status FROM import_runs WHERE id = ?", otherRun.id)).toEqual({
+      status: "running",
+    });
+    // Now another file can start.
+    expect(
+      (await client.call("POST", "/runs", client.startBody("csv", b.dry, b.fp, csvSettings())))
+        .status,
+    ).toBe(201);
+  });
+
+  it("reset needs the typed domain name; then its audit row comes first, and only its own links in the file go to 0", async () => {
+    const client = new LinksClient(owner.cookie);
+    await client.importAll(
+      "csv",
+      [
+        "slug,destination,clicks",
+        "r1,https://example.com/r1,10",
+        "r2,https://example.com/r2,20",
+        "r3,https://example.com/r3,30",
+      ].join("\n"),
+      csvSettings(),
+    );
+    const other = await start("bitly", fp("b"));
+    await send(other.id, [link("b1", { imported_click_offset: 40 })]);
+    await finishRun(ctxOf(other.id), parseFinishCursor(null), ev);
+
+    const file = [
+      "slug,destination,clicks",
+      "r1,https://example.com/r1,99",
+      "r2,https://example.com/r2,99",
+      "b1,https://example.com/b1,99",
+      "r4,https://example.com/r4,99",
+    ].join("\n");
+    const reset = csvSettings({ clicks: "reset" });
+    const { dry, fp: fpHex } = await client.dry("csv", file, reset);
+    expect(dry.report.offsets.items.map((o) => [o.slug, o.old, o.new])).toEqual([
+      ["r1", 10, 0],
+      ["r2", 20, 0],
+    ]);
+    const before = await tables();
+    for (const confirm of [undefined, null, "", "   ", "links.example.co", "LINKS.EXAMPLE.COM"]) {
+      const res = await client.call(
+        "POST",
+        "/runs",
+        client.startBody("csv", dry, fpHex, reset, confirm === undefined ? {} : { confirm }),
+      );
+      expect(res.status, String(confirm)).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: "confirm_mismatch" } });
+    }
+    expect(await tables()).toBe(before);
+    const started = await client.call(
+      "POST",
+      "/runs",
+      client.startBody("csv", dry, fpHex, reset, { confirm: HOST }),
+    );
+    expect(started.status).toBe(201);
+    const { run } = (await started.json()) as { run: RunView };
+    const events = await all<{ id: number; type: string; created_at: number }>(
+      "SELECT id, type, created_at FROM auth_events WHERE type IN ('import_offsets_reset', 'import_started') ORDER BY id DESC LIMIT 2",
+    );
+    expect(events.map((e) => e.type)).toEqual(["import_started", "import_offsets_reset"]);
+    const runCreated = (
+      await one<{ created_at: number }>("SELECT created_at FROM import_runs WHERE id = ?", run.id)
+    ).created_at;
+    for (const e of events) expect(e.created_at).toBeLessThanOrEqual(runCreated);
+
+    // Inside the budget: a batch that does not fit writes nothing, and pauses the run.
+    const tight = new LinksClient(owner.cookie, {
+      D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 10),
+      MAX_CLICKS_PER_DAY: "0",
+    });
+    const beforeBatch = await tables();
+    const refused = await tight.call("POST", `/runs/${run.id}/links`, {
+      start: 0,
+      links: dry.links,
+    });
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get("Retry-After"))).toBeGreaterThan(0);
+    const stripStatus = (t: string) => {
+      const o = JSON.parse(t) as Record<string, unknown>;
+      delete o.import_runs;
+      return JSON.stringify(o);
+    };
+    expect(stripStatus(await tables())).toBe(stripStatus(beforeBatch));
+    expect(await one("SELECT status FROM import_runs WHERE id = ?", run.id)).toEqual({
+      status: "paused",
+    });
+    const summary = await writeLinksImport(dry, client.writer(run.id));
+    // b1 is a Bitly link: the dry run keeps it and does not send it.
+    expect(dry.report.counts.keep).toBe(1);
+    expect(summary.links).toEqual({ created: 1, matched: 2, kept: 0, refused: 0 });
+    const offsets = await all<{ slug: string; imported_click_offset: number }>(
+      "SELECT slug, imported_click_offset FROM links WHERE domain_id = ? ORDER BY slug",
+      domainId,
+    );
+    expect(offsets).toEqual([
+      { slug: "b1", imported_click_offset: 40 },
+      { slug: "r1", imported_click_offset: 0 },
+      { slug: "r2", imported_click_offset: 0 },
+      { slug: "r3", imported_click_offset: 30 },
+      { slug: "r4", imported_click_offset: 0 },
+    ]);
+    expect(await counted(run.id)).toBe(dry.report.writes.rows - (ROWS.event + ROWS.call + 1));
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
+  it("refuses a batch of 101 links, a link with 21 tags, a body over 2 MB, and tags for a YOURLS run", async () => {
+    const client = new LinksClient(owner.cookie);
+    const { dry, fp: fpHex } = await client.dry("csv", SMALL, csvSettings());
+    const { run } = (await (
+      await client.call("POST", "/runs", client.startBody("csv", dry, fpHex, csvSettings()))
+    ).json()) as { run: RunView };
+    const item = (slug: string, o: Record<string, unknown> = {}) => ({
+      slug,
+      destination: `https://example.com/${slug}`,
+      title: null,
+      created_at: null,
+      imported_click_offset: null,
+      ...o,
+    });
+    const before = await tables();
+    const many = await client.call("POST", `/runs/${run.id}/links`, {
+      start: 0,
+      links: Array.from({ length: 101 }, (_, i) => item(`m${i}`)),
+    });
+    expect(many.status).toBe(400);
+    const tags = await client.call("POST", `/runs/${run.id}/links`, {
+      start: 0,
+      links: [item("ok1"), item("t21", { tags: Array.from({ length: 21 }, (_, i) => `t${i}`) })],
+    });
+    expect(tags.status).toBe(400);
+    const big = await client.call("POST", `/runs/${run.id}/links`, {
+      start: 0,
+      links: [item("big", { title: "x".repeat(2_100_000) })],
+    });
+    expect(big.status).toBe(413);
+    expect(await tables()).toBe(before);
+
+    // Reserved paths, in any case, are refused for each link, and nothing is written.
+    const reserved = RESERVED_SEGMENTS.flatMap((s) => [
+      s,
+      s.toUpperCase(),
+      s[0]?.toUpperCase() + s.slice(1),
+    ]);
+    const unique = [...new Set(reserved)];
+    for (let i = 0; i < unique.length; i += 100) {
+      const res = await client.call("POST", `/runs/${run.id}/links`, {
+        start: i,
+        links: unique.slice(i, i + 100).map((s) => item(s)),
+      });
+      expect(res.status).toBe(200);
+      const { results } = (await res.json()) as { results: { status: string; code: string }[] };
+      for (const r of results)
+        expect(r).toMatchObject({ status: "refused", code: "slug_reserved" });
+    }
+    expect(await tables()).toBe(before);
+
+    // Tags and tombstones are for a CSV or Bitly run: a YOURLS run refuses the batch.
+    expect((await client.call("POST", `/runs/${run.id}/stop`, {})).status).toBe(200);
+    const yourls = await start("yourls", fp("y"));
+    const afterStop = await tables();
+    for (const o of [{ tags: ["a"] }, { deleted: true }]) {
+      const res = await client.call("POST", `/runs/${yourls.id}/links`, {
+        start: 0,
+        links: [item("y1", { created_at: T0, imported_click_offset: 0, ...o })],
+      });
+      expect(res.status, JSON.stringify(o)).toBe(400);
+    }
+    expect(await tables()).toBe(afterStop);
+  });
+
+  it("pauses at the budget with the Free plan values, and goes on the next day", async () => {
+    const client = new LinksClient(owner.cookie);
+    const { dry, fp: fpHex } = await client.dry("csv", SMALL, csvSettings());
+    const started = await client.call(
+      "POST",
+      "/runs",
+      client.startBody("csv", dry, fpHex, csvSettings()),
+    );
+    const { run } = (await started.json()) as { run: RunView };
+    const today = dayOf(Date.now());
+    const allowed = async () =>
+      (
+        (await (await client.call("GET", "/runs")).json()) as {
+          budget: { allowed: number; resetsAt: string };
+        }
+      ).budget;
+    const budget = await allowed();
+    expect(budget.resetsAt).toBe(new Date(dayStart(today + 1)).toISOString());
+    // The day is almost used up: 10 rows are left, and the batch needs more.
+    await env.DB.prepare(
+      `INSERT INTO write_usage (day, import_rows) VALUES (?1, ?2)
+       ON CONFLICT (day) DO UPDATE SET import_rows = import_rows + excluded.import_rows`,
+    )
+      .bind(today, budget.allowed - 10)
+      .run();
+    expect((await allowed()).allowed).toBe(10);
+    const linksBefore = await all("SELECT * FROM links");
+    const res = await client.call("POST", `/runs/${run.id}/links`, { start: 0, links: dry.links });
+    expect(res.status).toBe(429);
+    expect(await res.json()).toMatchObject({
+      error: { code: "budget_reached", retryAt: new Date(dayStart(today + 1)).toISOString() },
+    });
+    expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(await all("SELECT * FROM links")).toEqual(linksBefore);
+    expect(await one("SELECT status, rows_written FROM import_runs WHERE id = ?", run.id)).toEqual({
+      status: "paused",
+      rows_written: 0,
+    });
+
+    // The next day: Resume finds the paused run, and its batches go on.
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM write_usage WHERE day < ?").bind(today),
+      env.DB.prepare("UPDATE write_usage SET day = day - 1"),
+    ]);
+    const again = await client.call(
+      "POST",
+      "/runs",
+      client.startBody("csv", dry, fpHex, csvSettings()),
+    );
+    expect(again.status).toBe(200);
+    expect(await again.json()).toMatchObject({
+      resumed: true,
+      run: { id: run.id, status: "paused" },
+    });
+    const summary = await writeLinksImport(dry, client.writer(run.id));
+    expect(summary.links.created).toBe(3);
+    expect((await client.call("POST", `/runs/${run.id}/finish`, { cursor: null })).status).toBe(
+      200,
+    );
+    expect(await one("SELECT status, rows_written FROM import_runs WHERE id = ?", run.id)).toEqual({
+      status: "done",
+      rows_written: dry.report.writes.rows,
+    });
+  });
+
+  it("keeps no cell of the file in a response or a stored run, other than the planned links", async () => {
+    const client = new LinksClient(owner.cookie);
+    const settings = csvSettings({
+      choices: { caseCollisions: { mixed: { keep: "mixed", others: "skip" } } },
+    });
+    const { dry, run } = await client.importAll("csv", GENERIC_CSV, settings);
+    expect(dry.report.counts.skip).toBeGreaterThan(0);
+    const stored = await one<{ settings: string; report: string }>(
+      "SELECT settings, report FROM import_runs WHERE id = ?",
+      run.id,
+    );
+    // The report keeps numbers only.
+    const report = JSON.parse(stored.report) as Record<string, Record<string, unknown>>;
+    expect(Object.keys(report).sort()).toEqual(["counts", "safety", "writes"]);
+    for (const part of Object.values(report)) {
+      for (const v of Object.values(part)) expect(typeof v).toBe("number");
+    }
+    expect(Object.keys(JSON.parse(stored.settings)).sort()).toEqual([
+      "addTags",
+      "choices",
+      "clicks",
+      "maxRowsPerDay",
+      "timeZone",
+    ]);
+    // Cells of columns that are not read, and of rows that are skipped, never left the file.
+    const notPlanned = [
+      "192.0.2.",
+      "198.51.100.",
+      "2001:db8",
+      "203.0.113.",
+      "Empty slug",
+      "example.com/dup",
+      "ftp://",
+      "t20",
+      "example.com/upper",
+    ];
+    const everything = [
+      ...client.sent,
+      ...client.answers,
+      stored.settings,
+      stored.report,
+      JSON.stringify(await all("SELECT * FROM auth_events")),
+    ].join("\n");
+    for (const text of notPlanned) expect(everything, text).not.toContain(text);
+    // A batch answer has the slug, the ID, and the status of each link, nothing of its row.
+    const batchAnswers = client.answers.filter((a) => a.startsWith('{"results"'));
+    expect(batchAnswers.length).toBeGreaterThan(0);
+    for (const a of batchAnswers) {
+      for (const r of (JSON.parse(a) as { results: Record<string, unknown>[] }).results) {
+        for (const key of Object.keys(r)) {
+          expect(["slug", "id", "status", "code", "field", "message", "tagsOverLimit"]).toContain(
+            key,
+          );
+        }
+      }
+    }
   });
 });

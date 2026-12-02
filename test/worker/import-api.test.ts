@@ -854,6 +854,10 @@ describe("YOURLS import through the admin API", () => {
       ["POST", `/runs/${run.id}/totals`, { start: 0, days: [], dims: [] }],
       ["POST", `/runs/${run.id}/finish`, { cursor: null }],
       ["POST", `/runs/${run.id}/clear`, { confirm: PRIMARY, cursor: null }],
+      // Phase 5 (Task 5, Q139): a CSV or Bitly start, and "Stop this import".
+      ["POST", "/runs", linksStart("csv", "8".repeat(64))],
+      ["POST", "/runs", linksStart("bitly", "7".repeat(64))],
+      ["POST", `/runs/${run.id}/stop`, {}],
     ];
     const viewer = await memberSession("v@example.com", { [primaryId]: "viewer" });
     const editor = await memberSession("e@example.com", { [primaryId]: "editor" });
@@ -869,7 +873,9 @@ describe("YOURLS import through the admin API", () => {
         expect(res.status, `${who} ${method} ${path}`).toBe(status);
       }
     }
-    expect(await rows("SELECT id FROM import_runs")).toEqual([{ id: run.id }]);
+    expect(await rows("SELECT id, status FROM import_runs")).toEqual([
+      { id: run.id, status: "running" },
+    ]);
   });
 
   it("needs a fresh session to start a run, and resumes the open run of the same file", async () => {
@@ -1818,6 +1824,39 @@ function newRunOf(domainId: number, fingerprintHex: string): Omit<NewRun, "now">
 }
 
 /** A start body with a fixed fingerprint and an empty report. */
+/** The start of a CSV or Bitly run with no links (Phase 5, Task 5). */
+function linksStart(kind: "csv" | "bitly", fingerprintHex: string) {
+  return {
+    kind,
+    fingerprint: fingerprintHex,
+    settings:
+      kind === "csv"
+        ? { timeZone: "UTC", clicks: "import", addTags: false, choices: {} }
+        : { host: null, dates: "mdy", deleted: "tombstone", clicks: "import", choices: {} },
+    report: {
+      counts: Object.fromEntries(
+        [
+          "rows",
+          "links",
+          "create",
+          "rename",
+          "match",
+          "keep",
+          "skip",
+          "tombstones",
+          "send",
+          "tags",
+          "offsetChanges",
+        ].map((k) => [k, 0]),
+      ),
+      writes: { rows: 0 },
+      safety: { days: 0 },
+    },
+    linksTotal: 0,
+    totalsTotal: 0,
+  };
+}
+
 function minimalStart(fingerprintHex: string, extra: Record<string, unknown> = {}) {
   return {
     kind: "yourls",

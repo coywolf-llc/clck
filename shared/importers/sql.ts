@@ -1506,7 +1506,11 @@ export function usageReadStatement(today: number): SqlStatement {
 
 /**
  * One page of the domain's links by slug, for the dry run: slug, destination, source,
- * deleted, the import kind, and the offset.
+ * deleted, the import kind, the offset, `created_at`, and the tags (a JSON array). Only a link
+ * with an import kind can match a link-only run, so only such a link has its tags (each one a
+ * lookup by the key `(link_id, tag)`); the tags of every other link are NULL. With them, the
+ * dry run counts the rows of a changed date and of new tags exactly, and lists the links that
+ * would go over 20 tags.
  */
 export function existingLinksStatement(
   domainId: number,
@@ -1515,7 +1519,10 @@ export function existingLinksStatement(
 ): SqlStatement {
   return {
     sql: `SELECT slug, destination, source, deleted_at IS NOT NULL AS deleted, import_kind,
-        imported_click_offset AS offset FROM links
+        imported_click_offset AS offset, created_at,
+        CASE WHEN import_kind IS NOT NULL THEN (SELECT json_group_array(t.tag) FROM link_tags t
+          WHERE +t.domain_id = ?1 AND t.link_id = links.id) END AS tags
+      FROM links
       WHERE domain_id = ?1 AND slug > ?2 ORDER BY slug LIMIT ?3`,
     params: [domainId, afterSlug, limit],
   };

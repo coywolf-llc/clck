@@ -277,6 +277,9 @@ export async function beginRun(
 // ---------------------------------------------------------------------------------------
 // Links
 
+/** A links batch that the run's kind does not take: tags or tombstones for a YOURLS run. */
+export class LinkBatchError extends RangeError {}
+
 /**
  * Writes one batch of links that passed the link rules. Returns one result for each link,
  * in order. `linksEnd` is the position after the batch among all links of the run.
@@ -324,6 +327,12 @@ export async function writeLinkBatch(
         linkPlanStatement(ctx.domainId, ctx.runId, linksJson, target),
       ).first<LinkPlan>()) ?? undefined;
     if (!plan) throw new Error("The import state was not read.");
+  }
+  // Tags and tombstones are for a link-only run (a YOURLS dump has neither). Nothing is written.
+  if (!target.linkOnly && links.some((l) => l.tags !== undefined || l.deleted === true)) {
+    throw new LinkBatchError(
+      "Tags and deleted links are for a CSV or Bitly import only. Nothing of this batch was written.",
+    );
   }
   const mode: GateMode = target.linkOnly ? "links" : "write";
   const rows = linkBatchRows(plan, !target.linkOnly && state.holder === null);

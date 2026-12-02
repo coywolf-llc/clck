@@ -84,6 +84,8 @@ const OWNER_ONLY = new Set([
   "POST /domains/:domainId/import/runs/:runId/totals",
   "POST /domains/:domainId/import/runs/:runId/finish",
   "POST /domains/:domainId/import/runs/:runId/clear",
+  // "Stop this import" (Phase 5, Task 5, Q139).
+  "POST /domains/:domainId/import/runs/:runId/stop",
   // Webhooks (Phase 3, Task 9, Q88).
   "POST /domains/:domainId/webhooks",
   "PATCH /domains/:domainId/webhooks/:webhookId",

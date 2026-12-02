@@ -140,6 +140,11 @@ export interface ShortLink {
 
 const HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
+/** A short domain as `readShortLink` gives it: lowercase, at most 253 characters. */
+export function isShortHost(host: string): boolean {
+  return host.length <= 253 && HOST.test(host);
+}
+
 /**
  * A short link of a Bitly cell: `https://bit.ly/3xYzAbC`, `http://…`, or `bit.ly/3xYzAbC`
  * without a scheme (the host is the text before the first `/`). Null for anything else: no
@@ -154,7 +159,7 @@ export function readShortLink(text: string): ShortLink | null {
   if (slash <= 0) return null;
   const host = t.slice(0, slash).toLowerCase();
   const backHalf = t.slice(slash + 1);
-  if (host.length > 253 || !HOST.test(host)) return null;
+  if (!isShortHost(host)) return null;
   if (backHalf === "" || /[/?#]/.test(backHalf)) return null;
   return { host, backHalf };
 }
