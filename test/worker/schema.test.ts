@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { deleteDomainWithoutLinks } from "../../src/db/domains";
 import { DOMAIN_TABLES } from "../../src/db/query";
 import { resetDb, seedDomain, seedLink } from "./helpers/db";
+import { seedClient, seedGrant, seedOwner } from "./helpers/oauth";
 
 const migrations = (env as unknown as { TEST_MIGRATIONS: { name: string; queries: string[] }[] })
   .TEST_MIGRATIONS;
@@ -484,6 +485,59 @@ describe("schema", () => {
     }
     const fk = await env.DB.prepare("PRAGMA foreign_key_check").all();
     expect(fk.results).toEqual([]);
+  });
+
+  it("has the Phase 6 grant and usage tables in the domain list, and not the apps", () => {
+    expect(DOMAIN_TABLES as readonly string[]).toContain("oauth_grants");
+    expect(DOMAIN_TABLES as readonly string[]).toContain("oauth_usage");
+    expect(DOMAIN_TABLES as readonly string[]).not.toContain("oauth_clients");
+  });
+
+  it("no foreign key deletes a grant (Phase 6, section 2)", async () => {
+    for (const table of await tables()) {
+      const keys = await env.DB.prepare(`PRAGMA foreign_key_list(${table})`).all<{
+        table: string;
+        on_delete: string;
+      }>();
+      if (table === "oauth_grants") {
+        expect(keys.results.map((k) => k.on_delete)).toEqual([
+          "NO ACTION",
+          "NO ACTION",
+          "NO ACTION",
+        ]);
+      }
+      expect(
+        keys.results.map((k) => k.table),
+        table,
+      ).not.toContain("oauth_grants");
+    }
+  });
+
+  it("a domain with a grant cannot be deleted, and keeps every row (Phase 6)", async () => {
+    const now = Date.now();
+    const a = await seedDomain({ hostname: "a.example" });
+    const owner = await seedOwner();
+    const app = await seedClient();
+    await env.DB.prepare("INSERT INTO settings (domain_id, key, value) VALUES (?, 'mcp', 'on')")
+      .bind(a)
+      .run();
+    await seedGrant({ domainId: a, userId: owner, clientId: app, name: "g" });
+    const actor = { userId: owner, now, ua: null };
+    expect(await deleteDomainWithoutLinks(env.DB, a, actor)).toBe(false);
+    for (const table of ["domains", "oauth_grants", "oauth_usage", "settings"]) {
+      expect(
+        (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<number>("n")) ?? 0,
+        table,
+      ).toBe(1);
+    }
+    await env.DB.prepare("DELETE FROM oauth_grants").run();
+    expect(await deleteDomainWithoutLinks(env.DB, a, actor)).toBe(true);
+    for (const table of ["domains", "oauth_usage", "settings"]) {
+      expect(
+        (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<number>("n")) ?? 0,
+        table,
+      ).toBe(0);
+    }
   });
 
   it("a redirect root needs a URL", async () => {

@@ -2,6 +2,11 @@ import { env } from "cloudflare:test";
 
 /** Tables in an order that respects foreign keys when rows are deleted. */
 export const TABLES = [
+  // Phase 6: grants refer to apps, users, and domains; usage rows to users and domains; apps
+  // to users. No table refers to grants or usage rows.
+  "oauth_grants",
+  "oauth_usage",
+  "oauth_clients",
   // Phase 4 bio pages: the items refer to the pages and to links, the pages to users and
   // domains. Fathom numbers have no foreign keys.
   "bio_items",

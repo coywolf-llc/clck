@@ -676,6 +676,119 @@ const SEED: Record<string, Row[]> = {
     },
     { id: 3, domain_id: 2, position: 0, label: "Two", link_id: 12, url: null },
   ],
+
+  // migrations/0020_oauth.sql (Phase 6): a registered app with a secret, a document app, a
+  // grant after a refresh, a grant with a code only, and the usage rows of both resources.
+  oauth_clients: [
+    {
+      id: 1,
+      client_id: "clck_app_AAAAAAAAAAAAAAAAAAAAAA",
+      kind: "registered",
+      name: "Claude",
+      redirect_uris: '["https://claude.ai/api/mcp/auth_callback"]',
+      secret_hash: "secret-hash-one",
+      members: 1,
+      document_hash: null,
+      document_read_at: null,
+      disabled_at: null,
+      created_by: 1,
+      created_at: T,
+      updated_at: T + 1,
+      last_used_at: T + 2,
+    },
+    {
+      id: 2,
+      client_id: "https://chatgpt.example/oauth/client.json",
+      kind: "document",
+      name: "ChatGPT",
+      redirect_uris: '["https://chatgpt.example/callback"]',
+      secret_hash: null,
+      members: 0,
+      document_hash: "document-hash-two",
+      document_read_at: T + 3,
+      disabled_at: T + 4,
+      created_by: null,
+      created_at: T + 3,
+      updated_at: T + 4,
+      last_used_at: null,
+    },
+  ],
+  oauth_grants: [
+    {
+      id: 1,
+      domain_id: 1,
+      user_id: 2,
+      client_id: 1,
+      resource: "mcp",
+      scopes: "links:read stats:read links:write",
+      redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+      code_hash: null,
+      code_challenge: null,
+      code_expires_at: T + 60_000,
+      code_used_at: T + 10_000,
+      access_handle_hash: "access-handle-one",
+      access_hash: "access-hash-one",
+      access_expires_at: T + 3_700_000,
+      prev_access_hash: "access-hash-zero",
+      prev_access_expires_at: T + 3_610_000,
+      refresh_handle_hash: "refresh-handle-one",
+      refresh_hash: "refresh-hash-one",
+      refresh_expires_at: T + 30 * 86_400_000,
+      refresh_day: DAY,
+      day_refreshes: 2,
+      created_at: T,
+      expires_at: T + 90 * 86_400_000,
+      last_used_at: T + 100_000,
+    },
+    {
+      id: 2,
+      domain_id: 2,
+      user_id: 1,
+      client_id: 2,
+      resource: "api",
+      scopes: "links:read",
+      redirect_uri: "https://chatgpt.example/callback",
+      code_hash: "code-hash-two",
+      code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      code_expires_at: T + 60_000,
+      code_used_at: null,
+      access_handle_hash: null,
+      access_hash: null,
+      access_expires_at: null,
+      prev_access_hash: null,
+      prev_access_expires_at: null,
+      refresh_handle_hash: null,
+      refresh_hash: null,
+      refresh_expires_at: null,
+      refresh_day: 0,
+      day_refreshes: 0,
+      created_at: T + 5,
+      expires_at: T + 5 + 90 * 86_400_000,
+      last_used_at: null,
+    },
+  ],
+  oauth_usage: [
+    {
+      domain_id: 1,
+      user_id: 2,
+      resource: "mcp",
+      minute_start: T - (T % 60_000),
+      minute_calls: 3,
+      usage_day: DAY,
+      day_units: 17,
+      call_mark: "mark-one",
+    },
+    {
+      domain_id: 2,
+      user_id: 1,
+      resource: "api",
+      minute_start: 0,
+      minute_calls: 0,
+      usage_day: 0,
+      day_units: 0,
+      call_mark: null,
+    },
+  ],
 };
 
 /**
@@ -706,12 +819,14 @@ const NEW_COLUMNS: Record<string, Record<string, Value>> = {
     password_day_tries: 0,
     // 0018_import_kind.sql: no old link was made by a CSV or Bitly import (Q130).
     import_kind: null,
+    // 0020_oauth.sql: no old link was made or changed by an app (Q182).
+    app_hold: null,
   },
   clicks: { variant: null },
   // 0013_fathom.sql
   domains: { fathom_event: null },
   // 0008 and 0010: older tables, the same check.
-  write_usage: { api_rows: 0, attempt_rows: 0 },
+  write_usage: { api_rows: 0, attempt_rows: 0, oauth_units: 0 },
   // 0017_bio_url_checks.sql
   bio_items: { safety_checked_at: null },
   webhooks: { active_since: null },
@@ -1014,6 +1129,59 @@ describe("migrations over a database with data", () => {
       "SELECT webhook_id FROM webhook_deliveries ORDER BY webhook_id",
     ).all();
     expect(deliveries.results).toEqual([{ webhook_id: 900_719_925_474 }]);
+
+    // 0020: the hash lookups have unique partial indexes, and the lists have their indexes.
+    for (const [name, sql] of [
+      ["oauth_grants_code", "(code_hash) WHERE code_hash IS NOT NULL"],
+      ["oauth_grants_access", "(access_handle_hash) WHERE access_handle_hash IS NOT NULL"],
+      ["oauth_grants_refresh", "(refresh_handle_hash) WHERE refresh_handle_hash IS NOT NULL"],
+      ["oauth_grants_domain_user", "(domain_id, user_id)"],
+      ["oauth_grants_client_domain", "(client_id, domain_id)"],
+      ["oauth_grants_user", "(user_id)"],
+    ]) {
+      const row = await env.DB.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+      )
+        .bind(name)
+        .first<{ sql: string }>();
+      expect(row?.sql.replace(/\s+/g, " "), name).toContain(sql);
+    }
+    // 0020: no foreign key deletes a grant (Q176, section 2). A user, a domain, and an app
+    // with a grant cannot be deleted. A usage row goes with its user.
+    const grantKeys = await env.DB.prepare("PRAGMA foreign_key_list(oauth_grants)").all<{
+      table: string;
+      on_delete: string;
+    }>();
+    expect(grantKeys.results.map((k) => [k.table, k.on_delete]).sort()).toEqual([
+      ["domains", "NO ACTION"],
+      ["oauth_clients", "NO ACTION"],
+      ["users", "NO ACTION"],
+    ]);
+    for (const sql of [
+      "DELETE FROM users WHERE id = 2",
+      "DELETE FROM oauth_clients WHERE id = 1",
+      "DELETE FROM domains WHERE id = 2",
+    ]) {
+      await expect(env.DB.prepare(sql).run(), sql).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    }
+    // Every other table that refers to users, domains, or apps: none deletes a grant through
+    // a cascade, because no table refers to oauth_grants.
+    for (const table of (await schema()).keys()) {
+      const keys = await env.DB.prepare(`PRAGMA foreign_key_list(${table})`).all<{
+        table: string;
+      }>();
+      expect(
+        keys.results.map((k) => k.table),
+        table,
+      ).not.toContain("oauth_grants");
+    }
+    await env.DB.prepare("DELETE FROM oauth_grants WHERE user_id = 2").run();
+    await env.DB.prepare("DELETE FROM user_domains WHERE user_id = 2").run();
+    await env.DB.prepare("DELETE FROM users WHERE id = 2").run();
+    const usageRows = await env.DB.prepare(
+      "SELECT domain_id, user_id FROM oauth_usage ORDER BY domain_id",
+    ).all();
+    expect(usageRows.results).toEqual([{ domain_id: 2, user_id: 1 }]);
   });
 
   it("the orphan check finds rows without a link on their own domain", async () => {
@@ -1089,8 +1257,9 @@ describe("the check before the Phase 6 migration (0019_reserved_check.sql, Q152)
       await env.DB.prepare("SELECT name FROM d1_migrations ORDER BY id").all<{ name: string }>()
     ).results.map((r) => r.name);
 
-  it("is the migration after 0018", () => {
+  it("is the migration after 0018, and the OAuth migration follows it", () => {
     expect(migrations[index - 1]?.name).toBe("0018_import_kind.sql");
+    expect(migrations[index + 1]?.name).toBe("0020_oauth.sql");
   });
 
   it("stops while a live link has the slug in any case, and leaves no table", async () => {

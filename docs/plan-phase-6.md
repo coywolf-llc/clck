@@ -219,7 +219,8 @@ CREATE UNIQUE INDEX oauth_grants_code    ON oauth_grants (code_hash)           W
 CREATE UNIQUE INDEX oauth_grants_access  ON oauth_grants (access_handle_hash)  WHERE access_handle_hash IS NOT NULL;
 CREATE UNIQUE INDEX oauth_grants_refresh ON oauth_grants (refresh_handle_hash) WHERE refresh_handle_hash IS NOT NULL;
 CREATE INDEX oauth_grants_domain_user   ON oauth_grants (domain_id, user_id);
-CREATE INDEX oauth_grants_domain_client ON oauth_grants (domain_id, client_id);
+CREATE INDEX oauth_grants_client_domain ON oauth_grants (client_id, domain_id);  -- Task 2: the app first (build notes)
+CREATE INDEX oauth_grants_user          ON oauth_grants (user_id);               -- Task 2: added (build notes)
 
 -- The call limit of one user on one domain and one resource (Q167). Every grant of that
 -- user on that domain and resource shares the row. Made with the first approval.
@@ -936,35 +937,39 @@ Versions are the latest on npm on 2026-12-02. Nothing is added to `dependencies`
 
 ### Measurements
 
-On the local D1 (Wrangler 4.170.0, `getPlatformProxy()` in a scratch folder, 41 apps, 200 grants). The script is in the scratch folder `phase6/` (`measure.mjs`). **These numbers are from the first form of the schema, before the review:** the call limit was a counter in the grant row then. They show the size of each step. Task 2 measures every statement again with the schema of section 2, and the limit statement with its subqueries first.
+Measured in Task 2 with the final schema of section 2, on the local D1 of the Worker test pool (`meta.rows_read` and `meta.rows_written` of each statement, Wrangler 4.170.0), with the statements of `src/db/oauth-*.ts`. The first numbers of the plan (the first form of the schema) are replaced. `test/worker/read-budget.test.ts` runs each statement at 5 and at 500 grants of the same app on the same domain (and 500 more on another domain): no statement reads more than 3 rows more, and no statement of one grant, user, or app reads more than 30 rows.
 
 | What | Rows written | Rows read |
 |---|---|---|
-| Register an app | 2 | 0 |
-| One audit row | 2 | 0 |
-| The read of an authorization request: the app, then the role and the switch | 0 | 1 + 3 |
-| Approve: the grant row with its code and three indexes | 4 | 3 |
+| Register an app, with its audit row | 4 (2 + 2) | 6 |
+| Approve, the first grant of a user on a domain and resource (the grant with its code and five indexes, the usage row, the audit row; the two statements that end a sixth grant write nothing) | 8 (5 + 0 + 0 + 1 + 2) | 26 to 54 (with 3 grants of the user) |
+| Approve, the usage row is there | 7 | 32 |
+| The approval counts of the screen (user, app, oldest) | 0 | 5 |
 | The read of a grant by its code, with its app | 0 | 2 |
-| The exchange (`UPDATE` with both token handles) | 3 | 2 |
-| The check of an access token: the grant, the user, and the role | 0 | 3 |
-| The switches (four keys) | 0 | 6 |
-| A counter `UPDATE` in the grant row, allowed | 1 | 2 |
-| The same, refused by its `WHERE` | 0 | 2 |
-| One `write_usage` upsert | 1 | 1 |
-| The first refresh (it clears the code) | 1 | 2 |
-| A later refresh | 1 | 2 |
+| The exchange (`UPDATE` with both token handles) | 3 | 4 |
+| The read of a grant by its refresh handle, with its app, the role, and the switches | 0 | 6 |
+| The first refresh (it clears the code) | 1 | 6 |
+| A later refresh | 1 | 6 |
 | A refresh with an old token (no row changes) | 0 | 2 |
-| A revoke (the local D1 counts 1 for a delete; the plan counts 8) | 1 | 3 |
-| A delete of ended grants with no domain in it | 1 | 204 (every grant). The final form names a domain and uses the index. |
+| A counted call, the first of the hour (the limit, `last_used_at` of the grant and of the app, the install counter, the reason) | 4 (1 + 1 + 1 + 1 + 0) | 29 to 32 |
+| A counted call, later in the hour | 2 (1 + 0 + 0 + 1 + 0) | 27 to 30 |
+| A call that a check refuses (the same five statements) | 0 | 18 |
+| The read of a grant by its access handle by itself (a call that is not counted) | 0 | 9 |
+| The after-count | 2 | 2 |
+| End one grant, with its audit row (the local D1 counts 1 for the delete; the plan counts 8) | 3 | 5 |
+| A revoke by a person, with its audit row | 3 | 6 |
+| A counted step that ends 10 grants (gate, audit row, delete, `api_rows`) | 13 (0 + 2 + 10 + 1) | 45 |
+| The user's own grants on a domain | 0 | 13 (3 grants) |
 
-From these numbers, for the final form (expected, not measured):
+What the numbers mean:
 
-- One approval with its exchange: about 14 rows written (the grant, the usage row, the exchange, the audit row, the app's `last_used_at`).
+- One counted call writes 2 rows, and 4 the first time in an hour. All are counted in `write_usage.api_rows`: the install counter adds 2 and 1 for each `last_used_at` that the batch wrote now.
+- One approval with its exchange: about 13 rows written (the grant and its indexes, the usage row, the audit row, the exchange).
 - One grant that refreshes every hour: 24 rows written a day.
-- One counted call: 2 rows written, and about 15 rows read before the service runs.
-- D1 calls: a metadata request 1, an authorization read 2, an approve 3, a token request 2, an MCP call 3 to 7. All far under the 50 of the Free plan.
+- D1 calls: a counted call is one batch of five statements; a refused call is the same batch and writes nothing.
+- The check of the foreign key of `oauth_grants` when an app or a user is deleted reads through an index (see the build notes of Task 2): 1 row for an app without grants.
 
-Not measured: the limit statement with its subqueries, CPU time on Cloudflare's servers, and anything with a real client.
+Not measured: CPU time on Cloudflare's servers, and anything with a real client.
 
 ### Facts that were checked
 
@@ -1160,3 +1165,15 @@ Facts that the build found, for the later tasks. Each task adds its own part.
   - `tools.ts`: `ToolSwitches`, `ToolListing`, `ToolResult`, `UnknownToolError`, `DATA_NOTE`, `LIST_MAX` 50, `SEARCH_MAX` 20, `UPDATE_FIELDS` (`title`, `note`, `tags`), `TOOL_NAMES`, `redact`, `ToolHostOptions` (`api`, `limiter`, `switches`, `secrets`), `ToolHost`, `createToolHost`. A tool sends an `ApiRequest` through the injected `ApiClient`. So the endpoint can give a client that calls the services in the Worker, and a `CallLimiter` that is the limit of section 3.
 - **What changed since `45024c6`** (32 commits): Phase 5 Tasks 10 to 12 (the MCP script and `shared/mcp/`, the docs), the merge of `phase-4` with its two review rounds (`0016_password_caps.sql`, `0017_bio_url_checks.sql`, the password share of the budget, Safe Browsing validity, the import-graph test of `src/routes/`), the Phase 5 review fixes of rounds A and B, and the merge of the YOURLS read fix (`1f915c9`). `scripts/mcp.mjs` is committed. Nothing in it changes a decision of this plan.
 - **Spec numbering.** Edit S4 makes `/.well-known/*` step 3 of spec section 5, so the old steps 3 to 8 are 4 to 9 there and in the comments of `src/app.ts`. This plan keeps its own names ("Step 2b", "Step 3: admin", "Step 4: `/api/*`").
+
+### Task 2
+
+- **The indexes of `oauth_grants`.** Section 2 has `(domain_id, user_id)` and `(domain_id, client_id)`. With them, the check of the foreign key of `oauth_grants.client_id` (and of `user_id`) read every grant of the install when an app (or a user) was deleted: SQLite looks for child rows by the first column of an index, and no index started with `client_id` or `user_id` (measured: 2,009 rows at 1,000 grants for the delete of an app without grants). So the migration has `oauth_grants_domain_user (domain_id, user_id)` as planned, `oauth_grants_client_domain (client_id, domain_id)` in place of `(domain_id, client_id)` (every lookup of an app on a domain still uses both columns), and one more, `oauth_grants_user (user_id)`. A grant row now has 6 index entries (3 hash indexes and these 3), so 7 rows, under the 8 that a delete counts (`GRANT_DELETE_ROWS`). Every statement names one domain as before.
+- **The three hash lookups** are `findGrantByCode()`, `findGrantByRefreshHandle()`, and `ACCESS_CHECK_SQL` (`findGrantByAccessHandle()` and the reason statement of a counted call) in `src/db/oauth-grants.ts`. `test/node/db-scope.test.ts` lists exactly these three with their reasons. Every write after one of them names the domain and the ID of the row that it read. The reason statement is the same for both resources: on the MCP endpoint, the code answers `401` for a token of another domain or resource.
+- **The limit statement** (`LIMIT_SQL` in `src/db/oauth-usage.ts`) has every check of section 3 as a subquery and reads about 10 rows. The batch of a counted call is five statements (`accessBatch()`): the limit, `last_used_at` of the grant and of the app (at most one time an hour, only when the limit statement wrote this request's mark), the install counter (only with the mark; it counts the rows that the call wrote, so `api_rows` gets 2, or 4 the first time in an hour), and the reason (`AccessCheck`). The budget condition is "used rows plus the rows of the call at most `D1_WRITE_BUDGET`".
+- **Caps (Q176).** The cap of 5 counts every grant of the user, app, domain, and resource, live or ended, and the cap of 20 every grant of the user on the domain: a grant that ended counts until the daily job deletes it (Task 14) or the user revokes it. So the number of rows has a bound that does not wait for the job. A sixth approval ends the oldest grant, ended ones first by age. The insert of an approval also checks, in its statement: the app is not disabled, `oauth` is on, for `mcp` the domain's `mcp` is on, and the user may hold the scopes (the owner; or a member with a role, an app with `members` on, and `links:write` only as an editor). The grant that a sixth approval ends is deleted only after the insert wrote, in the same batch.
+- **The exchange and the refresh** also need, in their statements, the app not disabled and `oauth` on; the refresh also needs a user who may still hold the grant, fewer than 100 refreshes today, and both ends not passed. Both cap the end of the access token and of the refresh token at the end of the grant. A refresh clears `code_hash` and `code_challenge`.
+- **Call limits** are the constants `CALL_LIMITS` in `src/db/oauth-usage.ts` (`callLimits()`), with the numbers of section 3. A unit after a call is `floor((rows read - 1,000) / 1,000)` (`afterCountUnits()`), so a search that reads about 5,000 rows costs 5 units in all.
+- **Counted deletes** (`countGrantSet()`, `endGrantSetStatements()`): a set is the grants of a user, of an app, of the whole domain, or a list of IDs, always on one domain. The caller counts first and passes `min(count, 100)`; the batch is the budget gate (`apiBudgetGate()`, kind `full`), one `oauth_grants_ended` row, the delete of at most that many (oldest ID first), and the rows in `api_rows` (8 for each).
+- **`deleteDomainStatements()`** has a third guard (no grant on the domain) and deletes the domain's `oauth_usage` rows. Its statements now use numbered parameters (`?1` is the domain).
+- `links.app_hold` is only in `LinkRow` in this task. Setting, clearing, and reading it is Task 8.

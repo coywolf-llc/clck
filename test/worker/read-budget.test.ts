@@ -1,10 +1,29 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { dayOf } from "../../shared/day";
 import { handleRequest } from "../../src/app";
+import { deleteDomainStatements } from "../../src/db/domains";
 import { healthListStatement, safetyListStatement } from "../../src/db/links";
+import { deleteClientStatement } from "../../src/db/oauth-clients";
+import {
+  approvalCounts,
+  approveGrant,
+  countGrantSet,
+  endGrantSetStatements,
+  endGrantStatements,
+  exchangeCode,
+  findGrantByAccessHandle,
+  findGrantByCode,
+  findGrantByRefreshHandle,
+  listUserGrants,
+  refreshGrant,
+  revokeGrant,
+} from "../../src/db/oauth-grants";
+import { afterCountStatements, callLimits, countCall } from "../../src/db/oauth-usage";
 import type { AppEnv } from "../../src/env";
-import { groupErrors, resetDb, sortClicksErrors } from "./helpers/db";
+import { groupErrors, resetDb, seedDomain, sortClicksErrors } from "./helpers/db";
 import { seedChannels, seedTemplate } from "./helpers/groups";
+import { seedClient, seedGrant, seedMember, seedOwner, setSwitch } from "./helpers/oauth";
 import { type ReadMeter, readMeter } from "./helpers/reports";
 import { type Owner, PRIMARY, setupOwner } from "./helpers/request";
 import { apiToken, fakeRouteFetch, makeWebhook, receiver } from "./helpers/webhooks";
@@ -501,5 +520,207 @@ describe("rows read by an import batch on a domain with many links (Phase 5)", (
       );
       expect(s.rowsRead, `${s.sql}\n${log}`).toBeLessThan(BATCH_STATEMENT_ROWS);
     });
+  });
+});
+
+describe("rows read by the OAuth statements (Phase 6, Task 2)", () => {
+  /** The most that a statement may read more at 500 grants than at 5. */
+  const GROWTH = 3;
+  /** The most rows that one statement of one grant may read. */
+  const STATEMENT_ROWS = 30;
+  const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
+  const DAY = dayOf(NOW);
+
+  /**
+   * Every statement on one grant, one user, or one app, on a domain with `size` grants of the
+   * same app for 25 other users (and as many on another domain). Returns the rows that each
+   * statement read, by name. The lists of a whole domain (`listDomainGrants()`,
+   * `grantCountsByClient()`) and the counts of a whole app or domain read the grants that they
+   * return or count, and are not here.
+   */
+  async function readsAt(size: number): Promise<Map<string, number>> {
+    await resetDb();
+    const d1 = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const d2 = await seedDomain({ hostname: "two.example.net" });
+    const owner = await seedOwner();
+    const editor = await seedMember("editor@example.com", { [d1]: "editor" });
+    const app = await seedClient({ name: "Claude", members: 1 });
+    const spare = await seedClient({ name: "Spare" });
+    await setSwitch(0, "oauth", true);
+    await setSwitch(d1, "mcp", true);
+    for (let u = 0; u < 25; u++) await seedMember(`filler${u}@example.com`, { [d1]: "viewer" });
+    for (const domain of [d1, d2]) {
+      await env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+         INSERT INTO oauth_grants (domain_id, user_id, client_id, resource, scopes, redirect_uri,
+           code_hash, code_challenge, code_expires_at, code_used_at, access_handle_hash,
+           access_hash, access_expires_at, refresh_handle_hash, refresh_hash,
+           refresh_expires_at, created_at, expires_at)
+         SELECT ?1, (SELECT u.id FROM users u WHERE u.email = 'filler' || (i % 25) || '@example.com'),
+           ?2, 'mcp', 'links:read', 'https://app.example/callback', 'fc-' || ?1 || '-' || i,
+           'c', ?4, ?4, 'fah-' || ?1 || '-' || i, 'fat', ?5, 'frh-' || ?1 || '-' || i, 'frt',
+           ?5, ?4, ?5 FROM n`,
+      )
+        .bind(domain, app, size, NOW, NOW + 86_400_000)
+        .run();
+    }
+    for (let i = 0; i < 3; i++) {
+      await seedGrant({ domainId: d1, userId: editor, clientId: app, name: `e${i}`, now: NOW });
+    }
+    const meter = readMeter();
+    const db = meter.db;
+    const reads = new Map<string, number>();
+    const measure = async (name: string, f: () => Promise<unknown>) => {
+      meter.reset();
+      await f();
+      reads.set(name, meter.rowsRead);
+      // Each statement of a batch by itself, too.
+      meter.log.forEach((l, i) => {
+        reads.set(`${name} #${i + 1}`, l.rowsRead);
+      });
+    };
+    const tokens = (n: string) => ({
+      accessHash: `at-${n}`,
+      accessExpiresAt: NOW + 3_600_000,
+      refreshHash: `rt-${n}`,
+      refreshExpiresAt: NOW + 30 * 86_400_000,
+    });
+    let made: { id: number } | null = null;
+    await measure("approve", async () => {
+      made = await approveGrant(db, {
+        domainId: d1,
+        userId: editor,
+        clientId: app,
+        resource: "mcp",
+        scopes: "links:read",
+        redirectUri: "https://app.example/callback",
+        codeHash: "code-new",
+        codeChallenge: "c",
+        codeExpiresAt: NOW + 60_000,
+        expiresAt: NOW + 90 * 86_400_000,
+        now: NOW,
+        ua: null,
+      });
+    });
+    expect(made).not.toBeNull();
+    const id = (made as unknown as { id: number }).id;
+    await measure("approval counts", () => approvalCounts(db, d1, editor, app, "mcp"));
+    await measure("grant by code", () => findGrantByCode(db, "code-new"));
+    await measure("exchange", () =>
+      exchangeCode(db, {
+        domainId: d1,
+        id,
+        codeHash: "code-new",
+        now: NOW + 1,
+        accessHandleHash: "ah-new",
+        refreshHandleHash: "rh-new",
+        tokens: tokens("new"),
+      }),
+    );
+    await measure("grant by refresh handle", () => findGrantByRefreshHandle(db, "rh-new"));
+    await measure("refresh", () =>
+      refreshGrant(db, {
+        domainId: d1,
+        id,
+        oldRefreshHash: "rt-new",
+        scopes: "links:read",
+        now: NOW + 2,
+        day: DAY,
+        tokens: tokens("new2"),
+      }),
+    );
+    const call = {
+      domainId: d1,
+      handleHash: "ah-new",
+      tokenHash: "at-new2",
+      resource: "mcp" as const,
+      scope: "links:read",
+      writeSwitch: null,
+      now: NOW + 3,
+      day: DAY,
+      limits: callLimits(90_000, "mcp"),
+      d1WriteBudget: 90_000,
+      mark: "m1",
+    };
+    await measure("counted call", () => countCall(db, call));
+    await measure("refused call", () =>
+      countCall(db, { ...call, scope: "stats:read", mark: "m2" }),
+    );
+    await measure("grant by access handle", () =>
+      findGrantByAccessHandle(db, {
+        handleHash: "ah-new",
+        tokenHash: "at-new2",
+        now: NOW,
+        day: DAY,
+      }),
+    );
+    await measure("after-count", () =>
+      db.batch(
+        afterCountStatements(db, {
+          domainId: d1,
+          userId: editor,
+          resource: "mcp",
+          day: DAY,
+          units: 2,
+        }),
+      ),
+    );
+    await measure("user's grants", () => listUserGrants(db, d1, editor));
+    await measure("count of a user's grants", () =>
+      countGrantSet(db, d1, { kind: "user", userId: editor }),
+    );
+    await measure("count of grants by ID", () => countGrantSet(db, d1, { kind: "ids", ids: [id] }));
+    await measure("delete of an app without grants", () => deleteClientStatement(db, spare).run());
+    // The checks of the foreign keys of `oauth_grants` read through an index too.
+    const gone = await seedMember("gone@example.com", { [d1]: "viewer" });
+    await measure("delete of a user without grants", () =>
+      db.batch([
+        db.prepare("DELETE FROM user_domains WHERE user_id = ?").bind(gone),
+        db.prepare("DELETE FROM users WHERE id = ?").bind(gone),
+      ]),
+    );
+    await measure("delete of a domain (refused: it has grants)", () =>
+      db.batch(deleteDomainStatements(db, d1, { userId: owner, now: NOW, ua: null })),
+    );
+    const e0 = (await env.DB.prepare(
+      "SELECT id FROM oauth_grants WHERE code_hash = 'code-e0'",
+    ).first<number>("id")) as number;
+    const e1 = (await env.DB.prepare(
+      "SELECT id FROM oauth_grants WHERE code_hash = 'code-e1'",
+    ).first<number>("id")) as number;
+    await measure("end a grant", () =>
+      db.batch(
+        endGrantStatements(db, d1, e0, "oauth_code_reused", { userId: null, ua: null, now: NOW }),
+      ),
+    );
+    await measure("revoke", () => revokeGrant(db, d1, e1, { userId: editor, ua: null, now: NOW }));
+    await measure("end a user's grants", () =>
+      db.batch(
+        endGrantSetStatements(
+          db,
+          d1,
+          { kind: "user", userId: editor },
+          2,
+          { day: DAY, d1WriteBudget: 90_000 },
+          { userId: owner, ua: null, now: NOW, target: "editor@example.com" },
+        ),
+      ),
+    );
+    return reads;
+  }
+
+  it("does not read more at 500 grants than at 5, and no statement walks the grants", async () => {
+    const small = await readsAt(5);
+    const large = await readsAt(500);
+    expect([...large.keys()]).toEqual([...small.keys()]);
+    const log = [...large].map(([k, v]) => `${String(v).padStart(5)} ${k}`).join("\n");
+    for (const [name, rows] of large) {
+      expect(rows - (small.get(name) ?? 0), `${name}\n${log}`).toBeLessThanOrEqual(GROWTH);
+      // The deletes of a user and of a domain check every table of the user or the domain,
+      // not only the grants: only their growth counts here.
+      if (name.includes("#") && !/^delete of a (user|domain)/.test(name)) {
+        expect(rows, `${name}\n${log}`).toBeLessThanOrEqual(STATEMENT_ROWS);
+      }
+    }
   });
 });

@@ -1,0 +1,735 @@
+import type { AuthEventType } from "../auth/events";
+import { all, first, type Param } from "./query";
+import type { MemberRole, OAuthClientKind, OAuthGrantRow, OAuthResource, Role } from "./types";
+import { addApiRows, apiBudgetGate } from "./write-usage";
+
+/*
+ * oauth_grants: one approval of one app by one user for one domain and one resource
+ * (docs/plan-phase-6.md, sections 2 and 3). Codes and tokens are stored as SHA-256 hashes
+ * only (src/oauth/tokens.ts makes them). No hash is ever in an answer, a log, or an audit row.
+ *
+ * Every statement names one domain, except the three hash lookups below. Each of them has the
+ * comment `-- no-domain-filter:` with its reason, and test/node/db-scope.test.ts allows exactly
+ * these three:
+ *
+ * 1. `findGrantByCode()`: the token endpoint is on the primary domain and gets no domain.
+ * 2. `findGrantByRefreshHandle()`: the same reason.
+ * 3. `findGrantByAccessHandle()`: a token of another domain must be found to answer `403` on
+ *    the REST API (spec section 17); the caller compares its domain with the host.
+ *
+ * A write after one of them names the domain and the ID of the row that it read.
+ */
+
+/** Live grants of one user for one app, domain, and resource; a sixth ends the oldest (Q176). */
+export const GRANTS_PER_APP = 5;
+/** Grants of one user on one domain; then an approval is refused (Q176). */
+export const GRANTS_PER_USER_DOMAIN = 20;
+/** The rows that the plan counts for the delete of one grant: the row and its indexes. */
+export const GRANT_DELETE_ROWS = 8;
+/** At most this many grants end in one counted step of a request ("Deletes of many grants"). */
+export const GRANT_DELETE_STEP = 100;
+/** Refreshes of one grant in one UTC day; the next gets `429` and changes nothing (Q180). */
+export const MAX_DAY_REFRESHES = 100;
+
+/**
+ * A statement with numbered parameters (`?1` to `?n`), bound to the first `n` values of a
+ * shared list. So several statements of one batch can share one list of values.
+ */
+function numbered(db: D1Database, sql: string, values: readonly Param[]): D1PreparedStatement {
+  let max = 0;
+  for (const m of sql.matchAll(/\?(\d+)/g)) max = Math.max(max, Number(m[1]));
+  return db.prepare(sql).bind(...values.slice(0, max));
+}
+
+/** The keys of the owner's switches in `settings` (Q153). */
+export type SwitchKey = "oauth" | "mcp" | "mcp_create" | "mcp_update";
+
+/**
+ * SQL: true when the switch `key` is on for the domain `domain` (an SQL expression; `0` is the
+ * install). Each use is a subquery of its own, so the alias can repeat.
+ */
+export function switchOnSql(domain: string, key: SwitchKey): string {
+  return `EXISTS (SELECT 1 FROM settings w
+                  WHERE w.domain_id = ${domain} AND w.key = '${key}' AND w.value = 'on')`;
+}
+
+/**
+ * SQL: true when the user `u` may hold a grant of the app `c` on the domain `domain` with the
+ * scopes `scopes` (a space-separated list): the owner always; another user only for an app with
+ * `members` on, with a role on the domain, and `links:write` only as an editor (Q161, Q164).
+ */
+function holderSql(u: string, c: string, domain: string, scopes: string): string {
+  return `(${u}.role = 'owner'
+           OR (${c}.members = 1
+               AND EXISTS (SELECT 1 FROM user_domains ud
+                           WHERE ud.user_id = ${u}.id AND ud.domain_id = ${domain}
+                             AND (instr(' ' || ${scopes} || ' ', ' links:write ') = 0
+                                  OR ud.role = 'editor'))))`;
+}
+
+/** The text of an audit row: the name of the app and the hostname ("Claude on clck.io"). */
+const AUDIT_TARGET = "substr(c.name || ' on ' || d.hostname, 1, 200)";
+
+/** What the approve route gives to make a grant with its code (Task 6). */
+export interface NewGrant {
+  domainId: number;
+  userId: number;
+  /** `oauth_clients.id`. */
+  clientId: number;
+  resource: OAuthResource;
+  /** Checked scopes, space-separated. */
+  scopes: string;
+  /** The checked redirect URI of the request. */
+  redirectUri: string;
+  codeHash: string;
+  /** The checked S256 challenge. */
+  codeChallenge: string;
+  codeExpiresAt: number;
+  /** The end of the grant (90 days after `now`). */
+  expiresAt: number;
+  now: number;
+  ua: string | null;
+}
+
+/**
+ * Makes a grant with its code, in one batch (Q176, section 3, "The approval screen"):
+ *
+ * 1. The grant, only while the app is on and not disabled, the `oauth` switch (and for `mcp`
+ *    the domain's `mcp` switch) is on, the user may hold the scopes on the domain, and the user
+ *    has fewer than `GRANTS_PER_USER_DOMAIN` grants on the domain (a grant that step 3 ends
+ *    does not count).
+ * 2. and 3. When the user now has more than `GRANTS_PER_APP` grants for this app, domain, and
+ *    resource, the oldest one ends, with `oauth_grant_replaced` written before its delete. Only
+ *    after an insert, so a refused approval ends nothing.
+ * 4. The usage row of the user, domain, and resource (Q167), when it is not there.
+ * 5. `oauth_grant_approved`.
+ *
+ * Returns the new grant's ID and whether an old grant ended, or null when the insert was
+ * refused (a check changed after the route's own checks).
+ */
+export async function approveGrant(
+  db: D1Database,
+  g: NewGrant,
+): Promise<{ id: number; replaced: boolean } | null> {
+  const values: Param[] = [
+    g.domainId, // ?1
+    g.userId, // ?2
+    g.clientId, // ?3
+    g.resource, // ?4
+    g.scopes, // ?5
+    g.redirectUri, // ?6
+    g.codeHash, // ?7
+    g.codeChallenge, // ?8
+    g.codeExpiresAt, // ?9
+    g.now, // ?10
+    g.expiresAt, // ?11
+    GRANTS_PER_APP, // ?12
+    GRANTS_PER_USER_DOMAIN, // ?13
+    g.ua, // ?14
+  ];
+  const appGrants = `(SELECT COUNT(*) FROM oauth_grants y
+      WHERE y.domain_id = ?1 AND y.user_id = ?2 AND +y.client_id = ?3 AND +y.resource = ?4)`;
+  const oldest = `(SELECT z.id FROM oauth_grants z
+      WHERE z.domain_id = ?1 AND z.user_id = ?2 AND +z.client_id = ?3 AND +z.resource = ?4
+      ORDER BY z.created_at, z.id LIMIT 1)`;
+  const [inserted, , ended] = await db.batch<{ id: number }>([
+    numbered(
+      db,
+      `INSERT INTO oauth_grants (domain_id, user_id, client_id, resource, scopes, redirect_uri,
+         code_hash, code_challenge, code_expires_at, created_at, expires_at)
+       SELECT d.id, u.id, c.id, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+       FROM domains d, users u, oauth_clients c
+       WHERE d.id = ?1 AND u.id = ?2 AND c.id = ?3 AND c.disabled_at IS NULL
+         AND ${switchOnSql("0", "oauth")}
+         AND (?4 = 'api' OR (?4 = 'mcp' AND ${switchOnSql("d.id", "mcp")}))
+         AND ${holderSql("u", "c", "d.id", "?5")}
+         AND (SELECT COUNT(*) FROM oauth_grants x WHERE x.domain_id = ?1 AND x.user_id = ?2)
+             - (CASE WHEN ${appGrants} >= ?12 THEN 1 ELSE 0 END) < ?13
+       RETURNING id`,
+      values,
+    ),
+    numbered(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT ?2, 'oauth_grant_replaced', ?10, ?14, ${AUDIT_TARGET}
+       FROM oauth_grants o JOIN oauth_clients c ON c.id = o.client_id
+         JOIN domains d ON d.id = o.domain_id
+       WHERE o.domain_id = ?1 AND o.id = ${oldest} AND ${appGrants} > ?12`,
+      values,
+    ),
+    numbered(
+      db,
+      `DELETE FROM oauth_grants
+       WHERE domain_id = ?1 AND id = ${oldest} AND ${appGrants} > ?12`,
+      values,
+    ),
+    numbered(
+      db,
+      `INSERT INTO oauth_usage (domain_id, user_id, resource)
+       SELECT ?1, ?2, ?4
+       WHERE EXISTS (SELECT 1 FROM oauth_grants n WHERE n.domain_id = ?1 AND n.code_hash = ?7)
+       ON CONFLICT (domain_id, user_id, resource) DO NOTHING`,
+      values,
+    ),
+    numbered(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT ?2, 'oauth_grant_approved', ?10, ?14, ${AUDIT_TARGET}
+       FROM oauth_grants n JOIN oauth_clients c ON c.id = n.client_id
+         JOIN domains d ON d.id = n.domain_id
+       WHERE n.domain_id = ?1 AND n.code_hash = ?7`,
+      values,
+    ),
+  ]);
+  const id = inserted?.results[0]?.id;
+  if (id === undefined) return null;
+  return { id, replaced: (ended?.meta.changes ?? 0) > 0 };
+}
+
+/** The numbers that the approval screen shows before an approval (Q176). */
+export interface ApprovalCounts {
+  /** Grants of the user on the domain. */
+  user_grants: number;
+  /** Grants of the user for this app, domain, and resource. */
+  app_grants: number;
+  /** When the oldest of `app_grants` was approved, or null. */
+  oldest_app_grant: number | null;
+}
+
+/** One read of at most `GRANTS_PER_USER_DOMAIN` rows (the index on domain and user). */
+export async function approvalCounts(
+  db: D1Database,
+  domainId: number,
+  userId: number,
+  clientId: number,
+  resource: OAuthResource,
+): Promise<ApprovalCounts> {
+  const row = await first<ApprovalCounts>(
+    db,
+    `SELECT COUNT(*) AS user_grants,
+       COALESCE(SUM(client_id = ?3 AND resource = ?4), 0) AS app_grants,
+       MIN(CASE WHEN client_id = ?3 AND resource = ?4 THEN created_at END) AS oldest_app_grant
+     FROM oauth_grants WHERE domain_id = ?1 AND user_id = ?2`,
+    domainId,
+    userId,
+    clientId,
+    resource,
+  );
+  return row ?? { user_grants: 0, app_grants: 0, oldest_app_grant: null };
+}
+
+/** The app of a grant, as the token endpoint and the checks need it. */
+export interface GrantApp {
+  /** The client ID text of the app. */
+  app_client_id: string;
+  app_kind: OAuthClientKind;
+  /** SHA-256 of the client secret, or null. Compare it in constant time; never show it. */
+  app_secret_hash: string | null;
+  app_members: 0 | 1;
+  app_disabled_at: number | null;
+  app_name: string;
+}
+
+const APP_COLUMNS = `c.client_id AS app_client_id, c.kind AS app_kind,
+  c.secret_hash AS app_secret_hash, c.members AS app_members, c.disabled_at AS app_disabled_at,
+  c.name AS app_name`;
+
+/**
+ * The grant of a code, with its app (section 3, "The token endpoint", step 1). One read.
+ * Exception 1 of the domain rule: the token endpoint gets no domain.
+ */
+export function findGrantByCode(
+  db: D1Database,
+  codeHash: string,
+): Promise<(OAuthGrantRow & GrantApp) | null> {
+  return first<OAuthGrantRow & GrantApp>(
+    db,
+    `SELECT g.*, ${APP_COLUMNS}
+     FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
+     WHERE g.code_hash = ?1
+     -- no-domain-filter: the token endpoint is on the primary domain and gets no domain; the code names the grant`,
+    codeHash,
+  );
+}
+
+/** The hashes and the ends of the tokens of an exchange or a refresh (src/oauth/tokens.ts). */
+export interface IssuedTokens {
+  accessHash: string;
+  /** Capped at the end of the grant by the statement. */
+  accessExpiresAt: number;
+  refreshHash: string;
+  /** Capped at the end of the grant by the statement. */
+  refreshExpiresAt: number;
+}
+
+/** What an exchange or a refresh returns. */
+export interface TokenGrant {
+  id: number;
+  scopes: string;
+  access_expires_at: number;
+  refresh_expires_at: number;
+}
+
+/**
+ * The exchange of a code (step 6): one statement with the code in its `WHERE`, so of two
+ * exchanges at the same time one wins. It also needs the app not disabled and the `oauth`
+ * switch on. Null: no row changed (the code was used, expired, or the app or the switch
+ * changed at the same time). The handles are new; a refresh never changes them.
+ */
+export async function exchangeCode(
+  db: D1Database,
+  e: {
+    domainId: number;
+    id: number;
+    codeHash: string;
+    now: number;
+    accessHandleHash: string;
+    refreshHandleHash: string;
+    tokens: IssuedTokens;
+  },
+): Promise<TokenGrant | null> {
+  return first<TokenGrant>(
+    db,
+    `UPDATE oauth_grants
+     SET code_used_at = ?4, access_handle_hash = ?5, access_hash = ?6,
+         access_expires_at = min(?7, expires_at), refresh_handle_hash = ?8, refresh_hash = ?9,
+         refresh_expires_at = min(?10, expires_at)
+     WHERE domain_id = ?1 AND id = ?2 AND code_hash = ?3 AND code_used_at IS NULL
+       AND code_expires_at > ?4 AND expires_at > ?4
+       AND EXISTS (SELECT 1 FROM oauth_clients c
+                   WHERE c.id = oauth_grants.client_id AND c.disabled_at IS NULL)
+       AND ${switchOnSql("0", "oauth")}
+     RETURNING id, scopes, access_expires_at, refresh_expires_at`,
+    e.domainId,
+    e.id,
+    e.codeHash,
+    e.now,
+    e.accessHandleHash,
+    e.tokens.accessHash,
+    e.tokens.accessExpiresAt,
+    e.refreshHandleHash,
+    e.tokens.refreshHash,
+    e.tokens.refreshExpiresAt,
+  );
+}
+
+/** A grant with its app, the role of its user now, and the switches (for a refresh). */
+export interface GrantCheck extends OAuthGrantRow, GrantApp {
+  user_role: Role;
+  /** The user's role on the grant's domain, or null (the owner has none). */
+  member_role: MemberRole | null;
+  oauth_on: 0 | 1;
+  mcp_on: 0 | 1;
+}
+
+/**
+ * The grant of a refresh token's handle, with its app, the role of its user, and the switches
+ * (section 3, "The token endpoint", refresh step 1). One read. Exception 2 of the domain rule.
+ */
+export function findGrantByRefreshHandle(
+  db: D1Database,
+  handleHash: string,
+): Promise<GrantCheck | null> {
+  return first<GrantCheck>(
+    db,
+    `SELECT g.*, ${APP_COLUMNS}, u.role AS user_role,
+       (SELECT ud.role FROM user_domains ud
+        WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id) AS member_role,
+       ${switchOnSql("0", "oauth")} AS oauth_on,
+       ${switchOnSql("g.domain_id", "mcp")} AS mcp_on
+     FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
+       JOIN users u ON u.id = g.user_id
+     WHERE g.refresh_handle_hash = ?1
+     -- no-domain-filter: the token endpoint is on the primary domain and gets no domain; the handle names the grant`,
+    handleHash,
+  );
+}
+
+/**
+ * A refresh (step 7): one statement with the old refresh hash in its `WHERE`, so of two
+ * refreshes with the same token one wins. New access and refresh hashes; the access token of
+ * before moves to `prev_access_hash` with its own end (Q177), and the one before that stops;
+ * the code is cleared; `scopes` is the narrowed list (Q178). It also needs: both ends not
+ * passed, fewer than `MAX_DAY_REFRESHES` refreshes today (Q180), the app not disabled, the
+ * `oauth` switch on, and a user who may still hold the grant (the owner, or a member with a
+ * role on the domain while the app has `members` on). Null: no row changed.
+ */
+export async function refreshGrant(
+  db: D1Database,
+  r: {
+    domainId: number;
+    id: number;
+    oldRefreshHash: string;
+    scopes: string;
+    now: number;
+    day: number;
+    tokens: IssuedTokens;
+  },
+): Promise<TokenGrant | null> {
+  return first<TokenGrant>(
+    db,
+    `UPDATE oauth_grants
+     SET prev_access_hash = access_hash, prev_access_expires_at = access_expires_at,
+         access_hash = ?4, access_expires_at = min(?5, expires_at),
+         refresh_hash = ?6, refresh_expires_at = min(?7, expires_at),
+         code_hash = NULL, code_challenge = NULL, scopes = ?8,
+         day_refreshes = CASE WHEN refresh_day = ?9 THEN day_refreshes + 1 ELSE 1 END,
+         refresh_day = ?9
+     WHERE domain_id = ?1 AND id = ?2 AND refresh_hash = ?3
+       AND refresh_expires_at > ?10 AND expires_at > ?10
+       AND (refresh_day <> ?9 OR day_refreshes < ?11)
+       AND EXISTS (SELECT 1 FROM oauth_clients c JOIN users u ON u.id = oauth_grants.user_id
+                   WHERE c.id = oauth_grants.client_id AND c.disabled_at IS NULL
+                     AND ${holderSql("u", "c", "?1", "''")})
+       AND ${switchOnSql("0", "oauth")}
+     RETURNING id, scopes, access_expires_at, refresh_expires_at`,
+    r.domainId,
+    r.id,
+    r.oldRefreshHash,
+    r.tokens.accessHash,
+    r.tokens.accessExpiresAt,
+    r.tokens.refreshHash,
+    r.tokens.refreshExpiresAt,
+    r.scopes,
+    r.day,
+    r.now,
+    MAX_DAY_REFRESHES,
+  );
+}
+
+/** A grant as the check of an access token reads it: no hash, and whether the token matched. */
+export interface AccessCheck {
+  id: number;
+  domain_id: number;
+  user_id: number;
+  /** `oauth_clients.id`. */
+  client_id: number;
+  resource: OAuthResource;
+  scopes: string;
+  expires_at: number;
+  /** 1 when the token is the current access token and has not ended. */
+  current_ok: 0 | 1;
+  /** 1 when the token is the access token of before the last refresh and has not ended. */
+  previous_ok: 0 | 1;
+  app_name: string;
+  app_members: 0 | 1;
+  app_disabled_at: number | null;
+  user_role: Role;
+  member_role: MemberRole | null;
+  oauth_on: 0 | 1;
+  mcp_on: 0 | 1;
+  mcp_create_on: 0 | 1;
+  mcp_update_on: 0 | 1;
+  /** The usage row of the user, domain, and resource, after the batch's own count. */
+  minute_start: number | null;
+  minute_calls: number | null;
+  usage_day: number | null;
+  day_units: number | null;
+  /** Today's units of the install, and today's used rows. */
+  install_units: number;
+  used_rows: number;
+}
+
+/**
+ * SQL of the read of a grant by the hash of its access handle, with everything that decides
+ * the answer to a call: whether the token matched (and has not ended), the app, the user's role
+ * now, the switches, the usage row, and today's install numbers. Parameters: `?1` the handle
+ * hash, `?2` the hash of the whole token, `?3` now, `?4` the UTC day. Exception 3 of the domain
+ * rule (the REST API answers `403` for a token of another domain, spec section 17).
+ */
+export const ACCESS_CHECK_SQL = `SELECT g.id, g.domain_id, g.user_id, g.client_id, g.resource,
+    g.scopes, g.expires_at,
+    COALESCE(g.access_hash = ?2 AND g.access_expires_at > ?3, 0) AS current_ok,
+    COALESCE(g.prev_access_hash = ?2 AND g.prev_access_expires_at > ?3, 0) AS previous_ok,
+    c.name AS app_name, c.members AS app_members, c.disabled_at AS app_disabled_at,
+    u.role AS user_role,
+    (SELECT ud.role FROM user_domains ud
+     WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id) AS member_role,
+    ${switchOnSql("0", "oauth")} AS oauth_on,
+    ${switchOnSql("g.domain_id", "mcp")} AS mcp_on,
+    ${switchOnSql("g.domain_id", "mcp_create")} AS mcp_create_on,
+    ${switchOnSql("g.domain_id", "mcp_update")} AS mcp_update_on,
+    o.minute_start, o.minute_calls, o.usage_day, o.day_units,
+    COALESCE((SELECT x.oauth_units FROM write_usage x WHERE x.day = ?4), 0) AS install_units,
+    COALESCE((SELECT x.click_rows + x.import_rows + x.cron_rows + x.api_rows
+              FROM write_usage x WHERE x.day = ?4), 0) AS used_rows
+  FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
+    JOIN users u ON u.id = g.user_id
+    LEFT JOIN oauth_usage o
+      ON o.domain_id = g.domain_id AND o.user_id = g.user_id AND o.resource = g.resource
+  WHERE g.access_handle_hash = ?1
+  -- no-domain-filter: a token of another domain must be found to answer 403 on the REST API; the caller compares its domain with the host`;
+
+/** The read of `ACCESS_CHECK_SQL` as a statement, for a batch. */
+export function accessCheckStatement(
+  db: D1Database,
+  a: { handleHash: string; tokenHash: string; now: number; day: number },
+): D1PreparedStatement {
+  return db.prepare(ACCESS_CHECK_SQL).bind(a.handleHash, a.tokenHash, a.now, a.day);
+}
+
+/** `accessCheckStatement()` by itself: for a request that the limit does not count. */
+export function findGrantByAccessHandle(
+  db: D1Database,
+  a: { handleHash: string; tokenHash: string; now: number; day: number },
+): Promise<AccessCheck | null> {
+  return accessCheckStatement(db, a).first<AccessCheck>();
+}
+
+/** Who ends a grant, for its audit row. */
+export interface GrantAudit {
+  /** The person who ended it, or null for the user of the grant (an event of the app). */
+  userId: number | null;
+  ua: string | null;
+  now: number;
+}
+
+/**
+ * Ends one grant, in the caller's batch: the audit row first (the app and the hostname as
+ * target), then the delete. No row for a grant that does not exist. A deleted grant cannot be
+ * used again, and its audit row stays.
+ */
+export function endGrantStatements(
+  db: D1Database,
+  domainId: number,
+  grantId: number,
+  type: Extract<
+    AuthEventType,
+    | "oauth_grant_revoked_by_app"
+    | "oauth_refresh_reused"
+    | "oauth_code_reused"
+    | "oauth_code_failed"
+  >,
+  audit: GrantAudit,
+): D1PreparedStatement[] {
+  const values: Param[] = [domainId, grantId, audit.userId, type, audit.now, audit.ua];
+  return [
+    numbered(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT COALESCE(?3, g.user_id), ?4, ?5, ?6, ${AUDIT_TARGET}
+       FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
+         JOIN domains d ON d.id = g.domain_id
+       WHERE g.domain_id = ?1 AND g.id = ?2`,
+      values,
+    ),
+    numbered(db, "DELETE FROM oauth_grants WHERE domain_id = ?1 AND id = ?2", values),
+  ];
+}
+
+/** Runs `endGrantStatements()` in one batch. True when the grant was there and is gone. */
+export async function endGrant(
+  db: D1Database,
+  domainId: number,
+  grantId: number,
+  type: Parameters<typeof endGrantStatements>[3],
+  audit: GrantAudit,
+): Promise<boolean> {
+  const results = await db.batch(endGrantStatements(db, domainId, grantId, type, audit));
+  return (results[1]?.meta.changes ?? 0) === 1;
+}
+
+/**
+ * Revokes one grant for a person (the Apps screen): its user, or the owner. No fresh session:
+ * a revoke only takes access away. The audit row `oauth_grant_revoked` has the person who
+ * revoked. Both statements check who it is, from D1. True when the grant is gone.
+ */
+export async function revokeGrant(
+  db: D1Database,
+  domainId: number,
+  grantId: number,
+  actor: { userId: number; ua: string | null; now: number },
+): Promise<boolean> {
+  const values: Param[] = [domainId, grantId, actor.userId, actor.now, actor.ua];
+  const may = `(g.user_id = ?3 OR EXISTS (SELECT 1 FROM users w WHERE w.id = ?3 AND w.role = 'owner'))`;
+  const [, deleted] = await db.batch([
+    numbered(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT ?3, 'oauth_grant_revoked', ?4, ?5, ${AUDIT_TARGET}
+       FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
+         JOIN domains d ON d.id = g.domain_id
+       WHERE g.domain_id = ?1 AND g.id = ?2 AND ${may}`,
+      values,
+    ),
+    numbered(
+      db,
+      `DELETE FROM oauth_grants
+       WHERE domain_id = ?1 AND id = ?2
+         AND id IN (SELECT g.id FROM oauth_grants g WHERE g.domain_id = ?1 AND g.id = ?2 AND ${may})`,
+      values,
+    ),
+  ]);
+  return (deleted?.meta.changes ?? 0) === 1;
+}
+
+/** A grant as the Apps screen lists it: never a hash, a code, or the redirect URI. */
+export interface GrantListRow {
+  id: number;
+  domain_id: number;
+  user_id: number;
+  /** The email address of the user (the owner's list only; null in a user's own list). */
+  user_email: string | null;
+  client_id: number;
+  app_name: string;
+  app_kind: OAuthClientKind;
+  app_members: 0 | 1;
+  app_disabled_at: number | null;
+  resource: OAuthResource;
+  scopes: string;
+  created_at: number;
+  expires_at: number;
+  /** The end of the refresh token, or null before the code was exchanged. */
+  refresh_expires_at: number | null;
+  /** 1 when the code was exchanged. */
+  exchanged: 0 | 1;
+  last_used_at: number | null;
+}
+
+const LIST_COLUMNS = `g.id, g.domain_id, g.user_id, g.client_id, c.name AS app_name,
+  c.kind AS app_kind, c.members AS app_members, c.disabled_at AS app_disabled_at, g.resource,
+  g.scopes, g.created_at, g.expires_at, g.refresh_expires_at,
+  (g.code_used_at IS NOT NULL) AS exchanged, g.last_used_at`;
+
+/** The grants of one user on one domain, newest first. At most `GRANTS_PER_USER_DOMAIN`. */
+export function listUserGrants(
+  db: D1Database,
+  domainId: number,
+  userId: number,
+): Promise<GrantListRow[]> {
+  return all<GrantListRow>(
+    db,
+    `SELECT ${LIST_COLUMNS}, NULL AS user_email
+     FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
+     WHERE g.domain_id = ?1 AND g.user_id = ?2
+     ORDER BY g.created_at DESC, g.id DESC`,
+    domainId,
+    userId,
+  );
+}
+
+/**
+ * Every grant of one domain, with the email address of its user, newest first (the owner's
+ * list). It reads the grants that it returns.
+ */
+export function listDomainGrants(db: D1Database, domainId: number): Promise<GrantListRow[]> {
+  return all<GrantListRow>(
+    db,
+    `SELECT ${LIST_COLUMNS}, u.email AS user_email
+     FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
+       JOIN users u ON u.id = g.user_id
+     WHERE g.domain_id = ?1
+     ORDER BY g.created_at DESC, g.id DESC`,
+    domainId,
+  );
+}
+
+/** The grants of each app, over every domain (the registry). One read of the grants. */
+export async function grantCountsByClient(db: D1Database): Promise<Map<number, number>> {
+  const rows = await all<{ client_id: number; n: number }>(
+    db,
+    `SELECT g.client_id, COUNT(*) AS n FROM domains d JOIN oauth_grants g ON g.domain_id = d.id
+     GROUP BY g.client_id`,
+  );
+  return new Map(rows.map((r) => [r.client_id, r.n]));
+}
+
+/** The grants that a counted step ends on one domain ("Deletes of many grants"). */
+export type GrantSet =
+  | { kind: "user"; userId: number }
+  | { kind: "client"; clientId: number }
+  | { kind: "domain" }
+  | { kind: "ids"; ids: readonly number[] };
+
+/**
+ * The IDs of a `GrantSet` on the domain `?1`, with its value in `?2`: each through an index
+ * (the domain and the user, the domain and the app, the domain, or the IDs themselves).
+ */
+const SET_IDS: Record<GrantSet["kind"], string> = {
+  user: "SELECT g.id FROM oauth_grants g WHERE g.domain_id = ?1 AND g.user_id = ?2",
+  client: "SELECT g.id FROM oauth_grants g WHERE g.domain_id = ?1 AND g.client_id = ?2",
+  domain: "SELECT g.id FROM oauth_grants g WHERE g.domain_id = ?1 AND ?2 = 0",
+  ids: `SELECT g.id FROM oauth_grants g
+        WHERE +g.domain_id = ?1 AND g.id IN (SELECT value FROM json_each(?2))`,
+};
+
+function setValue(set: GrantSet): Param {
+  switch (set.kind) {
+    case "user":
+      return set.userId;
+    case "client":
+      return set.clientId;
+    case "domain":
+      return 0;
+    case "ids":
+      return JSON.stringify(set.ids);
+  }
+}
+
+/** How many grants of a set are on the domain (one read, through an index). */
+export async function countGrantSet(
+  db: D1Database,
+  domainId: number,
+  set: GrantSet,
+): Promise<number> {
+  const row = await first<{ n: number }>(
+    db,
+    `SELECT COUNT(*) AS n FROM (${SET_IDS[set.kind]})`,
+    domainId,
+    setValue(set),
+  );
+  return row?.n ?? 0;
+}
+
+/**
+ * One counted step that ends at most `n` grants of a set on one domain, for the caller's batch:
+ *
+ * 1. The gate of the write budget (`apiBudgetGate()`, kind `full`): `n` × `GRANT_DELETE_ROWS`
+ *    rows. When they do not fit, it rolls back the whole batch.
+ * 2. One `oauth_grants_ended` row, only when the set has a grant (`audit.target` is a name:
+ *    the app, the user's email address, or the hostname, never a hash or a full URI).
+ * 3. The delete of at most `n` grants, oldest ID first.
+ * 4. The rows in `write_usage.api_rows`.
+ *
+ * `n` is at most `GRANT_DELETE_STEP`. The caller counts the set first (`countGrantSet()`) and
+ * passes `min(count, GRANT_DELETE_STEP)`, so the counted rows are never fewer than the deleted.
+ */
+export function endGrantSetStatements(
+  db: D1Database,
+  domainId: number,
+  set: GrantSet,
+  n: number,
+  budget: { day: number; d1WriteBudget: number },
+  audit: { userId: number; ua: string | null; now: number; target: string },
+): D1PreparedStatement[] {
+  const limit = Math.max(0, Math.min(Math.trunc(n), GRANT_DELETE_STEP));
+  const rows = { rows: limit * GRANT_DELETE_ROWS, copies: [], domainId };
+  const ids = SET_IDS[set.kind];
+  const values: Param[] = [
+    domainId,
+    setValue(set),
+    limit,
+    audit.userId,
+    audit.now,
+    audit.ua,
+    audit.target,
+  ];
+  return [
+    apiBudgetGate(db, budget.day, { kind: "full", budget: budget.d1WriteBudget }, rows),
+    numbered(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT ?4, 'oauth_grants_ended', ?5, ?6, substr(?7, 1, 200)
+       WHERE ?3 > 0 AND EXISTS (${ids})`,
+      values,
+    ),
+    numbered(
+      db,
+      `DELETE FROM oauth_grants
+       WHERE +domain_id = ?1
+         AND id IN (${ids} ORDER BY g.id LIMIT ?3)`,
+      values,
+    ),
+    addApiRows(db, budget.day, rows),
+  ];
+}

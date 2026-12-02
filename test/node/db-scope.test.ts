@@ -212,4 +212,49 @@ describe("domain scope of SQL statements", () => {
     }
     expect(problems).toEqual([]);
   });
+
+  it("has exactly three statements on the grants without a domain, each with its reason (Phase 6)", () => {
+    // docs/plan-phase-6.md, section 1: the grant by the hash of its code, of its refresh
+    // handle, and of its access handle. Every other statement on oauth_grants and
+    // oauth_usage names one domain. A fourth exception fails here.
+    const OAUTH_REF = /\b(FROM|JOIN|INTO|UPDATE)\s+(oauth_grants|oauth_usage)\b/i;
+    const exceptions: { file: string; lookup: string; reason: string }[] = [];
+    for (const file of files("src")) {
+      for (const sql of sqlStrings(readFileSync(file, "utf8"))) {
+        if (!OAUTH_REF.test(sql)) continue;
+        const reason = /--\s*no-domain-filter:\s*(.+)$/m.exec(sql)?.[1]?.trim();
+        if (reason === undefined) continue;
+        const lookup = /WHERE\s+g\.(\w+)\s*=\s*\?1/.exec(sql)?.[1] ?? sql;
+        exceptions.push({ file, lookup, reason });
+      }
+    }
+    const file = join("src", "db", "oauth-grants.ts");
+    expect(exceptions).toEqual([
+      {
+        file,
+        lookup: "code_hash",
+        reason:
+          "the token endpoint is on the primary domain and gets no domain; the code names the grant",
+      },
+      {
+        file,
+        lookup: "refresh_handle_hash",
+        reason:
+          "the token endpoint is on the primary domain and gets no domain; the handle names the grant",
+      },
+      {
+        file,
+        lookup: "access_handle_hash",
+        reason:
+          "a token of another domain must be found to answer 403 on the REST API; the caller compares its domain with the host",
+      },
+    ]);
+    // A fourth one is found: the same check on a made-up file.
+    const extra = sqlStrings(
+      "const q = `SELECT * FROM oauth_usage WHERE user_id = ?1 -- no-domain-filter: no reason to`;",
+    );
+    expect(
+      extra.filter((sql) => OAUTH_REF.test(sql) && /no-domain-filter:/.test(sql)),
+    ).toHaveLength(1);
+  });
 });

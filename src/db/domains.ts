@@ -180,10 +180,11 @@ export async function domainHasLinks(db: D1Database, domainId: number): Promise<
 
 /**
  * The statements that delete a domain. Every statement has the same guard: the domain is
- * not the primary domain and it has no links (deleted links count). So when a link
- * arrives between the check and the batch, nothing is deleted: not the tokens, not the
- * settings, not the memberships and invite roles, and not the domain. The domain row goes
- * last, so the guards before it hold.
+ * not the primary domain, it has no links (deleted links count), and it has no grant of an
+ * app (Phase 6: the grants end first, in counted steps). So when a link or a grant arrives
+ * between the check and the batch, nothing is deleted: not the tokens, not the settings, not
+ * the memberships and invite roles, and not the domain. The domain row goes last, so the
+ * guards before it hold. The foreign key of `oauth_grants.domain_id` refuses the delete too.
  *
  * An invite must give a role on at least one domain. So an open invite that has no
  * `invite_domains` row left after this domain's rows are deleted is revoked in the same
@@ -197,124 +198,60 @@ export function deleteDomainStatements(
   const orphan = (alias: string) =>
     `${alias}.accepted_at IS NULL AND ${alias}.revoked_at IS NULL
        AND NOT EXISTS (SELECT 1 FROM invite_domains idm WHERE idm.invite_id = ${alias}.id)`;
-  const guard = `EXISTS (SELECT 1 FROM domains WHERE id = ? AND is_primary = 0)
-       AND NOT EXISTS (SELECT 1 FROM links WHERE domain_id = ?)`;
+  // `?1` is the domain in every statement.
+  const guard = `EXISTS (SELECT 1 FROM domains WHERE id = ?1 AND is_primary = 0)
+       AND NOT EXISTS (SELECT 1 FROM links WHERE domain_id = ?1)
+       AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE domain_id = ?1)`;
   return [
-    stmt(
-      db,
-      `DELETE FROM user_domains WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
-    stmt(
-      db,
-      `DELETE FROM invite_domains WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
+    stmt(db, `DELETE FROM user_domains WHERE domain_id = ?1 AND ${guard}`, domainId),
+    stmt(db, `DELETE FROM invite_domains WHERE domain_id = ?1 AND ${guard}`, domainId),
     stmt(
       db,
       `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
-       SELECT ?, 'invite_revoked', ?, ?, i.email FROM invites i
+       SELECT ?2, 'invite_revoked', ?3, ?4, i.email FROM invites i
        WHERE ${orphan("i")} AND ${guard}`,
+      domainId,
       actor.userId,
       actor.now,
       actor.ua,
-      domainId,
-      domainId,
     ),
     stmt(
       db,
-      `UPDATE invites SET revoked_at = ?, challenge = NULL, challenge_expires_at = NULL
+      `UPDATE invites SET revoked_at = ?2, challenge = NULL, challenge_expires_at = NULL
        WHERE ${orphan("invites")} AND ${guard}`,
+      domainId,
       actor.now,
-      domainId,
-      domainId,
     ),
-    stmt(
-      db,
-      `DELETE FROM api_tokens WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
-    stmt(db, `DELETE FROM settings WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
-    stmt(
-      db,
-      `DELETE FROM import_runs WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
+    stmt(db, `DELETE FROM api_tokens WHERE domain_id = ?1 AND ${guard}`, domainId),
+    stmt(db, `DELETE FROM settings WHERE domain_id = ?1 AND ${guard}`, domainId),
+    stmt(db, `DELETE FROM import_runs WHERE domain_id = ?1 AND ${guard}`, domainId),
     // Phase 3: templates, channels, and groups. A domain without links has no group in
     // use, but a row is deleted all the same, so no row is left without its domain.
-    stmt(
-      db,
-      `DELETE FROM utm_templates WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
-    stmt(db, `DELETE FROM channels WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
-    stmt(
-      db,
-      `DELETE FROM destination_groups WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
+    stmt(db, `DELETE FROM utm_templates WHERE domain_id = ?1 AND ${guard}`, domainId),
+    stmt(db, `DELETE FROM channels WHERE domain_id = ?1 AND ${guard}`, domainId),
+    stmt(db, `DELETE FROM destination_groups WHERE domain_id = ?1 AND ${guard}`, domainId),
     // Webhooks and their deliveries. A domain without links has no link event, but it can
     // have webhooks and test events.
-    stmt(
-      db,
-      `DELETE FROM webhook_deliveries WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
-    stmt(db, `DELETE FROM webhooks WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
+    stmt(db, `DELETE FROM webhook_deliveries WHERE domain_id = ?1 AND ${guard}`, domainId),
+    stmt(db, `DELETE FROM webhooks WHERE domain_id = ?1 AND ${guard}`, domainId),
     // Phase 4: the bio page and its items (the items first, though the page deletes them
     // too), and the Fathom numbers. A domain without links can have a page with URL items.
-    stmt(
-      db,
-      `DELETE FROM bio_items WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
-    stmt(
-      db,
-      `DELETE FROM bio_pages WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
-    stmt(
-      db,
-      `DELETE FROM fathom_daily WHERE domain_id = ? AND ${guard}`,
-      domainId,
-      domainId,
-      domainId,
-    ),
-    stmt(
-      db,
-      `DELETE FROM domains WHERE id = ? AND is_primary = 0
-       AND NOT EXISTS (SELECT 1 FROM links WHERE domain_id = ?)`,
-      domainId,
-      domainId,
-    ),
+    stmt(db, `DELETE FROM bio_items WHERE domain_id = ?1 AND ${guard}`, domainId),
+    stmt(db, `DELETE FROM bio_pages WHERE domain_id = ?1 AND ${guard}`, domainId),
+    stmt(db, `DELETE FROM fathom_daily WHERE domain_id = ?1 AND ${guard}`, domainId),
+    // Phase 6: the call limits of the domain's users (the grants are gone: the guard).
+    stmt(db, `DELETE FROM oauth_usage WHERE domain_id = ?1 AND ${guard}`, domainId),
+    stmt(db, `DELETE FROM domains WHERE id = ?1 AND ${guard}`, domainId),
   ];
 }
 
 /**
- * Deletes a domain that has no links (deleted links count too): its API tokens, its
- * settings, its memberships and invite roles, its import runs, its UTM templates, channels,
+ * Deletes a domain that has no links (deleted links count too) and no grant: its API tokens,
+ * its call limits, its settings, its memberships and invite roles, its import runs, its UTM templates, channels,
  * groups, webhooks, and webhook deliveries, its bio page and items, its Fathom numbers, and
  * the domain row. An open
- * invite that has no other domain is revoked. Returns false when the domain has links or is
- * primary.
+ * invite that has no other domain is revoked. Returns false when the domain has links or a
+ * grant, or is primary.
  */
 export async function deleteDomainWithoutLinks(
   db: D1Database,
