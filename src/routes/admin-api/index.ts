@@ -8,7 +8,7 @@ import type { DomainRole, DomainRow, MemberRole } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { json, jsonError } from "../../http/errors";
 import { checkOrigin } from "../../http/origin";
-import { ItemsError, ServiceError } from "../../links/service";
+import { ItemsError, onlyKnownFields, ServiceError } from "../../links/service";
 
 export type AdminVars = {
   session: SessionWithUser;
@@ -199,4 +199,13 @@ export async function jsonBody(request: Request, max?: number): Promise<Record<s
     throw new ServiceError(400, "invalid_json", "The request body must be a JSON object.");
   }
   return body as Record<string, unknown>;
+}
+
+/**
+ * For a route that takes no field: no body, or `{}`. Any field is `400 unknown_field`, as the
+ * strict schemas of the Phase 3 routes answer, so a value in the wrong place never saves
+ * something else.
+ */
+export async function noFields(request: Request): Promise<void> {
+  if ((await request.clone().text()).trim() !== "") onlyKnownFields(await jsonBody(request), []);
 }

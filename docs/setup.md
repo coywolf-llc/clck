@@ -519,7 +519,9 @@ A link can have rules for its redirect. Editors of the domain and the owner set 
 | `path_passthrough` | The rest of the request path goes to the end of the destination's path. | `true` or `false`. |
 | `targeting` | Rules by country and device, and an A/B split, each with its own destination. See [Targeting and A/B tests](#targeting-and-ab-tests). | At most 10 rules, 4 variants, and 16 KB. |
 
-The status code of a link can be `301`, `302`, `307`, or `308` in the APIs.
+The status code of a link can be `301`, `302`, `307`, or `308` in the APIs and in the admin.
+
+In the admin, the link form has these rules in the **Redirect rules** card. You choose the expiry in the time zone of your browser, and the form shows it in UTC and saves it in UTC. **Expires** has one choice: **Never**, **On a date**, or **After a number of clicks**. A link from the API with both a date and a click limit shows both. The password is never shown again after the save: the form says "A password is set", with **Change password** and **Remove password**. The links list shows the rules of each link in words ("Expires Jan 31, 2027", "37 of 100 clicks", "Password protected", "Expired", "Click limit reached"), and its **State** filter lists the active links, the expired links, or the links at their click limit.
 
 A redirect whose final URL has more than 8,192 characters (with the query of the request and the UTM values) gets the not-found behavior of the domain, with or without rules.
 
@@ -591,6 +593,8 @@ How a request gets its destination:
 3. Else the link's own destination.
 
 Limits: at most 10 rules with at most 50 countries each, 2 to 4 variants with a weight from 1 to 100, and 16 KB of JSON. A country is a two-character code as Cloudflare sends it, for example `DE`. Each rule and variant has an ID of 1 to 8 lowercase letters and digits, used one time in the link. Clicks store the ID, so do not give an ID to another rule or variant later: the reports would add up the clicks of both.
+
+In the admin, the **Redirect rules** card of the link form has **Targeting rules** and **A/B split**. The form gives each new rule and variant a new random ID (for example `r7kq` or `v2m9`) and shows it, so an ID is never used again and you can find each one in the reports. **Move up** and **Move down** change the order of the rules: the first rule that matches wins. An empty destination of a variant is the link's own destination.
 
 The other [link rules](#link-rules) apply to every destination of a rule or a variant: path passthrough, the query mode, the UTM values of the link, the expiry, the click limit, and the password (the form comes first). The preview page shows the destination that the request got. The destinations of rules and variants belong to the link: a new destination of a [group](#utm-templates-and-channels), and a permalink change from EmDash, do not change them.
 

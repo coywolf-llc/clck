@@ -8,6 +8,7 @@ import {
   userHandleOf,
   verifyAuthentication,
 } from "../../auth/webauthn";
+import { readConfig } from "../../config";
 import { ensurePrimaryDomain } from "../../db/domains";
 import { countUserPasskeys, findPasskeyByCredentialId, markPasskeyUsed } from "../../db/passkeys";
 import { first } from "../../db/query";
@@ -119,6 +120,10 @@ export function authRoutes(app: AdminApp): void {
         recoveryCodes,
       },
       session: { fresh: isFresh(session), createdAt: new Date(session.created_at).toISOString() },
+      // The Free plan values (docs/setup.md, "Plan limits"): `D1_WRITE_BUDGET` is not 0. The
+      // code cannot see the plan of the account, so the notes of the link form use this value
+      // (docs/plan-phase-4.md, Q102). A true or false only, for every user, never a var value.
+      freePlanValues: readConfig(c.env).d1WriteBudget !== 0,
       // Only whether the optional admin token is set, and only for the owner. Never the token.
       ...(isOwner(session)
         ? { cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) } }

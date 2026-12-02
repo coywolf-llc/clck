@@ -2,7 +2,7 @@ import { dayOf, formatDay } from "../../../shared/day";
 import { findLinkById } from "../../db/links";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
-import { getLink, toView } from "../../links/service";
+import { getLink, passwordLockView, toView } from "../../links/service";
 import { last24Hours, parseBots, parseRange } from "../../reports/range";
 import {
   type BreakdownDim,
@@ -84,7 +84,8 @@ export function reportRoutes(app: AdminApp): void {
   });
 
   // Link analytics: totals, series, previous period, breakdowns, the clicks of each targeting
-  // rule and A/B variant (`variants`, Phase 4), and destination history. `range=24h` gives
+  // rule and A/B variant (`variants`, Phase 4), the lock of a link password (`password_lock`),
+  // and destination history. `range=24h` gives
   // hours from the raw clicks (Q53). A link in a group also has `group`: each link of the
   // group with its own clicks, and the total (Q93).
   app.get("/domains/:domainId/links/:id/stats", async (c) => {
@@ -96,7 +97,10 @@ export function reportRoutes(app: AdminApp): void {
     const rangeParam = c.req.query("range");
     const history = historyPart(c.env.DB, domain.id, found.link.id);
     const base = domainBaseUrl(c.env, new URL(c.req.url), domain);
-    const link = toView(found.link, found.tags, base);
+    const link = toView(found.link, found.tags, base, now);
+    // The lock of a link password (Q103), as in the answer of one link: the screen shows it
+    // with "Unlock now" for editors. Never the password or its hash.
+    const lock = passwordLockView(found.link, now);
     const group = (range: Parameters<typeof groupPart>[3]) =>
       groupPart(c.env.DB, domain.id, found.link, range, bots, base);
     if (rangeParam === "24h") {
@@ -106,7 +110,14 @@ export function reportRoutes(app: AdminApp): void {
         history,
         group(hours),
       ] as const);
-      return json({ link, ...r, group: g, today: formatDay(dayOf(now)), destination_history: h });
+      return json({
+        link,
+        password_lock: lock,
+        ...r,
+        group: g,
+        today: formatDay(dayOf(now)),
+        destination_history: h,
+      });
     }
     if (rangeParam !== undefined && rangeParam !== "") {
       return jsonError(400, "invalid_range", "range is 24h. Leave it out for a range of days.");
@@ -118,7 +129,14 @@ export function reportRoutes(app: AdminApp): void {
       history,
       group(range),
     ] as const);
-    return json({ link, ...r, group: g, today: formatDay(today), destination_history: h });
+    return json({
+      link,
+      password_lock: lock,
+      ...r,
+      group: g,
+      today: formatDay(today),
+      destination_history: h,
+    });
   });
 
   // CSV of one report of a link: the daily series, one breakdown, or the variants.

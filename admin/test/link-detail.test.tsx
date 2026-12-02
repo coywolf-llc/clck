@@ -360,6 +360,210 @@ describe("link analytics", () => {
   });
 });
 
+describe("link analytics: link rules (Task 6)", () => {
+  const RULED = {
+    ...LINK,
+    expires_at: "2027-01-31T23:59:00.000Z",
+    max_clicks: 100,
+    counted_clicks: 37,
+    has_password: true,
+    preview: false,
+    path_passthrough: false,
+    targeting: {
+      rules: [{ id: "de", countries: ["DE"], devices: [], destination: "https://example.com/de" }],
+      split: [
+        { id: "a", weight: 50, destination: null },
+        { id: "b", weight: 50, destination: "https://example.com/b" },
+      ],
+    },
+    active: true,
+    inactive_reason: null,
+  };
+  const VARIANTS = [
+    {
+      variant: "r:de",
+      kind: "rule",
+      id: "de",
+      name: "Rule de: DE",
+      destination: "https://example.com/de",
+      removed: false,
+      clicks: 6,
+    },
+    {
+      variant: "s:a",
+      kind: "split",
+      id: "a",
+      name: "Variant a: 50%",
+      destination: null,
+      removed: false,
+      clicks: 9,
+    },
+    {
+      variant: "s:b",
+      kind: "split",
+      id: "b",
+      name: "Variant b: 50%",
+      destination: "https://example.com/b",
+      removed: false,
+      clicks: 3,
+    },
+    {
+      variant: "r:old",
+      kind: "rule",
+      id: "old",
+      name: null,
+      destination: null,
+      removed: true,
+      clicks: 2,
+    },
+  ];
+  const LOCK = { locked_until: "2026-12-01T12:10:00.000Z", fails: 5 };
+
+  function ruleRoutes(me: unknown, link: unknown, extra: Record<string, unknown> = {}) {
+    const report = (base: Record<string, unknown>) => ({
+      ...base,
+      link,
+      variants: VARIANTS,
+      password_lock: LOCK,
+      ...extra,
+    });
+    return {
+      "GET /me": () => ({ body: me }),
+      "GET /domains/1/links/7/stats": () => ({
+        body: report(dayReport({ from: "2026-11-02", to: "2026-12-01", days: 30 })),
+      }),
+      "GET /domains/1/links/7/stats?range=24h": () => ({ body: report(hourReport()) }),
+      "POST /domains/1/links/7/unlock": () => ({
+        body: { link, password_lock: { locked_until: null, fails: 0 } },
+      }),
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    goTo("/admin/links/7/stats");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the state and the rules of the link in words", async () => {
+    mockApi(ruleRoutes(ME, RULED));
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
+    const badges = [...document.querySelectorAll(".page-header .tags .badge")].map(
+      (b) => b.textContent,
+    );
+    expect(badges).toEqual([
+      "Active",
+      "301 redirect",
+      "From EmDash",
+      "Expires Jan 31, 2027",
+      "37 of 100 clicks",
+      "Password protected",
+      "Targeting",
+      "A/B test",
+    ]);
+  });
+
+  it("says that an expired link and a used-up link no longer redirect", async () => {
+    const expired = { ...RULED, active: false, inactive_reason: "expired" };
+    mockApi(ruleRoutes(ME, expired));
+    render(<App />);
+    expect(
+      await screen.findByText(
+        /This link no longer redirects: it expired on Jan 31, 2027, 23:59 UTC\./,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText("Active")).toBeNull();
+    const badge = screen.getByText("Expired");
+    expect(badge.className).toBe("badge warn");
+    cleanup();
+    clearReportCache();
+    const used = { ...RULED, active: false, inactive_reason: "limit_reached", counted_clicks: 100 };
+    mockApi(ruleRoutes(ME, used));
+    render(<App />);
+    expect(
+      await screen.findByText(/This link no longer redirects: its click limit of 100 is reached\./),
+    ).toBeTruthy();
+    expect(screen.getByText("Click limit reached")).toBeTruthy();
+  });
+
+  it("lists the clicks of each rule and variant, with a CSV of the range", async () => {
+    mockApi(ruleRoutes(ME, RULED));
+    render(<App />);
+    const card = (await screen.findByRole("heading", { name: "Rules and variants" })).closest(
+      "section",
+    ) as HTMLElement;
+    const rows = within(card)
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => [...r.querySelectorAll("th, td")].map((c) => c.textContent));
+    expect(rows).toEqual([
+      ["Rule de: DE", "https://example.com/de", "6", "30%"],
+      ["Variant a: 50%", "The link's own destination", "9", "45%"],
+      ["Variant b: 50%", "https://example.com/b", "3", "15%"],
+      ["Rule old (removed)", "–", "2", "10%"],
+    ]);
+    // The destinations are text, never links.
+    expect(
+      within(card)
+        .getAllByRole("link")
+        .map((a) => a.textContent),
+    ).toEqual(["Export CSV of rules and variants"]);
+    expect(
+      within(card)
+        .getByRole("link", { name: "Export CSV of rules and variants" })
+        .getAttribute("href"),
+    ).toBe("/admin/api/domains/1/links/7/stats.csv?report=variants&from=2026-11-02&to=2026-12-01");
+    // Hours have no CSV.
+    fireEvent.click(screen.getByRole("button", { name: "24 h" }));
+    await screen.findByRole("heading", { name: "Clicks per hour" });
+    expect(screen.getByRole("heading", { name: "Rules and variants" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Export CSV of rules and variants" })).toBeNull();
+  });
+
+  it("has no card for a link without rules or variant clicks", async () => {
+    mockApi(ruleRoutes(ME, LINK, { variants: [], password_lock: null }));
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
+    expect(screen.queryByRole("heading", { name: "Rules and variants" })).toBeNull();
+    expect(screen.queryByText(/The password form is locked/)).toBeNull();
+  });
+
+  it("shows an editor the lock with Unlock now", async () => {
+    const { calls } = mockApi(ruleRoutes(memberMe({ 1: "editor" }), RULED));
+    render(<App />);
+    expect(await screen.findByText(/The password form is locked/)).toBeTruthy();
+    expect(screen.getByText(/until Dec 1, 12:10 UTC, after 5 wrong passwords/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Unlock now" }));
+    const done = await screen.findByText(
+      "The password form is unlocked. Visitors can type the password again.",
+    );
+    await waitFor(() => expect(document.activeElement).toBe(done));
+    expect(calls.some((c) => c.method === "POST" && c.path === "/domains/1/links/7/unlock")).toBe(
+      true,
+    );
+  });
+
+  it("shows a viewer the values and no controls", async () => {
+    const { calls } = mockApi(ruleRoutes(memberMe({ 1: "viewer" }), RULED));
+    render(<App />);
+    expect(await screen.findByText(/The password form is locked/)).toBeTruthy();
+    expect(screen.getByText("An editor of the domain can unlock it.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Unlock now" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Edit link" })).toBeNull();
+    expect(screen.getByText("Password protected")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Rules and variants" })).toBeTruthy();
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+  });
+});
+
 describe("date range rules", () => {
   it("makes the presets end today, in UTC", () => {
     expect(presetRange("7d", TODAY)).toEqual({ from: "2026-11-25", to: "2026-12-01" });

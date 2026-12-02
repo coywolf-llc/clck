@@ -878,6 +878,70 @@
     font-weight: 600;
   }
 
+  .badge.ok {
+    background: var(--ok-soft);
+    border-color: transparent;
+    color: var(--ok);
+    font-weight: 600;
+  }
+
+  /* "Redirect rules" of the link form (Create.dc.html): the three check boxes in a row when
+     there is room, one under the other at phone width. */
+  .status-hint {
+    margin-block-end: var(--space-2);
+  }
+  .rule-toggles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+    gap: var(--space-3) var(--space-4);
+    align-items: start;
+  }
+  /* The details of a check box that is on (the password): set in from the start edge. */
+  .rule-detail {
+    padding-inline-start: var(--space-4);
+    border-inline-start: 3px solid var(--border-strong);
+  }
+  /* The targeting rules and the variants of the split, in their order. Each item is a box
+     with its fields and its Move up, Move down, and Remove buttons. */
+  .rule-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .rule-item {
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+  }
+  .rule-item legend {
+    overflow-wrap: anywhere;
+  }
+  /* A password and its "Show" button on one line. */
+  .password-row {
+    display: flex;
+    align-items: stretch;
+    gap: var(--space-2);
+  }
+  .password-input {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+  /* Inputs sized to their content: a click limit, a weight, a date and time. */
+  .input-short {
+    max-inline-size: 12rem;
+  }
+  .input-date {
+    max-inline-size: 16rem;
+  }
+  /* "Rules and variants" of link analytics scrolls inside .table-wrap at phone width. */
+  .variants-table {
+    min-inline-size: 40rem;
+  }
+
   /* YOURLS import (Import.dc.html) */
   .import-steps {
     display: flex;

@@ -24,7 +24,7 @@ import {
   tagsForLinks,
   utmValues,
 } from "../../db/links";
-import type { DomainRow, LinkRow } from "../../db/types";
+import type { DomainRow } from "../../db/types";
 import { memberCounts } from "../../db/user-domains";
 import type { AppEnv } from "../../env";
 import { domainBaseUrl } from "../../http/context";
@@ -41,6 +41,7 @@ import {
   LINK_SORTS,
   type LinkSort,
   linkPasswordHasher,
+  passwordLockView,
   removeLink,
   ServiceError,
   searchLinks,
@@ -52,6 +53,7 @@ import type { AdminApp } from "./index";
 import {
   isOwner,
   jsonBody,
+  noFields,
   requireDomainAccess,
   requireDomainRole,
   requireFresh,
@@ -63,25 +65,6 @@ import {
 const LIST_STATS_MAX = 50;
 
 const CHANNEL_LIST_MODES: readonly ChannelListMode[] = ["fold", "only", "all"];
-
-/**
- * The lock of a link password for the admin (docs/plan-phase-4.md, Q103): `locked_until`
- * while the form of the link is locked, and `fails`, the wrong passwords in a row. Null for a
- * link without a password. Only in the admin answers: the REST API and webhooks have
- * `has_password` only, and no answer has the password or its hash.
- */
-export function passwordLockView(
-  row: Pick<LinkRow, "password_hash" | "password_fails" | "password_locked_until">,
-  now: number = Date.now(),
-): { locked_until: string | null; fails: number } | null {
-  if (row.password_hash === null) return null;
-  const until = row.password_locked_until;
-  if (until !== null && until > now) {
-    return { locked_until: new Date(until).toISOString(), fails: row.password_fails };
-  }
-  // A lock that has ended starts the count again at the next check.
-  return { locked_until: null, fails: until === null ? row.password_fails : 0 };
-}
 
 /**
  * The admin answer of a request that made links: `link` (the main link), `links` (all, the
@@ -473,6 +456,8 @@ export function manageRoutes(app: AdminApp): void {
   // its reservations. The `link_lock_cleared` audit row is written first, in the same batch.
   // 409 for a link without a password.
   app.post("/domains/:domainId/links/:id/unlock", requireDomainRole("editor"), async (c) => {
+    // No field: a body with one is refused before anything is read or written.
+    await noFields(c.req.raw);
     const domain = c.get("domain");
     const id = Number(c.req.param("id"));
     const before = Number.isSafeInteger(id) ? await findLinkById(c.env.DB, domain.id, id) : null;

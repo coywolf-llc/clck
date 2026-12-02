@@ -16,12 +16,14 @@ You install it in your own Cloudflare account. Your links and click data stay in
 - Privacy by design. IP addresses are never stored or logged. Referrer data is kept for reports.
 - Passkey sign-in. Authenticator-app (TOTP) codes and recovery codes as a fallback.
 - QR codes (SVG and PNG).
+- Link rules: an expiry, a click limit, a password, a preview page, path passthrough, and 301, 302, 307, or 308 redirects.
+- Targeting by country and device, and A/B splits, with the clicks of each rule and variant.
 - Optional: Fathom Analytics reports, Google Safe Browsing checks, EmDash integration through Coywolf Pack.
 - YOURLS import, plus a YOURLS-compatible API (`/yourls-api.php`).
 
 ## Status
 
-CLCK is built in phases. Phases 1, 2, and 3 of 5 are done. Built:
+CLCK is built in phases. Phases 1, 2, and 3 of 5 are done, and Phase 4 is in progress. Built:
 
 - Short links on one or more domains, with each domain's root and not-found settings.
 - Passkey sign-in, authenticator-app codes, recovery codes, and a password as a fallback.
@@ -39,8 +41,10 @@ CLCK is built in phases. Phases 1, 2, and 3 of 5 are done. Built:
 - QR codes for each link, made in the browser, with SVG and PNG downloads and a choice of error correction, PNG size, and quiet zone. See [docs/setup.md](docs/setup.md#qr-codes).
 - Webhooks: signed requests (Standard Webhooks) when links are made, changed, or deleted, and when a link passes 100, 1,000, or more clicks, with retries by later changes and by the daily job. The owner manages them in **Domains and API**. See [docs/setup.md](docs/setup.md#webhooks).
 - A command palette (**Jump to**, ⌘K or Ctrl+K): it jumps to a link by the start of its slug, shortens a pasted URL, switches the domain, and opens the other screens. See [docs/setup.md](docs/setup.md#jump-to-command-palette).
+- Link rules, in the admin and in the APIs: an expiry, a click limit, a password with a lock after wrong tries, a preview page (also with `~` after any slug), path passthrough, and the status codes 301, 302, 307, and 308. The links list shows the rules of each link and filters by state (active, expired, click limit reached). See [docs/setup.md](docs/setup.md#link-rules).
+- Targeting rules by country and device, and A/B splits of 2 to 4 destinations by weight. Link analytics has the clicks of each rule and variant, with a CSV file. See [docs/setup.md](docs/setup.md#targeting-and-ab-tests).
 
-Not built yet: Fathom, Safe Browsing, link rules (expiry, click limits, password, preview), targeting, link-in-bio pages, the Bitly and CSV importers, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
+Not built yet: Fathom, Safe Browsing, link health checks, link-in-bio pages, the Bitly and CSV importers, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 

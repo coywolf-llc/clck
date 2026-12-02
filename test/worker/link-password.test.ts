@@ -819,12 +819,41 @@ describe("Unlock now (admin API)", () => {
     });
     expect(JSON.stringify(shown)).not.toContain("pbkdf2");
 
+    // Link analytics has the same lock state, for every member.
+    const stats = await api(`/domains/${primary}/links/${id}/stats`, { cookie: viewer.cookie });
+    const report = (await stats.json()) as { password_lock: unknown };
+    expect(report.password_lock).toEqual({
+      locked_until: new Date(until).toISOString(),
+      fails: 5,
+    });
+    expect(JSON.stringify(report)).not.toContain("pbkdf2");
+    const hours = await api(`/domains/${primary}/links/${id}/stats?range=24h`, {
+      cookie: viewer.cookie,
+    });
+    expect(((await hours.json()) as { password_lock: unknown }).password_lock).toEqual(
+      report.password_lock,
+    );
+
     const denied = await api(`/domains/${primary}/links/${id}/unlock`, {
       cookie: viewer.cookie,
       body: {},
     });
     expect(denied.status).toBe(403);
     expect((await lockOf(id))?.password_fails).toBe(5);
+
+    // The route takes no field (strict, as the Phase 3 routes): nothing is cleared or written.
+    const extra = await api(`/domains/${primary}/links/${id}/unlock`, {
+      cookie: editor.cookie,
+      body: { password_fails: 0 },
+    });
+    expect(extra.status).toBe(400);
+    expect(((await extra.json()) as { error: { code: string } }).error.code).toBe("unknown_field");
+    expect((await lockOf(id))?.password_fails).toBe(5);
+    expect(
+      await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM auth_events WHERE type = 'link_lock_cleared'",
+      ).first<number>("n"),
+    ).toBe(0);
 
     const res = await api(`/domains/${primary}/links/${id}/unlock`, {
       cookie: editor.cookie,
@@ -864,5 +893,32 @@ describe("Unlock now (admin API)", () => {
       await api(`/domains/${primary}/links/${plain}`, { cookie: owner.cookie })
     ).json()) as { password_lock: unknown };
     expect(plainRead.password_lock).toBeNull();
+    const plainStats = (await (
+      await api(`/domains/${primary}/links/${plain}/stats`, { cookie: owner.cookie })
+    ).json()) as { password_lock: unknown };
+    expect(plainStats.password_lock).toBeNull();
+  });
+});
+
+describe("the Free plan values in /me (the note of the link form)", () => {
+  it("says whether D1_WRITE_BUDGET is not 0, to the owner and to editors, with no var value", async () => {
+    const owner = await setupOwner();
+    const primary = (await env.DB.prepare(
+      "SELECT id FROM domains WHERE is_primary = 1",
+    ).first<number>("id")) as number;
+    const editor = await memberSession("ed@example.com", { [primary]: "editor" });
+    for (const cookie of [owner.cookie, editor.cookie]) {
+      const free = (await (await api("/me", { cookie })).json()) as Record<string, unknown>;
+      expect(free.freePlanValues).toBe(true);
+      const budget = (await (
+        await api("/me", { cookie, env: { D1_WRITE_BUDGET: "1234" } })
+      ).json()) as Record<string, unknown>;
+      expect(budget.freePlanValues).toBe(true);
+      expect(JSON.stringify(budget)).not.toContain("1234");
+      const paid = (await (
+        await api("/me", { cookie, env: { D1_WRITE_BUDGET: "0" } })
+      ).json()) as Record<string, unknown>;
+      expect(paid.freePlanValues).toBe(false);
+    }
   });
 });

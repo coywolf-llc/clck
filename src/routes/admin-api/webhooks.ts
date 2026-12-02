@@ -13,7 +13,7 @@ import {
   sendTestEvent,
 } from "../../webhooks/service";
 import type { AdminApp } from "./index";
-import { jsonBody, requireFresh, requireOwner } from "./index";
+import { jsonBody, noFields, requireFresh, requireOwner } from "./index";
 
 /**
  * Webhooks of a domain (docs/plan-phase-3.md, section 3, "Admin API", Q88, Q95). Only the
@@ -31,10 +31,6 @@ export function webhookRoutes(app: AdminApp): void {
   const id = (value: string): number => {
     const n = Number(value);
     return Number.isSafeInteger(n) && n > 0 ? n : -1;
-  };
-  // For a route that takes no field: no body, or `{}`. Any field is `400 unknown_field`.
-  const noFields = async (request: Request): Promise<void> => {
-    if ((await request.clone().text()).trim() !== "") onlyKnownFields(await jsonBody(request), []);
   };
   const audit = (c: { get(k: "session"): { user_id: number }; get(k: "ua"): string | null }) => ({
     userId: c.get("session").user_id,

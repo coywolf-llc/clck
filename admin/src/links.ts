@@ -1,9 +1,11 @@
 import { buildDestination, type QueryMode } from "../../shared/build-url";
 import { channelSlug, channelSlugProblem, checkDestination } from "../../shared/link-rules";
 import { normalizeSlug, SLUG_PROBLEM_TEXT, slugProblem } from "../../shared/slug";
+import type { Targeting } from "../../shared/targeting";
 import { applyChannel, applyTemplate } from "../../shared/templates";
 import { normalizeUtm, type Utm, type UtmInput } from "../../shared/utm";
 import { ApiError } from "./api/client";
+import { formatNumber, longDate } from "./reports";
 import type { Me } from "./state";
 import type { ChannelItem } from "./templates";
 
@@ -40,6 +42,131 @@ export interface LinkItem {
   domain?: string;
   /** Only in a list with `stats=1`: the click numbers of the link, without bots. */
   stats?: LinkStats | null;
+  /* The redirect rules (Phase 4). Never the password, its hash, or the lock. */
+  /** The expiry (ISO 8601, UTC), or null. */
+  expires_at: string | null;
+  /** The click limit, or null. */
+  max_clicks: number | null;
+  /** The clicks that count toward `max_clicks`: since the limit was set, without bots. */
+  counted_clicks: number;
+  has_password: boolean;
+  preview: boolean;
+  path_passthrough: boolean;
+  /** Country and device rules and the A/B split (shared/targeting.ts), or null. */
+  targeting: Targeting | null;
+  /** False when the link no longer redirects: `inactive_reason` says why. */
+  active: boolean;
+  inactive_reason: InactiveReason | null;
+}
+
+/** Why a link no longer redirects. */
+export type InactiveReason = "expired" | "limit_reached";
+
+/**
+ * The lock of a link password (Q103), in the admin answers of one link and of its report:
+ * `locked_until` while the password form is locked, and `fails`, the wrong passwords in a
+ * row. Null for a link without a password.
+ */
+export interface PasswordLock {
+  locked_until: string | null;
+  fails: number;
+}
+
+/** One note about the rules of a link, for the links list and link analytics. */
+export interface RuleNote {
+  text: string;
+  /** True for a link that no longer redirects. The text says it too, never the color alone. */
+  warn: boolean;
+}
+
+type RuleFields = Pick<
+  LinkItem,
+  | "expires_at"
+  | "max_clicks"
+  | "counted_clicks"
+  | "has_password"
+  | "preview"
+  | "path_passthrough"
+  | "targeting"
+  | "inactive_reason"
+>;
+
+/**
+ * The notes of Main.dc.html for the rules of a link: "Expired", "Click limit reached",
+ * "Expires Jan 31, 2027", "37 of 100 clicks", "Password protected", "Targeting", "A/B test",
+ * "Preview page", and "Path passthrough". Dates are UTC, as on every report screen. A link of
+ * an older answer without these fields gets no note.
+ */
+export function ruleNotes(link: Partial<RuleFields>): RuleNote[] {
+  const notes: RuleNote[] = [];
+  if (link.inactive_reason === "expired") notes.push({ text: "Expired", warn: true });
+  if (link.inactive_reason === "limit_reached") {
+    notes.push({ text: "Click limit reached", warn: true });
+  }
+  if (link.expires_at && link.inactive_reason !== "expired") {
+    notes.push({ text: `Expires ${longDate(link.expires_at.slice(0, 10))}`, warn: false });
+  }
+  if (typeof link.max_clicks === "number" && link.inactive_reason !== "limit_reached") {
+    notes.push({
+      text: `${formatNumber(link.counted_clicks ?? 0)} of ${formatNumber(link.max_clicks)} clicks`,
+      warn: false,
+    });
+  }
+  if (link.has_password) notes.push({ text: "Password protected", warn: false });
+  if (link.targeting && link.targeting.rules.length > 0) {
+    notes.push({ text: "Targeting", warn: false });
+  }
+  if (link.targeting && link.targeting.split.length > 0) {
+    notes.push({ text: "A/B test", warn: false });
+  }
+  if (link.preview) notes.push({ text: "Preview page", warn: false });
+  if (link.path_passthrough) notes.push({ text: "Path passthrough", warn: false });
+  return notes;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+/**
+ * The value of `<input type="datetime-local">` for an ISO time, in the time zone of the
+ * browser: `2027-01-31T23:59`. Seconds are dropped.
+ */
+export function localInputValue(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/**
+ * The UTC time (ISO 8601 with `Z`) of a `datetime-local` value, read in the time zone of the
+ * browser, or null when the value is not a date and time that exists (February 30).
+ */
+export function utcFromLocalInput(value: string): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?$/.exec(
+    value.trim(),
+  );
+  if (!m) return null;
+  const [y, mo, d, h, mi, sec] = m.slice(1).map((x) => (x === undefined ? 0 : Number(x))) as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (mo < 1 || mo > 12 || h > 23 || mi > 59 || sec > 59) return null;
+  const date = new Date(y, mo - 1, d, h, mi, sec);
+  // The Date constructor moves February 30 to March 2: such a day does not exist.
+  if (date.getFullYear() !== y || date.getMonth() !== mo - 1 || date.getDate() !== d) return null;
+  return date.toISOString();
+}
+
+/** The time zone of the browser, for example "America/Chicago", or null. */
+export function browserTimeZone(): string | null {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+  } catch {
+    return null;
+  }
 }
 
 /** The click numbers of a link in the links list (`stats=1`). */

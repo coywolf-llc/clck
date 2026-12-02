@@ -11,7 +11,13 @@ import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
 import { TableWrap } from "../components/table";
 import { focusSoon } from "../focus";
-import { type LinkItem, type MadeLinks, makeLinksMessage, SOURCE_LABELS } from "../links";
+import {
+  type LinkItem,
+  type MadeLinks,
+  makeLinksMessage,
+  ruleNotes,
+  SOURCE_LABELS,
+} from "../links";
 import {
   changeText,
   type DomainStats,
@@ -43,6 +49,9 @@ type Sort = "newest" | "clicks";
 /** How the list shows channel links (Q92): under their main link, only them, or every link. */
 type ChannelsMode = "fold" | "only" | "all";
 
+/** The `state` filter (Phase 4): every link, or the links that redirect, expired, or used up. */
+type StateFilter = "" | "active" | "expired" | "limit_reached";
+
 /** "4 channel links". */
 function channelLinksText(n: number): string {
   return `${n} channel ${n === 1 ? "link" : "links"}`;
@@ -60,6 +69,7 @@ export function Links() {
   const [source, setSource] = useState("");
   const [sort, setSort] = useState<Sort>("newest");
   const [channelsMode, setChannelsMode] = useState<ChannelsMode>("fold");
+  const [state, setState] = useState<StateFilter>("");
   // Goes up when a link is made here, so the list reads again.
   const [version, setVersion] = useState(0);
   const [items, setItems] = useState<LinkItem[]>([]);
@@ -86,6 +96,7 @@ export function Links() {
     if (!all && source) params.set("source", source);
     if (!all && sort !== "newest") params.set("sort", sort);
     if (!all && channelsMode !== "fold") params.set("channels", channelsMode);
+    if (!all && state) params.set("state", state);
     if (cursor) params.set("cursor", cursor);
     if (all) return `/links?scope=all${params.size ? `&${params}` : ""}`;
     return `/domains/${active}/links${params.size ? `?${params}` : ""}`;
@@ -116,7 +127,7 @@ export function Links() {
       query ? 250 : 0,
     );
     return () => clearTimeout(timer);
-  }, [active, query, tag, source, sort, channelsMode, version]);
+  }, [active, query, tag, source, sort, channelsMode, state, version]);
 
   // "Search links for …" in the command palette: the search comes in memory, and the focus
   // goes to the search box.
@@ -294,6 +305,22 @@ export function Links() {
                   A search always finds channel links.
                 </span>
               </div>
+              <div class="field grow-1">
+                <label for="state-filter">State</label>
+                <select
+                  id="state-filter"
+                  class="select"
+                  value={state}
+                  onChange={(e) =>
+                    setState((e.currentTarget as HTMLSelectElement).value as StateFilter)
+                  }
+                >
+                  <option value="">All states</option>
+                  <option value="active">Active</option>
+                  <option value="expired">Expired</option>
+                  <option value="limit_reached">Click limit reached</option>
+                </select>
+              </div>
             </>
           )}
         </form>
@@ -307,7 +334,7 @@ export function Links() {
 
       {!loading && items.length === 0 && !failed ? (
         <div class="card stack">
-          <p>{query || tag || source ? "No links match." : "No links yet."}</p>
+          <p>{query || tag || source || state ? "No links match." : "No links yet."}</p>
           {canEditLinks && !query ? (
             <p>
               <a href="/admin/links/new">Make your first link</a>
@@ -370,6 +397,7 @@ export function Links() {
                       {link.channel ? (
                         <span class="small muted">Channel link: {link.channel}</span>
                       ) : null}
+                      <RuleNotes link={link} />
                       {!all && !link.channel && (link.channel_links ?? 0) > 0 ? (
                         // Its channel links and their clicks are in its analytics (Q92).
                         <a class="small" href={`/admin/links/${link.id}/stats`}>
@@ -622,6 +650,25 @@ function QuickShorten(props: { domain: DomainInfo; onMade: (link: LinkItem) => v
         channel links and more options, use the <a href="/admin/links/new">full new-link form</a>.
       </p>
     </form>
+  );
+}
+
+/**
+ * The notes of a row for the rules of the link (Main.dc.html): "Expired", "Click limit
+ * reached", "Expires …", "37 of 100 clicks", "Password protected", "Targeting", "A/B test",
+ * "Preview page", and "Path passthrough". Words, never a color alone.
+ */
+function RuleNotes(props: { link: LinkItem }) {
+  const notes = ruleNotes(props.link);
+  if (notes.length === 0) return null;
+  return (
+    <ul class="tags">
+      {notes.map((n) => (
+        <li key={n.text} class={n.warn ? "badge warn" : "badge"}>
+          {n.text}
+        </li>
+      ))}
+    </ul>
   );
 }
 

@@ -644,6 +644,137 @@ describe("links list: channel links (Q92)", () => {
   });
 });
 
+describe("links list: link rules (Task 6)", () => {
+  const RULES = {
+    expires_at: null,
+    max_clicks: null,
+    counted_clicks: 0,
+    has_password: false,
+    preview: false,
+    path_passthrough: false,
+    targeting: null,
+    active: true,
+    inactive_reason: null,
+  };
+  const ROWS = [
+    { ...LINK, ...RULES, id: 1, slug: "nl-dec", expires_at: "2027-01-31T23:59:00.000Z" },
+    { ...LINK, ...RULES, id: 2, slug: "talk", has_password: true },
+    { ...LINK, ...RULES, id: 3, slug: "gh", path_passthrough: true, preview: true },
+    {
+      ...LINK,
+      ...RULES,
+      id: 4,
+      slug: "old",
+      expires_at: "2026-01-31T23:59:00.000Z",
+      active: false,
+      inactive_reason: "expired",
+    },
+    { ...LINK, ...RULES, id: 5, slug: "limited", max_clicks: 100, counted_clicks: 37 },
+    {
+      ...LINK,
+      ...RULES,
+      id: 6,
+      slug: "used",
+      max_clicks: 100,
+      counted_clicks: 100,
+      active: false,
+      inactive_reason: "limit_reached",
+    },
+    {
+      ...LINK,
+      ...RULES,
+      id: 9,
+      slug: "ab",
+      targeting: {
+        rules: [
+          { id: "de", countries: ["DE"], devices: [], destination: "https://example.com/de" },
+        ],
+        split: [
+          { id: "a", weight: 50, destination: null },
+          { id: "b", weight: 50, destination: "https://example.com/b" },
+        ],
+      },
+    },
+  ];
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  /** The notes of the row of a slug, in order, with "!" for a note that says a link stopped. */
+  function notesOf(slug: string): string[] {
+    const row = screen.getByRole("link", { name: `/${slug}` }).closest("tr") as HTMLElement;
+    return [...row.querySelectorAll(".tags .badge")]
+      .filter((b) => !(b.closest("td") as HTMLElement).previousElementSibling)
+      .map((b) => `${b.classList.contains("warn") ? "!" : ""}${b.textContent}`);
+  }
+
+  it("shows the notes of the rules in each row, in words", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [...ROWS, LINK], nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/nl-dec" });
+    expect(notesOf("nl-dec")).toEqual(["Expires Jan 31, 2027"]);
+    expect(notesOf("talk")).toEqual(["Password protected"]);
+    expect(notesOf("gh")).toEqual(["Preview page", "Path passthrough"]);
+    expect(notesOf("old")).toEqual(["!Expired"]);
+    expect(notesOf("limited")).toEqual(["37 of 100 clicks"]);
+    expect(notesOf("used")).toEqual(["!Click limit reached"]);
+    expect(notesOf("ab")).toEqual(["Targeting", "A/B test"]);
+    // A link of an older answer without the fields has no note.
+    expect(notesOf("spring")).toEqual([]);
+  });
+
+  it("filters by state", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: ROWS, nextCursor: null } }),
+      "GET /domains/1/links?stats=1&state=expired": () => ({
+        body: { links: [ROWS[3]], nextCursor: null },
+      }),
+      "GET /domains/1/links?stats=1&state=limit_reached": () => ({
+        body: { links: [], nextCursor: null },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/nl-dec" });
+    const select = screen.getByLabelText("State") as HTMLSelectElement;
+    expect([...select.options].map((o) => o.textContent)).toEqual([
+      "All states",
+      "Active",
+      "Expired",
+      "Click limit reached",
+    ]);
+    fireEvent.change(select, { target: { value: "expired" } });
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/nl-dec" })).toBeNull());
+    expect(screen.getByRole("link", { name: "/old" })).toBeTruthy();
+    fireEvent.change(select, { target: { value: "limit_reached" } });
+    expect(await screen.findByText("No links match.")).toBeTruthy();
+    expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&state=limit_reached");
+  });
+
+  it("has no state filter in All domains", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /links?scope=all": () => ({
+        body: { links: [{ ...ROWS[1], domain: "links.example.com" }], nextCursor: null },
+      }),
+    });
+    localStorage.setItem("clck.activeDomain", "all");
+    render(<App />);
+    expect(await screen.findByText("Password protected")).toBeTruthy();
+    expect(screen.queryByLabelText("State")).toBeNull();
+  });
+});
+
 describe("quick shorten (Q90)", () => {
   const MADE = {
     ...LINK,

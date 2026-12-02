@@ -63,6 +63,24 @@ export interface GroupNumbers {
   deleted_channels: string[];
 }
 
+/**
+ * The clicks of one targeting rule or A/B variant of a link in the range (`variants` of a link
+ * report, Phase 4). Bot clicks are not counted.
+ */
+export interface VariantNumbers {
+  /** As the clicks store it: `r:<id>` for a rule, `s:<id>` for a variant of the split. */
+  variant: string;
+  kind: "rule" | "split";
+  id: string;
+  /** "Rule r7kq: DE, AT; mobile" or "Variant v2m9: 50%", or null for one that was removed. */
+  name: string | null;
+  /** The destination now. Null for the link's own destination, and for one that was removed. */
+  destination: string | null;
+  /** True when the link no longer has this rule or variant. */
+  removed: boolean;
+  clicks: number;
+}
+
 export type StepName = "salts" | "rollup" | "prune" | "storage" | "webhooks" | "housekeeping";
 export type StepCode = "ok" | "budget" | "calls" | "late" | "d1_error";
 
@@ -131,6 +149,44 @@ export function longDate(date: string): string {
 /** An ISO time as "Nov 28, 14:05 UTC". */
 export function dateTime(iso: string): string {
   return `${timeFormat.format(new Date(iso))} UTC`;
+}
+
+const timeYearFormat = new Intl.DateTimeFormat("en-US", {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+  timeZone: "UTC",
+});
+
+/** An ISO time as "Jan 31, 2027, 23:59 UTC": for a time that can be far away (an expiry). */
+export function dateTimeYear(iso: string): string {
+  return `${timeYearFormat.format(new Date(iso))} UTC`;
+}
+
+const regionNames = (() => {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "region" });
+  } catch {
+    return null;
+  }
+})();
+
+/**
+ * The English name of a two-character country code as Cloudflare sends it ("Germany"), or
+ * null when the browser has no name for it. `T1` is Tor and `XX` is unknown.
+ */
+export function countryName(code: string): string | null {
+  if (code === "T1") return "Tor";
+  if (code === "XX") return null;
+  try {
+    const name = regionNames?.of(code);
+    return name && name !== code && name !== "Unknown Region" ? name : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

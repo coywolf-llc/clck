@@ -17,17 +17,22 @@ import { FormDialog } from "../components/dialog";
 import { ErrorSummary, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
+import { PasswordLockNote } from "../components/redirect-rules";
 import { TableWrap } from "../components/table";
 import {
   type LinkItem,
   type MadeLinks,
   makeLinksMessage,
+  type PasswordLock,
+  ruleNotes,
   SOURCE_LABELS,
   shortText,
 } from "../links";
 import {
   changeText,
+  countryName,
   dateTime,
+  dateTimeYear,
   formatNumber,
   type GroupNumbers,
   longDate,
@@ -36,6 +41,7 @@ import {
   shortDate,
   type Totals,
   UTC_NOTE,
+  type VariantNumbers,
 } from "../reports";
 import { useApp } from "../state";
 import type { ChannelItem } from "../templates";
@@ -73,6 +79,10 @@ interface Common {
   destination_history: HistoryItem[];
   /** The links of the group of a link in a group, with their clicks (Q93), or null. */
   group: GroupNumbers | null;
+  /** The clicks of each targeting rule and A/B variant (Phase 4). */
+  variants?: VariantNumbers[];
+  /** The lock of the link password, or null for a link without one (Q103). */
+  password_lock?: PasswordLock | null;
 }
 
 /** `GET …/links/:id/stats?from&to`. */
@@ -107,14 +117,6 @@ const CHANGED_BY: Record<string, string> = {
   emdash: "EmDash",
 };
 
-const regionNames = (() => {
-  try {
-    return new Intl.DisplayNames(["en"], { type: "region" });
-  } catch {
-    return null;
-  }
-})();
-
 /** The text of a breakdown value. A referrer is always text, never a link. */
 export function breakdownName(dim: Dim, value: string): string {
   if (dim === "referrer_host") {
@@ -126,12 +128,8 @@ export function breakdownName(dim: Dim, value: string): string {
   if (dim === "country") {
     if (value === "T1") return "Tor";
     if (value === "XX") return "Unknown";
-    try {
-      const name = regionNames?.of(value);
-      return name && name !== value ? `${name} (${value})` : value;
-    } catch {
-      return value;
-    }
+    const name = countryName(value);
+    return name ? `${name} (${value})` : value;
   }
   if (dim === "device") return value.charAt(0).toUpperCase() + value.slice(1);
   return value;
@@ -146,9 +144,11 @@ function hostOf(url: string): string {
 }
 
 /**
- * Link analytics (LinkDetail.dc.html within Phase 2): the link, the range, totals, the
- * clicks of each day (or hour) with the previous period, five breakdowns, the destination
- * history (Q53, a list), and a CSV for each report. Days are UTC days (Q62).
+ * Link analytics (LinkDetail.dc.html within Phase 4): the link with its state and its rules,
+ * the lock of its password with "Unlock now" for editors, the range, totals, the clicks of
+ * each day (or hour) with the previous period, the clicks of each targeting rule and A/B
+ * variant, five breakdowns, the destination history (Q53, a list), and a CSV for each report.
+ * Days are UTC days (Q62).
  */
 export function LinkDetail(props: { id: number }) {
   const { active, canEditLinks, toast } = useApp();
@@ -163,6 +163,8 @@ export function LinkDetail(props: { id: number }) {
   const [version, setVersion] = useState(0);
   // The link whose QR code the dialog shows: this link or a link of its group.
   const [qrFor, setQrFor] = useState<QrTarget | null>(null);
+  // The lock after "Unlock now", until the report is read again.
+  const [lockNow, setLockNow] = useState<{ path: string; lock: PasswordLock | null } | null>(null);
 
   const base = active === "all" ? null : `/domains/${active}/links/${props.id}`;
   const days = choice === "24h" ? null : choice === "custom" ? custom : presetRange(choice, today);
@@ -213,6 +215,15 @@ export function LinkDetail(props: { id: number }) {
     <section class="stack" aria-labelledby="page-title">
       <BackLink />
       <LinkHeader link={report?.link ?? null} canEdit={canEditLinks} onQr={setQrFor} />
+      {report && typeof active === "number" && report.link.has_password ? (
+        <PasswordLockNote
+          domainId={active}
+          linkId={report.link.id}
+          lock={lockNow?.path === path ? lockNow.lock : report.password_lock}
+          canEdit={canEditLinks}
+          onUnlocked={(lock) => setLockNow({ path: path ?? "", lock })}
+        />
+      ) : null}
 
       {failed ? (
         <p class="error-text" role="alert">
@@ -316,6 +327,10 @@ function LinkHeader(props: {
   const meta = [`Created ${longDate(link.created_at.slice(0, 10))}`];
   if (link.tags.length > 0) meta.push(`Tags: ${link.tags.join(", ")}`);
   if (link.utm.campaign) meta.push(`Campaign: ${link.utm.campaign}`);
+  // The state (active, expired, click limit reached) is a badge with its word. Expired and
+  // limit reached come from ruleNotes(), the same notes as in the links list.
+  const notes = ruleNotes(link);
+  const inactive = link.inactive_reason ?? null;
   return (
     <div class="page-header">
       <div class="stack-sm">
@@ -323,9 +338,27 @@ function LinkHeader(props: {
           <span class="slug">{hostOf(link.short_url)}</span>
         </PageHeading>
         <ul class="tags">
+          {inactive === null ? <li class="badge ok">Active</li> : null}
           <li class="badge accent">{link.status_code} redirect</li>
           <li class="badge">From {SOURCE_LABELS[link.source] ?? link.source}</li>
+          {notes.map((n) => (
+            <li key={n.text} class={n.warn ? "badge warn" : "badge"}>
+              {n.text}
+            </li>
+          ))}
         </ul>
+        {inactive === "expired" && link.expires_at ? (
+          <p class="note warn">
+            This link no longer redirects: it expired on {dateTimeYear(link.expires_at)}. Visitors
+            get the not-found behavior of the domain.
+          </p>
+        ) : null}
+        {inactive === "limit_reached" && typeof link.max_clicks === "number" ? (
+          <p class="note warn">
+            This link no longer redirects: its click limit of {formatNumber(link.max_clicks)} is
+            reached. Visitors get the not-found behavior of the domain.
+          </p>
+        ) : null}
         {link.title ? <strong>{link.title}</strong> : null}
         <span class="truncate" title={link.destination}>
           <span aria-hidden="true">→ </span>
@@ -477,6 +510,14 @@ function Report(props: {
 
       {props.children}
 
+      {r.variants && r.variants.length > 0 ? (
+        <Variants
+          variants={r.variants}
+          csv={days ? csvLink(props.csvBase, days, "variants", withBots) : null}
+          period={hours ? "the last 24 hours" : `these ${r.days} days`}
+        />
+      ) : null}
+
       <div class="report-grid">
         {DIMS.map((dim) => {
           const items: BreakdownItem[] = r.breakdowns[dim].map((row) => ({
@@ -499,6 +540,69 @@ function Report(props: {
         })}
       </div>
     </>
+  );
+}
+
+/**
+ * "Rules and variants" (Phase 4): the clicks of each targeting rule and A/B variant of the
+ * link in the range, with its share. A rule or variant that the link no longer has shows with
+ * its ID. Bot clicks are never counted here.
+ */
+function Variants(props: { variants: VariantNumbers[]; csv: string | null; period: string }) {
+  const total = props.variants.reduce((a, v) => a + v.clicks, 0);
+  return (
+    <section class="card report-card" aria-labelledby="variants-title">
+      <div class="report-card-head">
+        <h2 id="variants-title">Rules and variants</h2>
+        <ExportLink href={props.csv} what="rules and variants" />
+      </div>
+      <TableWrap label="Clicks of each rule and variant">
+        <table class="variants-table">
+          <thead>
+            <tr>
+              <th scope="col">Rule or variant</th>
+              <th scope="col">Destination</th>
+              <th scope="col" class="num">
+                Clicks
+              </th>
+              <th scope="col">Share of clicks</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.variants.map((v) => {
+              const share = total > 0 ? Math.round((v.clicks / total) * 100) : 0;
+              const kind = v.kind === "rule" ? "Rule" : "Variant";
+              return (
+                <tr key={v.variant}>
+                  <th scope="row">
+                    {v.removed || v.name === null ? `${kind} ${v.id} (removed)` : v.name}
+                  </th>
+                  <td class="history-dest">
+                    {v.removed ? "–" : (v.destination ?? "The link's own destination")}
+                  </td>
+                  <td class="num">{formatNumber(v.clicks)}</td>
+                  <td>
+                    <span class="share">
+                      <span class="breakdown-track" aria-hidden="true">
+                        <span
+                          class="breakdown-bar"
+                          style={{ inlineSize: `${Math.max(share > 0 ? 1 : 0, share)}%` }}
+                        />
+                      </span>
+                      <span class="share-value">{total > 0 ? `${share}%` : "–"}</span>
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </TableWrap>
+      <p class="muted small">
+        Clicks in {props.period}, without bots. A visitor that no rule matched, on a link without an
+        A/B split, is in the totals only.
+      </p>
+    </section>
   );
 }
 

@@ -235,6 +235,25 @@ export function toView(
   };
 }
 
+/**
+ * The lock of a link password for the admin (docs/plan-phase-4.md, Q103): `locked_until`
+ * while the form of the link is locked, and `fails`, the wrong passwords in a row. Null for a
+ * link without a password. Only in the admin answers: the REST API and webhooks have
+ * `has_password` only, and no answer has the password or its hash.
+ */
+export function passwordLockView(
+  row: Pick<LinkRow, "password_hash" | "password_fails" | "password_locked_until">,
+  now: number = Date.now(),
+): { locked_until: string | null; fails: number } | null {
+  if (row.password_hash === null) return null;
+  const until = row.password_locked_until;
+  if (until !== null && until > now) {
+    return { locked_until: new Date(until).toISOString(), fails: row.password_fails };
+  }
+  // A lock that has ended starts the count again at the next check.
+  return { locked_until: null, fails: until === null ? row.password_fails : 0 };
+}
+
 /** A rule error of shared/link-rules.ts as a 400 answer. */
 export function ruleError(e: unknown): unknown {
   return e instanceof LinkRuleError ? new ServiceError(400, e.code, e.message, e.field) : e;
