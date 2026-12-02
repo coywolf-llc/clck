@@ -669,8 +669,9 @@ describe("the answer to a correct password (Q105)", () => {
     const res = await open("/locked", { cookie });
     expect(res.status).toBe(301);
     expect(res.headers.get("Location")).toBe(DEST);
-    // Spec section 17: 301 and 308 keep Cache-Control, also for a link with a password.
-    expect(res.headers.get("Cache-Control")).toBe("private, max-age=90");
+    // A browser must not keep the redirect of a link with a password: the grant ends, and the
+    // password can change (review D4).
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
     expect(res.headers.get("Referrer-Policy")).toBeNull();
     const clicks = await storedClicks();
     expect(clicks).toHaveLength(1);

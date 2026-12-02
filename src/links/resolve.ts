@@ -135,6 +135,12 @@ export type Outcome =
       kind: "redirect";
       location: string;
       status: StatusCode;
+      /**
+       * True when a browser must not keep the redirect (Phase 4 review, D4): the link has a rule
+       * that a kept redirect would skip (`uncacheable()`). The response then has
+       * `Cache-Control: no-store` for every status.
+       */
+      noStore: boolean;
       /** The link has a click limit: the click write counts it, with the weight 2 (Q110). */
       limited: boolean;
       /**
@@ -232,7 +238,32 @@ function finish(
   if (link.preview === 1 || input.tilde) {
     return { kind: "preview", location, limited, variant, threat: null };
   }
-  return { kind: "redirect", location, status: link.status_code, limited, variant };
+  const noStore = uncacheable(link);
+  return { kind: "redirect", location, status: link.status_code, noStore, limited, variant };
+}
+
+/**
+ * True when a browser must not keep a redirect of the link (Phase 4 review, D4). A browser keeps
+ * a 301 or 308 with `private, max-age=90` for 90 seconds and then follows it without a request
+ * to CLCK, so it would skip a rule that the lookup checks: an expiry, a click limit, a password
+ * (a grant ends, and a new password ends every grant), targeting (a country or a device can
+ * change, and so can the rules), and a Safe Browsing state other than `ok` or none (a pending
+ * link gets the "not checked yet" page after 24 hours, and can become flagged). Such a link gets
+ * `Cache-Control: no-store`. Other links keep `private, max-age=90` on 301 and 308.
+ */
+export function uncacheable(
+  link: Pick<
+    ResolveLink,
+    "expires_at" | "max_clicks" | "password_hash" | "targeting" | "safety_status"
+  >,
+): boolean {
+  return (
+    link.expires_at !== null ||
+    link.max_clicks !== null ||
+    link.password_hash !== null ||
+    link.targeting !== null ||
+    (link.safety_status !== null && link.safety_status !== "ok")
+  );
 }
 
 /**
@@ -281,7 +312,8 @@ function safetyPage(
  *    valid and the "not checked recently" page after that, and a link that is `pending` for
  *    more than 24 hours the "not checked yet" page (Q116). Else `preview` is on,
  *    or the slug segment ended with `~`: the preview page with the final URL (Q106). Else the
- *    redirect with the link's status code.
+ *    redirect with the link's status code, which no browser may keep when the link has a rule
+ *    that a kept redirect would skip (`uncacheable()`, review D4).
  */
 export function resolve(link: ResolveLink, input: ResolveInput): Resolution {
   const gone = unavailable(link, input);

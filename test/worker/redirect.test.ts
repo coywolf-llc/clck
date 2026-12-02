@@ -490,7 +490,7 @@ describe("link rules on the redirect path (Phase 4, Task 3)", () => {
       recorder: isolate(fixedSource({ now: o.at ?? NOW })),
     });
 
-  it("adds Cache-Control: private, max-age=90 to 301 and 308 links with every rule (spec section 17)", async () => {
+  it("gives Cache-Control: no-store to every redirect of a link with every rule (review D4)", async () => {
     for (const status of [301, 302, 307, 308]) {
       await seedLink(domainId, `r${status}`, PATH_DESTINATION, {
         status_code: status,
@@ -502,9 +502,45 @@ describe("link rules on the redirect path (Phase 4, Task 3)", () => {
       const res = await open(`/r${status}/clck/issues`);
       expect(res.status).toBe(status);
       expect(res.headers.get("Location")).toBe(`${PATH_DESTINATION}/clck/issues`);
-      const expected = status === 301 || status === 308 ? "private, max-age=90" : null;
-      expect(res.headers.get("Cache-Control")).toBe(expected);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
       expect(res.headers.get("Referrer-Policy")).toBeNull();
+    }
+  });
+
+  it("no-store for each rule that a cached redirect would skip; 301 and 308 of other links keep max-age=90 (review D4)", async () => {
+    type Extra = Parameters<typeof seedLink>[3];
+    const rules: [string, Extra, string | null, string][] = [
+      ["an expiry", { expires_at: NOW + 60_000 }, null, "no-store"],
+      ["a click limit", { max_clicks: 10 }, null, "no-store"],
+      ["targeting", { targeting: BIG_TARGETING }, null, "no-store"],
+      ["a pending Safe Browsing check", {}, "pending", "no-store"],
+      ["a flagged link without a key", {}, "flagged", "no-store"],
+      ["path passthrough", { path_passthrough: 1 }, null, "private, max-age=90"],
+      ["a Safe Browsing check with no match", {}, "ok", "private, max-age=90"],
+      ["no rule", {}, null, "private, max-age=90"],
+    ];
+    let n = 0;
+    for (const [name, extra, safety, cache] of rules) {
+      for (const status of [301, 302, 307, 308]) {
+        n += 1;
+        const id = await seedLink(domainId, `k${n}`, "https://example.com/k", {
+          status_code: status,
+          ...extra,
+        });
+        if (safety !== null) {
+          await env.DB.prepare(
+            "UPDATE links SET safety_status = ?, safety_checked_at = ? WHERE id = ?",
+          )
+            .bind(safety, NOW, id)
+            .run();
+        }
+        const res = await open(`/k${n}`);
+        expect(res.status, name).toBe(status);
+        const permanent = status === 301 || status === 308;
+        expect(res.headers.get("Cache-Control"), `${name} ${status}`).toBe(
+          cache === "no-store" ? "no-store" : permanent ? cache : null,
+        );
+      }
     }
   });
 
@@ -704,11 +740,18 @@ describe("link rules on the redirect path (Phase 4, Task 3)", () => {
     expect(meter.rowsWritten).toBeLessThanOrEqual((usage?.click_rows ?? 0) + 2 * 16);
   });
 
-  it("the lookup is one query: 2 rows read for a link, 3 for a limited link", async () => {
-    await seedLink(domainId, "plain", "https://example.com/p", { targeting: BIG_TARGETING });
+  it("the lookup is one query: 2 rows read for a link, 3 for a limited link or a link with targeting", async () => {
+    await seedLink(domainId, "plain", "https://example.com/p");
+    await seedLink(domainId, "big", "https://example.com/p", { targeting: BIG_TARGETING });
     await seedLink(domainId, "lim", "https://example.com/l", { max_clicks: 9 });
+    await seedLink(domainId, "both", "https://example.com/b", {
+      max_clicks: 9,
+      targeting: BIG_TARGETING,
+    });
     await seedLink(domainId, "gone", "https://example.com/g", { expires_at: NOW - 1 });
     await seedUsage({ day: D, click_rows: 10 });
+    // Today's salt (review S6), as the first click of the day makes it.
+    await env.DB.prepare("INSERT INTO salts (day, salt) VALUES (?, randomblob(32))").bind(D).run();
     const rows = async (path: string) => {
       const meter = readMeter();
       const res = await open(path, { env: { DB: meter.db } });
@@ -717,7 +760,20 @@ describe("link rules on the redirect path (Phase 4, Task 3)", () => {
       return { status: res.status, lookup: lookups[0]?.rowsRead, log: meter.log };
     };
     expect(await rows("/plain")).toMatchObject({ status: 301, lookup: 2 });
+    // A link with targeting also reads today's salt for the A/B bucket (review S6).
+    expect(await rows("/big")).toMatchObject({ status: 301, lookup: 3 });
     expect(await rows("/lim")).toMatchObject({ status: 301, lookup: 3 });
+    expect(await rows("/both")).toMatchObject({ status: 301, lookup: 4 });
+    // With UNIQUE_VISITORS=off, no salt is read.
+    const off = readMeter();
+    await open("/big", { env: { DB: off.db, UNIQUE_VISITORS: "off" } });
+    expect(off.log[0]?.rowsRead).toBe(2);
+    // On a day without a salt yet, the sub-select finds no row: D1 counts its search as 1 row.
+    await env.DB.prepare("DELETE FROM salts").run();
+    const none = readMeter();
+    await open("/big", { env: { DB: none.db } });
+    expect(none.log[0]?.sql).toMatch(/^SELECT d\.id AS d_id/);
+    expect(none.log[0]?.rowsRead).toBe(3);
     // The expired link: the lookup, then the 404 suggestions.
     const gone = await rows("/gone");
     expect(gone).toMatchObject({ status: 404, lookup: 2 });
