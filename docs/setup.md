@@ -172,6 +172,12 @@ Each value is a whole number. Any other value means the default. `npm run deploy
 
 On the Workers Paid plan, turn these limits off. See [Workers Paid plan](#workers-paid-plan).
 
+Commit the file when you are done, so that a later update (`git pull`) can merge with your settings. The file has no secrets:
+
+```sh
+git commit -am "My settings"
+```
+
 Do not change `observability.enabled`. It is `false` so that Cloudflare does not keep request logs. Request logs can contain IP addresses.
 
 ## 5. Add the secrets
@@ -689,9 +695,29 @@ npm install
 npm run deploy
 ```
 
+If `git pull` stops because of `wrangler.jsonc` (your settings are not committed), commit the file first. Then pull again:
+
+```sh
+git commit -am "My settings"
+git pull
+```
+
 `npm run deploy` applies new migrations before it deploys.
 
-An update keeps your settings. A var that your `wrangler.jsonc` does not have yet uses its default. The defaults of `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` fit the Workers Free plan. On the Workers Paid plan, set them as in [Workers Paid plan](#workers-paid-plan).
+An update keeps the settings that are in your `wrangler.jsonc`. But check the daily limits after the pull. An update from a version without click reports adds `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to your `wrangler.jsonc`, with the values for the Workers Free plan. With these values, the app records at most 7,500 clicks each day. `npm run deploy` prints the limits that it uses, in a line that starts with `Daily limits:`.
+
+On the Workers Paid plan, turn the daily limits off after the pull (see [Workers Paid plan](#workers-paid-plan)):
+
+```sh
+npm run cf -- vars set D1_WRITE_BUDGET 0 --no-deploy
+npm run cf -- vars set MAX_CLICKS_PER_DAY 0 --no-deploy
+npm run cf -- vars set STORAGE_GUARD_MB 8000 --no-deploy
+npm run deploy
+```
+
+Then commit `wrangler.jsonc` again, so that the next update keeps the values.
+
+A link that is made while the update runs can be missing from the order **Clicks, all time** in the links list. The next run of the daily job adds it.
 
 If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically.
 

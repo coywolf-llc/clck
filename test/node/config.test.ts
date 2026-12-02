@@ -460,6 +460,25 @@ describe("package.json", () => {
     );
   });
 
+  it("CI runs the node tests on the oldest Node.js that engines allows, and requires every job (C8)", () => {
+    const ci = readFileSync(".github/workflows/ci.yml", "utf8");
+    const oldest = /^>=(\d+\.\d+)$/.exec(pkg.engines.node)?.[1];
+    expect(oldest).toBe("22.12");
+    const jobs = ci.slice(ci.indexOf("\njobs:\n"));
+    const names = [...jobs.matchAll(/^ {2}([a-z0-9-]+):\n/gm)].map((m) => m[1] as string);
+    const job = (name: string) => {
+      const start = jobs.indexOf(`\n  ${name}:\n`);
+      const next = jobs.slice(start + 1).search(/\n {2}[a-z0-9-]+:\n/);
+      return jobs.slice(start, next < 0 ? undefined : start + 1 + next);
+    };
+    const old = names.filter((n) => job(n).includes(`node-version: "${oldest}"`));
+    expect(old).toEqual(["test-node-22"]);
+    expect(job("test-node-22")).toContain("- run: npx vitest run --project node");
+    // "CI passed" is the one required check, so it must need every other job.
+    const needs = /needs: \[([^\]]*)\]/.exec(job("ci-passed"))?.[1]?.split(/,\s*/) ?? [];
+    expect(needs.sort()).toEqual(names.filter((n) => n !== "ci-passed").sort());
+  });
+
   it("requires a Node.js version that wrangler supports", () => {
     expect(pkg.engines.node).toBe(">=22.12");
   });

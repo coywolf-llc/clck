@@ -249,7 +249,7 @@ Scopes: `links:read`, `links:write`, `stats:read`.
 
 ### YOURLS-compatible API
 
-`/yourls-api.php` supports the actions `shorturl`, `expand`, `url-stats`, `stats`, and `db-stats`, with `format=json|xml|simple`. Auth: `signature=<api token>` (the plain form only, not the time-limited form). Behavior matches YOURLS 1.9 for these actions, with these differences: responses have no `ip` key, `format=jsonp` is not supported, and the title is not fetched from the destination. `shorturl` needs the `links:write` scope. The other actions need `links:read` or `stats:read`.
+`/yourls-api.php` supports the actions `shorturl`, `expand`, `url-stats`, `stats`, and `db-stats`, with `format=json|xml|simple`. Auth: `signature=<api token>` (the plain form only, not the time-limited form). Behavior matches YOURLS 1.9 for these actions, with these differences: responses have no `ip` key, `format=jsonp` is not supported, and the title is not fetched from the destination. `shorturl` needs the `links:write` scope. `expand` needs `links:read`. `url-stats`, `stats`, and `db-stats` need `links:read` or `stats:read`.
 
 ### EmDash / Coywolf Pack contract
 
@@ -270,6 +270,8 @@ Screens (see `docs/design/`):
 | YOURLS import | `Import.dc.html` |
 | Domains and API | `Domains.dc.html` |
 | Cloudflare (owner only, needs `CF_API_TOKEN`) | No mockup. Cards in the style of `Domains.dc.html`. |
+| Users (owner only: users, roles for each domain, and invites) | No mockup. Cards and tables in the style of `Domains.dc.html`. |
+| Accept an invite (`/admin/invite`, no session) | No mockup. One card in the style of `Login.dc.html`. |
 | EmDash panel (built in the Coywolf Pack repo, not here) | `EmDashPanel.dc.html` |
 
 Rules:

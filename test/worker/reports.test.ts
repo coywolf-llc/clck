@@ -356,6 +356,91 @@ describe("reports", () => {
     expect(list.links.find((l) => l.id === a1)?.stats.all_time).toBe(4);
   });
 
+  it("uses each domain's own rollup_day: two domains, raw clicks on both sides of each (C2)", async () => {
+    // The primary domain is rolled up to T-5, the other domain to T-2. The daily tables hold
+    // other numbers than the raw clicks of the same days, so a report that reads the wrong
+    // side of a rollup_day, or the rollup_day of the other domain, gives a wrong number.
+    const raw = (domainId: number, linkId: number, day: number, n: number) =>
+      Array.from({ length: n }, () => ({ domainId, linkId, day }));
+    await addClicks([
+      // Primary: days up to T-5 are rolled up (1 raw click is left of each), then raw only.
+      ...raw(primaryId, a1, T - 6, 1),
+      ...raw(primaryId, a1, T - 5, 1),
+      ...raw(primaryId, a1, T - 4, 2),
+      ...raw(primaryId, a1, T - 3, 3),
+      ...raw(primaryId, a1, T - 1, 1),
+      ...raw(primaryId, a1, T, 1),
+      // Other: days up to T-2 are rolled up, then raw only.
+      ...raw(otherId, b1, T - 4, 1),
+      ...raw(otherId, b1, T - 3, 1),
+      ...raw(otherId, b1, T - 2, 1),
+      ...raw(otherId, b1, T - 1, 4),
+      ...raw(otherId, b1, T, 5),
+    ]);
+    const rolled = (domainId: number, linkId: number, day: number, n: number) => [
+      env.DB.prepare(
+        "INSERT INTO daily_link_stats (domain_id, link_id, day, clicks, uniques) VALUES (?, ?, ?, ?, 1)",
+      ).bind(domainId, linkId, day, n),
+      env.DB.prepare(
+        "INSERT INTO daily_domain_stats (domain_id, day, clicks, uniques) VALUES (?, ?, ?, 1)",
+      ).bind(domainId, day, n),
+    ];
+    await env.DB.batch([
+      ...rolled(primaryId, a1, T - 6, 10),
+      ...rolled(primaryId, a1, T - 5, 10),
+      ...rolled(otherId, b1, T - 4, 7),
+      ...rolled(otherId, b1, T - 3, 7),
+      ...rolled(otherId, b1, T - 2, 7),
+      setLinkTotals(primaryId, a1, { clicks: 20 }),
+      setLinkTotals(otherId, b1, { clicks: 21 }),
+    ]);
+    await setRollupDay(primaryId, T - 5);
+    await setRollupDay(otherId, T - 2);
+
+    const range = `from=${d(T - 6)}&to=${d(T)}`;
+    const expected = [
+      { domainId: primaryId, linkId: a1, series: [10, 10, 2, 3, 0, 1, 1], allTime: 27 },
+      { domainId: otherId, linkId: b1, series: [0, 0, 7, 7, 7, 4, 5], allTime: 30 },
+    ];
+    for (const e of expected) {
+      const total = e.series.reduce((x, y) => x + y, 0);
+      const domain = await get(`/domains/${e.domainId}/stats?${range}`);
+      expect(
+        domain.series.map((s) => s.clicks),
+        `domain ${e.domainId}`,
+      ).toEqual(e.series);
+      expect(domain.totals.clicks).toBe(total);
+      const link = await get(`/domains/${e.domainId}/links/${e.linkId}/stats?${range}`);
+      expect(
+        link.series.map((s) => s.clicks),
+        `link ${e.linkId}`,
+      ).toEqual(e.series);
+      expect(link.totals.clicks).toBe(total);
+      // The list and the order "Clicks, all time": link_totals plus the raw clicks after
+      // the domain's own rollup_day.
+      const list = await get<{ links: { id: number; stats: { all_time: number } }[] }>(
+        `/domains/${e.domainId}/links?stats=1`,
+      );
+      expect(list.links.find((l) => l.id === e.linkId)?.stats.all_time).toBe(e.allTime);
+    }
+    // The REST API and the YOURLS API of each domain give the same numbers.
+    const tokA = await token(primaryId, ["stats:read", "links:read"]);
+    const tokB = await token(otherId, ["stats:read", "links:read"]);
+    for (const [base, tok, e] of [
+      [PRIMARY, tokA, expected[0]],
+      [TWO, tokB, expected[1]],
+    ] as const) {
+      const stats = (await (await rest(base, `/stats?${range}`, tok)).json()) as Report;
+      expect(stats.series.map((s) => s.clicks)).toEqual(e?.series);
+      const db = await exports.default.fetch(
+        `${base}/yourls-api.php?action=db-stats&format=json&signature=${tok}`,
+      );
+      expect(await db.json()).toMatchObject({
+        "db-stats": { total_links: e?.linkId === a1 ? 2 : 1, total_clicks: e?.allTime },
+      });
+    }
+  });
+
   it("gives 404 for a link of another domain, and for an unknown domain", async () => {
     for (const path of [
       `/domains/${otherId}/links/${a1}/stats`,

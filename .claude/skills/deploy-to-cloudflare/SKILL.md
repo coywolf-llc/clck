@@ -33,7 +33,7 @@ If the user has a Cloudflare API token, or wants to make one, use the tools in t
 2. **Install:** ask for the primary domain, and ask if the account is on the Workers Free plan or the Workers Paid plan. Then tell the user to run `npm run setup` in their terminal. It asks before each change that can break something (deleting DNS records, replacing secrets), shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time, asks for an optional admin token, and asks for the Workers plan (`free` or `paid`), which sets the daily limits. Do not run it with `--yes` unless the user approved each step in this conversation. Then continue at step 10 of "Install" below.
 3. **Add a domain:** `npm run cf -- domains add <domain>`. It asks before it deletes DNS records. Then step 5 of "Add a domain" below.
 4. **Secrets, variables, versions:** `npm run cf -- secrets set <NAME>`, `npm run cf -- vars set <NAME> <VALUE>`, `npm run cf -- rollback`. Ask the user before each one. Changing `ENCRYPTION_KEY`, `SESSION_SECRET`, `CF_API_TOKEN`, or `PRIMARY_DOMAIN`, and a rollback, need the user to type the name. `--yes` never confirms them. Explain the warning it shows. Never pass `--confirm` for the user.
-5. **Update:** `npm run deploy` with the token in the shell. It keeps attached custom domains in `routes` first.
+5. **Update:** follow "Update" below (it checks the daily limits for the Workers plan), with the token in the shell for `npm run deploy`. The deploy keeps attached custom domains in `routes` first.
 6. **Workers plan:** on the Workers Paid plan, the daily limits of the app must be off. Ask the user before you change them, then run:
 
    ```sh
@@ -99,10 +99,13 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 
 ## Update
 
-1. Run `git status`. If there are uncommitted changes, ask the user what to do.
+1. Run `git status`. If there are uncommitted changes, ask the user what to do. For a changed `wrangler.jsonc` (the user's settings), offer to commit it: `git commit -am "My settings"`. Without a commit, `git pull` stops.
 2. Run `git pull`, then `npm install`.
-3. If `wrangler.jsonc` has no `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, or `STORAGE_GUARD_MB`, the Worker uses the Free plan defaults. Ask the user which Workers plan the account has. On the Paid plan, set the values of "With a Cloudflare API token", step 6, after the user approves.
-4. Run `npm run deploy`. It applies new D1 migrations before it deploys.
+3. Check the daily limits. Do this on every update, after the pull: `git pull` can add `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to `wrangler.jsonc` with the Free plan values, also on an install that is on the Workers Paid plan. Read the three vars in `wrangler.jsonc`. If they are missing, or have the Free plan values (`D1_WRITE_BUDGET` `90000`, `MAX_CLICKS_PER_DAY` `7500`, `STORAGE_GUARD_MB` `400`), the app records at most 7,500 clicks each day. Ask the user which Workers plan the account has. Never guess the plan.
+   - Paid plan: set the values of "With a Cloudflare API token", step 6, after the user approves. Tell the user to commit `wrangler.jsonc`.
+   - Free plan: keep the values. Never set a limit to `0` on the Free plan: at a D1 daily limit, every redirect fails.
+   - Other values: the user chose them. Keep them, and tell the user what they are.
+4. Run `npm run deploy`. It applies new D1 migrations before it deploys. It prints a line that starts with `Daily limits:`. Show that line to the user, with any `WARNING` line.
 5. Run `curl -sI https://<primary domain>/_health`. It must return `200`.
 
 ## Add a domain
