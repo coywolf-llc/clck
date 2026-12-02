@@ -95,6 +95,7 @@ export type DocumentProblem =
   | "client_secret"
   | "auth_method"
   | "auth_methods"
+  | "jwks"
   | "grant_types"
   | "response_types";
 
@@ -105,15 +106,21 @@ export const MAX_AUTH_METHODS = 10;
 const AUTH_METHOD_NAME = /^[\x21-\x7e]{1,64}$/;
 
 /**
- * The methods of client authentication that use a shared secret. A document never names one
- * (draft 03 section 4.1: "MUST NOT include client_secret_post, client_secret_basic,
- * client_secret_jwt"), in either field.
+ * True for a method of client authentication that uses a shared secret. A document never names
+ * one (draft 03 section 4.1: "MUST NOT include client_secret_post, client_secret_basic,
+ * client_secret_jwt"), in either field. Every name that starts with `client_secret` is refused,
+ * compared without case: a later method of that family, or a name in another case, is a shared
+ * secret too.
  */
-const SHARED_SECRET_METHODS: ReadonlySet<string> = new Set([
-  "client_secret_basic",
-  "client_secret_post",
-  "client_secret_jwt",
-]);
+function isSharedSecretMethod(name: string): boolean {
+  return name.toLowerCase().startsWith("client_secret");
+}
+
+/**
+ * The members of a JWK that hold a private or a symmetric key (RFC 7518 sections 6.2.2, 6.3.2,
+ * and 6.4.1; RFC 8037 section 2; `oth` is the other primes of an RSA private key).
+ */
+const PRIVATE_JWK_MEMBERS = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"] as const;
 
 export const DOCUMENT_TEXT: Readonly<Record<DocumentProblem, string>> = {
   too_large: `The document has more than ${MAX_DOCUMENT_BYTES / 1024} KB.`,
@@ -125,6 +132,7 @@ export const DOCUMENT_TEXT: Readonly<Record<DocumentProblem, string>> = {
   client_secret: "The document has a client secret. An app allowed by its address has none.",
   auth_method:
     "The document asks for a way of client authentication that CLCK does not build. Only none (with PKCE) is served.",
+  jwks: "The keys of the document are not valid. A document has jwks or jwks_uri, never both, and its jwks is a list of public keys, with no private or shared key.",
   auth_methods: `The token_endpoint_auth_methods_supported of the document is not valid. It must be a list of 1 to ${MAX_AUTH_METHODS} different methods, with no method that uses a shared secret, and with the token_endpoint_auth_method of the document when it has one.`,
   grant_types: "The grant_types of the document do not have authorization_code.",
   response_types: "The response_types of the document do not have code.",
@@ -146,11 +154,12 @@ export interface ClientDocument {
  * - `redirect_uris`: 1 to 10 different URIs, each passes the redirect URI rules (Q157);
  * - no `client_secret` and no `client_secret_expires_at`;
  * - the document offers `none`, the one method of a document app (`authMethodProblem()`);
+ * - not both `jwks` and `jwks_uri`, and no private or symmetric key in `jwks` (`jwksProblem()`);
  * - `grant_types`, when there, has `authorization_code`; `response_types`, when there, has
  *   `code`.
  *
- * `logo_uri`, `client_uri`, `jwks_uri`, and every other field are not read: nothing of them is
- * kept or shown.
+ * `logo_uri`, `client_uri`, and every other field are not read, and the keys of `jwks` and the
+ * value of `jwks_uri` are not used: nothing of them is kept or shown.
  */
 export function checkClientDocument(
   bytes: Uint8Array,
@@ -174,6 +183,7 @@ export function checkClientDocument(
   }
   const authProblem = authMethodProblem(doc);
   if (authProblem !== null) return { ok: false, problem: authProblem };
+  if (jwksProblem(doc)) return { ok: false, problem: "jwks" };
   if (
     own("grant_types") &&
     !(Array.isArray(doc.grant_types) && doc.grant_types.includes("authorization_code"))
@@ -211,7 +221,7 @@ export function checkClientDocument(
  *
  * - With `token_endpoint_auth_methods_supported` (the methods that the client can use): an
  *   array of 1 to 10 different method names, each printable ASCII of 1 to 64 characters, with
- *   no shared-secret method, and with `token_endpoint_auth_method` in it when the document has
+ *   no shared-secret method (no name that starts with `client_secret`, in any case), and with `token_endpoint_auth_method` in it when the document has
  *   that field too (draft 03 section 5: it "MUST be included"). Else `auth_methods`. The list
  *   must have `none`, else `auth_method`. The singular field is then only the client's
  *   preference for a server that reads no list. ChatGPT's document prefers `private_key_jwt`
@@ -237,7 +247,7 @@ function authMethodProblem(doc: Record<string, unknown>): "auth_method" | "auth_
     list.length === 0 ||
     list.length > MAX_AUTH_METHODS ||
     !list.every(
-      (m) => typeof m === "string" && AUTH_METHOD_NAME.test(m) && !SHARED_SECRET_METHODS.has(m),
+      (m) => typeof m === "string" && AUTH_METHOD_NAME.test(m) && !isSharedSecretMethod(m),
     ) ||
     new Set(list).size !== list.length ||
     (hasSingle && !list.includes(single))
@@ -245,6 +255,30 @@ function authMethodProblem(doc: Record<string, unknown>): "auth_method" | "auth_
     return "auth_methods";
   }
   return list.includes("none") ? null : "auth_method";
+}
+
+/**
+ * True when the keys of a document break draft 03 section 4.1: the document has both `jwks` and
+ * `jwks_uri`, or its `jwks` holds a private or a symmetric key (a member of
+ * `PRIVATE_JWK_MEMBERS`). CLCK uses no key of a document, but a document that publishes a
+ * private key, or a key that is a shared secret, is not the document of a careful app, and the
+ * draft forbids it. A `jwks` that is not a JWK Set (an object with a `keys` array of objects,
+ * RFC 7517 section 5) is refused too: its keys cannot be checked.
+ */
+function jwksProblem(doc: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(doc, "jwks")) return false;
+  if (Object.hasOwn(doc, "jwks_uri")) return true;
+  const jwks: unknown = doc.jwks;
+  if (typeof jwks !== "object" || jwks === null || Array.isArray(jwks)) return true;
+  const keys: unknown = (jwks as Record<string, unknown>).keys;
+  if (!Object.hasOwn(jwks, "keys") || !Array.isArray(keys)) return true;
+  return !keys.every(
+    (key: unknown) =>
+      typeof key === "object" &&
+      key !== null &&
+      !Array.isArray(key) &&
+      !PRIVATE_JWK_MEMBERS.some((member) => Object.hasOwn(key, member)),
+  );
 }
 
 /** How a client said who it is at the token or revoke endpoint. */
@@ -285,12 +319,14 @@ const CLIENT_ASSERTION_FIELDS = ["client_assertion", "client_assertion_type"] as
  * A confidential app sends its secret with HTTP Basic (the ID and the secret each
  * form-encoded, then Base64) or in the body (`client_secret_post`), never both. A public app
  * sends `client_id` in the body. Refused: a field sent two times, both ways at once, a Basic
- * ID that differs from the body's `client_id`, another scheme in `Authorization`, and a request
- * without a client ID. A client assertion (`client_assertion` or `client_assertion_type` with a
+ * ID that differs from the body's `client_id`, and a request without a client ID. Another
+ * scheme in `Authorization` (for example `Bearer`) is client authentication that CLCK does not
+ * serve: `invalid_client`, with no `WWW-Authenticate`. A client assertion (`client_assertion` or `client_assertion_type` with a
  * value: `private_key_jwt`, `client_secret_jwt`) is refused with `invalid_client`: CLCK builds
  * no such method, and a request with one is never read as the request of a public app (draft 03
  * section 5: a client whose method is `none` and that sends client authentication MUST get
- * `invalid_client`). Nothing here reads D1 or compares a secret.
+ * `invalid_client`). Nothing here reads D1 or compares a secret, so the token and the revoke
+ * endpoints call it first, before they read any other field.
  */
 export function readClientCredentials(
   authorization: string | null,
@@ -306,17 +342,20 @@ export function readClientCredentials(
       basicSent,
     );
   }
+  if (authorization !== null && !basicSent) {
+    // Another scheme is client authentication that CLCK does not serve. The answer has no
+    // `WWW-Authenticate`: RFC 6749 section 5.2 asks for the scheme that the client used, and
+    // CLCK offers no such scheme.
+    return fail(
+      "invalid_client",
+      "Send the client secret with HTTP Basic or in the body, never another way.",
+      false,
+    );
+  }
   if (bodyId === undefined || bodySecret === undefined) {
     return fail("invalid_request", "A client field is in the request two times.", basicSent);
   }
   if (authorization !== null) {
-    if (!basicSent) {
-      return fail(
-        "invalid_request",
-        "Send the client secret with HTTP Basic or in the body, never another way.",
-        false,
-      );
-    }
     const decoded = decodeBasic(authorization);
     if (!decoded) return fail("invalid_client", "The HTTP Basic value is not valid.", true);
     if (bodySecret !== null) {

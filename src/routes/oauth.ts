@@ -27,7 +27,12 @@ import type { AppEnv } from "../env";
 import { jsonError, methodNotAllowed } from "../http/errors";
 import { adminOrigin, isLocalMode } from "../http/host";
 import { ServiceError } from "../links/service";
-import { authenticateClient, readClientCredentials, single } from "../oauth/clients";
+import {
+  authenticateClient,
+  type ClientCredentials,
+  readClientCredentials,
+  single,
+} from "../oauth/clients";
 import { oauthError, tokenAnswer } from "../oauth/errors";
 import { verifyPkce } from "../oauth/pkce";
 import {
@@ -142,6 +147,27 @@ interface EndpointContext {
   now: number;
 }
 
+type SentCredentials = Extract<ClientCredentials, { ok: true }>;
+
+/**
+ * The first step of the token and the revoke endpoints: how the client said who it is, read
+ * before every other field (`grant_type`, `token`) and before the app is read. So a request with
+ * client authentication that CLCK does not serve (a client assertion, or another scheme than
+ * Basic in `Authorization`) always gets `invalid_client`, whatever else it sends.
+ */
+function sentCredentials(
+  ctx: EndpointContext,
+): { ok: true; credentials: SentCredentials } | { ok: false; response: Response } {
+  const credentials = readClientCredentials(ctx.authorization, ctx.form);
+  if (credentials.ok) return { ok: true, credentials };
+  return {
+    ok: false,
+    response: oauthError(credentials.error, credentials.description, {
+      basic: credentials.basic,
+    }),
+  };
+}
+
 /**
  * The app of a request (RFC 6749 section 2.3, Q156): a public app sends its client ID, a
  * confidential app its secret with HTTP Basic or in the body. Refused with `invalid_client`
@@ -151,16 +177,8 @@ interface EndpointContext {
  */
 async function authenticate(
   ctx: EndpointContext,
+  credentials: SentCredentials,
 ): Promise<{ ok: true; client: OAuthClientRow } | { ok: false; response: Response }> {
-  const credentials = readClientCredentials(ctx.authorization, ctx.form);
-  if (!credentials.ok) {
-    return {
-      ok: false,
-      response: oauthError(credentials.error, credentials.description, {
-        basic: credentials.basic,
-      }),
-    };
-  }
   const basic = credentials.method === "basic";
   const client = await findClientByClientId(ctx.env.DB, credentials.clientId);
   if (!client || !(await authenticateClient(client, credentials))) {
@@ -212,6 +230,8 @@ function sameResource(
 }
 
 async function tokenEndpoint(ctx: EndpointContext): Promise<Response> {
+  const sent = sentCredentials(ctx);
+  if (!sent.ok) return sent.response;
   const grantType = single(ctx.form, "grant_type");
   if (grantType === undefined || grantType === null) {
     return oauthError("invalid_request", "Send grant_type one time.");
@@ -223,7 +243,7 @@ async function tokenEndpoint(ctx: EndpointContext): Promise<Response> {
       "Only authorization_code and refresh_token are served.",
     );
   }
-  const auth = await authenticate(ctx);
+  const auth = await authenticate(ctx, sent.credentials);
   if (!auth.ok) return auth.response;
   return grantType === "authorization_code"
     ? exchange(ctx, auth.client)
@@ -451,11 +471,13 @@ async function refresh(ctx: EndpointContext, client: OAuthClientRow): Promise<Re
  * its own form.
  */
 async function revokeEndpoint(ctx: EndpointContext): Promise<Response> {
+  const sentBy = sentCredentials(ctx);
+  if (!sentBy.ok) return sentBy.response;
   const read = fields(ctx.form, ["token"] as const);
   if (!read.ok) return read.response;
   const token = read.values.token;
   if (token === null) return oauthError("invalid_request", "Send the token.");
-  const auth = await authenticate(ctx);
+  const auth = await authenticate(ctx, sentBy.credentials);
   if (!auth.ok) return auth.response;
   const client = auth.client;
   const db = ctx.env.DB;

@@ -233,7 +233,7 @@ describe("the approval screen", () => {
     expect(text).toContain("Address: https://chatgpt.com/oauth/client.json");
     // A public app: the warning, as text and not as a color only.
     expect(text).toContain(
-      "Warning: Anyone can start this request. Approve it only if you started it in this app, in this browser, just now.",
+      "Warning: Anyone can start this request. Approve it only if you started it in this app, in this browser, just now. Never approve a request from a link that someone sent you.",
     );
     // Nothing says that the app proves who it is with a key: it is a public app.
     expect(text.toLowerCase()).not.toMatch(/\bkeys?\b|jwt|assertion/);

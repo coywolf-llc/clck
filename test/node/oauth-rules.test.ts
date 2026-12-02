@@ -23,6 +23,7 @@ import {
   authenticateClient,
   checkClientDocument,
   clientIdUrlProblem,
+  DOCUMENT_TEXT,
   MAX_AUTH_METHODS,
   MAX_DOCUMENT_BYTES,
   readClientCredentials,
@@ -644,6 +645,145 @@ describe("client ID URLs and metadata documents (Q154, Q155)", () => {
     ).toBe(true);
   });
 
+  describe("the count of the list of methods, with lists that are written out", () => {
+    // Written out, not made from MAX_AUTH_METHODS: a changed limit fails here. Without the
+    // singular field, so only the list decides.
+    const withList = (list: string[]) =>
+      checkClientDocument(
+        doc({ token_endpoint_auth_method: undefined, token_endpoint_auth_methods_supported: list }),
+        URL_,
+      );
+
+    it("accepts a list of 10 methods", () => {
+      const ten = ["none", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"];
+      expect(ten).toHaveLength(10);
+      expect(withList(ten).ok).toBe(true);
+    });
+
+    it("refuses a list of 11 methods", () => {
+      const eleven = ["none", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10"];
+      expect(eleven).toHaveLength(11);
+      expect(withList(eleven)).toEqual({ ok: false, problem: "auth_methods" });
+    });
+
+    it("refuses an empty list as a broken list", () => {
+      // auth_methods (a broken list), not auth_method (a list without none).
+      expect(withList([])).toEqual({ ok: false, problem: "auth_methods" });
+      expect(withList(["private_key_jwt"])).toEqual({ ok: false, problem: "auth_method" });
+    });
+  });
+
+  it("refuses every method name that starts with client_secret, in any case", () => {
+    const names = [
+      "client_secret_basic",
+      "client_secret_post",
+      "client_secret_jwt",
+      "client_secret",
+      "client_secret_new",
+      "client_secretx",
+      "Client_Secret_Basic",
+      "CLIENT_SECRET_POST",
+      "client_SECRET_jwt",
+    ];
+    for (const name of names) {
+      // In the list, next to none, with and without the singular none.
+      for (const single of ["none", undefined]) {
+        expect(
+          checkClientDocument(
+            doc({
+              token_endpoint_auth_method: single,
+              token_endpoint_auth_methods_supported: ["none", name],
+            }),
+            URL_,
+          ),
+          `${name} ${single}`,
+        ).toEqual({ ok: false, problem: "auth_methods" });
+      }
+      // In the singular field: with a list that has it, with a list that does not, and alone.
+      expect(
+        checkClientDocument(
+          doc({
+            token_endpoint_auth_method: name,
+            token_endpoint_auth_methods_supported: ["none", name],
+          }),
+          URL_,
+        ),
+        name,
+      ).toEqual({ ok: false, problem: "auth_methods" });
+      expect(
+        checkClientDocument(
+          doc({
+            token_endpoint_auth_method: name,
+            token_endpoint_auth_methods_supported: ["none"],
+          }),
+          URL_,
+        ),
+        name,
+      ).toEqual({ ok: false, problem: "auth_methods" });
+      expect(checkClientDocument(doc({ token_endpoint_auth_method: name }), URL_), name).toEqual({
+        ok: false,
+        problem: "auth_method",
+      });
+    }
+    // A name that only has the text inside it is not of that family.
+    expect(
+      checkClientDocument(
+        doc({ token_endpoint_auth_methods_supported: ["none", "x_client_secret_basic"] }),
+        URL_,
+      ).ok,
+    ).toBe(true);
+  });
+
+  it("refuses jwks with jwks_uri, and a jwks with a private or a shared key", () => {
+    const rsa = { kty: "RSA", kid: "a", n: "AQAB", e: "AQAB" };
+    const ec = { kty: "EC", crv: "P-256", x: "AA", y: "AA" };
+    const refused: [string, Record<string, unknown>][] = [
+      ["both", { jwks: { keys: [rsa] }, jwks_uri: "https://client.example.com/jwks.json" }],
+      ["both, with an empty set", { jwks: { keys: [] }, jwks_uri: "" }],
+      ["both, with null", { jwks: { keys: [rsa] }, jwks_uri: null }],
+      ...["d", "p", "q", "dp", "dq", "qi", "oth", "k"].map(
+        (member): [string, Record<string, unknown>] => [
+          `the member ${member}`,
+          { jwks: { keys: [rsa, { ...ec, [member]: "AA" }] } },
+        ],
+      ),
+      ["an empty private member", { jwks: { keys: [{ ...rsa, d: "" }] } }],
+      ["a symmetric key", { jwks: { keys: [{ kty: "oct", k: "c2VjcmV0" }] } }],
+      // A jwks that is not a JWK Set cannot be checked.
+      ["a text", { jwks: "{}" }],
+      ["null", { jwks: null }],
+      ["an array", { jwks: [rsa] }],
+      ["no keys", { jwks: {} }],
+      ["keys that are not a list", { jwks: { keys: { 0: rsa } } }],
+      ["a key that is not an object", { jwks: { keys: [rsa, "x"] } }],
+      ["a key that is null", { jwks: { keys: [null] } }],
+      ["a key that is a list", { jwks: { keys: [[rsa]] } }],
+    ];
+    for (const [label, over] of refused) {
+      expect(checkClientDocument(doc(over), URL_), label).toEqual({ ok: false, problem: "jwks" });
+      if (Object.hasOwn(over, "jwks_uri")) continue;
+      // In ChatGPT's document too, in place of its jwks_uri.
+      expect(
+        checkClientDocument(
+          chatgpt({ jwks: over.jwks, jwks_uri: undefined }),
+          CHATGPT_DOCUMENT_URL,
+        ),
+        label,
+      ).toEqual({ ok: false, problem: "jwks" });
+    }
+    // Public keys alone pass, and so does jwks_uri alone (ChatGPT's document has one).
+    for (const over of [
+      { jwks: { keys: [rsa, ec] } },
+      { jwks: { keys: [] } },
+      { jwks_uri: "https://client.example.com/jwks.json" },
+    ]) {
+      expect(checkClientDocument(doc(over), URL_).ok, JSON.stringify(over)).toBe(true);
+    }
+    expect(JSON.parse(CHATGPT_DOCUMENT).jwks_uri).toBe("https://chatgpt.com/oauth/jwks.json");
+    expect(checkClientDocument(chatgpt(), CHATGPT_DOCUMENT_URL)).toEqual(accepted);
+    expect(DOCUMENT_TEXT.jwks).toContain("never both");
+  });
+
   it("accepts a document with the method none as before", () => {
     // Claude Code's document (fetched on 2026-12-02): the method none and no list.
     const claudeCode = "https://claude.ai/oauth/claude-code-client-metadata";
@@ -722,7 +862,15 @@ describe("client authentication at the token endpoint (RFC 6749 section 2.3.1)",
     const cases: [string | null, Record<string, string | string[]>, string, boolean][] = [
       [basic("clck_app_x", "s"), { client_secret: "s" }, "invalid_request", true],
       [basic("clck_app_x", "s"), { client_id: "clck_app_y" }, "invalid_request", true],
-      ["Bearer abc", { client_id: "clck_app_x" }, "invalid_request", false],
+      // Another scheme than Basic is client authentication that is not served: invalid_client,
+      // with no Basic challenge, and before every other check of the fields.
+      ["Bearer abc", { client_id: "clck_app_x" }, "invalid_client", false],
+      ["Bearer abc", {}, "invalid_client", false],
+      ["bearer abc", { client_id: ["a", "b"] }, "invalid_client", false],
+      ["Bearer abc", { client_id: "clck_app_x", client_secret: "s" }, "invalid_client", false],
+      ["DPoP abc", { client_id: "clck_app_x" }, "invalid_client", false],
+      ["Basic", { client_id: "clck_app_x" }, "invalid_client", false],
+      ["", { client_id: "clck_app_x" }, "invalid_client", false],
       ["Basic ***", {}, "invalid_client", true],
       [`Basic ${btoa("no-colon")}`, {}, "invalid_client", true],
       [`Basic ${btoa(":secret")}`, {}, "invalid_client", true],

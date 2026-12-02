@@ -662,6 +662,193 @@ describe("the request", () => {
     await expectError(large, "invalid_request", 413);
   });
 
+  it("answers invalid_client first for client authentication that is not served, and reads no app", async () => {
+    const first = await exchanged();
+    const theirs = await exchanged(CONF_ID);
+    const code = await codeFor();
+    const assertion = {
+      client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+      client_assertion: "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJ4In0.c2ln",
+    };
+    const bearer = { headers: { Authorization: `Bearer ${first.access_token}` } };
+    const cases: [string, () => Request, boolean][] = [
+      // Before the grant_type check: a grant type that is not served, and no grant type.
+      [
+        "client_credentials with an assertion",
+        () =>
+          oauthPost(TOKEN, {
+            grant_type: "client_credentials",
+            client_id: PUBLIC_ID,
+            ...assertion,
+          }),
+        false,
+      ],
+      [
+        "client_credentials with an assertion and no client_id",
+        () => oauthPost(TOKEN, { grant_type: "client_credentials", ...assertion }),
+        false,
+      ],
+      [
+        "an assertion and no grant_type",
+        () => oauthPost(TOKEN, { client_id: PUBLIC_ID, ...assertion }),
+        false,
+      ],
+      [
+        "an assertion and grant_type two times",
+        () =>
+          new Request(TOKEN, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: `grant_type=a&grant_type=b&client_id=${PUBLIC_ID}&client_assertion=x`,
+          }),
+        false,
+      ],
+      [
+        "an assertion with HTTP Basic",
+        () =>
+          oauthPost(
+            TOKEN,
+            { grant_type: "client_credentials", ...assertion },
+            { basic: [CONF_ID, secret] },
+          ),
+        true,
+      ],
+      // Before the token check of the revoke endpoint.
+      [
+        "a revoke with an assertion and no token",
+        () => oauthPost(REVOKE, { client_id: PUBLIC_ID, ...assertion }),
+        false,
+      ],
+      [
+        "a revoke with an assertion and a token",
+        () => oauthPost(REVOKE, { token: first.refresh_token, client_id: PUBLIC_ID, ...assertion }),
+        false,
+      ],
+      // Another scheme than Basic in Authorization.
+      ["Bearer with a valid exchange", () => oauthPost(TOKEN, exchangeFields(code), bearer), false],
+      [
+        "Bearer with a valid refresh",
+        () =>
+          oauthPost(
+            TOKEN,
+            {
+              grant_type: "refresh_token",
+              refresh_token: first.refresh_token,
+              client_id: PUBLIC_ID,
+            },
+            bearer,
+          ),
+        false,
+      ],
+      [
+        "Bearer with client_credentials",
+        () => oauthPost(TOKEN, { grant_type: "client_credentials", client_id: PUBLIC_ID }, bearer),
+        false,
+      ],
+      [
+        "Bearer with no grant_type",
+        () => oauthPost(TOKEN, { client_id: PUBLIC_ID }, bearer),
+        false,
+      ],
+      [
+        "Bearer with a field two times",
+        () =>
+          new Request(TOKEN, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded", ...bearer.headers },
+            body: `grant_type=refresh_token&client_id=${PUBLIC_ID}&client_id=${CONF_ID}`,
+          }),
+        false,
+      ],
+      [
+        "Bearer on a revoke with a valid token",
+        () => oauthPost(REVOKE, { token: first.refresh_token, client_id: PUBLIC_ID }, bearer),
+        false,
+      ],
+      [
+        "Bearer on a revoke with no token",
+        () => oauthPost(REVOKE, { client_id: PUBLIC_ID }, bearer),
+        false,
+      ],
+      [
+        "another scheme",
+        () =>
+          oauthPost(
+            TOKEN,
+            { grant_type: "client_credentials", client_id: PUBLIC_ID },
+            { headers: { Authorization: "DPoP abc" } },
+          ),
+        false,
+      ],
+    ];
+    const before = await oauthSnapshot();
+    const meter = readMeter();
+    for (const [label, make, basic] of cases) {
+      meter.reset();
+      const res = await handleRequest(
+        make(),
+        { ...env, DB: meter.db } as AppEnv,
+        createExecutionContext(),
+      );
+      await expectError(res, "invalid_client", 401, label);
+      // RFC 6749 section 5.2: the Basic scheme is named only for a client that sent Basic.
+      expect(res.headers.get("WWW-Authenticate"), label).toBe(
+        basic ? 'Basic realm="clck", charset="UTF-8"' : null,
+      );
+      // Writes nothing, and reads no app and no grant.
+      expect(meter.rowsWritten, label).toBe(0);
+      expect(
+        meter.log.filter((q) => /oauth_(clients|grants|usage)/.test(q.sql)),
+        label,
+      ).toEqual([]);
+    }
+    expect(await oauthSnapshot()).toBe(before);
+    // Without the client authentication, the errors of before, in the order of before.
+    await expectError(
+      await send(oauthPost(TOKEN, { grant_type: "client_credentials", client_id: PUBLIC_ID })),
+      "unsupported_grant_type",
+    );
+    await expectError(await send(oauthPost(REVOKE, { client_id: PUBLIC_ID })), "invalid_request");
+    // A request with no client at all is invalid_client on both endpoints, whatever it asks for.
+    for (const req of [
+      oauthPost(TOKEN, { grant_type: "client_credentials" }),
+      oauthPost(TOKEN, {}),
+      oauthPost(REVOKE, {}),
+    ]) {
+      await expectError(await send(req), "invalid_client", 401);
+    }
+    expect(await oauthSnapshot()).toBe(before);
+    // The public app and the confidential app (Basic and the body) work exactly as before: the
+    // code, a refresh, and a revoke.
+    await tokens(await send(oauthPost(TOKEN, exchangeFields(code))));
+    await tokens(await refreshWith(first.refresh_token));
+    const again = await tokens(
+      await send(
+        oauthPost(
+          TOKEN,
+          { grant_type: "refresh_token", refresh_token: theirs.refresh_token },
+          { basic: [CONF_ID, secret] },
+        ),
+      ),
+    );
+    const post = await tokens(
+      await send(
+        oauthPost(TOKEN, {
+          grant_type: "refresh_token",
+          refresh_token: again.refresh_token,
+          client_id: CONF_ID,
+          client_secret: secret,
+        }),
+      ),
+    );
+    expect(await works(post.access_token)).toBe(true);
+    expect(
+      (await send(oauthPost(REVOKE, { token: post.access_token }, { basic: [CONF_ID, secret] })))
+        .status,
+    ).toBe(200);
+    expect(await works(post.access_token)).toBe(false);
+  });
+
   it("refuses an Origin of another site on both endpoints, before the body is read", async () => {
     const first = await exchanged();
     for (const url of [TOKEN, REVOKE]) {

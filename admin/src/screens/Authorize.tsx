@@ -356,7 +356,8 @@ function Approval(props: {
       {app.public ? (
         <p class="note warn">
           <strong>Warning: </strong>Anyone can start this request. Approve it only if you started it
-          in this app, in this browser, just now.
+          in this app, in this browser, just now. Never approve a request from a link that someone
+          sent you.
         </p>
       ) : null}
       {props.view.loopback ? (
