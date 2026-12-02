@@ -48,7 +48,7 @@ export {
  *    two) for the days before it, back to `FATHOM_DAYS_BACK` days ago. Then the delete of rows
  *    older than 25 months (Q129).
  *
- * - The share of a run: `ChecksLimits.fathomCalls` calls (20 with the Free plan values, 200
+ * - The share of a run: `ChecksLimits.fathomCalls` calls (6 with the Free plan values, 200
  *   with the Paid plan values, because Fathom allows 600 calls an hour for the account), and
  *   `ChecksLimits.fathomBytes` bytes of answers. When the share is used up, the domains that are
  *   left wait for the next run (code `ok`), and read their missing days in one call then.

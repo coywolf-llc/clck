@@ -27,7 +27,7 @@ import type { CheckCode } from "./status";
  *   links are checked over time, and a destination that turns bad later is found.
  * - What is checked: every destination of a link, its own and those of its targeting rules and
  *   A/B variants. A link is flagged when one of them matches.
- * - The step is sized by hashes, not by links: the safety share of the run (150 SHA-256 hashes
+ * - The step is sized by hashes, not by links: the safety share of the run (40 SHA-256 hashes
  *   with the Free plan values). Links are taken in order while their hashes fit, and a link
  *   whose hashes do not fit waits for the next run. A URL that two links share is hashed one
  *   time.

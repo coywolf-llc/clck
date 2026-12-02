@@ -1,7 +1,13 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dayStart, formatDay } from "../../shared/day";
-import { ADMIN_RESERVE_ROWS, FATHOM_DAYS_BACK, FATHOM_KEEP_DAYS } from "../../src/budget";
+import {
+  ADMIN_RESERVE_ROWS,
+  CHECKS_FATHOM_BYTES_FREE,
+  CHECKS_FATHOM_CALLS_FREE,
+  FATHOM_DAYS_BACK,
+  FATHOM_KEEP_DAYS,
+} from "../../src/budget";
 import { type ChecksRuntime, runChecks } from "../../src/cron/checks";
 import { parseFathomState } from "../../src/cron/fathom";
 import {
@@ -694,13 +700,29 @@ describe("the bytes of the answers (CPU time)", () => {
     return answer(rows, "visits");
   }
 
+  /** An answer of 1,000 rows of short text for every call: about 76 KB. */
+  function shortAnswer(call: OutboundCall): FakeAnswer {
+    const rows: FakeRow[] = [];
+    const { to } = daysOf(call);
+    for (let i = 0; i < 1000; i++) {
+      rows.push({
+        day: to,
+        campaign: `c${i}`.padEnd(12, "x"),
+        source: `s${i}`.padEnd(12, "y"),
+        n: 1,
+      });
+    }
+    return answer(rows, "visits");
+  }
+
   it("stops at the bytes share with the Free plan values, and the domains left wait without an error", async () => {
     const first = await fathomDomain("a.example.com", "SITEA", null, 1);
     const second = await fathomDomain("b.example.com", "SITEB");
-    reply = longAnswer;
+    reply = shortAnswer;
     const { result, calls } = await run();
-    // The first answer fits the share of 384 KB, the second does not: it was cut off at what was
+    // The first answer fits the share (96 KB), the second does not: it was cut off at what was
     // left of the share, and nothing more was asked.
+    expect(CHECKS_FATHOM_BYTES_FREE).toBe(96 * 1024);
     expect(aggregations(calls)).toHaveLength(2);
     expect(result.steps.fathom).toBe("ok");
     expect(await stateOf(first)).toMatchObject({ day: Y, code: "capped" });
@@ -714,7 +736,8 @@ describe("the bytes of the answers (CPU time)", () => {
   it("gives the code large to an answer longer than one answer may be", async () => {
     const id = await fathomDomain(HOST, SITE, null, 1);
     reply = longAnswer;
-    const { result } = await run({ limits: { fathomBytes: 100_000 } });
+    // With the Free plan values, one answer may be as long as the share: 96 KB.
+    const { result } = await run();
     expect(result.steps.fathom).toBe("error");
     expect((await stateOf(id))?.code).toBe("large");
     expect(await stored(id)).toEqual([]);
@@ -732,7 +755,8 @@ describe("the order of the pull (Q119)", () => {
     await setState(ids[5] as number, { day: T - 3, from: T - 3, code: "ok", at: AT });
     await setState(ids[7] as number, { day: T - 2, from: T - 10, code: "ok", at: AT });
     reply = fathomApi({});
-    const { calls, result } = await run();
+    // 20 calls, the share of a run in an earlier version, show the order past yesterday.
+    const { calls, result } = await run({ limits: { fathomCalls: 20 } });
     const sent = aggregations(calls);
     expect(sent).toHaveLength(20);
     // The first 12 calls: yesterday of every domain. The new domains (no day) first, then
@@ -753,6 +777,23 @@ describe("the order of the pull (Q119)", () => {
     expect(sent.every((c) => daysOf(c).to < T && daysOf(c).from >= T - 31)).toBe(true);
     expect(result.steps).toMatchObject({ fathom: "ok", fathom_old: "ok" });
     expect(result.counts.fathom_calls).toBe(20);
+  });
+
+  it("makes the calls of its share with the Free plan values, and the domains left wait", async () => {
+    for (let i = 0; i < 12; i++) {
+      await fathomDomain(`d${i}.example.com`, `SITE${i}`, null, i === 0 ? 1 : 0);
+    }
+    reply = fathomApi({});
+    const { calls, result } = await run();
+    expect(CHECKS_FATHOM_CALLS_FREE).toBe(6);
+    expect(aggregations(calls)).toHaveLength(CHECKS_FATHOM_CALLS_FREE);
+    expect(result.steps).toMatchObject({ fathom: "ok", fathom_old: "ok" });
+    // The next run starts with the domains that waited.
+    const next = await run();
+    const sites = aggregations(next.calls).map((c) => queryOf(c).get("entity_id"));
+    expect(sites).toHaveLength(CHECKS_FATHOM_CALLS_FREE);
+    const before = new Set(aggregations(calls).map((c) => queryOf(c).get("entity_id")));
+    expect(sites.some((site) => before.has(site))).toBe(false);
   });
 
   it("reads nothing for a domain that has yesterday, and goes back 31 days at most", async () => {

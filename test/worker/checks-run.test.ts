@@ -206,7 +206,7 @@ describe("the checks run: status and budget", () => {
       ].sort(),
     );
     expect(result.calls).toBe(2);
-    expect(result.shares).toEqual({ health: 20, safety: 150 });
+    expect(result.shares).toEqual({ health: 20, safety: 40 });
   });
 
   it("adds the rows that it wrote to cron_rows", async () => {
@@ -290,14 +290,16 @@ describe("the checks run: shares after a run that was ended (R77)", () => {
   it("halves the shares after a run with a start and no end, and raises them again after runs that end", async () => {
     const free = checksLimits({ d1WriteBudget: 90_000 });
     // First run: the full shares.
-    expect((await goodRun(T)).shares).toEqual({ health: 20, safety: 150 });
+    expect((await goodRun(T)).shares).toEqual({ health: 20, safety: 40 });
     // A run that is ended uses the full shares and never writes its end.
-    expect((await killedRun(T + 1)).shares).toEqual({ health: 20, safety: 150 });
+    expect((await killedRun(T + 1)).shares).toEqual({ health: 20, safety: 40 });
     let status = await checksStatus();
     expect(status?.started_at).toBeGreaterThan(status?.ended_at ?? 0);
     // The next run uses half.
-    expect((await killedRun(T + 2)).shares).toEqual({ health: 10, safety: 75 });
-    expect((await killedRun(T + 3)).shares).toEqual({ health: 5, safety: 37 });
+    // The safety share of the Free plan values is near its smallest share (one link in the
+    // worst case), so half of it is the smallest share.
+    expect((await killedRun(T + 2)).shares).toEqual({ health: 10, safety: CHECKS_SAFETY_MIN });
+    expect((await killedRun(T + 3)).shares).toEqual({ health: 5, safety: CHECKS_SAFETY_MIN });
     // Never below the smallest shares.
     expect((await killedRun(T + 4)).shares).toEqual({
       health: CHECKS_HEALTH_MIN,
@@ -308,17 +310,22 @@ describe("the checks run: shares after a run that was ended (R77)", () => {
       safety: CHECKS_SAFETY_MIN,
     });
     // Each run that ends raises them by a quarter of the full share, up to the full share.
-    expect((await goodRun(T + 6)).shares).toEqual({ health: 9, safety: 68 });
-    expect((await goodRun(T + 7)).shares).toEqual({ health: 14, safety: 106 });
-    expect((await goodRun(T + 8)).shares).toEqual({ health: 19, safety: 144 });
-    expect((await goodRun(T + 9)).shares).toEqual({ health: 20, safety: 150 });
-    expect((await goodRun(T + 10)).shares).toEqual({ health: 20, safety: 150 });
+    expect((await goodRun(T + 6)).shares).toEqual({ health: 9, safety: 40 });
+    expect((await goodRun(T + 7)).shares).toEqual({ health: 14, safety: 40 });
+    expect((await goodRun(T + 8)).shares).toEqual({ health: 19, safety: 40 });
+    expect((await goodRun(T + 9)).shares).toEqual({ health: 20, safety: 40 });
+    expect((await goodRun(T + 10)).shares).toEqual({ health: 20, safety: 40 });
     status = await checksStatus();
-    expect(status).toMatchObject({ health_share: 20, safety_share: 150 });
+    expect(status).toMatchObject({ health_share: 20, safety_share: 40 });
     // The SQL of the start statement and nextShare() agree.
     expect(nextShare(20, false, free.health)).toBe(10);
     expect(nextShare(4, true, free.health)).toBe(9);
-    expect(nextShare(30, true, free.safety)).toBe(68);
+    expect(nextShare(30, true, free.safety)).toBe(40);
+    expect(nextShare(40, false, free.safety)).toBe(CHECKS_SAFETY_MIN);
+    // A larger share halves and rises the same way (the Paid plan values below).
+    const big = { full: 150, min: 30, step: 38 };
+    expect(nextShare(150, false, big)).toBe(75);
+    expect(nextShare(30, true, big)).toBe(68);
     expect(nextShare(null, true, free.health)).toBe(20);
   });
 
@@ -326,7 +333,7 @@ describe("the checks run: shares after a run that was ended (R77)", () => {
     await env.DB.prepare(
       "INSERT INTO settings (domain_id, key, value) VALUES (0, 'checks_status', 'not json')",
     ).run();
-    expect((await goodRun(T)).shares).toEqual({ health: 20, safety: 150 });
+    expect((await goodRun(T)).shares).toEqual({ health: 20, safety: 40 });
     await setChecksStatus({
       started_at: AT,
       ended_at: AT + 1,
@@ -334,7 +341,7 @@ describe("the checks run: shares after a run that was ended (R77)", () => {
       safety_share: -3,
     });
     // A share that is not a whole number counts as the full share.
-    expect((await goodRun(T + 1)).shares).toEqual({ health: 20, safety: 150 });
+    expect((await goodRun(T + 1)).shares).toEqual({ health: 20, safety: 40 });
     // A share from the Paid plan values is cut to the full share of the Free plan values.
     await setChecksStatus({
       started_at: AT,
@@ -342,7 +349,7 @@ describe("the checks run: shares after a run that was ended (R77)", () => {
       health_share: 5_000,
       safety_share: 100_000,
     });
-    expect((await goodRun(T + 2)).shares).toEqual({ health: 20, safety: 150 });
+    expect((await goodRun(T + 2)).shares).toEqual({ health: 20, safety: 40 });
   });
 
   it("has larger ceilings with the Paid plan values, and halves them the same way", async () => {

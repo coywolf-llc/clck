@@ -347,10 +347,24 @@ export function jobWebhookRounds(config: Pick<Config, "d1WriteBudget">): number 
  * | | Share | D1 calls |
  * |---|---|---|
  * | Start and end | | 2 |
- * | Fathom calls | 20 | up to 15 |
- * | Safety: hashes, requests | 150, 1 | 1 |
+ * | Fathom calls, bytes | 6, 96 KB | up to 8 |
+ * | Safety: hashes, requests | 40, 1 | 1 |
  * | Health: requests (first requests and hops) | 20 | 2 to 3 |
- * | In all | 41 of 50 requests | at most 21 of 50 |
+ * | In all | 27 of 50 requests | at most 14 of 50 |
+ *
+ * The shares are sized for a cold isolate, the usual case for a run once a day (Task 15,
+ * measured on 2026-12-02 in Node.js 26 on a laptop, with the lead's harness: a node:sqlite D1
+ * shim, the CPU time inside SQLite taken out, a stand-in `fetch`, Node.js's own Web Crypto
+ * loaded before the run because the Workers runtime has it in C++, 5,200 links, 10 domains
+ * with a Fathom site and an event). As the first work of a new process, the whole run took
+ * about 4.2 ms on a normal day and 5.5 ms when every Fathom answer was as long as the run reads
+ * (4.1 ms and 5.2 ms as one esbuild bundle, as Wrangler builds it); with the earlier shares (20
+ * Fathom calls, 384 KB, 150 hashes) it took 5.9 ms and 8.4 ms. Warm, it takes about 1 ms. Most
+ * of a cold run is the first run of the code of each step, which no share changes: with every
+ * share at its smallest (4 health requests, 30 hashes, 2 Fathom calls) it still took 3.5 ms.
+ * About 0.35 ms of each cold number is Node.js's first `Date` call (its time zone data).
+ * Cloudflare's servers can be 2 to 3 times slower than a laptop, so the shares keep the run
+ * near 10 ms there in the worst case.
  *
  * With the Paid plan values (`D1_WRITE_BUDGET=0`), the run is bounded by time: no new chunk of
  * health checks and no new Safe Browsing request starts more than `CHECKS_WINDOW_MS` after the
@@ -366,13 +380,9 @@ export function jobWebhookRounds(config: Pick<Config, "d1WriteBudget">): number 
 
 /**
  * Health requests of a checks run with the Free plan values: the first request of each link and
- * each redirect that it follows. It starts at 20, not at the 40 of spec section 13 (Q99, R77).
- * Measured in Node.js on 2026-12-02 (a node:sqlite D1 shim, the CPU time inside SQLite taken
- * out, a stand-in `fetch`, 5,200 links): the run's own JavaScript took 0.15 ms with 20 requests
- * and 0.3 ms with 40 (warm median), and 1.4 ms and 1.5 ms when it was the first work of a new
- * process; with Node.js `Response` objects, 0.2 ms and 0.55 ms warm. So 40 fits the health step.
- * The share stays at 20 until the whole run is measured with the Safe Browsing and Fathom steps
- * (about 1.3 ms and up to 2 ms more by the plan's numbers, Task 15), as the plan asks.
+ * each redirect that it follows. It stays at 20, not the 40 of spec section 13 (Q99, R77): 40
+ * fits the health step alone (0.3 ms warm, 1.5 ms cold), but the whole cold run with 40 takes
+ * 0.1 to 0.3 ms more than with 20, and that time serves Safe Browsing better (Task 15).
  */
 export const CHECKS_HEALTH_REQUESTS_FREE = 20;
 
@@ -387,12 +397,13 @@ export const CHECKS_HEALTH_REQUESTS_PAID = 5_000;
 export const CHECKS_HEALTH_MIN = 4;
 
 /**
- * SHA-256 hashes of Safe Browsing in a checks run with the Free plan values (about 1.3 ms by the
- * plan's numbers: 0.01 ms for one hash on a laptop). A link with one destination needs 4 to 10
- * hashes in most cases and 30 at most, so a run checks about 15 to 35 links. 150 prefixes fit
- * in one request (`PREFIXES_PER_REQUEST` of src/safety/safe-browsing.ts).
+ * SHA-256 hashes of Safe Browsing in a checks run with the Free plan values. Each hash took
+ * about 0.012 ms in the cold run, and the step itself about 1.4 ms more (the first run of its
+ * code). A link with one destination needs 4 to 10 hashes in most cases and 30 at most, so a
+ * run checks about 4 to 10 links. The prefixes fit in one request (`PREFIXES_PER_REQUEST` of
+ * src/safety/safe-browsing.ts).
  */
-export const CHECKS_SAFETY_HASHES_FREE = 150;
+export const CHECKS_SAFETY_HASHES_FREE = 40;
 
 /** SHA-256 hashes of Safe Browsing in a checks run with the Paid plan values: a ceiling. */
 export const CHECKS_SAFETY_HASHES_PAID = 100_000;
@@ -401,11 +412,13 @@ export const CHECKS_SAFETY_HASHES_PAID = 100_000;
 export const CHECKS_SAFETY_MIN = 30;
 
 /**
- * Fathom calls of a checks run: 20 with the Free plan values (10 domains with a conversion
- * event), 200 with the Paid plan values, because Fathom allows 600 calls an hour for the whole
- * account. Not halved after a run that was ended: each call is small.
+ * Fathom calls of a checks run: 6 with the Free plan values (yesterday of 3 domains with a
+ * conversion event, or 6 without one; each call of a normal day took about 0.05 ms in the cold
+ * run), 200 with the Paid plan values, because Fathom allows 600 calls an hour for the whole
+ * account. A domain that waits reads its missing days in one call later. Not halved after a run
+ * that was ended: each call is small.
  */
-export const CHECKS_FATHOM_CALLS_FREE = 20;
+export const CHECKS_FATHOM_CALLS_FREE = 6;
 export const CHECKS_FATHOM_CALLS_PAID = 200;
 
 /**
@@ -413,12 +426,13 @@ export const CHECKS_FATHOM_CALLS_PAID = 200;
  * answer there. No new Fathom call starts after the run has read this many, and the domains
  * that are left wait for the next run (the one that is the most behind first). An answer is text
  * that visitors can make long (any `utm_campaign` in an address), and reading it costs CPU
- * time: measured in Node.js on 2026-12-02, about 0.3 ms for an answer of 1,000 rows (84 KB),
- * warm, so about 1.3 ms for this share. A normal day of a domain is a few KB. With the Paid plan
- * values there is no share: each answer still has its own limit (`FATHOM_ANSWER_MAX_BYTES` in
+ * time: about 0.008 ms for each KB in the cold run, so a run reads at most the share and one
+ * answer more (about 1.5 ms). 96 KB holds an answer of 1,000 rows with short campaign and source
+ * texts (about 85 KB). A normal day of a domain is a few KB. With the Paid plan values there is
+ * no share: each answer still has its own limit (`FATHOM_ANSWER_MAX_BYTES` in
  * src/fathom/client.ts).
  */
-export const CHECKS_FATHOM_BYTES_FREE = 384 * 1024;
+export const CHECKS_FATHOM_BYTES_FREE = 96 * 1024;
 
 /**
  * Days that the Fathom pull reads at most (Q119): yesterday and the 30 days before it. A day is
