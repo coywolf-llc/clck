@@ -1,6 +1,8 @@
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
+import { createSession } from "../../src/auth/sessions";
+import type { AppEnv } from "../../src/env";
 import { resetDb } from "./helpers/db";
 import { api, memberSession, type Owner, setupOwner } from "./helpers/request";
 
@@ -204,6 +206,62 @@ describe("admin API", () => {
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(after.status).toBe(401);
+  });
+
+  it("needs a fresh session to make a token, and writes an audit row for a new and a revoked token (P1)", async () => {
+    // A token can copy every link of its domain, as a webhook can. An old session that
+    // someone found open must not make one.
+    const old = await createSession(env as AppEnv, owner.userId, null, Date.now() - 16 * 60_000);
+    const stale = old.setCookie.split(";")[0] as string;
+    const body = { name: "  EmDash  ", scopes: ["links:read"], expiresInDays: null };
+    const refused = await api(`/domains/${otherId}/tokens`, { body, cookie: stale });
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe(
+      "reauth_required",
+    );
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM api_tokens").first("n")).toBe(0);
+    const audit = () =>
+      env.DB.prepare(
+        "SELECT type, target, user_id FROM auth_events WHERE type LIKE 'api_token_%' ORDER BY id",
+      ).all<{ type: string; target: string; user_id: number }>();
+    expect((await audit()).results).toEqual([]);
+    // A body that is not valid writes no audit row.
+    const bad = await api(`/domains/${otherId}/tokens`, {
+      body: { ...body, scopes: [] },
+      cookie: owner.cookie,
+    });
+    expect(bad.status).toBe(400);
+    expect((await audit()).results).toEqual([]);
+
+    const made = await api(`/domains/${otherId}/tokens`, { body, cookie: owner.cookie });
+    expect(made.status).toBe(201);
+    const { token, id, prefix } = (await made.json()) as {
+      token: string;
+      id: number;
+      prefix: string;
+    };
+    const created = { type: "api_token_created", target: "EmDash on two.example.net" };
+    expect((await audit()).results).toEqual([{ ...created, user_id: owner.userId }]);
+
+    // The list and a revoke only show or take away access: the old session can do both.
+    expect((await api(`/domains/${otherId}/tokens`, { cookie: stale })).status).toBe(200);
+    // A token of another domain, or one that does not exist: 404 and no audit row.
+    for (const path of [`/domains/${primaryId}/tokens/${id}`, `/domains/${otherId}/tokens/999`]) {
+      expect((await api(path, { method: "DELETE", cookie: stale })).status).toBe(404);
+    }
+    expect((await audit()).results).toHaveLength(1);
+    expect(
+      (await api(`/domains/${otherId}/tokens/${id}`, { method: "DELETE", cookie: stale })).status,
+    ).toBe(204);
+    expect((await audit()).results).toEqual([
+      { ...created, user_id: owner.userId },
+      { type: "api_token_removed", target: "EmDash on two.example.net", user_id: owner.userId },
+    ]);
+    // No audit row has the token, its hash, or its prefix.
+    const all = JSON.stringify((await env.DB.prepare("SELECT * FROM auth_events").all()).results);
+    expect(all).not.toContain(token);
+    expect(all).not.toContain(prefix);
+    expect(all).not.toContain(token.slice(5, 15));
   });
 
   it("does not let a viewer change data", async () => {

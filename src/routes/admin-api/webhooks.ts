@@ -1,5 +1,6 @@
 import { isFresh } from "../../auth/sessions";
 import { json, jsonError } from "../../http/errors";
+import { onlyKnownFields } from "../../links/service";
 import {
   changeNeedsFresh,
   changeWebhook,
@@ -24,11 +25,16 @@ import { jsonBody, requireFresh, requireOwner } from "./index";
  * - Turning a webhook off and deleting it need no fresh session: they only take access
  *   away. A delete needs the typed host, checked here on the server.
  * - The list and the deliveries have no secret and no full URL.
+ * - A body with a field that the route does not know is refused with `400 unknown_field`.
  */
 export function webhookRoutes(app: AdminApp): void {
   const id = (value: string): number => {
     const n = Number(value);
     return Number.isSafeInteger(n) && n > 0 ? n : -1;
+  };
+  // For a route that takes no field: no body, or `{}`. Any field is `400 unknown_field`.
+  const noFields = async (request: Request): Promise<void> => {
+    if ((await request.clone().text()).trim() !== "") onlyKnownFields(await jsonBody(request), []);
   };
   const audit = (c: { get(k: "session"): { user_id: number }; get(k: "ua"): string | null }) => ({
     userId: c.get("session").user_id,
@@ -41,12 +47,9 @@ export function webhookRoutes(app: AdminApp): void {
   });
 
   app.post("/domains/:domainId/webhooks", requireOwner, requireFresh, async (c) => {
-    const made = await createWebhook(
-      c.env,
-      c.get("domain").id,
-      await jsonBody(c.req.raw),
-      audit(c),
-    );
+    const body = await jsonBody(c.req.raw);
+    onlyKnownFields(body, ["name", "url", "events"]);
+    const made = await createWebhook(c.env, c.get("domain").id, body, audit(c));
     return json(made, 201);
   });
 
@@ -59,6 +62,7 @@ export function webhookRoutes(app: AdminApp): void {
 
   app.patch("/domains/:domainId/webhooks/:webhookId", requireOwner, async (c) => {
     const body = await jsonBody(c.req.raw);
+    onlyKnownFields(body, ["name", "url", "events", "active"]);
     if (changeNeedsFresh(body) && !isFresh(c.get("session"))) {
       return jsonError(
         403,
@@ -82,6 +86,8 @@ export function webhookRoutes(app: AdminApp): void {
     requireOwner,
     requireFresh,
     async (c) => {
+      // The server makes the secret. A body with a field (a secret of the client) is refused.
+      await noFields(c.req.raw);
       const made = await newWebhookSecret(
         c.env,
         c.get("domain").id,
@@ -94,6 +100,7 @@ export function webhookRoutes(app: AdminApp): void {
 
   // "Send test event": sent now, through the outbox. The answer has the status or the code.
   app.post("/domains/:domainId/webhooks/:webhookId/test", requireOwner, async (c) => {
+    await noFields(c.req.raw);
     const result = await sendTestEvent(c.env, c.get("domain").id, id(c.req.param("webhookId")));
     return json({ result });
   });
@@ -112,6 +119,7 @@ export function webhookRoutes(app: AdminApp): void {
   // Delete: `{ "confirm": "<host of the webhook>" }`. The audit row is written first (Q95).
   app.delete("/domains/:domainId/webhooks/:webhookId", requireOwner, async (c) => {
     const body = await jsonBody(c.req.raw);
+    onlyKnownFields(body, ["confirm"]);
     await removeWebhook(
       c.env.DB,
       c.get("domain").id,

@@ -355,6 +355,62 @@ describe("UTM templates and channels", () => {
     expect((await list(a)).templates.map((t) => t.name)).toEqual(["Article launch", "Other"]);
   });
 
+  it("refuses a field that it does not know with 400, and saves nothing (follow-up item 5)", async () => {
+    // A value in the wrong place, for example `campaign` beside `utm`, must not save a
+    // template with empty values.
+    const unknown = async (res: Response, field: string) => {
+      expect(res.status, field).toBe(400);
+      const body = (await res.json()) as { error: { code: string; message: string } };
+      expect(body.error.code, field).toBe("unknown_field");
+      expect(body.error.message, field).toContain(`The field ${field} is not known here.`);
+    };
+    const patch = (path: string, body: unknown) =>
+      api(`/domains/${a}/${path}`, { method: "PATCH", body, cookie: owner.cookie });
+
+    await unknown(await makeChannel(a, { ...bluesky, utm_source: "x" }), "utm_source");
+    await unknown(await makeTemplate(a, { name: "T", campaign: "spring" }), "campaign");
+    await unknown(
+      await makeTemplate(a, { name: "T", utm: { utm_campaign: "spring" } }),
+      "utm.utm_campaign",
+    );
+    await unknown(await makeTemplate(a, { name: "T", utm: {}, channel: ["bluesky"] }), "channel");
+    expect((await list(a)).templates).toEqual([]);
+    expect((await list(a)).channels).toEqual([]);
+
+    expect((await makeChannel(a, bluesky)).status).toBe(201);
+    const made = await makeTemplate(a, { name: "T", utm: { campaign: "spring" } });
+    expect(made.status).toBe(201);
+    const id = ((await made.json()) as { template: { id: number } }).template.id;
+    await unknown(await patch("channels/bluesky", { name: "B", ending: "bb" }), "ending");
+    await unknown(await patch(`utm-templates/${id}`, { campaign: "summer" }), "campaign");
+    await unknown(
+      await patch(`utm-templates/${id}`, { utm: { Campaign: "summer" } }),
+      "utm.Campaign",
+    );
+    // The key of the channel itself is fine in its own change, as before.
+    expect((await patch("channels/bluesky", { key: "bluesky", name: "Bluesky 2" })).status).toBe(
+      200,
+    );
+    const after = await list(a);
+    expect(after.channels[0]).toMatchObject({ name: "Bluesky 2", suffix: "bs" });
+    expect(after.templates[0]?.utm).toMatchObject({ campaign: "spring" });
+
+    // "Add channel" on a link.
+    const link = await api(`/domains/${a}/links`, {
+      body: { destination: "https://example.com/p", slug: "post" },
+      cookie: owner.cookie,
+    });
+    const linkId = ((await link.json()) as { link: { id: number } }).link.id;
+    await unknown(
+      await api(`/domains/${a}/links/${linkId}/channels`, {
+        body: { channels: ["bluesky"], template: 1 },
+        cookie: owner.cookie,
+      }),
+      "template",
+    );
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM links").first("n")).toBe(1);
+  });
+
   it("keeps a domain at 50 templates", async () => {
     const now = Date.now();
     await env.DB.batch(

@@ -40,6 +40,10 @@ export type AuthEventType =
   | "cf_rule_deleted"
   | "cf_rate_limit_set"
   | "cf_change_failed"
+  // API tokens: the target is the name of the token and the hostname of its domain, never
+  // the token, its hash, or its prefix.
+  | "api_token_created"
+  | "api_token_removed"
   // Webhooks (docs/plan-phase-3.md): the target is the host of the webhook URL, never the
   // full URL and never the secret. `webhook_disabled` is written by the app (no user).
   | "webhook_created"

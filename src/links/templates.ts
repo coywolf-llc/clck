@@ -207,7 +207,13 @@ export async function changeChannel(
       "key",
     );
   }
-  const patch = parseInput(ChannelPatchSchema, rawPatch);
+  // The channel's own key in the change is fine, as it always was. The schema has no key.
+  let fields = rawPatch;
+  if (typeof rawPatch === "object" && rawPatch !== null && !Array.isArray(rawPatch)) {
+    const { key: _own, ...rest } = rawPatch as Record<string, unknown>;
+    fields = rest;
+  }
+  const patch = parseInput(ChannelPatchSchema, fields);
   const before = await findChannel(db, domainId, key);
   if (!before) throw new ServiceError(404, "not_found", "There is no such channel on this domain.");
   const merged: ChannelFields = {

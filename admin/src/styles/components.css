@@ -1157,6 +1157,14 @@
     border-radius: var(--radius-control);
   }
 
+  /* A one-time secret in a read-only field (SecretNote). The whole value is selected on
+     focus. A long value scrolls inside the field. */
+  .secret-field {
+    font-family: var(--font-mono);
+    inline-size: 100%;
+    background: var(--surface-sunk);
+  }
+
   /* QR codes (Q91): the drawing beside its buttons when there is room, and "Customize"
      below. The code is black on white in every theme and in forced colors, so it always
      scans. Its quiet zone is part of the drawing. */

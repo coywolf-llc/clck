@@ -5,7 +5,7 @@ import { visibleDomains } from "../../auth/access";
 import { createApiToken, parseScopes } from "../../auth/api-tokens";
 import { logEvent } from "../../auth/events";
 import { readConfig } from "../../config";
-import { deleteApiToken, listApiTokens } from "../../db/api-tokens";
+import { deleteApiTokenWithAudit, listApiTokens } from "../../db/api-tokens";
 import {
   type DomainSettings,
   deleteDomainWithoutLinks,
@@ -503,7 +503,9 @@ export function manageRoutes(app: AdminApp): void {
     });
   });
 
-  app.post("/domains/:domainId/tokens", requireOwner, async (c) => {
+  // A token can read or change every link of its domain, so making one needs a fresh
+  // session (15 minutes), as making a webhook does. The batch writes `api_token_created`.
+  app.post("/domains/:domainId/tokens", requireOwner, requireFresh, async (c) => {
     const domain = c.get("domain");
     const body = await jsonBody(c.req.raw);
     const name = typeof body.name === "string" ? body.name.trim().slice(0, 60) : "";
@@ -518,18 +520,26 @@ export function manageRoutes(app: AdminApp): void {
       }
       expiresAt = Date.now() + days * 24 * 60 * 60 * 1000;
     }
-    const { token, row } = await createApiToken(c.env.DB, domain.id, {
-      name,
-      scopes,
-      expiresAt,
-      createdBy: c.get("session").user_id,
-    });
+    const userId = c.get("session").user_id;
+    const { token, row } = await createApiToken(
+      c.env.DB,
+      domain.id,
+      { name, scopes, expiresAt, createdBy: userId },
+      { userId, ua: c.get("ua"), now: Date.now() },
+    );
     return json({ token, id: row.id, prefix: row.prefix }, 201);
   });
 
+  // A revoke only takes access away, so it needs no fresh session. The batch writes
+  // `api_token_removed` before the delete.
   app.delete("/domains/:domainId/tokens/:id", requireOwner, async (c) => {
     const domain = c.get("domain");
-    if (!(await deleteApiToken(c.env.DB, domain.id, Number(c.req.param("id"))))) {
+    const id = Number(c.req.param("id"));
+    const audit = { userId: c.get("session").user_id, ua: c.get("ua"), now: Date.now() };
+    if (
+      !Number.isSafeInteger(id) ||
+      !(await deleteApiTokenWithAudit(c.env.DB, domain.id, id, audit))
+    ) {
       return jsonError(404, "not_found", "There is no such token.");
     }
     return new Response(null, { status: 204 });

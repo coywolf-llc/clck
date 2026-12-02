@@ -496,6 +496,8 @@ These changes need you to type the name first (or `--confirm <NAME>` without a t
 
 Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 
+To make a token, you must have signed in in the last 15 minutes. When your sign-in is older, the card says "For your security, sign in again to make this change." Select **Sign in again**. To revoke a token, you do not need a new sign-in. CLCK writes each new token and each revoked token to its audit log (`auth_events`), with the name of the token and its domain, never the token.
+
 ## UTM templates and channels
 
 Each domain has its own UTM templates and channels. Editors of the domain and the owner change them. Viewers can read them.
@@ -574,7 +576,7 @@ To open the command palette, select **Jump to** at the top of the sidebar, or pr
 ## Connect EmDash (Coywolf Pack)
 
 1. In the admin, go to **Domains and API** and select **Settings** for the domain.
-2. In **API tokens**, type a name, select the scopes `links:read`, `links:write`, and `stats:read`, and select **Create token**. Copy the token. You cannot see it again.
+2. In **API tokens**, type a name, select the scopes `links:read`, `links:write`, and `stats:read`, and select **Create token**. This needs a sign-in in the last 15 minutes. Copy the token. You cannot see it again.
 3. In EmDash, open the Coywolf Pack settings.
 4. Set the API base URL to `https://<domain>/api/v1`.
 5. Paste the token.
@@ -738,6 +740,8 @@ The same actions are in the admin API, under `/admin/api/domains/<domain id>/web
 | `POST /webhooks/<id>/test` | Send the event `webhook.test` now. The answer has the HTTP status or the code of the result. `409` for a webhook that is off. |
 | `GET /webhooks/<id>/deliveries` | The last 20 events: event, time, attempts, status, and code. No body. |
 | `DELETE /webhooks/<id>` | Delete the webhook and its events: `{ "confirm": "<host of the URL>" }`. The host must match exactly. |
+
+A request with a field that the route does not know gets `400` with the code `unknown_field`, and nothing changes. The requests that take no field (`/secret` and `/test`) take no body, or an empty JSON object, `{}`. The admin API for UTM templates, channels, and **Add channel** does the same.
 
 The app stores the secret and the URL encrypted with `ENCRYPTION_KEY`, because a URL can hold a token. Copy the secret when you make it. You cannot see it again. Each change is in the audit log with the host of the URL, never the full URL or the secret.
 

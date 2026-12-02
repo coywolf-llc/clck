@@ -71,8 +71,13 @@ export const LinkPatchSchema = v.partial(
   v.omit(LinkCreateSchema, ["slug", "external_key", "template", "channels"]),
 );
 
-/** "Add channel" in the admin: channel links for a main link that exists. */
-export const AddChannelsSchema = v.object({
+/**
+ * "Add channel" in the admin: channel links for a main link that exists. A strict object,
+ * as every schema of the Phase 3 admin routes: a field that the route does not know is
+ * refused with `400 unknown_field` (`parseInput()`), so a value in the wrong place never
+ * saves something else.
+ */
+export const AddChannelsSchema = v.strictObject({
   channels: v.pipe(ChannelKeysSchema, v.minLength(1, "Choose at least one channel.")),
 });
 
@@ -85,7 +90,7 @@ export type LinkPatchInput = v.InferOutput<typeof LinkPatchSchema>;
  */
 const shortText = v.pipe(v.string(), v.maxLength(500));
 
-export const ChannelCreateSchema = v.object({
+export const ChannelCreateSchema = v.strictObject({
   key: shortText,
   name: shortText,
   source: shortText,
@@ -102,9 +107,9 @@ export const ChannelPatchSchema = v.partial(v.omit(ChannelCreateSchema, ["key"])
  * shared/templates.ts. `channels` lists channel keys. Only keys of channels that exist are
  * kept.
  */
-export const TemplateCreateSchema = v.object({
+export const TemplateCreateSchema = v.strictObject({
   name: shortText,
-  utm: v.optional(v.nullable(UtmSchema)),
+  utm: v.optional(v.nullable(v.strictObject(UtmSchema.entries))),
   channels: v.optional(v.nullable(v.pipe(v.array(v.string()), v.maxLength(CHANNELS_MAX)))),
 });
 
@@ -115,6 +120,16 @@ export type ChannelCreateInput = v.InferOutput<typeof ChannelCreateSchema>;
 export type ChannelPatchInput = v.InferOutput<typeof ChannelPatchSchema>;
 export type TemplateCreateInput = v.InferOutput<typeof TemplateCreateSchema>;
 export type TemplatePatchInput = v.InferOutput<typeof TemplatePatchSchema>;
+
+/**
+ * The field that a strict schema does not know, with its path ("utm.utm_campaign"), or null
+ * when no problem of the result is an unknown field.
+ */
+export function unknownField(issues: readonly v.BaseIssue<unknown>[]): string | null {
+  const issue = issues.find((i) => i.type === "strict_object" && i.expected === "never");
+  if (!issue) return null;
+  return issue.path?.map((p) => String(p.key)).join(".") ?? "";
+}
 
 /** A short message for the first problem in a valibot result. */
 export function firstIssue(issues: [v.BaseIssue<unknown>, ...v.BaseIssue<unknown>[]]): {

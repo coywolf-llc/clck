@@ -5,7 +5,7 @@ import { INSTALL_HOSTS, WEBHOOK_URL_CASES } from "../../test/fixtures/webhook-ur
 import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
 import type { DeliveryItem, WebhookItem } from "../src/screens/domains/Webhooks";
-import { goTo, type Handler, ME, memberMe, mockApi } from "./helpers";
+import { goTo, type Handler, liveRegionText, ME, memberMe, mockApi } from "./helpers";
 
 /** The webhooks card in the settings of a domain (docs/plan-phase-3.md, Task 11). */
 
@@ -142,7 +142,14 @@ describe("Webhooks card", () => {
     fireEvent.click(within(form).getByLabelText(/links\.deleted/));
     fireEvent.click(within(form).getByRole("button", { name: "Add webhook" }));
 
-    expect(await screen.findByText(SECRET)).toBeTruthy();
+    // The secret is in a plain labelled field. No live region has it: a screen reader says
+    // only that the secret is shown (follow-up item 4).
+    const field = (await screen.findByLabelText("Signing secret of n8n")) as HTMLInputElement;
+    expect(field.value).toBe(SECRET);
+    expect(field.readOnly).toBe(true);
+    expect(await screen.findByText("The signing secret is shown below. Copy it now.")).toBeTruthy();
+    expect(liveRegionText()).not.toContain(SECRET);
+    expect(liveRegionText()).not.toContain(SECRET.slice(6));
     expect(screen.getByText("Copy this secret now. You cannot see it again.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy secret" })).toBeTruthy();
     expect(calls.find((c) => c.method === "POST")?.body).toEqual({
@@ -389,7 +396,9 @@ describe("Webhooks card", () => {
     expect(dialog.textContent).toContain("The old secret stops at once.");
     expect(calls.some((c) => c.path.endsWith("/secret"))).toBe(false);
     fireEvent.click(within(dialog).getByRole("button", { name: "Make new secret" }));
-    expect(await screen.findByText(`${SECRET}x`)).toBeTruthy();
+    const field = (await screen.findByLabelText("Signing secret of Zapier")) as HTMLInputElement;
+    expect(field.value).toBe(`${SECRET}x`);
+    expect(liveRegionText()).not.toContain(SECRET);
     expect(screen.getByRole("button", { name: "Copy secret" })).toBeTruthy();
   });
 

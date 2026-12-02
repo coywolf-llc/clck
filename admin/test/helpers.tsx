@@ -89,3 +89,22 @@ export function memberMe(roles: Record<number, "editor" | "viewer">) {
       .map((d) => ({ ...d, role: roles[d.id] })),
   };
 }
+
+/**
+ * The text that a screen reader can read on its own: every live region of the page (a role
+ * with an implied `aria-live`, `aria-live` itself, and `<output>`), with the values of the
+ * fields inside it. A one-time secret or token must never be in it.
+ */
+export function liveRegionText(): string {
+  const regions = document.querySelectorAll(
+    '[role="status"], [role="alert"], [role="log"], [aria-live], output',
+  );
+  return [...regions]
+    .map((region) => {
+      const values = [...region.querySelectorAll("input, textarea")].map(
+        (f) => (f as HTMLInputElement).value,
+      );
+      return [region.textContent ?? "", ...values].join("\n");
+    })
+    .join("\n");
+}

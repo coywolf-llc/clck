@@ -317,6 +317,52 @@ describe("webhook routes (owner only)", () => {
     expect(made.webhook.host).toBe("admin.example.org");
   });
 
+  it("refuses a field that it does not know with 400, and changes nothing (follow-up item 5)", async () => {
+    const unknown = async (res: Response, field: string) => {
+      expect(res.status, field).toBe(400);
+      const body = (await res.json()) as { error: { code: string; message: string } };
+      expect(body.error.code, field).toBe("unknown_field");
+      expect(body.error.message, field).toContain(`The field ${field} is not known here.`);
+    };
+    await unknown(
+      await admin(`/domains/${a.id}/webhooks`, { body: { ...HOOK, secret: "whsec_mine" } }),
+      "secret",
+    );
+    await unknown(
+      await admin(`/domains/${a.id}/webhooks`, { body: { ...HOOK, active: false } }),
+      "active",
+    );
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM webhooks").first("n")).toBe(0);
+    expect(await auditRows()).toEqual([]);
+
+    const { id, secret } = await makeWebhook(a.id);
+    const path = `/domains/${a.id}/webhooks/${id}`;
+    const before = await webhookRow(id);
+    await unknown(await admin(path, { method: "PATCH", body: { name: "N", event: [] } }), "event");
+    await unknown(await admin(`${path}/secret`, { body: { secret: "whsec_mine" } }), "secret");
+    await unknown(await admin(`${path}/test`, { body: { url: "https://x.example/" } }), "url");
+    // No body is fine for a route that takes no field.
+    const spy = fakeRouteFetch(receiver());
+    try {
+      expect((await admin(`${path}/test`, { method: "POST" })).status).toBe(200);
+    } finally {
+      spy.mockRestore();
+    }
+    await env.DB.prepare("DELETE FROM webhook_deliveries").run();
+    await env.DB.prepare(
+      "UPDATE webhooks SET last_code = NULL, last_attempt_at = NULL, last_success_at = NULL, updated_at = ?2 WHERE id = ?1",
+    )
+      .bind(id, before?.updated_at ?? 0)
+      .run();
+    await unknown(
+      await admin(path, { method: "DELETE", body: { confirm: "hooks.example.org", force: true } }),
+      "force",
+    );
+    expect(await webhookRow(id)).toEqual(before);
+    expect(secret).toMatch(/^whsec_/);
+    expect(await deliveryRows()).toEqual([]);
+  });
+
   it("gives 409 for the sixth webhook of a domain, with no audit row", async () => {
     for (let i = 0; i < 5; i++) {
       const res = await admin(`/domains/${a.id}/webhooks`, {

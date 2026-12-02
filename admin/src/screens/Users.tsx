@@ -2,10 +2,10 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
-import { CopyButton } from "../components/copy";
 import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { SecretNote } from "../components/secret";
 import { TableWrap } from "../components/table";
 import { type DomainInfo, useApp } from "../state";
 
@@ -425,24 +425,20 @@ function RolesEditor(props: {
  * list of open invites, and the server cannot show it again.
  */
 function MadeLink(props: { made: { email: string; link: string }; onDone: () => void }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    ref.current?.scrollIntoView?.({ block: "nearest" });
-  }, [props.made.link]);
   return (
-    <div class="note ok stack-sm" role="status" ref={ref}>
+    <SecretNote
+      id="invite-link"
+      label={`Invite link for ${props.made.email}`}
+      value={props.made.link}
+      announce="The invite link is shown below. Copy it now."
+      copyLabel="Copy link"
+      onDone={props.onDone}
+    >
       <p>
         <strong>Invite link for {props.made.email}. Copy it now. You cannot see it again.</strong>
       </p>
-      <p class="secret">{props.made.link}</p>
       <p>{INVITE_NOTE}</p>
-      <div class="cluster">
-        <CopyButton text={props.made.link} label="Copy link" />
-        <button type="button" class="button" onClick={props.onDone}>
-          Done
-        </button>
-      </div>
-    </div>
+    </SecretNote>
   );
 }
 

@@ -1,10 +1,11 @@
 import { useEffect, useState } from "preact/hooks";
+import { useLocation } from "preact-iso";
 import { RESERVED_PATHS } from "../../../shared/reserved";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
-import { CopyButton } from "../components/copy";
 import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { SecretNote } from "../components/secret";
 import { TableWrap } from "../components/table";
 import { shortBase } from "../links";
 import { type DomainInfo, useApp } from "../state";
@@ -430,6 +431,16 @@ function Tokens(props: { domain: DomainInfo }) {
   const [name, setName] = useState("");
   const [scopes, setScopes] = useState<string[]>(["links:read", "links:write"]);
   const [expiry, setExpiry] = useState("");
+  // The server refuses a new token for a session older than 15 minutes.
+  const [reauth, setReauth] = useState(false);
+  const { route } = useLocation();
+  const signInAgain = async () => {
+    try {
+      await apiFetch("/auth/sign-out", { body: {} });
+    } finally {
+      route("/login?next=/admin/domains");
+    }
+  };
 
   const load = () =>
     apiFetch<{ tokens: Token[] }>(`/domains/${d.id}/tokens`)
@@ -456,9 +467,11 @@ function Tokens(props: { domain: DomainInfo }) {
       });
       setMade(res.token);
       setName("");
+      setReauth(false);
       await load();
     } catch (err) {
-      setProblems([{ field: null, message: errorMessage(err) }]);
+      if (err instanceof ApiError && err.code === "reauth_required") setReauth(true);
+      else setProblems([{ field: null, message: errorMessage(err) }]);
     }
   };
 
@@ -483,19 +496,29 @@ function Tokens(props: { domain: DomainInfo }) {
         YOURLS-compatible: <code>{base}/yourls-api.php</code>
       </p>
       <ErrorSummary problems={problems} />
-      {made ? (
-        <div class="note ok stack-sm" role="status">
-          <p>
-            <strong>Copy the token now. You cannot see it again.</strong>
-          </p>
-          <p class="secret">{made}</p>
-          <div class="cluster">
-            <CopyButton text={made} label="Copy token" />
-            <button type="button" class="button" onClick={() => setMade(null)}>
-              Done
+      {reauth ? (
+        <div class="note warn stack-sm" role="alert">
+          <p>For your security, sign in again to make this change.</p>
+          <div>
+            <button type="button" class="button" onClick={signInAgain}>
+              Sign in again
             </button>
           </div>
         </div>
+      ) : null}
+      {made ? (
+        <SecretNote
+          id={`new-token-${d.id}`}
+          label="New API token"
+          value={made}
+          announce="The new API token is shown below. Copy it now."
+          copyLabel="Copy token"
+          onDone={() => setMade(null)}
+        >
+          <p>
+            <strong>Copy the token now. You cannot see it again.</strong>
+          </p>
+        </SecretNote>
       ) : null}
       {tokens.length > 0 ? (
         <TableWrap label="API tokens">
@@ -539,6 +562,10 @@ function Tokens(props: { domain: DomainInfo }) {
       )}
       <form class="stack" onSubmit={create} noValidate aria-labelledby="create-token-title">
         <h3 id="create-token-title">Create token</h3>
+        <p class="muted small">
+          Making a token needs a sign-in in the last 15 minutes. The token shows one time after you
+          make it.
+        </p>
         <Field id="token-name" label="Name" hint="For example: EmDash, or the name of the tool.">
           {(aria) => (
             <input

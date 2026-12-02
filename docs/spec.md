@@ -238,6 +238,7 @@ If the click write fails, the redirect still works. At a D1 daily limit no query
 - Making an invite, changing roles, and removing a user need a session that is less than 15 minutes old. The owner removes a user by typing the user's email address. This deletes the user's passkeys, sessions, and roles. The user's links stay. The owner's own row cannot be changed or removed.
 - Passkeys use discoverable credentials and `userVerification: "required"`.
 - Adding or removing a passkey, setting a password, removing TOTP, and making new recovery codes need a session that is less than 15 minutes old.
+- Making an API token needs a session that is less than 15 minutes old, because a token can read or change every link of its domain. Revoking a token does not. Each new token and each revoked token writes an `auth_events` row with the name of the token and the hostname of its domain, never the token, its hash, or its prefix.
 - Session cookie: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only on `PRIMARY_DOMAIN`, 30 days. "Trust this browser" skips the second factor for 30 days. It sets a separate `__Host-clck_trust` cookie, stored as a hash in `trusted_browsers`, so it stays after sign-out.
 - Admin API (`/admin/api/*`) uses the session cookie. Check the `Origin` header on every request that changes data.
 - WebAuthn RP ID is `PRIMARY_DOMAIN`.

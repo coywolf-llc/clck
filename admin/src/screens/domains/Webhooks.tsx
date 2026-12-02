@@ -9,9 +9,9 @@ import {
 } from "../../../../shared/webhook-events";
 import { checkWebhookUrl } from "../../../../shared/webhook-url";
 import { ApiError, apiFetch, errorMessage } from "../../api/client";
-import { CopyButton } from "../../components/copy";
 import { ConfirmDialog, FormDialog, TypedConfirmDialog } from "../../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../../components/forms";
+import { SecretNote } from "../../components/secret";
 import { TableWrap } from "../../components/table";
 import { focusSoon } from "../../focus";
 import { dateTime } from "../../reports";
@@ -384,19 +384,19 @@ export function Webhooks(props: { domain: DomainInfo }) {
         </p>
       ) : null}
       {secret ? (
-        <div class="note ok stack-sm" role="status">
+        <SecretNote
+          id={`webhook-secret-${d.id}`}
+          label={`Signing secret of ${secret.name}`}
+          value={secret.secret}
+          announce="The signing secret is shown below. Copy it now."
+          copyLabel="Copy secret"
+          onDone={() => setSecret(null)}
+        >
           <p>
             <strong>Copy this secret now. You cannot see it again.</strong> Your receiver checks the
             signature of each request of {secret.name} with it.
           </p>
-          <p class="secret">{secret.secret}</p>
-          <div class="cluster">
-            <CopyButton text={secret.secret} label="Copy secret" />
-            <button type="button" class="button" onClick={() => setSecret(null)}>
-              Done
-            </button>
-          </div>
-        </div>
+        </SecretNote>
       ) : null}
       {offByApp.map((h) => (
         <div class="note warn" role="status" key={`off-${h.id}`}>

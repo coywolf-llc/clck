@@ -12,6 +12,7 @@ import {
   type LinkPatchInput,
   LinkPatchSchema,
   TAG_MAX,
+  unknownField,
 } from "../../shared/schemas";
 import {
   normalizeSlug,
@@ -284,10 +285,34 @@ export async function checkSlug(
   return { available: true, slug: normalized };
 }
 
-/** Parses and checks unknown input with a valibot schema. */
+/** The answer for a field that a route does not know: `400 unknown_field`. */
+export function unknownFieldError(field: string): ServiceError {
+  return new ServiceError(
+    400,
+    "unknown_field",
+    `The field ${field.slice(0, 100)} is not known here. Nothing was saved.`,
+    field.slice(0, 100),
+  );
+}
+
+/**
+ * Refuses a body with a key that is not in `known` (`400 unknown_field`). For the routes
+ * that read their fields without a schema.
+ */
+export function onlyKnownFields(body: Record<string, unknown>, known: readonly string[]): void {
+  const unknown = Object.keys(body).find((k) => !known.includes(k));
+  if (unknown !== undefined) throw unknownFieldError(unknown);
+}
+
+/**
+ * Parses and checks unknown input with a valibot schema. A field that a strict schema does
+ * not know is `400 unknown_field`.
+ */
 export function parseInput<T extends v.GenericSchema>(schema: T, input: unknown): v.InferOutput<T> {
   const result = v.safeParse(schema, input);
   if (!result.success) {
+    const unknown = unknownField(result.issues);
+    if (unknown !== null) throw unknownFieldError(unknown);
     const { field, message } = firstIssue(result.issues);
     throw new ServiceError(400, "invalid_request", message, field);
   }
