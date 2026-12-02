@@ -502,10 +502,70 @@
     font-weight: 500;
   }
 
+  /* New link (Create.dc.html): the form, and "Links to create" beside it when there is
+     room, below it at phone width. The buttons come after both, so a person on a phone
+     reads the list before the button. */
+  .link-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-4);
+  }
+  .link-form-main {
+    flex: 3 1 30rem;
+    min-inline-size: 0;
+  }
+  .link-form-side {
+    flex: 2 1 18rem;
+    min-inline-size: 0;
+  }
+  .link-form-actions {
+    flex: 1 1 100%;
+  }
+  .preview-list {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .preview-item {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding-block: var(--space-3);
+    border-block-end: 1px solid var(--border);
+  }
+  .preview-item:first-child {
+    padding-block-start: 0;
+  }
+  .preview-item:last-child {
+    border-block-end: 0;
+    padding-block-end: 0;
+  }
+  .final-url {
+    font-size: var(--step--1);
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  /* "Quick shorten" (Main.dc.html): one row when there is room. The button lines up with
+     the inputs. */
+  .quick-shorten {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--space-3);
+  }
+
   /* The channel and template tables scroll inside .table-wrap at phone width instead of
      squeezing the values. */
   .settings-table {
     min-inline-size: 36rem;
+  }
+  /* The channel links card of link analytics, as in LinkDetail.dc.html. */
+  .group-table {
+    min-inline-size: 44rem;
   }
   /* The links list with click columns scrolls inside .table-wrap instead of squeezing. */
   .links-table {
@@ -648,6 +708,28 @@
     block-size: 100%;
     border-radius: 999px;
     background: var(--chart-soft);
+  }
+
+  /* Share of the group's clicks (channel links card): a bar and its number. */
+  .share {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-inline-size: 8rem;
+  }
+  .share > .breakdown-track {
+    flex: 1 1 auto;
+  }
+  .share-value {
+    flex: none;
+    min-inline-size: 3ch;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+  }
+  tfoot th,
+  tfoot td {
+    border-block-start: 1px solid var(--border-strong);
+    border-block-end: 0;
   }
 
   /* Report cards (link analytics) */

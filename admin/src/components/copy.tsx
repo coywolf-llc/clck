@@ -23,6 +23,34 @@ export function CopyButton(props: { text: string; label?: string; small?: boolea
   );
 }
 
+/**
+ * Copies a text that is not known yet, for example the short URL of a link that is being
+ * made ("Shorten and copy", Q90). Safari allows a clipboard write only in the click, not
+ * after a request, so the write starts in the click with a `ClipboardItem` whose text
+ * comes later. Where that does not work, it copies the text when it is there. Returns
+ * whether the text is on the clipboard. Never throws.
+ */
+export async function copyWhenReady(text: Promise<string>): Promise<boolean> {
+  const clipboard = globalThis.navigator?.clipboard;
+  if (!clipboard) return false;
+  if (typeof globalThis.ClipboardItem === "function" && typeof clipboard.write === "function") {
+    try {
+      const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
+      blob.catch(() => {});
+      await clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+      return true;
+    } catch {
+      // Try once more below, now that the text may be there.
+    }
+  }
+  try {
+    await clipboard.writeText(await text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Starts a download of a text file. */
 export function downloadText(filename: string, text: string): void {
   const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));

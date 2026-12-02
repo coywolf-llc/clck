@@ -1,5 +1,6 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import { buildDestination } from "../../shared/build-url";
 import { dayOf } from "../../shared/day";
 import { clickLimits } from "../../src/budget";
 import { insertClick } from "../../src/db/clicks";
@@ -13,7 +14,15 @@ import {
   type ManyOptions,
   type ManyResult,
 } from "../../src/links/create-many";
-import { changeLink, createLink, getLink, removeLink, ServiceError } from "../../src/links/service";
+import {
+  changeLink,
+  createLink,
+  getLink,
+  removeLink,
+  ServiceError,
+  utmOf,
+} from "../../src/links/service";
+import { CASE_CHANNELS, CHANNEL_LINK_CASES } from "../fixtures/channel-links";
 import { groupErrors, resetDb, seedDomain, sortClicksErrors } from "./helpers/db";
 import {
   countingDb,
@@ -625,6 +634,41 @@ describe("channel links and groups", () => {
     expect((await linkBySlug(b.id, "same-bs")).deleted_at).toBeNull();
     expect(await groupErrors()).toEqual([]);
   });
+});
+
+describe("the links of the preview table (test/fixtures/channel-links.ts, Task 7)", () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  // The new-link form shows these links before the save (admin/test/link-form.test.tsx runs
+  // the same table through its preview). Here the server makes them.
+  for (const c of CHANNEL_LINK_CASES) {
+    it(c.name, async () => {
+      const id = await seedDomain({
+        hostname: "p.example",
+        case_sensitive: c.caseSensitive ? 1 : 0,
+      });
+      const d = (await findDomainById(env.DB, id)) as DomainRow;
+      await seedChannels(id, CASE_CHANNELS);
+      const template = c.template
+        ? await seedTemplate(id, "Case", c.template.utm, c.template.extra ?? null)
+        : undefined;
+      const result = await createLinks(
+        env.DB,
+        d,
+        { ...c.input, ...(template === undefined ? {} : { template }) },
+        admin,
+        noBudget,
+      );
+      const made = result.links.map(({ link }) => ({
+        slug: link.slug,
+        final: buildDestination(link.destination, link.query_mode, utmOf(link), ""),
+      }));
+      expect(made).toEqual(c.expect);
+      expect(await groupErrors()).toEqual([]);
+    });
+  }
 });
 
 describe("channel links at the same time", () => {

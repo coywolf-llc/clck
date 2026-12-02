@@ -146,3 +146,65 @@ export function TypedConfirmDialog(props: TypedConfirmProps) {
     </dialog>
   );
 }
+
+export interface FormDialogProps {
+  open: boolean;
+  title: string;
+  submitLabel: string;
+  busy?: boolean;
+  onSubmit: () => void;
+  onClose: () => void;
+  children?: ComponentChildren;
+}
+
+/**
+ * A modal dialog with a form of its own, for a small task next to a page form ("Save as
+ * template", "Add channel"). The first field with `autofocus` has focus first. Esc and
+ * Cancel close it. No light dismiss, so typed text is not lost by a stray click.
+ */
+export function FormDialog(props: FormDialogProps) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useEffect(() => {
+    const d = ref.current;
+    if (!d) return;
+    if (props.open && !d.open) {
+      if (typeof d.showModal === "function") d.showModal();
+      else d.setAttribute("open", "");
+    } else if (!props.open && d.open) {
+      d.close();
+    }
+  }, [props.open]);
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={titleId}
+      onClose={() => props.onClose()}
+      onCancel={() => props.onClose()}
+    >
+      <form
+        class="stack"
+        noValidate
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!props.busy) props.onSubmit();
+        }}
+      >
+        <h2 id={titleId}>{props.title}</h2>
+        {props.open ? props.children : null}
+        <div class="cluster">
+          <button
+            type="submit"
+            class="button primary"
+            aria-disabled={props.busy ? "true" : undefined}
+          >
+            {props.submitLabel}
+          </button>
+          <button type="button" class="button" onClick={() => props.onClose()}>
+            Cancel
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}

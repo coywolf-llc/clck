@@ -381,3 +381,174 @@ describe("date range rules", () => {
     expect(customRangeProblem("2025-12-01", "2026-12-01", TODAY)).toBeNull();
   });
 });
+
+describe("channel links card (Q93)", () => {
+  const groupLink = (
+    id: number,
+    slug: string,
+    channel: string | null,
+    name: string | null,
+    source: string | null,
+    medium: string | null,
+    clicks: number,
+  ) => ({
+    id,
+    slug,
+    short_url: `https://links.example.com/${slug}`,
+    channel,
+    channel_name: name,
+    utm_source: source,
+    utm_medium: medium,
+    clicks,
+  });
+  const GROUP = {
+    id: 77,
+    total_clicks: 100,
+    links: [
+      groupLink(7, "spring", null, null, null, null, 10),
+      groupLink(8, "spring-bs", "bluesky", "Bluesky", "bluesky", "social", 60),
+      groupLink(9, "spring-nl", "newsletter", "Newsletter", "newsletter", "email", 30),
+    ],
+  };
+  const channel = (
+    key: string,
+    name: string,
+    source: string,
+    medium: string | null,
+    suffix: string,
+  ) => ({
+    key,
+    name,
+    source,
+    medium,
+    suffix,
+    position: 0,
+    created_at: "2026-11-01T00:00:00.000Z",
+  });
+  const CHANNELS = [
+    channel("bluesky", "Bluesky", "bluesky", "social", "bs"),
+    channel("mastodon", "Mastodon", "mastodon", "social", "ma"),
+    channel("newsletter", "Newsletter", "newsletter", "email", "nl"),
+    channel("print", "Print / QR", "print", "qr", "qr"),
+  ];
+
+  function groupRoutes(me: unknown = ME, group: unknown = GROUP) {
+    return {
+      "GET /me": () => ({ body: me }),
+      "GET /domains/1/links/7/stats": () => ({
+        body: dayReport({ from: "2026-11-02", to: "2026-12-01", days: 30, group }),
+      }),
+      "GET /domains/1/channels": () => ({ body: { channels: CHANNELS } }),
+      "POST /domains/1/links/7/channels": (body: unknown) => ({
+        status: 201,
+        body: {
+          link: { ...LINK, created: false },
+          links: [
+            { ...LINK, created: false },
+            ...((body as { channels: string[] }).channels ?? []).map((c, i) => ({
+              ...LINK,
+              id: 20 + i,
+              slug: `spring-${c}`,
+              created: true,
+            })),
+          ],
+          skipped: [],
+        },
+      }),
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    goTo("/admin/links/7/stats");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows each link of the group with its clicks, its share, and a Total row", async () => {
+    mockApi(groupRoutes());
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Channel links" });
+    const rows = within(card).getAllByRole("row");
+    // Header, three links, and the Total row.
+    expect(rows).toHaveLength(5);
+    const text = rows.map((r) => r.textContent?.replace(/\s+/g, " ").trim());
+    expect(text[1]).toContain("links.example.com/spring");
+    expect(text[1]).toContain("Main link · this report");
+    expect(text[1]).toContain("10%");
+    expect(text[2]).toContain("bluesky / social");
+    expect(text[2]).toContain("60");
+    expect(text[2]).toContain("60%");
+    expect(text[4]).toContain("Total");
+    expect(text[4]).toContain("100");
+    // The other links of the group open their own report.
+    expect(
+      within(card).getByRole("link", { name: "links.example.com/spring-bs" }).getAttribute("href"),
+    ).toBe("/admin/links/8/stats");
+    expect(within(card).getByText(/the main link does not include the clicks/)).toBeTruthy();
+  });
+
+  it("offers only the channels that the group does not have, and adds them", async () => {
+    const { calls } = mockApi(groupRoutes());
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Channel links" });
+    fireEvent.click(await within(card).findByRole("button", { name: "Add channel" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add channel links" });
+    const boxes = within(dialog).getAllByRole("checkbox");
+    expect(boxes.map((b) => b.parentElement?.textContent)).toEqual([
+      "Mastodonmastodon / social",
+      "Print / QRprint / qr",
+    ]);
+    const before = statsCalls(calls).length;
+    fireEvent.click(within(dialog).getByLabelText(/^Mastodon/));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add links" }));
+    await waitFor(() =>
+      expect(
+        calls.find((c) => c.method === "POST" && c.path === "/domains/1/links/7/channels")?.body,
+      ).toEqual({ channels: ["mastodon"] }),
+    );
+    expect(await screen.findByText("Made 1 channel link.")).toBeTruthy();
+    // The report reads again, with the new link.
+    await waitFor(() => expect(statsCalls(calls).length).toBe(before + 1));
+  });
+
+  it("asks for a channel before it sends", async () => {
+    const { calls } = mockApi(groupRoutes());
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add channel" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add channel links" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add links" }));
+    expect(await within(dialog).findByText("Choose at least one channel.")).toBeTruthy();
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("shows a viewer the card and no buttons", async () => {
+    const { calls } = mockApi(groupRoutes(memberMe({ 1: "viewer" })));
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Channel links" });
+    expect(within(card).getAllByRole("row")).toHaveLength(5);
+    expect(within(card).queryByRole("button")).toBeNull();
+    expect(calls.some((c) => c.path === "/domains/1/channels")).toBe(false);
+  });
+
+  it("offers Add channel on a link without a group to an editor only", async () => {
+    mockApi(groupRoutes(ME, null));
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Channel links" });
+    expect(within(card).getByText("This link has no channel links yet.")).toBeTruthy();
+    expect(await within(card).findByRole("button", { name: "Add channel" })).toBeTruthy();
+    cleanup();
+
+    mockApi(groupRoutes(memberMe({ 1: "viewer" }), null));
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
+    await screen.findByRole("region", { name: "Clicks per day" });
+    expect(screen.queryByRole("region", { name: "Channel links" })).toBeNull();
+  });
+});

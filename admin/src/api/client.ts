@@ -44,11 +44,20 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     const error = (
       data as { error?: { code?: string; message?: string; retryAt?: unknown } } | null
     )?.error;
+    // A 429 gives the time to try again in the body (the import) or in `Retry-After`, in
+    // seconds (the write budget of links with channels, Q79).
+    const after = Number(res.headers.get("Retry-After"));
+    const retryAt =
+      typeof error?.retryAt === "string"
+        ? error.retryAt
+        : Number.isFinite(after) && after > 0
+          ? new Date(Date.now() + after * 1000).toISOString()
+          : null;
     throw new ApiError(
       res.status,
       error?.code ?? "error",
       error?.message ?? "Something went wrong. Try again.",
-      typeof error?.retryAt === "string" ? error.retryAt : null,
+      retryAt,
     );
   }
   return data as T;

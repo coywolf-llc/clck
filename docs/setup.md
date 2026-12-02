@@ -307,7 +307,7 @@ npm run cf -- secrets delete SETUP_TOKEN
 ## 9. Test
 
 1. Sign in at `https://<primary-domain>/login`.
-2. In **Links**, select **New link**. Type a destination and select **Create link**.
+2. In **Links**, select **New link**. Type a destination. Under **UTM parameters**, keep **None**, or choose **From template** or **Manual**. With a template or manual values, you can also select channels under **Also make one link for each channel**. **Links to create** lists every link, and the button counts them. Select **Create link** (or, for example, **Create 3 links** with two channels).
 3. Open the short link in a private browser window. Make sure that it redirects.
 4. Make sure that the click shows in the report. In **Links**, select the slug of the link. The click is in **Clicks per day**, on today's date (UTC). It shows at once. If the report was open before the click, reload the page.
 
@@ -506,6 +506,15 @@ In the admin, choose the domain in the sidebar and go to **UTM templates**. The 
 - **Templates**: a table with the name, the UTM values, and the channels of each template. To add one, fill in **Add a template**: a name, the five UTM values, custom parameters, and the channels that the new-link form selects with the template. Then select **Add template**. **Edit** and **Delete** work as for channels.
 
 A viewer sees both tables and no buttons. In **All domains**, the screen asks you to choose a domain.
+
+Use them when you make links:
+
+- **New link** has three UTM modes: **None**, **From template**, and **Manual**. **From template** shows the values that the link gets and selects the channels of the template. You can change the channels for the link. **Manual** has the five UTM fields and custom parameters, and **Save as template** saves the values and the selected channels as a new template. **Links to create** shows the short URL and the final URL of the main link and of each channel link before you save. A random slug shows as `{slug}` there, because it is made when you save.
+- **Edit** has **None** and **Manual** only: a template is applied when a link is made. For a link in a group, the destination field says how many other links share the destination. A change of the destination changes all of them.
+- **Quick shorten**, at the top of **Links**, makes one link from a URL, an optional slug, and an optional template, and copies its short URL. It makes no channel links. CLCK does not open the page, so it does not suggest a slug from the page title.
+- In **Links**, channel links are folded under their main link: the main link shows, for example, "4 channel links", which opens its analytics. The **Channel links** filter shows only channel links, or every link. A search always finds channel links. Deleting a main link also deletes its channel links. The confirm dialog says how many.
+- The analytics of a link in a group have a **Channel links** card: each link of the group with its clicks in the range, its share of the group's clicks, and a total. Each link counts its own clicks. **Add channel** makes links for the channels that the group does not have yet.
+- A request with channels counts against the day's write budget (see [Plan limits](#plan-limits)). When the budget is used up, the admin says so and when it resets (00:00 UTC). One link without channels is never refused.
 
 A **channel** is a place where you share a link, for example Bluesky. It has:
 

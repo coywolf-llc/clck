@@ -32,6 +32,32 @@ export interface DayReport {
   previous: { from: string; to: string; days: number; totals: Totals; series: SeriesDay[] };
 }
 
+/** A link of a group in the report of a link (Task 5, Q93). */
+export interface GroupLinkNumbers {
+  id: number;
+  slug: string;
+  short_url: string;
+  /** The channel key, or null for the main link. */
+  channel: string | null;
+  /** The channel name, or null for the main link and for a deleted channel. */
+  channel_name: string | null;
+  utm_source: string | null;
+  utm_medium: string | null;
+  /** The clicks of this link in the range, as its own report counts them. */
+  clicks: number;
+}
+
+/**
+ * `group` of a link report: every link of the group that is not deleted, the main link
+ * first, each with its own clicks. The main link does not add the clicks of its channel
+ * links (Q93): their sum is `total_clicks`.
+ */
+export interface GroupNumbers {
+  id: number;
+  links: GroupLinkNumbers[];
+  total_clicks: number;
+}
+
 export type StepName = "salts" | "rollup" | "prune" | "storage" | "housekeeping";
 export type StepCode = "ok" | "budget" | "calls" | "d1_error";
 

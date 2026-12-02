@@ -1,6 +1,9 @@
 import { vi } from "vitest";
 
-export type Handler = (body: unknown, init: RequestInit) => { status?: number; body?: unknown };
+export type Handler = (
+  body: unknown,
+  init: RequestInit,
+) => { status?: number; body?: unknown; headers?: Record<string, string> };
 
 /** Replaces fetch with a table of admin API routes: "METHOD /path" or "METHOD /path?query". */
 export function mockApi(routes: Record<string, Handler>) {
@@ -28,7 +31,7 @@ export function mockApi(routes: Record<string, Handler>) {
     if (status === 204) return new Response(null, { status });
     return new Response(JSON.stringify(out.body ?? {}), {
       status,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...out.headers },
     });
   });
   vi.stubGlobal("fetch", fetchMock);
