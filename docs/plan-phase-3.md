@@ -1039,3 +1039,60 @@ Open questions and findings for Phase 4:
 5. **The secret note is a live region.** After "Add webhook" or "New secret", the note with the secret has `role="status"`, so a screen reader reads the secret aloud (the API token panel of Phase 1 does the same). The focus stays on the button below it. Consider moving the focus to the note without a live region.
 6. **Unknown fields are ignored.** The admin API saved a template from `{"name", "source", "medium", "campaign"}` (the values belong in `utm`) with no UTM values and `201`. A strict object schema would refuse unknown fields with `400`. The REST API was not checked for this.
 7. **Still not verified** (from "Not verified" above): CPU time on Cloudflare's servers, production D1 row counts, the `CHECK` and expression index of `0007` on production D1, iPadOS keyboard detection for ⌘K, and what the Coywolf Pack plugin sends today.
+
+### Review fixes
+
+After Task 13, the phase was reviewed by independent reviewers (links and groups, webhooks, privacy and security, conformance). Each finding was checked with code, a scratch test, or the Cloudflare documentation. Two rounds of fixes followed. Each fix has a test that failed before it.
+
+Round 1 (links, groups, conformance, security P1):
+
+| Commit | What it fixes |
+|---|---|
+| `6a93413` | A link change, a delete, and a group list read a few rows, not every link of the domain. |
+| `e86d4b6` | A bulk item that needs the slug of a main link of the same request gets `409 slug_taken`, not `503`. |
+| `52b81d1` | The insert of main links has a gate. Three test gaps that mutation found are closed. |
+| `3e10f5d` | "Add channel" does not offer a deleted channel. The command-line importer stops with a clear message on an older database. |
+| `07cb988` | Making an API token needs a fresh session and writes audit rows. One-time secrets are not in a live region. The admin API refuses unknown fields. |
+
+Round 2 (webhooks: W1 to W9, C2, P2 to P4, and the CPU time of a request round):
+
+| Commit | What it fixes |
+|---|---|
+| `8da4e1d` | The server side of every finding below, with migration `0010_webhook_active_since.sql`. |
+| `40ccb51` | The admin: the warning for a host in the install's zone (W5), the delete in steps (W8), and the text of `link_deleted`. |
+
+- **W1.** Every webhook request also sets `CF-Connecting-IP` to the constant Workers address. Cloudflare's headers page says that for a receiver that is not behind Cloudflare, the Worker controls `CF-Connecting-IP` and `x-real-ip`. The Workers runtime of the tests keeps both headers on a request. `docs/setup.md` has a part B in "Check after a deploy" with a receiver that is not behind Cloudflare. Nothing about these headers is verified on a deploy. One thing to watch in that check: Cloudflare's error 1000 page lists "the request includes a `CF-Connecting-IP` header" as a cause, so the check also sends a test event to a receiver behind Cloudflare.
+- **P3, P4.** `test/node/ip-headers.test.ts` reads `src/webhooks/deliver.ts` without its comments and allows exactly the two constant writes, one definition of the constant, no other address, and no way to read a header (no `.headers`, no `Headers`, no `Request`, no `.header()`, and the local `headers` only made and passed on). It does not refuse every `.get(`, because the file uses `Map.get()`. The test runs its own check on 12 changed copies of the file, each of which must fail. `AGENTS.md` records the exception.
+- **W2.** `next_attempt_at` counts from the clock of the run at the claim. The fixed start time of a job run is used only for the due and expiry comparison and for `first_attempt_at`. The job sends at most 10 rows to one webhook in a round. Added to the lead's choice: a round starts a send only in the 50 seconds after its claim, and gives the rows that are left back without a counted attempt. The cap of 10 alone does not keep a round under 60 seconds when more than 5 webhooks wait for the 5 parallel sends.
+- **W3.** Changed from the reviewer's fix, because a read before each send does not fit in the 40 D1 calls of the job (40 sends in a round): before a send, a round reads `active` and `updated_at` of its webhooks again when its last read is more than 1 second old, in one statement for all of them. A fast round makes no extra call. A webhook that was turned off, deleted, or changed gets at most the send on its way and the sends of the next second. In the job, a read needs a spare call. Without one, the sends that are left wait. A row that was finished or deleted during its send is not reported as a delivery.
+- **W4.** `failures` and `failing_since` start again when the attempt before is more than 25 hours old.
+- **W5.** `wrangler.jsonc`, `docs/setup.md`, and `docs/spec.md` say what the flag does and that WAF rules do not apply to a Worker's request to its own zone. The form warns from the names (the same last labels), because the app does not know the zones.
+- **W6.** A new test row has a `next_attempt_at` that is never due, and only the claim of its own request takes it. A test row that was never claimed ends after an hour, in the daily job.
+- **W7.** A click-threshold event of a deleted link ends with `link_deleted`, without a send and without a failure of the webhook.
+- **W8, C2.** No request ends the open events of a webhook any more. No round takes an event of a webhook that is off, or an event from before it was turned on again (`webhooks.active_since`, migration `0010`). The daily job ends them, at most 1,000 in a run, within its budget. The delete of a webhook deletes at most 2,000 events in a request, counts 3 rows for each in `api_rows`, and answers `202` while events are left (the webhook is then off). `429` when no event fits.
+- **W9.** A read right after the threshold statement says whether an event was left without a row. It looks for one only when the statement wrote 100 rows or more.
+- **P2.** `webhook_renamed`, `webhook_url_changed`, `webhook_events_changed`, `webhook_turned_on`, `webhook_turned_off`, one row for each kind in a request. On and off write a row only when the state changes.
+- **Open question 1 above (CPU time of the first attempt in a request).** With a write budget, a request round sends at most 4 events (`REQUEST_WEBHOOK_SENDS_FREE` in `src/budget.ts`). Without one it keeps 20, and 4 to one webhook.
+
+CPU time of a request round, measured on 2026-12-02 as the daily job was measured above (Node.js, a `node:sqlite` D1 shim with the CPU time inside SQLite subtracted, a stub `fetch`, a garbage collection before each run, in a copy of the repository in the scratch folder). Worst case: 5 webhooks on one domain, each send to another webhook, each with another 25-link body of 67 KB. 12 runs for each row. The round's own JavaScript:
+
+| Sends in the round | First run of the process | Warm median | Warm maximum |
+|---|---|---|---|
+| 1 | 2.2 ms | 0.5 ms | 0.8 ms |
+| 2 | 2.8 ms | 0.8 ms | 1.2 ms |
+| 4 (each to another webhook) | 3.5 ms | 1.2 ms | 2.0 ms |
+| 4 (all to one webhook) | 3.3 ms | 1.1 ms | 1.9 ms |
+| 20 (the Paid values) | 9.0 ms | 4.4 ms | 4.9 ms |
+
+- 4 sends keep a warm round under 2 ms, the same line as the daily job. The first round of a new process is about 1.6 ms higher whatever the number of sends, so only a limit of 1 would keep that case near 2 ms (2.2 ms). The limit is 4, as in the daily job. When Cloudflare stops a round at the CPU limit, the response has already gone out, and the rows wait for their retry.
+- The daily job was measured again with the final code, with 60 domains of clicks and 4 sends of 64 KB bodies: 1.6 ms (warm median), 2.5 ms (warm maximum), 3.7 ms (first run). The same as before the fixes.
+- Without the garbage collection before each run, single runs of both measurements jump to 4 to 10 ms on this computer. The numbers above are with it, as in Task 13.
+
+Test results after round 2: 1,218 tests in 60 files. `npm run typecheck` and `npm run lint` pass. The new tests were also run against the code before the fixes, in a copy: 35 of them failed there.
+
+Still open after the review fixes:
+
+- The owner's check after a deploy, parts A and B (R33, and the two client-address headers). Nothing here is verified on a deploy.
+- Click-threshold events on the Free plan still drain at 4 in a run of the daily job (open question 3). Accepted for Phase 3.
+- The warning of W5 is a guess from names. It can miss a zone with a name that the last labels do not show, and it can warn about a host of another owner under an unusual public suffix.
+
