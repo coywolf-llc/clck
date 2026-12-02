@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DAY_MS, dayStart } from "../../shared/day";
 import {
   ADMIN_RESERVE_ROWS,
+  JOB_SENDS_PER_WEBHOOK,
   JOB_WEBHOOK_SENDS,
   JOB_WEBHOOK_SENDS_FREE,
   ROLLUP_ROWS_PER_CLICK,
@@ -1460,6 +1461,102 @@ describe("daily job: webhooks", () => {
     // A domain-day under the cap counts nothing.
     await runJob(T + 1);
     expect((await cronStatus())?.thresholds_capped).toBe(0);
+  });
+
+  it("does not count a domain-day with exactly 100 threshold rows as cut (W9)", async () => {
+    for (let i = 0; i < 2; i++) await thresholdHook(domainId, `https://h${i}.example.org/`);
+    for (let i = 0; i < 50; i++) {
+      const l = await seedLink(domainId, `l${i}`, "https://e.org/");
+      await startAt(domainId, l, 99);
+      await addManyClicks(domainId, l, T - 1, 1);
+    }
+    await runJob(T, { D1_WRITE_BUDGET: "0" });
+    // 50 links and 2 webhooks: exactly 100 rows, and no event is left without a row.
+    expect(await thresholdRows()).toHaveLength(100);
+    expect((await cronStatus())?.thresholds_capped).toBe(0);
+
+    // One more link on the next day, with 3 webhooks: 51 * 3 = 153 events, 100 rows: cut.
+    await thresholdHook(domainId, "https://h2.example.org/");
+    await env.DB.prepare("DELETE FROM webhook_deliveries").run();
+    for (let i = 0; i < 51; i++) {
+      const l = await seedLink(domainId, `m${i}`, "https://e.org/");
+      await startAt(domainId, l, 99);
+      await addManyClicks(domainId, l, T, 1);
+    }
+    await runJob(T + 1, { D1_WRITE_BUDGET: "0" });
+    expect(await thresholdRows()).toHaveLength(100);
+    expect((await cronStatus())?.thresholds_capped).toBe(1);
+  });
+
+  it("sends at most 10 rows to one webhook in a round (W2)", async () => {
+    expect(JOB_SENDS_PER_WEBHOOK).toBe(10);
+    const hook = await makeWebhook(domainId);
+    for (let i = 0; i < 15; i++) {
+      await addDelivery(domainId, hook.id, 2_000 + i, { next: at(T) - (20 - i) * MINUTE });
+    }
+    const spy = spyDb();
+    await runJob(T, { D1_WRITE_BUDGET: "0" }, spy.db);
+    expect(fake.sent).toHaveLength(15);
+    const claims = spy.batches.filter((b) =>
+      b.some((s) => s.includes("UPDATE webhook_deliveries\n     SET attempts")),
+    );
+    // 10 in the first round, 5 in the second.
+    expect(claims).toHaveLength(2);
+    expect((await cronStatus())?.steps.webhooks).toBe("ok");
+  });
+
+  it("ends the open rows of a webhook that is off, within the budget, and counts them in cron_rows (W8)", async () => {
+    const off = await makeWebhook(domainId, { url: "https://off.example.org/" });
+    const on = await makeWebhook(domainId, { url: "https://on.example.org/" });
+    for (let i = 0; i < 6; i++) {
+      await addDelivery(domainId, off.id, 3_000 + i, { next: at(T) - MINUTE });
+    }
+    await addDelivery(domainId, on.id, 3_100, { next: at(T) - MINUTE });
+    await env.DB.prepare("UPDATE webhooks SET active = 0, disabled_reason = 'owner' WHERE id = ?")
+      .bind(off.id)
+      .run();
+
+    await runJob(T);
+
+    const ended = await rows<{
+      id: number;
+      status: string;
+      last_code: string;
+      finished_at: number;
+    }>(
+      "SELECT id, status, last_code, finished_at FROM webhook_deliveries WHERE webhook_id = ? ORDER BY id",
+      off.id,
+    );
+    expect(ended.map((r) => [r.status, r.last_code])).toEqual(
+      Array.from({ length: 6 }, () => ["failed", "webhook_off"]),
+    );
+    expect(ended.every((r) => r.finished_at === at(T))).toBe(true);
+    // The webhook that is on got its row, and nothing was sent to the one that is off.
+    expect(fake.sent.map((s) => new URL(s.url).host)).toEqual(["on.example.org"]);
+    const status = await cronStatus();
+    expect(status?.steps).toEqual(ALL_OK);
+    expect(status?.webhooks_due).toBe(0);
+    // Rows that end because their webhook is off are not failed sends.
+    expect(status?.webhooks_failed).toBe(0);
+
+    // With no room in the budget, nothing is ended.
+    await env.DB.prepare(
+      "UPDATE webhook_deliveries SET status = 'pending', finished_at = NULL, last_code = NULL WHERE webhook_id = ?",
+    )
+      .bind(off.id)
+      .run();
+    await env.DB.prepare("UPDATE write_usage SET cron_rows = 1000000 WHERE day = ?")
+      .bind(T + 1)
+      .run();
+    await env.DB.prepare(
+      "INSERT INTO write_usage (day, cron_rows) VALUES (?, 1000000) ON CONFLICT (day) DO UPDATE SET cron_rows = 1000000",
+    )
+      .bind(T + 1)
+      .run();
+    await runJob(T + 1);
+    expect(
+      await rows("SELECT COUNT(*) AS n FROM webhook_deliveries WHERE finished_at IS NULL"),
+    ).toEqual([{ n: 6 }]);
   });
 
   it("sends the 4 oldest due rows over all domains in one round on the Free plan values, and 60 in two rounds of 40 without a budget", async () => {

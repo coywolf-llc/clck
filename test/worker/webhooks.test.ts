@@ -4,10 +4,16 @@ import { checkWebhookUrl, WEBHOOK_URL_TEXT } from "../../shared/webhook-url";
 import { createSession } from "../../src/auth/sessions";
 import { findDomainById } from "../../src/db/domains";
 import type { DomainRow, WebhookRow } from "../../src/db/types";
+import { endOffStatement } from "../../src/db/webhook-deliveries";
+import {
+  DELIVERY_DELETE_ROWS,
+  WEBHOOK_DELETE_ROWS,
+  WEBHOOK_DELETE_STEP,
+} from "../../src/db/webhooks";
 import type { AppEnv } from "../../src/env";
 import { createBulk, createLinks } from "../../src/links/create-many";
 import { changeLink, createLink, removeLink } from "../../src/links/service";
-import { webhookRuntime } from "../../src/webhooks/deliver";
+import { deliverDue, webhookRuntime } from "../../src/webhooks/deliver";
 import { createWebhook } from "../../src/webhooks/service";
 import { sign } from "../../src/webhooks/sign";
 import { INSTALL_HOSTS, WEBHOOK_URL_CASES } from "../fixtures/webhook-url";
@@ -23,6 +29,7 @@ import {
   makeWebhook,
   receiver,
   subjectOf,
+  testRuntime,
   webhookRow,
 } from "./helpers/webhooks";
 
@@ -433,21 +440,29 @@ describe("webhook routes (owner only)", () => {
     expect(await webhookRow(id)).not.toBeNull();
     expect((await auditRows()).map((r) => r.type)).toEqual(["webhook_created"]);
 
-    // The batch of the delete: the audit row, then the deliveries, then the webhook.
+    // The batch of the delete: the budget gate and the count of its rows, then the audit
+    // rows (`webhook_removed` first), and only then the deliveries and the webhook.
     const batches: string[][] = [];
     const db = wrapDb(env.DB, { beforeBatch: (sql) => void batches.push(sql) });
     const { removeWebhook } = await import("../../src/webhooks/service");
-    await removeWebhook(db, a.id, id, " hooks.example.org ", {
+    await removeWebhook({ ...env, DB: db } as AppEnv, a.id, id, " hooks.example.org ", {
       userId: ownerId,
       ua: null,
       now: Date.now(),
     });
     const del = batches.find((s) => s.some((q) => q.includes("DELETE FROM webhooks"))) ?? [];
     expect(del.map((q) => q.trim().split(/\s+/).slice(0, 3).join(" "))).toEqual([
+      "INSERT INTO write_usage",
+      "INSERT INTO write_usage",
       "INSERT INTO auth_events",
+      "INSERT INTO auth_events",
+      "UPDATE webhooks SET",
       "DELETE FROM webhook_deliveries",
       "DELETE FROM webhooks",
     ]);
+    expect(del[2]).toContain("'webhook_removed'");
+    // The delete of the deliveries has a row limit.
+    expect(del[5]).toMatch(/LIMIT \d+/);
     expect(await webhookRow(id)).toBeNull();
     expect(await deliveryRows()).toEqual([]);
     expect(await auditRows()).toEqual([
@@ -465,7 +480,41 @@ describe("webhook routes (owner only)", () => {
     expect(await webhookRow(second.id)).toBeNull();
   });
 
-  it("turning a webhook off ends its open deliveries, so turning it on sends no old event", async () => {
+  it("answers 202 with removed false while deliveries are left, and 204 when the webhook is deleted (W8, C2)", async () => {
+    const { id } = await makeWebhook(a.id);
+    await env.DB.prepare(
+      `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?3)
+       INSERT INTO webhook_deliveries (domain_id, webhook_id, id, event_type, subject, status,
+         attempts, next_attempt_at, created_at, finished_at)
+       SELECT ?1, ?2, i, 'links.created', '{"ids":[]}', 'delivered', 1, 0, i, 1 FROM seq`,
+    )
+      .bind(a.id, id, WEBHOOK_DELETE_STEP + 1)
+      .run();
+    const del = () =>
+      admin(`/domains/${a.id}/webhooks/${id}`, {
+        method: "DELETE",
+        body: { confirm: "hooks.example.org" },
+      });
+    const first = await del();
+    expect(first.status).toBe(202);
+    expect(await first.json()).toEqual({ removed: false });
+    expect(await deliveryRows()).toHaveLength(1);
+    expect(await webhookRow(id)).toMatchObject({ active: 0, disabled_reason: "owner" });
+    // The rows of the step count in api_rows.
+    const used = await env.DB.prepare("SELECT SUM(api_rows) AS n FROM write_usage").first<number>(
+      "n",
+    );
+    expect(used).toBe(WEBHOOK_DELETE_STEP * DELIVERY_DELETE_ROWS + WEBHOOK_DELETE_ROWS);
+    expect((await del()).status).toBe(204);
+    expect(await webhookRow(id)).toBeNull();
+    expect((await auditRows()).map((r) => r.type)).toEqual([
+      "webhook_created",
+      "webhook_turned_off",
+      "webhook_removed",
+    ]);
+  });
+
+  it("turning a webhook off sends its open deliveries no more, also after it is turned on again", async () => {
     const { id } = await makeWebhook(a.id);
     await createLink(env.DB, a, { destination: "https://example.com/off" }, api);
     const res = await admin(`/domains/${a.id}/webhooks/${id}`, {
@@ -473,9 +522,12 @@ describe("webhook routes (owner only)", () => {
       body: { active: false },
     });
     expect(res.status).toBe(200);
-    expect((await deliveryRows()).map((d) => [d.status, d.last_code])).toEqual([
-      ["failed", "webhook_off"],
-    ]);
+    // The row is not ended in the request (that write has no row limit): the daily job ends
+    // it. No round takes it.
+    expect((await deliveryRows()).map((d) => [d.status, d.last_code])).toEqual([["pending", null]]);
+    const fake = receiver();
+    const later = () => testRuntime(fake, Date.now() + 86_400_000);
+    expect((await deliverDue(env as AppEnv, a.id, later()))?.claimed).toBe(0);
     // Off: a change makes no row for it.
     await createLink(env.DB, a, { destination: "https://example.com/off2" }, api);
     expect(await deliveryRows()).toHaveLength(1);
@@ -484,7 +536,18 @@ describe("webhook routes (owner only)", () => {
       body: { active: true },
     });
     expect(await on.json()).toMatchObject({ webhook: { active: true, disabled_reason: null } });
-    expect((await deliveryRows()).filter((d) => d.status === "pending")).toEqual([]);
+    // On again: the old row is still not sent, and the daily job's statement ends it.
+    expect((await deliverDue(env as AppEnv, a.id, later()))?.claimed).toBe(0);
+    expect(fake.sent).toEqual([]);
+    await endOffStatement(env.DB, "install", Date.now() + 1000, 100).run();
+    expect((await deliveryRows()).map((d) => [d.status, d.last_code])).toEqual([
+      ["failed", "webhook_off"],
+    ]);
+    expect((await auditRows()).map((r) => r.type)).toEqual([
+      "webhook_created",
+      "webhook_turned_off",
+      "webhook_turned_on",
+    ]);
   });
 
   it("lists the last 20 deliveries with no body", async () => {

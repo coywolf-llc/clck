@@ -5,7 +5,9 @@
   "compatibility_date": "2026-11-15",
   // A webhook request (`fetch()`) goes out as if from the public Internet. Without this
   // flag, a request to a host of the Worker's own zone goes straight to the zone's origin
-  // server and skips the zone's security settings (WAF, Access). Keep it.
+  // server. Keep it. It does not make WAF rules apply: Cloudflare does not run the WAF
+  // custom rules and managed rules of a zone on a Worker's request to its own zone, so do
+  // not rely on them for a webhook receiver in the zone (docs/setup.md, "URL rules").
   "compatibility_flags": ["global_fetch_strictly_public"],
 
   // Admin interface files. The build writes them to ./dist/admin.

@@ -1,6 +1,6 @@
 import { OTHER_HOSTS, TOP_REFERRER_HOSTS } from "../../shared/referrer";
 import { THRESHOLD_EVENTS_MAX } from "../budget";
-import { clickThresholdStatement } from "../webhooks/events";
+import { clickThresholdStatement, thresholdsCutStatement } from "../webhooks/events";
 import { stmt } from "./query";
 import type { StatsDim } from "./types";
 import { dueRowsSql } from "./webhook-deliveries";
@@ -65,7 +65,7 @@ export { OTHER_HOSTS, TOP_REFERRER_HOSTS };
  * 6. Only with `thresholdsAt` (the domain has a webhook that is on and has
  *    `link.click_threshold`): the click-threshold events of the day, with this time
  *    (`clickThresholdStatement()` in src/webhooks/events.ts, at most `THRESHOLD_EVENTS_MAX`
- *    rows).
+ *    rows), and a read that says whether events were cut (`thresholdsCutStatement()`).
  * 7. Sets `visitor_hash` to NULL on the raw clicks of the day, after the uniques are
  *    counted (Q70).
  * 8. `rollup_day`.
@@ -183,7 +183,10 @@ export function rollupStatements(
   );
 
   if (thresholdsAt !== undefined) {
-    out.push(clickThresholdStatement(db, domainId, day, thresholdsAt, GUARD, THRESHOLD_EVENTS_MAX));
+    out.push(
+      clickThresholdStatement(db, domainId, day, thresholdsAt, GUARD, THRESHOLD_EVENTS_MAX),
+      thresholdsCutStatement(db, domainId, day, thresholdsAt, GUARD, THRESHOLD_EVENTS_MAX),
+    );
   }
 
   out.push(

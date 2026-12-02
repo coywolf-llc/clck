@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dayOf } from "../../shared/day";
 import { handleRequest } from "../../src/app";
 import { encrypt } from "../../src/auth/crypto";
+import { REQUEST_WEBHOOK_SENDS_FREE, requestSendLimit } from "../../src/budget";
 import { findDomainById } from "../../src/db/domains";
 import type { DomainRow, WebhookRow } from "../../src/db/types";
 import { RETRY_AFTER_MS } from "../../src/db/webhook-deliveries";
@@ -38,6 +39,8 @@ import {
  */
 
 const api = { userId: null, source: "api" as const };
+/** The Workers Paid plan values: no write budget, so a request round sends up to 20. */
+const paid = { ...env, D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0" } as AppEnv;
 const HOST = "https://links.example.com";
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -126,6 +129,7 @@ describe("webhook delivery", () => {
     expect(sent.signal).toBeInstanceOf(AbortSignal);
     expect(Object.keys(sent.headers).sort()).toEqual(
       [
+        "cf-connecting-ip",
         "content-type",
         "user-agent",
         "webhook-id",
@@ -136,7 +140,14 @@ describe("webhook delivery", () => {
     );
     expect(sent.headers["content-type"]).toBe("application/json");
     expect(sent.headers["user-agent"]).toBe(USER_AGENT);
+    // Both client-address headers have the fixed address of Cloudflare's Workers (W1), and
+    // the runtime keeps them on a request.
     expect(sent.headers["x-real-ip"]).toBe(WORKERS_CLIENT_IP);
+    expect(sent.headers["cf-connecting-ip"]).toBe(WORKERS_CLIENT_IP);
+    expect(WORKERS_CLIENT_IP).toBe("2a06:98c0:3600::103");
+    const built = new Request(sent.url, { method: "POST", headers: sent.headers, body: "{}" });
+    expect(built.headers.get("CF-Connecting-IP")).toBe(WORKERS_CLIENT_IP);
+    expect(built.headers.get("X-Real-IP")).toBe(WORKERS_CLIENT_IP);
     const row = (await deliveryRows())[0];
     expect(sent.headers["webhook-id"]).toBe(`msg_${row?.id}`);
     expect(sent.headers["webhook-timestamp"]).toBe(String(Math.floor(rt.time / 1000)));
@@ -256,7 +267,7 @@ describe("webhook delivery", () => {
     expect(fake.sent).toHaveLength(6);
   });
 
-  it("turns a webhook off at once on 410, with an audit row and no user, and ends its open rows", async () => {
+  it("turns a webhook off at once on 410, with an audit row and no user, and sends no other row", async () => {
     const hook = await makeWebhook(a.id);
     await event("https://example.com/one");
     await event("https://example.com/two");
@@ -265,9 +276,10 @@ describe("webhook delivery", () => {
     // The first send got 410: the second row is not sent.
     expect(fake.sent).toHaveLength(1);
     expect(await webhookRow(hook.id)).toMatchObject({ active: 0, disabled_reason: "gone" });
+    // The other row is not ended here (that write has no row limit): the daily job ends it.
     expect((await deliveryRows()).map((r) => [r.status, r.last_code])).toEqual([
       ["failed", "410"],
-      ["failed", "webhook_off"],
+      ["pending", null],
     ]);
     const audit = await env.DB.prepare(
       "SELECT type, user_id, target FROM auth_events WHERE type = 'webhook_disabled'",
@@ -275,9 +287,12 @@ describe("webhook delivery", () => {
     expect(audit.results).toEqual([
       { type: "webhook_disabled", user_id: null, target: "hooks.example.org" },
     ]);
-    // A webhook that is off is not claimed, and gets no new row.
+    // A webhook that is off is not claimed, also after the retry time, and gets no new row.
     await event("https://example.com/three");
-    expect((await deliverDue(env as AppEnv, a.id, testRuntime(fake)))?.claimed).toBe(0);
+    expect(await deliveryRows()).toHaveLength(2);
+    const later = testRuntime(fake, Date.now() + DAY);
+    expect((await deliverDue(env as AppEnv, a.id, later))?.claimed).toBe(0);
+    expect(fake.sent).toHaveLength(1);
   });
 
   it("turns a webhook off after 3 days and at least 5 failed sends in a row, not before", async () => {
@@ -286,26 +301,36 @@ describe("webhook delivery", () => {
     const fake = receiver(() => new Response("", { status: 500 }));
     const rt = testRuntime(fake);
     // Five failures on the first day: still on.
-    await deliverDue(env as AppEnv, a.id, rt);
+    await deliverDue(paid, a.id, rt);
     rt.time += MINUTE;
-    await deliverDue(env as AppEnv, a.id, rt);
+    await deliverDue(paid, a.id, rt);
     expect(fake.sent).toHaveLength(8);
     expect(await webhookRow(hook.id)).toMatchObject({ active: 1, failures: 8 });
     // A good send starts the count again.
     rt.time += 10 * MINUTE;
     const good = receiver();
-    await deliverDue(env as AppEnv, a.id, { ...rt, fetch: good.fetch });
+    await deliverDue(paid, a.id, { ...rt, now: () => rt.time, fetch: good.fetch });
     expect(await webhookRow(hook.id)).toMatchObject({ failures: 0, failing_since: null });
     // Failures for more than 3 days: off.
     for (let i = 0; i < 6; i++) await event(`https://example.com/g${i}`);
     const start = Date.now() + 2 * MINUTE;
     rt.time = start;
-    await deliverDue(env as AppEnv, a.id, rt);
+    await deliverDue(paid, a.id, rt);
     expect(await webhookRow(hook.id)).toMatchObject({ active: 1, failing_since: start });
+    // An attempt on each day (the daily job), so the failures are in a row.
+    for (const days of [1, 2]) {
+      rt.time = start + days * DAY;
+      await deliverDue(paid, a.id, rt);
+      expect(await webhookRow(hook.id)).toMatchObject({ active: 1, failing_since: start });
+    }
     rt.time = start + 3 * DAY;
-    await deliverDue(env as AppEnv, a.id, rt);
+    await deliverDue(paid, a.id, rt);
     expect(await webhookRow(hook.id)).toMatchObject({ active: 0, disabled_reason: "failures" });
-    expect((await deliveryRows()).filter((r) => r.finished_at === null)).toEqual([]);
+    // The open rows are not ended here, and no round sends them.
+    const sent = fake.sent.length;
+    rt.time += DAY;
+    expect((await deliverDue(paid, a.id, rt))?.claimed).toBe(0);
+    expect(fake.sent).toHaveLength(sent);
   });
 
   it("sends each delivery one time when two rounds run at the same time", async () => {
@@ -328,7 +353,7 @@ describe("webhook delivery", () => {
     );
   });
 
-  it("sends at most 20 in one round, at most 4 for one webhook, oldest first", async () => {
+  it("sends at most 20 in one round without a budget, at most 4 for one webhook, oldest first, and at most 4 in all with a budget", async () => {
     for (let i = 0; i < 5; i++) await makeWebhook(a.id, { url: `https://h${i}.example.org/` });
     for (let i = 0; i < 6; i++) await event(`https://example.com/m${i}`);
     expect(await deliveryRows()).toHaveLength(30);
@@ -340,8 +365,27 @@ describe("webhook delivery", () => {
     )
       .bind(base)
       .run();
+    // With a write budget (the Free plan values): 4 sends, the oldest row of each webhook
+    // first. The rest wait for a later round or for the daily job.
+    expect(requestSendLimit({ d1WriteBudget: 90_000 })).toBe(REQUEST_WEBHOOK_SENDS_FREE);
+    expect(REQUEST_WEBHOOK_SENDS_FREE).toBe(4);
+    const few = receiver();
+    const small = await deliverDue(env as AppEnv, a.id, testRuntime(few));
+    expect(small?.claimed).toBe(4);
+    expect(few.sent).toHaveLength(4);
+    for (const s of few.sent) {
+      expect(JSON.parse(s.body).data.links[0].destination).toBe("https://example.com/m0");
+    }
+    await env.DB.prepare(
+      `UPDATE webhook_deliveries SET status = 'pending', attempts = 0, finished_at = NULL,
+         first_attempt_at = NULL, last_code = NULL, next_attempt_at = ?1`,
+    )
+      .bind(base)
+      .run();
+
+    expect(requestSendLimit({ d1WriteBudget: 0 })).toBe(REQUEST_SEND_LIMIT);
     const fake = receiver();
-    const round = await deliverDue(env as AppEnv, a.id, testRuntime(fake));
+    const round = await deliverDue(paid, a.id, testRuntime(fake));
     expect(round?.claimed).toBe(REQUEST_SEND_LIMIT);
     expect(fake.sent).toHaveLength(20);
     const byHost = new Map<string, string[]>();

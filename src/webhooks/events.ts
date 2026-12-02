@@ -7,6 +7,7 @@ import {
 } from "../../shared/webhook-events";
 import { stmt } from "../db/query";
 import type { LinkRow } from "../db/types";
+import { TEST_HOLD_AT } from "../db/webhook-deliveries";
 import { hasEventSql } from "../db/webhooks";
 
 /**
@@ -240,7 +241,11 @@ export function linksDeletedStatement(
   );
 }
 
-/** The `webhook.test` event of one webhook that is on ("Send test event"). */
+/**
+ * The `webhook.test` event of one webhook that is on ("Send test event"). Its
+ * `next_attempt_at` is `TEST_HOLD_AT`, so it is never due: only the claim of the request that
+ * made it takes it, and the round of another request cannot send it first.
+ */
 export function testEventStatement(
   db: D1Database,
   domainId: number,
@@ -251,7 +256,7 @@ export function testEventStatement(
   return stmt(
     db,
     `${INSERT}
-     SELECT w.domain_id, w.id, ?3, 'webhook.test', '{}', 'pending', 0, ?4, ?4
+     SELECT w.domain_id, w.id, ?3, 'webhook.test', '{}', 'pending', 0, ${TEST_HOLD_AT}, ?4
      FROM webhooks w WHERE w.domain_id = ?1 AND w.id = ?2 AND w.active = 1`,
     domainId,
     webhookId,
@@ -305,7 +310,25 @@ export function clickThresholdStatement(
        json_object('link_id', x.link_id, 'threshold', x.threshold, 'clicks', x.clicks,
                    'day', CAST(?2 AS INTEGER)),
        'pending', 0, ?3, ?3
-     FROM (
+     ${thresholdCandidatesSql(guard)}
+     ORDER BY x.threshold DESC, x.link_id, w.id
+     LIMIT CAST(?5 AS INTEGER)
+     ON CONFLICT DO NOTHING`,
+    domainId,
+    day,
+    now,
+    JSON.stringify(CLICK_THRESHOLDS),
+    Math.max(0, Math.trunc(limit)),
+  );
+}
+
+/**
+ * SQL: `FROM` and `WHERE` of the click-threshold events of a domain-day that have no row yet:
+ * a link `x` that passed a threshold on the day, and a webhook `w` of the domain that is on
+ * and has the event. `?1` the domain, `?2` the day, `?4` the thresholds as a JSON list.
+ */
+function thresholdCandidatesSql(guard: string): string {
+  return `FROM (
        SELECT d.link_id, t.key AS n, t.value AS threshold, lt.sort_clicks AS clicks
        FROM (SELECT DISTINCT c.link_id FROM clicks c
              WHERE c.domain_id = ?1 AND c.day = ?2 AND ${guard}) d
@@ -322,10 +345,37 @@ export function clickThresholdStatement(
      WHERE w.domain_id = ?1 AND w.active = 1 AND ${hasEventSql("w", "'link.click_threshold'")}
        AND NOT EXISTS (SELECT 1 FROM webhook_deliveries e
                        WHERE e.domain_id = ?1 AND e.webhook_id = w.id
-                         AND e.id = ${thresholdIdSql("x.link_id", "x.n")})
-     ORDER BY x.threshold DESC, x.link_id, w.id
-     LIMIT CAST(?5 AS INTEGER)
-     ON CONFLICT DO NOTHING`,
+                         AND e.id = ${thresholdIdSql("x.link_id", "x.n")})`;
+}
+
+/**
+ * Reads whether `clickThresholdStatement()` cut the events of a domain-day at `limit` rows:
+ * `cut` is 1 when an event is left that got no row. It runs right after that statement, in
+ * the same batch, with the same values. A day that made exactly `limit` events is not cut.
+ *
+ * The events that are left are looked for (one more read of the day's links) only when the
+ * statement wrote `limit` rows or more for the day. Those rows are counted first, from the
+ * index of each webhook's deliveries: they have the time `now` and the day in their subject.
+ */
+export function thresholdsCutStatement(
+  db: D1Database,
+  domainId: number,
+  day: number,
+  now: number,
+  guard: string,
+  limit: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT CASE WHEN (
+         SELECT COUNT(*) FROM webhooks h
+         CROSS JOIN webhook_deliveries n
+         WHERE h.domain_id = ?1 AND n.domain_id = ?1 AND n.webhook_id = h.id
+           AND n.created_at = ?3 AND n.event_type = 'link.click_threshold'
+           AND json_extract(n.subject, '$.day') = CAST(?2 AS INTEGER)
+       ) >= CAST(?5 AS INTEGER)
+       THEN EXISTS (SELECT 1 ${thresholdCandidatesSql(guard)})
+       ELSE 0 END AS cut`,
     domainId,
     day,
     now,

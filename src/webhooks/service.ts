@@ -7,19 +7,24 @@ import {
   type WebhookEvent,
 } from "../../shared/webhook-events";
 import { decrypt, encrypt } from "../auth/crypto";
+import { type UsageNumbers, usedRows } from "../budget";
 import { readConfig } from "../config";
 import type { WebhookDeliveryRow, WebhookRow } from "../db/types";
 import { deliveryResultStatement, recentDeliveries } from "../db/webhook-deliveries";
 import {
   changeWebhookStatements,
+  DELIVERY_DELETE_ROWS,
   deleteWebhookStatements,
+  deliveryCountStatement,
   findWebhook,
   insertWebhookStatements,
   listWebhooks,
+  WEBHOOK_DELETE_ROWS,
+  WEBHOOK_DELETE_STEP,
   type WebhookAudit,
   type WebhookChanges,
 } from "../db/webhooks";
-import { addApiRows, apiBudgetGate } from "../db/write-usage";
+import { addApiRows, apiBudgetGate, readUsage } from "../db/write-usage";
 import type { AppEnv } from "../env";
 import { budgetReached } from "../links/create-many";
 import { ServiceError } from "../links/service";
@@ -43,7 +48,10 @@ import { checkUrlForSave } from "./url";
  * - The URL is stored encrypted too (context `webhook-url:<id>`), because it can hold a token.
  *   `host` is in clear text. The full URL is only in `getWebhookWithUrl()`, for a fresh owner
  *   session. No other answer and no log has the URL or the secret.
- * - Every change writes its `auth_events` row first, in the same batch.
+ * - Every change writes its `auth_events` rows first, in the same batch: one for each kind of
+ *   change (a new name, a new URL, new events, on, off, a new secret).
+ * - No change writes a number of rows that depends on the deliveries of the webhook, except
+ *   the delete, which goes in steps that fit in the write budget.
  */
 
 export interface WebhookView {
@@ -239,9 +247,10 @@ export function changeNeedsFresh(body: Record<string, unknown>): boolean {
 const CHANGE_KEYS = ["name", "url", "events", "active"] as const;
 
 /**
- * A change of a webhook: `name`, `url`, `events`, `active` (on or off). Turning it off ends
- * its open deliveries. Turning it on starts the failure count again. The route checks the
- * fresh session for the keys of `changeNeedsFresh()`.
+ * A change of a webhook: `name`, `url`, `events`, `active` (on or off). A webhook that is off
+ * gets no send, and after it is turned on again it never gets the events from before: the
+ * daily job ends those (`webhook_off`). Turning it on starts the failure count again. The
+ * route checks the fresh session for the keys of `changeNeedsFresh()`.
  */
 export async function changeWebhook(
   env: AppEnv,
@@ -275,9 +284,9 @@ export async function changeWebhook(
     throw new ServiceError(400, "invalid_request", "Name a change: name, url, events, or active.");
   }
   const results = await env.DB.batch<WebhookRow>(
-    changeWebhookStatements(env.DB, domainId, id, changes, "webhook_changed", audit),
+    changeWebhookStatements(env.DB, domainId, id, changes, audit),
   );
-  const row = results[1]?.results[0];
+  const row = results[results.length - 1]?.results[0];
   if (!row) throw notFound();
   return webhookView(row);
 }
@@ -298,27 +307,33 @@ export async function newWebhookSecret(
       domainId,
       id,
       { secretEncrypted: await encrypt(env, secret, `webhook-secret:${id}`) },
-      "webhook_secret_made",
       audit,
     ),
   );
-  const row = results[1]?.results[0];
+  const row = results[results.length - 1]?.results[0];
   if (!row) throw notFound();
   return { webhook: webhookView(row), secret };
 }
 
 /**
  * Deletes a webhook and its deliveries (Q95). The owner types the host of the webhook, and it
- * must be the host exactly. An empty text never passes. The `webhook_removed` row is the first
- * statement of the batch.
+ * must be the host exactly. An empty text never passes.
+ *
+ * A request deletes at most `WEBHOOK_DELETE_STEP` deliveries, and with a write budget only as
+ * many as fit in what is left of the full `D1_WRITE_BUDGET` today. Its rows count in
+ * `api_rows` (Q79). The answer is `true` when the webhook is deleted. It is `false` when
+ * deliveries are left: the webhook is then off, and the same request again deletes the next
+ * step. 429 when not one delivery fits in the budget. The `webhook_removed` row is written
+ * first in the batch that deletes the webhook (src/db/webhooks.ts).
  */
 export async function removeWebhook(
-  db: D1Database,
+  env: AppEnv,
   domainId: number,
   id: number,
   confirm: unknown,
   audit: WebhookAudit,
-): Promise<void> {
+): Promise<boolean> {
+  const db = env.DB;
   const row = await findWebhook(db, domainId, id);
   if (!row) throw notFound();
   const typed = typeof confirm === "string" ? confirm.trim() : "";
@@ -330,8 +345,37 @@ export async function removeWebhook(
       "confirm",
     );
   }
-  const results = await db.batch(deleteWebhookStatements(db, domainId, id, audit));
-  if ((results[results.length - 1]?.meta.changes ?? 0) === 0) throw notFound();
+  const day = dayOf(audit.now);
+  const budget = readConfig(env).d1WriteBudget;
+  const [counted, usage] = await db.batch([
+    deliveryCountStatement(db, domainId, id, WEBHOOK_DELETE_STEP),
+    readUsage(db, day),
+  ]);
+  const n = (counted?.results[0] as { n?: unknown } | undefined)?.n;
+  let take = typeof n === "number" ? Math.min(n, WEBHOOK_DELETE_STEP) : WEBHOOK_DELETE_STEP;
+  if (budget > 0) {
+    const left = budget - usedRows(usage?.results[0] as UsageNumbers | undefined);
+    const fit = Math.floor((left - WEBHOOK_DELETE_ROWS) / DELIVERY_DELETE_ROWS);
+    if (fit < 0 || (fit === 0 && take > 0)) throw budgetReached(audit.now);
+    take = Math.min(take, fit);
+  }
+  const count = {
+    rows: take * DELIVERY_DELETE_ROWS + WEBHOOK_DELETE_ROWS,
+    copies: [],
+    domainId,
+  };
+  let results: D1Result[];
+  try {
+    results = await db.batch([
+      apiBudgetGate(db, day, { kind: "full", budget }, count),
+      addApiRows(db, day, count),
+      ...deleteWebhookStatements(db, domainId, id, take, audit),
+    ]);
+  } catch (e) {
+    if (e instanceof Error && /constraint failed/i.test(e.message)) throw budgetReached(audit.now);
+    throw e;
+  }
+  return (results[results.length - 1]?.meta.changes ?? 0) > 0;
 }
 
 export interface TestResult {
@@ -379,11 +423,12 @@ export async function sendTestEvent(
     if (e instanceof Error && /constraint failed/i.test(e.message)) throw budgetReached(now);
     throw e;
   }
+  // Only this claim takes the row: it is never due for another round (`TEST_HOLD_AT`).
   const round = await deliverDue(env, domainId, runtime, { webhookId: id, id: eventId });
   const outcome = round?.outcomes.find((o) => o.webhookId === id && o.id === eventId);
   if (!outcome) {
-    // Not sent: the webhook went off, or the budget was used in between. The row is not sent
-    // later: a test is tried one time.
+    // Not sent: the webhook went off or changed, or the budget was used in between. The row
+    // is not sent later: a test is tried one time.
     await deliveryResultStatement(
       env.DB,
       { domainId, webhookId: id, id: eventId, code: "not_sent", status: "failed" },

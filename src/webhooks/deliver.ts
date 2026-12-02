@@ -1,6 +1,7 @@
 import { dayOf } from "../../shared/day";
 import { WEBHOOK_BODY_MAX } from "../../shared/webhook-events";
 import { decrypt } from "../auth/crypto";
+import { REQUEST_WEBHOOK_SENDS, requestSendLimit } from "../budget";
 import { readConfig } from "../config";
 import type { LinkRow, WebhookRow } from "../db/types";
 import {
@@ -12,9 +13,11 @@ import {
   installHostsStatement,
   linksForStatement,
   MAX_ATTEMPTS,
+  releaseStatement,
   tagsForStatement,
   type WebhookRound,
   webhookRoundStatements,
+  webhookStatesStatement,
   webhooksForStatement,
 } from "../db/webhook-deliveries";
 import { addApiRows } from "../db/write-usage";
@@ -35,8 +38,18 @@ import { checkUrlForSend, installHosts } from "./url";
  * 3. For each claimed row: decrypt the URL and the secret, run the URL rules again, build the
  *    body from the link rows as they are now, sign it, and send it. The rows of one webhook go
  *    one after the other, oldest first. Up to `PARALLEL_WEBHOOKS` webhooks at the same time.
+ *    Before a send, when the last read of the webhooks is more than `STATE_FRESH_MS` old, one
+ *    small statement reads `active` and `updated_at` of the round's webhooks again: a webhook
+ *    that was turned off, deleted, or changed since gets no more sends of this round. Sends
+ *    start only in the first `SEND_WINDOW_MS` of the round, so every send has ended before
+ *    the first retry time (1 minute) lets another round take the same row.
  * 4. One batch writes the results, the webhook rows, and (in a request) the rows of the round
- *    in `write_usage.api_rows` (Q79).
+ *    in `write_usage.api_rows` (Q79). It also gives back the claimed rows that were not sent
+ *    because the time was up or the webhook changed: their attempt is not counted.
+ *
+ * A row of a webhook that is off is not sent and not ended here: the daily job ends such rows
+ * in limited steps. A `link.click_threshold` row of a link that was deleted since ends without
+ * a send (`link_deleted`).
  *
  * The request has a fixed set of headers. It has no cookie, no `Authorization`, and no header
  * of the request that started it. `redirect: "manual"`: a 3xx answer is a failure (`redirect`)
@@ -55,20 +68,39 @@ export type SendCode =
   | "secret_error"
   | "expired"
   | "webhook_off"
+  // A click-threshold event of a link that was deleted before the send. Never sent.
+  | "link_deleted"
   // A test event that was not sent (the webhook went off, or the budget was used in between).
   | "not_sent";
 
 /** The time limit of one send (Q97). */
 export const SEND_TIMEOUT_MS = 5_000;
 
-/** The most sends of one round in a request. The Free plan allows 50 requests to other hosts. */
-export const REQUEST_SEND_LIMIT = 20;
+/**
+ * The most sends of one round in a request, without a write budget (`D1_WRITE_BUDGET=0`, the
+ * Workers Paid plan values). With a budget it is 4: see `requestSendLimit()` in src/budget.ts.
+ */
+export const REQUEST_SEND_LIMIT = REQUEST_WEBHOOK_SENDS;
 
 /**
- * The most sends to one webhook in one round. They go one after the other, so 4 sends of 5
- * seconds stay inside the 30 seconds of `waitUntil()`.
+ * The most sends to one webhook in one round of a request. They go one after the other, so 4
+ * sends of 5 seconds stay inside the 30 seconds of `waitUntil()`.
  */
 export const PER_WEBHOOK_LIMIT = 4;
+
+/**
+ * A send starts only this long after the claim of its round. The time limit of a send is 5
+ * seconds, so every send has ended 55 seconds after the claim. The first retry time of a
+ * claimed row is 60 seconds after the claim: no other round takes a row while it is sent.
+ */
+export const SEND_WINDOW_MS = 50_000;
+
+/**
+ * Before a send, the round reads `active` and `updated_at` of its webhooks again when its last
+ * read is older than this. So a webhook that the owner turned off, deleted, or gave a new URL
+ * gets at most the send that is on its way and the sends of the next second.
+ */
+export const STATE_FRESH_MS = 1_000;
 
 /** Webhooks sent to at the same time. Workers allow 6 open connections. */
 export const PARALLEL_WEBHOOKS = 5;
@@ -82,23 +114,42 @@ export const DELIVERY_ROWS = 5;
 export const USER_AGENT = "CLCK-Webhooks/1";
 
 /**
- * The address that every webhook request names as its client, in `X-Real-IP`: the address of
- * Cloudflare's Workers. Cloudflare gives a request to another zone this client address. For
- * a receiver in the same zone as the Worker, Cloudflare takes the client address that the
- * receiver sees from `X-Real-IP`, which would otherwise be the address of the person whose
- * request started the send. Setting it to this fixed value keeps the address of every person
- * out of every webhook request. This file never reads an IP header: the value is a constant.
+ * The address that every webhook request names as its client, in `X-Real-IP` and in
+ * `CF-Connecting-IP`: the address of Cloudflare's Workers. Cloudflare gives a request to
+ * another Cloudflare zone this client address. For a receiver in the same zone as the Worker,
+ * Cloudflare takes the client address that the receiver sees from `X-Real-IP`, which would
+ * otherwise be the address of the person whose request started the send. For a receiver that
+ * is not behind Cloudflare, the Worker controls both headers. Setting both to this fixed value
+ * keeps the address of every person out of every webhook request. This file never reads a
+ * header: the value is a constant.
  * Source: https://developers.cloudflare.com/fundamentals/reference/http-headers/
  */
 export const WORKERS_CLIENT_IP = "2a06:98c0:3600::103";
 
+/**
+ * The headers of every webhook request besides the signature. No cookie, no `Authorization`,
+ * and nothing from the request that started the send.
+ */
+const FIXED_HEADERS = {
+  "Content-Type": "application/json",
+  "User-Agent": USER_AGENT,
+  "X-Real-IP": WORKERS_CLIENT_IP,
+  "CF-Connecting-IP": WORKERS_CLIENT_IP,
+} as const;
+
 /** The clock, the random source, and `fetch` of the webhook code. Tests replace them. */
 export interface WebhookRuntime {
+  /** The time of the claim: a row is due, or past its expiry, at this time. */
   now(): number;
   /**
+   * The clock that moves during a round. Default `now()`. The next attempt of a claimed row
+   * counts from it, and so do the time limits of a round. The daily job keeps one `now()` for
+   * its claims (the start of its run), and this is the clock of its run.
+   */
+  clock?(): number;
+  /**
    * The time in `webhook-timestamp`, which a receiver compares with its own clock. Default
-   * `now()`. The daily job keeps one time for its claims (the start of its run) and signs
-   * with the real clock.
+   * `clock()`. The daily job signs with the real clock.
    */
   signedAt?(): number;
   bytes(n: number): Uint8Array<ArrayBuffer>;
@@ -125,7 +176,10 @@ export interface DeliveryOutcome extends DeliveryResult {
 export interface RoundResult {
   /** Rows that the claim took. */
   claimed: number;
+  /** The attempts whose result was written. A row that was finished or gone has none. */
   outcomes: DeliveryOutcome[];
+  /** Claimed rows that were not sent and are due again (the time was up, or the webhook changed). */
+  released: number;
   /** The results of `RoundOptions.before`. */
   before: D1Result[];
 }
@@ -138,8 +192,14 @@ export interface RoundOptions {
   budget: number;
   /** In a request: add the rows of the round to `write_usage.api_rows`. */
   countApiRows: boolean;
-  /** Only this delivery ("Send test event"). */
+  /** Only this `webhook.test` delivery ("Send test event"). */
   only?: { webhookId: number; id: number };
+  /**
+   * True when the round may make one more D1 call to read its webhooks again (the daily job
+   * has a limit of calls). Default: always. When it is false and the last read is too old,
+   * the sends that are left wait for a later round.
+   */
+  canRead?: () => boolean;
   /**
    * Statements that run in the batch of the claim, before it (the daily job's expiry and its
    * count of due rows). Their results are in `RoundResult.before`.
@@ -164,19 +224,25 @@ function rows<T>(result: D1Result | undefined): T[] {
 
 const key = (domainId: number, id: number) => `${domainId}:${id}`;
 
+/** `active` and `updated_at` of a webhook, as the round last read them. */
+type HookState = Pick<WebhookRow, "active" | "updated_at">;
+
 /**
  * One delivery round. Throws only on a D1 error. `deliverDue()` is the version for a request,
  * which never throws.
  */
 export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Promise<RoundResult> {
   const db = env.DB;
+  const clock = () => o.runtime.clock?.() ?? o.runtime.now();
   const claimedAt = o.runtime.now();
+  const startedAt = clock();
   const before = o.before ?? [];
   const first = await batch([
     ...before,
     claimStatement(db, {
       scope: o.scope,
       now: claimedAt,
+      retryFrom: startedAt,
       limit: o.limit,
       perWebhook: o.perWebhook,
       budget: o.budget,
@@ -187,7 +253,7 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
   ]);
   const head = first.slice(0, before.length);
   const claimed = rows<ClaimedDelivery>(first[before.length]);
-  if (claimed.length === 0) return { claimed: 0, outcomes: [], before: head };
+  if (claimed.length === 0) return { claimed: 0, outcomes: [], released: 0, before: head };
 
   // The read: webhooks, hostnames, links, tags.
   const hookPairs = new Map<string, [number, number]>();
@@ -196,6 +262,7 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
     hookPairs.set(key(d.domain_id, d.webhook_id), [d.domain_id, d.webhook_id]);
     for (const id of subjectLinkIds(d)) linkPairs.set(key(d.domain_id, id), [d.domain_id, id]);
   }
+  let statesAt = clock();
   const [hooks, domains, links, tags] = await batch([
     webhooksForStatement(db, [...hookPairs.values()]),
     installHostsStatement(db),
@@ -213,7 +280,8 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
     tagsOf.set(k, [...(tagsOf.get(k) ?? []), t.tag]);
   }
 
-  // Each claimed row with its webhook. A row whose webhook was deleted since is gone too.
+  // Each claimed row with its webhook. A row whose webhook was deleted since is gone too. A
+  // row whose webhook is off now is not sent: it waits for the daily job to end it.
   // The URL and the secret of each webhook are decrypted one time.
   const targets = new Map<string, Target>();
   // The rows of one event for each webhook have the same body: it is made one time.
@@ -222,7 +290,7 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
   for (const delivery of claimed) {
     const k = key(delivery.domain_id, delivery.webhook_id);
     const hook = hookOf.get(k);
-    if (!hook) continue;
+    if (hook?.active !== 1) continue;
     if (!targets.has(k)) targets.set(k, await targetOf(env, hook));
     prepared.push({
       delivery,
@@ -246,15 +314,59 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
       (a, b) => a.delivery.created_at - b.delivery.created_at || a.delivery.id - b.delivery.id,
     );
   }
+
+  // The state of the round's webhooks, read again when it is older than STATE_FRESH_MS. One
+  // read serves every queue that waits for it. A read that fails, or that the caller has no
+  // call for, answers false: nothing more is sent on a state that may be old.
+  let states = new Map<string, HookState>(hookOf);
+  let reading: Promise<boolean> | null = null;
+  const freshStates = (): Promise<boolean> => {
+    if (clock() - statesAt <= STATE_FRESH_MS) return Promise.resolve(true);
+    if (reading) return reading;
+    if (o.canRead && !o.canRead()) return Promise.resolve(false);
+    const at = clock();
+    reading = batch([webhookStatesStatement(db, [...hookPairs.values()])])
+      .then(([read]) => {
+        states = new Map(
+          rows<HookState & { domain_id: number; id: number }>(read).map((h) => [
+            key(h.domain_id, h.id),
+            h,
+          ]),
+        );
+        statesAt = at;
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => {
+        reading = null;
+      });
+    return reading;
+  };
+
   const outcomes = new Map<Prepared, DeliveryOutcome>();
+  /** Claimed rows that were not sent and go back: their attempt is not counted. */
+  const released: Prepared[] = [];
   const lists = [...queues.values()];
   const workers = Array.from({ length: Math.min(PARALLEL_WEBHOOKS, lists.length) }, async () => {
     for (let list = lists.shift(); list; list = lists.shift()) {
-      for (const p of list) {
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i] as Prepared;
+        // The time of the round is up, or the state of the webhook cannot be read again.
+        if (clock() - startedAt > SEND_WINDOW_MS || !(await freshStates())) {
+          released.push(...list.slice(i));
+          break;
+        }
+        const state = states.get(key(p.hook.domain_id, p.hook.id));
+        // Deleted (its rows are gone), or off (its rows wait for the daily job to end them).
+        if (state?.active !== 1) break;
+        // Changed (a new URL, secret, or event list): the rows go with the next round.
+        if (state.updated_at !== p.hook.updated_at) {
+          released.push(...list.slice(i));
+          break;
+        }
         const outcome = await attempt(p, o.runtime);
         outcomes.set(p, outcome);
-        // 410: the receiver is gone. The webhook is turned off, and its other rows end
-        // without a send (`webhook_off`).
+        // 410: the receiver is gone. The webhook is turned off, and its other rows are not sent.
         if (outcome.httpStatus === 410) break;
       }
     }
@@ -271,6 +383,8 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
     if (!outcome) continue;
     done.push(outcome);
     statements.push(deliveryResultStatement(db, outcome, now));
+    // An event that was never sent says nothing about the receiver.
+    if (NO_SEND_CODES.includes(outcome.code)) continue;
     const k = key(p.hook.domain_id, p.hook.id);
     const round = rounds.get(k) ?? {
       domainId: p.hook.domain_id,
@@ -285,6 +399,7 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
     rounds.set(k, round);
   }
   for (const round of rounds.values()) statements.push(...webhookRoundStatements(db, round, now));
+  for (const p of released) statements.push(releaseStatement(db, p.delivery, claimedAt));
   if (o.countApiRows) {
     statements.push(
       addApiRows(db, dayOf(now), {
@@ -294,8 +409,17 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
       }),
     );
   }
-  if (statements.length > 0) await batch(statements);
-  return { claimed: claimed.length, outcomes: done, before: head };
+  if (statements.length === 0) {
+    return { claimed: claimed.length, outcomes: [], released: 0, before: head };
+  }
+  const written = await batch(statements);
+  return {
+    claimed: claimed.length,
+    // A row that was finished or deleted during its send has no result: it is not reported.
+    outcomes: done.filter((_, i) => (written[i]?.meta?.changes ?? 0) > 0),
+    released: released.length,
+    before: head,
+  };
 }
 
 /** Decrypts, checks, builds, and signs one attempt, or returns the code that ends it. */
@@ -306,6 +430,12 @@ function prepare(
   bodies: Map<string, string | null>,
   ctx: Parameters<typeof renderBody>[1],
 ): Prepared["send"] {
+  // A click threshold of a link that was deleted after the rollup made the event: no send.
+  if (delivery.event_type === "link.click_threshold") {
+    const [id] = subjectLinkIds(delivery);
+    const link = id === undefined ? undefined : ctx.link(id);
+    if (!link || link.deleted_at !== null) return { code: "link_deleted" };
+  }
   if (!target) return { code: "secret_error" };
   const check = checkUrlForSend(target.url, hosts);
   if (!check.ok) return { code: "blocked_url" };
@@ -342,7 +472,10 @@ async function targetOf(env: AppEnv, hook: WebhookRow): Promise<Target> {
 }
 
 /** Codes that end a delivery at once: another attempt cannot go better. */
-const FINAL_CODES: readonly string[] = ["blocked_url", "too_large"];
+const FINAL_CODES: readonly string[] = ["blocked_url", "too_large", "link_deleted"];
+
+/** Codes of an event that ends without a send and without a fault of the webhook. */
+const NO_SEND_CODES: readonly string[] = ["link_deleted"];
 
 /** Sends one attempt and returns its outcome. Never throws. */
 async function attempt(p: Prepared, runtime: WebhookRuntime): Promise<DeliveryOutcome> {
@@ -354,12 +487,10 @@ async function attempt(p: Prepared, runtime: WebhookRuntime): Promise<DeliveryOu
   } else {
     try {
       const id = messageId(d.id);
-      const timestamp = Math.floor((runtime.signedAt?.() ?? runtime.now()) / 1000);
+      const signedAt = runtime.signedAt?.() ?? runtime.clock?.() ?? runtime.now();
       const headers = {
-        "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
-        "X-Real-IP": WORKERS_CLIENT_IP,
-        ...(await signatureHeaders(p.send.secret, id, timestamp, p.send.body)),
+        ...FIXED_HEADERS,
+        ...(await signatureHeaders(p.send.secret, id, Math.floor(signedAt / 1000), p.send.body)),
       };
       const res = await runtime.fetch(p.send.url, {
         method: "POST",
@@ -398,9 +529,9 @@ async function attempt(p: Prepared, runtime: WebhookRuntime): Promise<DeliveryOu
 }
 
 /**
- * One round for a domain, in a request: at most `REQUEST_SEND_LIMIT` sends, counted in
- * `api_rows`, and nothing when the full `D1_WRITE_BUDGET` would be passed (the rows then wait
- * for the daily job). Never throws, never logs: null on any error.
+ * One round for a domain, in a request: at most `requestSendLimit()` sends (src/budget.ts),
+ * counted in `api_rows`, and nothing when the full `D1_WRITE_BUDGET` would be passed (the rows
+ * then wait for the daily job). Never throws, never logs: null on any error.
  */
 export async function deliverDue(
   env: AppEnv,
@@ -409,11 +540,13 @@ export async function deliverDue(
   only?: { webhookId: number; id: number },
 ): Promise<RoundResult | null> {
   try {
+    const config = readConfig(env);
     return await runRound(env, (s) => env.DB.batch(s), {
       scope: { domainId },
-      limit: REQUEST_SEND_LIMIT,
+      // A test event is one send.
+      limit: only ? 1 : requestSendLimit(config),
       perWebhook: PER_WEBHOOK_LIMIT,
-      budget: readConfig(env).d1WriteBudget,
+      budget: config.d1WriteBudget,
       countApiRows: true,
       runtime,
       ...(only ? { only } : {}),

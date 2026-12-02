@@ -47,7 +47,11 @@ export type AuthEventType =
   // Webhooks (docs/plan-phase-3.md): the target is the host of the webhook URL, never the
   // full URL and never the secret. `webhook_disabled` is written by the app (no user).
   | "webhook_created"
-  | "webhook_changed"
+  | "webhook_renamed"
+  | "webhook_url_changed"
+  | "webhook_events_changed"
+  | "webhook_turned_on"
+  | "webhook_turned_off"
   | "webhook_secret_made"
   | "webhook_removed"
   | "webhook_disabled";

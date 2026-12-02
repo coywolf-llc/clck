@@ -117,16 +117,19 @@ export function webhookRoutes(app: AdminApp): void {
   });
 
   // Delete: `{ "confirm": "<host of the webhook>" }`. The audit row is written first (Q95).
+  // 204 when the webhook is deleted. 202 with `{ "removed": false }` when deliveries are
+  // left: a request deletes a limited number of rows, and the same request again goes on.
   app.delete("/domains/:domainId/webhooks/:webhookId", requireOwner, async (c) => {
     const body = await jsonBody(c.req.raw);
     onlyKnownFields(body, ["confirm"]);
-    await removeWebhook(
-      c.env.DB,
+    const removed = await removeWebhook(
+      c.env,
       c.get("domain").id,
       id(c.req.param("webhookId")),
       body.confirm,
       audit(c),
     );
+    if (!removed) return json({ removed: false }, 202);
     return new Response(null, { status: 204 });
   });
 }

@@ -211,6 +211,38 @@ export const JOB_WEBHOOK_SENDS = 40;
  */
 export const JOB_WEBHOOK_SENDS_FREE = 4;
 
+/**
+ * The most sends to one webhook in one round of the daily job. They go one after the other,
+ * and 10 sends of 5 seconds end inside the time in which a round may start a send
+ * (`SEND_WINDOW_MS` in src/webhooks/deliver.ts).
+ */
+export const JOB_SENDS_PER_WEBHOOK = 10;
+
+/**
+ * Webhook sends of one round in a request (the first attempt, in `waitUntil()`), without a
+ * write budget (`D1_WRITE_BUDGET=0`, the Workers Paid plan values).
+ */
+export const REQUEST_WEBHOOK_SENDS = 20;
+
+/**
+ * Webhook sends of one round in a request with a write budget (the Workers Free plan values).
+ * The Free plan gives a request 10 ms of CPU time, and the sends of a round in `waitUntil()`
+ * use the CPU time of the request that started them: two AES-GCM decrypts, the body, and the
+ * HMAC signature for each send. Measured in Node.js on 2026-12-02 (docs/plan-phase-3.md,
+ * "Phase 3 report"): the round's own JavaScript, with full-size bodies (25 links, about 67 KB)
+ * and each send to another webhook, took 0.5 ms with 1 send, 1.2 ms with 4, and 4.4 ms with 20
+ * (the median of warm runs). The first round of a new process took 2.2 ms with 1 send, 3.5 ms
+ * with 4, and 9.0 ms with 20. Cloudflare's servers can be 2 to 3 times slower, so a round
+ * stays under about 2 ms here. The events that are left go with the round of a later request
+ * or with the daily job.
+ */
+export const REQUEST_WEBHOOK_SENDS_FREE = 4;
+
+/** The most sends of one round in a request (see the two numbers above). */
+export function requestSendLimit(config: Pick<Config, "d1WriteBudget">): number {
+  return config.d1WriteBudget === 0 ? REQUEST_WEBHOOK_SENDS : REQUEST_WEBHOOK_SENDS_FREE;
+}
+
 /** The most webhook sends in one round of the daily job (see the two numbers above). */
 export function jobWebhookSends(config: Pick<Config, "d1WriteBudget">): number {
   return config.d1WriteBudget === 0 ? JOB_WEBHOOK_SENDS : JOB_WEBHOOK_SENDS_FREE;

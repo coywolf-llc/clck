@@ -839,6 +839,13 @@ describe("migrations over a database with data", () => {
     expect(usage.results.length).toBeGreaterThan(0);
     for (const row of usage.results) expect(row).toMatchObject({ api_rows: 0 });
 
+    // 0010: a webhook from before has no `active_since`, so none of its events is too old.
+    const hooks = await env.DB.prepare("SELECT id, active_since FROM webhooks ORDER BY id").all();
+    expect(hooks.results).toEqual([
+      { id: 7, active_since: null },
+      { id: 900_719_925_474, active_since: null },
+    ]);
+
     // 0009: a delivery needs its webhook, and deleting a webhook deletes its deliveries.
     await expect(
       env.DB.prepare(

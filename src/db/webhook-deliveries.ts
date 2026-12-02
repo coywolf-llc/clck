@@ -26,12 +26,37 @@ export const EXPIRE_AFTER_MS = 3 * 86_400_000;
 export const DISABLE_AFTER_MS = 3 * 86_400_000;
 export const DISABLE_AFTER_FAILURES = 5;
 
+/**
+ * The failures of a webhook count in a row only while its attempts are at most this far apart:
+ * 25 hours, one run of the daily job and an hour. After a longer time without an attempt, the
+ * next failure starts `failures` and `failing_since` again, so one failure after a quiet month
+ * does not turn a webhook off.
+ */
+export const FAILURE_GAP_MS = 25 * 3_600_000;
+
+/**
+ * The `next_attempt_at` of a new `webhook.test` row: the largest time of a JavaScript date.
+ * No round takes the row as due. Only the claim of its own "Send test event" request takes it.
+ */
+export const TEST_HOLD_AT = 8_640_000_000_000_000;
+
+/** A `webhook.test` row that its request never claimed ends after this long (`not_sent`). */
+export const TEST_KEEP_MS = 3_600_000;
+
 /** The scope of a claim: one domain (a request), or every domain (the daily job). */
 export type ClaimScope = { domainId: number } | "install";
 
 export interface ClaimOptions {
   scope: ClaimScope;
+  /** The time of the due and expiry comparison, and of `first_attempt_at`. */
   now: number;
+  /**
+   * The real clock at the claim: `next_attempt_at` is this time plus the retry delay. Default
+   * `now`. The daily job compares with the fixed start of its run (`now`), which can be
+   * minutes old, so a `next_attempt_at` from `now` could be due again while the job still
+   * sends the row.
+   */
+  retryFrom?: number;
   /** The most rows of the claim. */
   limit: number;
   /** The most rows of one webhook in the claim, so the sends of one webhook fit in time. */
@@ -47,7 +72,7 @@ export interface ClaimOptions {
   day: number;
   /** Rows that one delivery costs, for the budget. */
   rowsEach: number;
-  /** Only this delivery ("Send test event"). */
+  /** Only this `webhook.test` delivery ("Send test event"). */
   only?: { webhookId: number; id: number };
 }
 
@@ -58,21 +83,32 @@ export type ClaimedDelivery = Pick<
 >;
 
 /**
- * SQL: `FROM` and `WHERE` of the due rows `q` (with their webhook `w`) at the time `now`, of
- * the domain `domain` or of every domain when it is 0. `now` and `domain` are parameter names
- * (for example `?2`) or a number that the code made.
+ * SQL: `FROM` and `WHERE` of the open rows `q` (with their webhook `w`) that a round may send
+ * at the time `now`, of the domain `domain` or of every domain when it is 0. `now` and
+ * `domain` are parameter names (for example `?2`) or a number that the code made.
  *
- * A row is due when it is not finished, its time has come, it has had fewer than
- * `MAX_ATTEMPTS` attempts, it is not past its expiry (counted from its first attempt; a row
- * that was never sent never expires), and its webhook is on.
+ * A row may be sent when it is not finished, it has had fewer than `MAX_ATTEMPTS` attempts, it
+ * is not past its expiry (counted from its first attempt; a row that was never sent never
+ * expires), its webhook is on, and it is not older than the time the webhook was last turned
+ * on (`active_since`): a webhook that was off never gets the events from before.
  */
-export function dueRowsSql(now: string, domain: string): string {
+function openRowsSql(now: string, domain: string): string {
   return `FROM webhook_deliveries q
          JOIN webhooks w ON w.domain_id = q.domain_id AND w.id = q.webhook_id AND w.active = 1
          WHERE q.domain_id IN (SELECT id FROM domains WHERE ${domain} IN (0, id))
-           AND q.finished_at IS NULL AND q.next_attempt_at <= ${now}
+           AND q.finished_at IS NULL
            AND q.attempts < ${MAX_ATTEMPTS}
-           AND (q.first_attempt_at IS NULL OR q.first_attempt_at >= ${now} - ${EXPIRE_AFTER_MS})`;
+           AND (q.first_attempt_at IS NULL OR q.first_attempt_at >= ${now} - ${EXPIRE_AFTER_MS})
+           AND q.created_at >= COALESCE(w.active_since, 0)`;
+}
+
+/**
+ * SQL: `FROM` and `WHERE` of the due rows: the rows of `openRowsSql()` whose time has come.
+ * A new `webhook.test` row is never due (`TEST_HOLD_AT`).
+ */
+export function dueRowsSql(now: string, domain: string): string {
+  return `${openRowsSql(now, domain)}
+           AND q.next_attempt_at <= ${now}`;
 }
 
 /**
@@ -85,12 +121,15 @@ export function dueRowsSql(now: string, domain: string): string {
  * The oldest rows come first: `next_attempt_at`, then `created_at`, then the ID (the events
  * of one request have IDs in their order). At most `perWebhook` rows of one webhook, its
  * oldest first.
+ *
+ * With `only`, the claim takes that one `webhook.test` row and no other, also before its time:
+ * a test row is never due (`TEST_HOLD_AT`), so no other round can take it first.
  */
 export function claimStatement(db: D1Database, o: ClaimOptions): D1PreparedStatement {
   const delays = RETRY_AFTER_MS.map((ms, i) => `WHEN ${i} THEN ${ms}`).join(" ");
   // D1 binds a number as REAL, so the LIMIT is cast to a whole number (rounded down).
   // ?1 the domain, or 0 for every domain. ?2 now, ?3 limit, ?4 per webhook, ?5 budget, ?6 day, ?7 rows each,
-  // ?8 and ?9 one delivery (or NULL).
+  // ?8 the real clock for the next attempt. ?9 and ?10 one test delivery (only with `only`).
   const params: Param[] = [
     o.scope === "install" ? 0 : o.scope.domainId,
     o.now,
@@ -99,23 +138,26 @@ export function claimStatement(db: D1Database, o: ClaimOptions): D1PreparedState
     o.budget,
     o.day,
     o.rowsEach,
-    o.only?.webhookId ?? null,
-    o.only?.id ?? null,
+    o.retryFrom ?? o.now,
+    ...(o.only ? [o.only.webhookId, o.only.id] : []),
   ];
+  const rows = o.only
+    ? `${openRowsSql("?2", "?1")}
+           AND q.webhook_id = ?9 AND q.id = ?10 AND q.event_type = 'webhook.test'`
+    : dueRowsSql("?2", "?1");
   return stmt(
     db,
     `UPDATE webhook_deliveries
      SET attempts = attempts + 1,
          first_attempt_at = COALESCE(first_attempt_at, ?2),
-         next_attempt_at = ?2 + CASE attempts ${delays} ELSE ${RETRY_AFTER_MS[RETRY_AFTER_MS.length - 1]} END
+         next_attempt_at = ?8 + CASE attempts ${delays} ELSE ${RETRY_AFTER_MS[RETRY_AFTER_MS.length - 1]} END
      WHERE domain_id IN (SELECT id FROM domains WHERE ?1 IN (0, id))
        AND (domain_id, webhook_id, id) IN (
        SELECT x.domain_id, x.webhook_id, x.id FROM (
          SELECT q.domain_id, q.webhook_id, q.id, q.next_attempt_at, q.created_at,
            ROW_NUMBER() OVER (PARTITION BY q.domain_id, q.webhook_id
                               ORDER BY q.created_at, q.id) AS n
-         ${dueRowsSql("?2", "?1")}
-           AND (?8 IS NULL OR (q.webhook_id = ?8 AND q.id = ?9))) x
+         ${rows}) x
        WHERE x.n <= ?4
        ORDER BY x.next_attempt_at, x.created_at, x.id
        LIMIT CAST(MIN(?3, CASE WHEN ?5 = 0 THEN ?3
@@ -168,6 +210,44 @@ export function tagsForStatement(db: D1Database, pairs: [number, number][]): D1P
   );
 }
 
+/** `active` and `updated_at` of webhooks by (domain, ID) pairs: has a webhook changed? */
+export function webhookStatesStatement(
+  db: D1Database,
+  pairs: [number, number][],
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT w.domain_id, w.id, w.active, w.updated_at FROM json_each(?1) j
+     CROSS JOIN webhooks w
+     WHERE w.domain_id = json_extract(j.value, '$[0]') AND w.id = json_extract(j.value, '$[1]')`,
+    JSON.stringify(pairs),
+  );
+}
+
+/**
+ * Gives back a claimed row that the round did not send: the attempt is not counted, and the
+ * row is due at `dueAt`. Nothing when the row is finished, or when another claim took it since
+ * (`attempts` is not the number of this claim any more).
+ */
+export function releaseStatement(
+  db: D1Database,
+  d: Pick<ClaimedDelivery, "domain_id" | "webhook_id" | "id" | "attempts">,
+  dueAt: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE webhook_deliveries SET attempts = attempts - 1, next_attempt_at = ?4,
+       first_attempt_at = CASE WHEN attempts = 1 THEN NULL ELSE first_attempt_at END
+     WHERE domain_id = ?1 AND webhook_id = ?2 AND id = ?3 AND finished_at IS NULL
+       AND attempts = ?5 AND attempts > 0`,
+    d.domain_id,
+    d.webhook_id,
+    d.id,
+    dueAt,
+    d.attempts,
+  );
+}
+
 /** The result of one delivery after its attempt. */
 export interface DeliveryResult {
   domainId: number;
@@ -211,16 +291,19 @@ export interface WebhookRound {
 }
 
 /**
- * The webhook row after a round, and the rule that turns it off (Q87). Four statements:
+ * The webhook row after a round, and the rule that turns it off (Q87). Three statements:
  *
  * 1. The last code and time, the time of the last good send, and the failures in a row: after
  *    a good send in the round, only the failures after it; else the old count plus the round.
- *    `failing_since` is the first failure after the last good send.
+ *    `failing_since` is the first failure after the last good send. Both start again when the
+ *    attempt before this round is more than `FAILURE_GAP_MS` old.
  * 2. The `webhook_disabled` audit row (no user), only when the webhook is turned off now: it
  *    answered 410, or it failed for `DISABLE_AFTER_MS` and at least `DISABLE_AFTER_FAILURES`
  *    times in a row.
  * 3. The webhook is turned off with the reason `gone` or `failures`.
- * 4. Its open deliveries end with `webhook_off`.
+ *
+ * Its open deliveries are not ended here: that write has no row limit. No round takes a row
+ * of a webhook that is off, and the daily job ends them in limited steps (`endOffStatement()`).
  */
 export function webhookRoundStatements(
   db: D1Database,
@@ -235,14 +318,19 @@ export function webhookRoundStatements(
   const off = (a: string) =>
     `${a}active = 1 AND (?3 = 1 OR (${a}failures >= ${DISABLE_AFTER_FAILURES}
        AND ${a}failing_since <= ?4 - ${DISABLE_AFTER_MS}))`;
+  // The attempt before this round is too old for its failures to count with the new ones.
+  // (Every right side of the SET reads the row as it was before the statement.)
+  const quiet = `(last_attempt_at IS NULL OR last_attempt_at < ?4 - ${FAILURE_GAP_MS})`;
   return [
     stmt(
       db,
       `UPDATE webhooks SET last_code = ?3, last_attempt_at = ?4,
          last_success_at = CASE WHEN ?5 = 1 THEN ?4 ELSE last_success_at END,
-         failures = CASE WHEN ?5 = 1 THEN ?6 ELSE failures + ?7 END,
+         failures = CASE WHEN ?5 = 1 THEN ?6 WHEN ?7 > 0 AND ${quiet} THEN ?7
+                         ELSE failures + ?7 END,
          failing_since = CASE
            WHEN ?5 = 1 THEN (CASE WHEN ?6 > 0 THEN ?4 ELSE NULL END)
+           WHEN ?7 > 0 AND ${quiet} THEN ?4
            WHEN ?7 > 0 THEN COALESCE(failing_since, ?4)
            ELSE failing_since END
        WHERE domain_id = ?1 AND id = ?2`,
@@ -274,16 +362,46 @@ export function webhookRoundStatements(
       r.gone ? 1 : 0,
       now,
     ),
-    stmt(
-      db,
-      `UPDATE webhook_deliveries SET status = 'failed', last_code = 'webhook_off', finished_at = ?3
-       WHERE domain_id = ?1 AND webhook_id = ?2 AND finished_at IS NULL
-         AND EXISTS (SELECT 1 FROM webhooks w WHERE w.domain_id = ?1 AND w.id = ?2 AND w.active = 0)`,
-      r.domainId,
-      r.webhookId,
-      now,
-    ),
   ];
+}
+
+/**
+ * Ends open deliveries that no round will ever send, at most `limit` of them (the write budget
+ * of the daily job), without a send:
+ *
+ * - The rows of a webhook that is off, and the rows from before a webhook was turned on again
+ *   (`active_since`), with the code `webhook_off`.
+ * - A `webhook.test` row that its request did not claim in `TEST_KEEP_MS`, with `not_sent`.
+ *
+ * Turning a webhook off (the owner, a `410`, or the failure rule) and on again writes one row.
+ * This statement of the daily job does the rest in limited steps.
+ */
+export function endOffStatement(
+  db: D1Database,
+  scope: ClaimScope,
+  now: number,
+  limit: number,
+): D1PreparedStatement {
+  // ?1 now, ?2 the domain or 0 for every domain, ?3 the limit.
+  return stmt(
+    db,
+    `UPDATE webhook_deliveries SET status = 'failed', finished_at = ?1,
+       last_code = CASE WHEN event_type = 'webhook.test' THEN 'not_sent' ELSE 'webhook_off' END
+     WHERE domain_id IN (SELECT id FROM domains WHERE ?2 IN (0, id))
+       AND (domain_id, webhook_id, id) IN (
+         SELECT q.domain_id, q.webhook_id, q.id FROM webhook_deliveries q
+         JOIN webhooks w ON w.domain_id = q.domain_id AND w.id = q.webhook_id
+         WHERE q.domain_id IN (SELECT id FROM domains WHERE ?2 IN (0, id))
+           AND q.finished_at IS NULL
+           AND (w.active = 0 OR q.created_at < COALESCE(w.active_since, 0)
+                OR (q.event_type = 'webhook.test' AND q.attempts = 0
+                    AND q.created_at < ?1 - ${TEST_KEEP_MS}))
+         ORDER BY q.created_at, q.domain_id, q.webhook_id, q.id
+         LIMIT CAST(?3 AS INTEGER))`,
+    now,
+    scope === "install" ? 0 : scope.domainId,
+    Math.max(0, Math.trunc(limit)),
+  );
 }
 
 /**

@@ -347,6 +347,11 @@ export interface WebhookRow {
   created_by: number | null;
   created_at: number;
   updated_at: number;
+  /**
+   * The time the webhook was last turned on again (migrations/0010), or NULL. An older
+   * delivery is never sent.
+   */
+  active_since: number | null;
 }
 
 export type DeliveryStatus = "pending" | "delivered" | "failed";

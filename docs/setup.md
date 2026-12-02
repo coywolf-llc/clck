@@ -714,14 +714,14 @@ A webhook sends a signed `POST` request to a URL of your choice when links chang
 
 Open **Domains and API**, and select **Settings** for a domain. The card **Webhooks for <domain>** lists the webhooks of the domain: name, host of the URL, events, last result, and on or off. It never shows the full URL or the secret.
 
-- **Add a webhook**: type a name and the URL, and choose the events. The URL field checks the [URL rules](#url-rules) when you leave it, and the server checks them again. After you add it, the screen shows the secret with **Copy secret** and the text "Copy this secret now. You cannot see it again." Put it in your receiver, then select **Done**.
+- **Add a webhook**: type a name and the URL, and choose the events. The URL field checks the [URL rules](#url-rules) when you leave it, and the server checks them again. When the host seems to be in the same Cloudflare zone as a domain of this install, the field shows a warning (see [URL rules](#url-rules)). The warning does not stop you. After you add it, the screen shows the secret with **Copy secret** and the text "Copy this secret now. You cannot see it again." Put it in your receiver, then select **Done**.
 - **Manage** opens one webhook:
   - **Send test event** sends `webhook.test` now and shows the result, for example "Test event delivered: HTTP 200." It is off while the webhook is off.
   - **Show the URL** shows the full URL until you choose another webhook or select **Hide the URL**.
   - **Change**: the name, the events, or a new URL. Leave the URL empty to keep it.
   - **New secret** makes a new secret and shows it one time. The old secret stops at once.
-  - **Turn off** ends the open events of the webhook, and **Turn on** turns it on again.
-  - **Delete** asks you to type the host of the URL. **Delete webhook** stays off until the text is the host.
+  - **Turn off** stops the sends at once, and **Turn on** turns the webhook on again. The events from before are never sent: the daily job ends them with the code `webhook_off`. Until then, the list shows them as "Waiting for a retry".
+  - **Delete** asks you to type the host of the URL. **Delete webhook** stays off until the text is the host. A webhook with more than 2,000 events is turned off first, and the admin deletes its events in steps. When the write budget of the day is used up, the delete stops with a message, and the webhook stays off. Delete it again the next day.
   - **Last 20 events**: the event, when it was made, the attempts, the status, and the last result (an HTTP status or a code from [Retries and order](#retries-and-order)). Never a body.
 - When the app turned a webhook off (a `410` answer, or failures for 3 days), the card shows a warning with the reason.
 - Adding a webhook, **Show the URL**, **New secret**, a new URL or new events, and **Turn on** need a sign-in in the last 15 minutes. When the session is older, the card says "For your security, sign in again to make this change." Select **Sign in again**.
@@ -739,7 +739,7 @@ The same actions are in the admin API, under `/admin/api/domains/<domain id>/web
 | `POST /webhooks/<id>/secret` | Make a new secret. The answer has it, this one time. The old secret stops at once. Needs a sign-in in the last 15 minutes. |
 | `POST /webhooks/<id>/test` | Send the event `webhook.test` now. The answer has the HTTP status or the code of the result. `409` for a webhook that is off. |
 | `GET /webhooks/<id>/deliveries` | The last 20 events: event, time, attempts, status, and code. No body. |
-| `DELETE /webhooks/<id>` | Delete the webhook and its events: `{ "confirm": "<host of the URL>" }`. The host must match exactly. |
+| `DELETE /webhooks/<id>` | Delete the webhook and its events: `{ "confirm": "<host of the URL>" }`. The host must match exactly. `204` when the webhook is deleted. One request deletes at most 2,000 events, and with a write budget only as many as fit in it today. When events are left, the answer is `202` with `{ "removed": false }`, and the webhook is off: send the same request again. `429` when no event fits in the write budget of the day. |
 
 A request with a field that the route does not know gets `400` with the code `unknown_field`, and nothing changes. The requests that take no field (`/secret` and `/test`) take no body, or an empty JSON object, `{}`. The admin API for UTM templates, channels, and **Add channel** does the same.
 
@@ -764,6 +764,7 @@ POST https://hooks.example.com/clck
 Content-Type: application/json
 User-Agent: CLCK-Webhooks/1
 X-Real-IP: 2a06:98c0:3600::103
+CF-Connecting-IP: 2a06:98c0:3600::103
 webhook-id: msg_4815162342
 webhook-timestamp: 1796112131
 webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
@@ -774,8 +775,13 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
 - The request follows the [Standard Webhooks](https://www.standardwebhooks.com/) specification, so you can check it with an existing library, for example the `standardwebhooks` package.
 - `webhook-id` is the same for every attempt of one event. Drop a repeat by `webhook-id`. An event can come two times, for example when the app stops after the send and before it saves the result.
 - The body is made again for each attempt, from the links as they are then. So two attempts of one event can have different bodies. `timestamp` is the time of the event and does not change. Compare `webhook-id`, never the bodies.
-- `X-Real-IP` is always the address of Cloudflare's Workers. The app sets it, so that no request has the address of a person.
-- Cloudflare adds its own headers to a request of a Worker. It always adds `CF-Worker` with the name of the zone of your CLCK domain. A receiver behind Cloudflare also gets `CF-Connecting-IP` with the address of Cloudflare's Workers (`2a06:98c0:3600::103`), and it can get other `CF-` headers. The app cannot remove them. See the [Cloudflare HTTP headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/).
+- The app sets `X-Real-IP` and `CF-Connecting-IP` to the address of Cloudflare's Workers (`2a06:98c0:3600::103`) on every request, so that no request has the address of a person. The first attempt runs in the request of the person who made the change, and Cloudflare's documentation says this about the client address of such a request:
+  - For a receiver in another Cloudflare zone, Cloudflare sets `CF-Connecting-IP` to the address of its Workers.
+  - For a receiver in the zone of your CLCK domain, Cloudflare takes `CF-Connecting-IP` from `X-Real-IP`.
+  - For a receiver that is not behind Cloudflare, the Worker controls both headers.
+  
+  This is from the documentation only. It is not checked on a deploy yet. Run the [check after a deploy](#check-after-a-deploy), part B, on your install.
+- Cloudflare adds its own headers to a request of a Worker. It always adds `CF-Worker` with the name of the zone of your CLCK domain, and it can add other `CF-` headers. The app cannot remove them. See the [Cloudflare HTTP headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/).
 - The request has no cookie and no `Authorization` header.
 
 ### Check the signature
@@ -807,13 +813,17 @@ async function verifyWebhook(secret, headers, body) {
 
 - The first attempt starts right after the change, after the answer to the request that made it. It never makes that request slower.
 - An answer from `200` to `299` is a success. Every other answer is a failure, also a redirect: the app does not follow redirects. The time limit is 5 seconds. The app does not read the body of the answer. Answer at once and do the work later.
+- With the Free plan values, one change sends at most 4 events right away, because the sends use the CPU time of the request (see [Plan limits](#plan-limits)). With `D1_WRITE_BUDGET=0` (the [Workers Paid plan](#workers-paid-plan) values), at most 20, and at most 4 to one webhook. The events that are left go with the next change on the domain that has an event, or with the daily job.
 - After a failure, the next attempts are due after 1 minute, 10 minutes, 1 hour, 6 hours, and 24 hours. At most 6 attempts. A retry is sent by the next change on the domain that has an event, or by the daily job, whichever comes first. So a retry can be up to 24 hours late.
 - An event fails for good when its first attempt is more than 3 days old. An event that was never sent does not expire. The daily job runs at the same time each day, so an event that only the job sends gets 4 attempts on 4 days.
-- The daily job sends at most 4 events in a run with the Free plan values. The Free plan gives the job 10 ms of CPU time, and each send costs CPU time to decrypt, build, and sign (see [Plan limits](#plan-limits)). With `D1_WRITE_BUDGET=0` (the [Workers Paid plan](#workers-paid-plan) values), it sends up to 200. The oldest events of all domains go first. The rest waits for the next change on its domain or for the next run. So on the Free plan, the job is a slow fallback: most events are sent right after their change, and a `link.click_threshold` event of a quiet domain can wait some days.
-- The daily job makes at most 100 `link.click_threshold` events for each domain and day: one for each link, threshold, and webhook, the highest thresholds first. A day that reaches the limit is counted in `thresholds_capped` (see [The daily job](#the-daily-job)), and the admin shows a warning.
-- The app turns a webhook off when it answers `410`, or when it has failed for 3 days and at least 5 times in a row. Its open events end. The audit log has a `webhook_disabled` row. Turn it on again with `PATCH` and `"active": true`. Turning a webhook off ends its open events too, so turning it on again sends no old event.
+- The daily job sends at most 4 events in a run with the Free plan values. The Free plan gives the job 10 ms of CPU time, and each send costs CPU time to decrypt, build, and sign (see [Plan limits](#plan-limits)). With `D1_WRITE_BUDGET=0` (the [Workers Paid plan](#workers-paid-plan) values), it sends up to 200, in rounds of 40 with at most 10 to one webhook in a round. The oldest events of all domains go first. The rest waits for the next change on its domain or for the next run. So on the Free plan, the job is a slow fallback: most events are sent right after their change, and a `link.click_threshold` event of a quiet domain can wait some days.
+- The daily job makes at most 100 `link.click_threshold` events for each domain and day: one for each link, threshold, and webhook, the highest thresholds first. A day with more events than the limit is counted in `thresholds_capped` (see [The daily job](#the-daily-job)), and the admin shows a warning. A `link.click_threshold` event of a link that was deleted before the send is not sent. It ends with the code `link_deleted`.
+- The app turns a webhook off when it answers `410`, or when it has failed for 3 days and at least 5 times in a row. Failures count in a row only while the attempts are at most 25 hours apart. After a longer time without an attempt, the count starts again, so one failure after a quiet month does not turn a webhook off. The audit log has a `webhook_disabled` row. Turn it on again with `PATCH` and `"active": true`.
+- A webhook that is off gets no request, also when you turned it off yourself. Its open events are never sent, also not after you turn it on again. The daily job ends them with the code `webhook_off`, at most 1,000 in a run and within its write budget.
+- A webhook that you turn off, delete, or give a new URL while events are being sent gets at most the request that is on its way and the requests of the next second. Events that wait for a new URL go to the new URL with the next round.
+- The audit log has one row for each kind of change, with the host of the URL: `webhook_created`, `webhook_renamed`, `webhook_url_changed` (with the new host), `webhook_events_changed`, `webhook_turned_on`, `webhook_turned_off`, `webhook_secret_made`, `webhook_removed`, and `webhook_disabled` (by the app).
 - The events of one webhook are sent one after the other, oldest first. A failed event does not hold back the later ones, so after a retry the order can change. When the order matters to you, use `timestamp` of the body and `updated_at` of each link.
-- A failed attempt keeps only the HTTP status or one of these codes: `timeout`, `network`, `redirect`, `blocked_url` (the URL rules refuse the URL now), `too_large` (a body over 256 KB), `secret_error` (the secret or the URL cannot be decrypted, for example after a change of `ENCRYPTION_KEY`), `expired`, `webhook_off` (the webhook was turned off), and `not_sent` (a test event that could not be sent). Never a body or an error message.
+- A failed attempt keeps only the HTTP status or one of these codes: `timeout`, `network`, `redirect`, `blocked_url` (the URL rules refuse the URL now), `too_large` (a body over 256 KB), `secret_error` (the secret or the URL cannot be decrypted, for example after a change of `ENCRYPTION_KEY`), `expired`, `webhook_off` (the webhook was turned off), `link_deleted` (a click-threshold event of a link that was deleted), and `not_sent` (a test event that could not be sent). Never a body or an error message.
 
 ### URL rules
 
@@ -824,11 +834,19 @@ The app checks a URL when you save it and again before each send:
 - Not a local or internal name: `localhost`, and no name that ends in `.localhost`, `.local`, `.internal`, `.intranet`, `.private`, `.corp`, `.home`, `.lan`, `.localdomain`, `.home.arpa`, `.arpa`, `.test`, `.invalid`, `.example`, `.onion`, or `.alt`.
 - Not a domain of this CLCK install.
 
-The Worker cannot look up the address of a name before it sends, so these rules cannot see a public name that points to a private address. The request starts in Cloudflare's network, not in yours. The compatibility flag `global_fetch_strictly_public` in `wrangler.jsonc` sends a request to a host of your own zone through Cloudflare's front door, with your zone's security settings. Keep it.
+The Worker cannot look up the address of a name before it sends, so these rules cannot see a public name that points to a private address. The request starts in Cloudflare's network, not in yours.
+
+The compatibility flag `global_fetch_strictly_public` in `wrangler.jsonc` does one thing: a request to a host of your own zone goes through Cloudflare's front door, as a request from the public Internet does, and not straight to the origin server of the zone. Keep it.
+
+The flag does not make your WAF rules apply. Cloudflare does not run the WAF custom rules and managed rules of a zone on a request that a Worker sends to a hostname of its own zone. So do not rely on WAF rules to keep webhook requests away from a host in a zone of this install. Use a receiver that checks the signature, and do not point a webhook at a host that must not get requests. The admin form warns when the host of a URL seems to be in the same zone as a domain of this install. It compares the names only, so it can be wrong.
 
 ### Check after a deploy
 
-Run this check one time after you deploy webhooks. It shows what Cloudflare does with a public name that points to a private address. You need the setup token in `CLOUDFLARE_API_TOKEN` (see [Run setup](#run-setup)).
+Run both parts of this check one time after you deploy webhooks. Neither part is checked by the project on a deploy: the answers depend on Cloudflare.
+
+#### Part A: a public name that points to a private address
+
+This part shows what Cloudflare does with a public name that points to a private address. You need the setup token in `CLOUDFLARE_API_TOKEN` (see [Run setup](#run-setup)).
 
 1. Set the zone of one of your domains, and read its zone ID:
 
@@ -864,6 +882,23 @@ Run this check one time after you deploy webhooks. It shows what Cloudflare does
    ```
 
 If a test event gets an HTTP status, turn every webhook off and report it to the CLCK project.
+
+#### Part B: no request has your IP address
+
+This part shows the headers that a receiver gets. Do it from a browser on your own Internet connection, and know your public IP address first (for example from your router).
+
+1. Use a receiver that is not behind Cloudflare and that shows the headers of each request it gets. For example, on a server of your own with a public name and a certificate, run a small program that prints the request headers. Do not use a receiver that you do not trust: it sees the body of the test event, and it sees your address if the check fails.
+2. In the admin, open **Domains and API**, select **Settings** for a domain, and in **Webhooks for <domain>**, use **Add a webhook** with the URL of the receiver and any event.
+3. Select **Manage**, then **Send test event**. The result must be "Test event delivered".
+4. Read the headers of the request in the receiver:
+   - `CF-Connecting-IP` and `X-Real-IP` must be `2a06:98c0:3600::103`, or missing.
+   - `X-Forwarded-For` and `True-Client-IP` must be missing, or hold an address of Cloudflare.
+   - No header may hold your public IP address. Search the whole request for it.
+5. Make a link on that domain in the admin (**New link**), so that a `links.created` event is sent from your own request. Read the headers of that request in the receiver in the same way.
+6. If you have a receiver behind Cloudflare in another zone, or in the zone of your CLCK domain, do steps 2 to 5 for it too. The test event must be delivered there as well. If Cloudflare answers with an error page (for example error 1000), report it to the CLCK project: Cloudflare's error 1000 page names a request with a `CF-Connecting-IP` header as one cause, and this was not tried on a deploy.
+7. Delete the webhooks of the check: **Manage**, **Delete**, type the host, and **Delete webhook**.
+
+If a header holds your IP address, turn every webhook off and report it to the CLCK project. Until then, only the daily job would send events without a person's request behind them.
 
 ## Import from YOURLS
 
@@ -1031,7 +1066,7 @@ git pull
 
 `wrangler.jsonc` has `"compatibility_flags": ["global_fetch_strictly_public"],` after `compatibility_date`. Keep it after the pull. Webhook requests need it (see [Webhooks](#webhooks)). `npm run deploy` stops when it is missing.
 
-After the first update with webhooks, run the [check after a deploy](#check-after-a-deploy) one time, before you add a webhook of your own.
+After the first update with webhooks, run both parts of the [check after a deploy](#check-after-a-deploy) one time, before you add a webhook of your own.
 
 An update keeps the settings that are in your `wrangler.jsonc`. But check the daily limits after the pull. An update from a version without click reports adds `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to your `wrangler.jsonc`, with the values for the Workers Free plan. With these values, the app records at most 7,500 clicks each day. `npm run deploy` prints the limits that it uses, in a line that starts with `Daily limits:`.
 
@@ -1108,6 +1143,7 @@ Do not commit backup files. They contain your link data.
 - The app keeps the referrer for reports, up to 1,024 characters, in the raw clicks. The daily totals keep the referrer host only: the 20 hosts with the most clicks for each link and day, and `(other)` for the rest. A YOURLS import keeps the referrer host only.
 - The app does not count your own clicks while you are signed in to the admin. This works on the primary domain only. The sign-in cookie belongs to the primary domain, so the browser does not send it to your other domains. Your clicks on short links of other domains are counted.
 - A webhook body has link data and numbers only. It never has an IP address, a user agent, a referrer, a country, or the private note of a link (see [Webhooks](#webhooks)).
+- A webhook request names the address of Cloudflare's Workers as its client, in `X-Real-IP` and `CF-Connecting-IP`. These two fixed values are the only IP address that the app sends anywhere. The app never reads an address to set them. Whether a receiver gets no other address is in the [check after a deploy](#check-after-a-deploy), part B.
 - Keep `observability.enabled` set to `false`.
 
 ## Plan limits
@@ -1117,7 +1153,8 @@ These are the Workers Free plan limits that apply to this app:
 | Limit | Free plan | Effect |
 |---|---|---|
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
-| CPU time | 10 ms for each request and each run of the daily job | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself, except for webhook sends: each send decrypts the URL and the secret of its webhook, builds the body, and signs it. Measured on a laptop, the job's own code took 0.4 ms for 60 domains without sends, 1.7 ms with 4 sends of the largest bodies (about 64 KB), and 9.9 ms with 40. Cloudflare's servers can be 2 to 3 times slower. So with the Free plan values, the job sends at most 4 events in a run (see [Retries and order](#retries-and-order)). |
+| CPU time | 10 ms for each request and each run of the daily job | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself, except for webhook sends: each send decrypts the URL and the secret of its webhook, builds the body, and signs it. Measured on a laptop, the job's own code took 0.4 ms for 60 domains without sends, 1.7 ms with 4 sends of the largest bodies (about 64 KB), and 9.9 ms with 40. Cloudflare's servers can be 2 to 3 times slower. So with the Free plan values, the job sends at most 4 events in a run (see [Retries and order](#retries-and-order)). The first attempt of an event uses the CPU time of the request that made the change. Measured in the same way, with the largest bodies and each send to another webhook, a round of sends took 0.5 ms with 1 send, 1.2 ms with 4, and 4.4 ms with 20 (warm), and 2.2 ms, 3.5 ms, and 9.0 ms when it was the first work of a new process. So with the Free plan values, a request sends at most 4 events, and the rest waits for the next change or for the daily job. |
+| Requests to other hosts | 50 for each request or job run | A webhook send is one. A request sends at most 4 (20 with `D1_WRITE_BUDGET=0`), and a run of the daily job at most 4 (200 with `D1_WRITE_BUDGET=0`). |
 | D1 queries | 50 for each request or job run | The daily job makes at most 40. |
 | D1 rows read | 5 million each day | A redirect and its click read about 3 rows. A page of the links list with its click numbers reads a few hundred rows, also when it is sorted by clicks. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. |
 | D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A new link writes 5 or 6 rows, and 3 more for each tag. In a group, a link writes 1 more row. A changed link and a sign-in write a few rows. |
@@ -1127,8 +1164,8 @@ The D1 limits are for the whole Cloudflare account, not for one database. When t
 
 - A request that makes a link with channel links (`POST /links` with `channels`, or **Add channel** in the admin) counts its rows before it writes. A post with four channels and 2 tags on each link counts about 67 rows. With 10 channels and 20 tags, about 740. It may use the 5,000 rows of the reserve. When its rows would pass the full `D1_WRITE_BUDGET`, it gets `429` and writes nothing. These rows count as used rows, so on a day with many such requests clicks stop earlier. One link without channels is not counted and never refused.
 - A bulk request (`POST /links/bulk`) counts its rows before it writes: up to 7 rows for each link, 3 for each tag of each link, and 1 for each group. 100 links with 2 tags each count about 1,300 rows. It has the budget of an import: it must leave the 5,000 rows of the reserve, the rows of the clicks that can still come today, and the rows of the daily job when the job has not run today. When its rows do not fit, it gets `429` and writes nothing. These rows count as used rows too.
-- Webhooks count their rows too. Each event writes 3 rows for each webhook that gets it, in the batch of the change. These rows count with the request when the request is counted (channel links, bulk create). Each send counts 5 rows. When the sends would pass the full `D1_WRITE_BUDGET`, they wait for the daily job of the next day. "Send test event" counts 8 rows, and gets `429` when they do not fit.
-- The daily job counts its webhook rows with its own rows, and within its own budget: 5 rows for each send, up to 300 rows for the click-threshold events of each domain and day, and a few rows for each event that ends or is deleted.
+- Webhooks count their rows too. Each event writes 3 rows for each webhook that gets it, in the batch of the change. These rows count with the request when the request is counted (channel links, bulk create). Each send counts 5 rows. When the sends would pass the full `D1_WRITE_BUDGET`, they wait for the daily job of the next day. "Send test event" counts 8 rows, and gets `429` when they do not fit. Turning a webhook off or on writes a few rows, whatever the number of its events. Deleting a webhook counts 3 rows for each of its events, deletes at most 2,000 events in one request and only as many as fit, and gets `429` when none fits.
+- The daily job counts its webhook rows with its own rows, and within its own budget: 5 rows for each send, up to 300 rows for the click-threshold events of each domain and day, and 2 rows for each event that ends (expired, or of a webhook that is off: at most 1,000 of each in a run) or is deleted.
 - When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC.
 - The daily job stops where the budget ends and goes on the next day. It keeps the rows that the clicks of the rest of the day can still need, so the job never takes the place of a click. A domain with a day that does not fit waits, and the other domains go on.
 - If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
@@ -1154,7 +1191,7 @@ npm run deploy
 With these values:
 
 - Every click is recorded.
-- The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 140 domain-days. A longer backlog takes more runs. It sends up to 200 webhook events in a run, not 4.
+- The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 140 domain-days. A longer backlog takes more runs. It sends up to 200 webhook events in a run, not 4. A request sends up to 20 events right after its change, not 4.
 - An import has no daily limit. **Rows to write each day** in the admin, or `--max-rows` on the command line, still sets one.
 - A request that makes channel links, and a bulk request, are never refused by the budget.
 - The storage guard acts at 8,000 MB, under the 10 GB of a database.

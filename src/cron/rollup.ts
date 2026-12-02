@@ -1,10 +1,4 @@
-import {
-  ROLLUP_ROWS_PER_DAY,
-  rollupEstimate,
-  THRESHOLD_EVENTS_MAX,
-  THRESHOLD_ROWS,
-  type UsageNumbers,
-} from "../budget";
+import { ROLLUP_ROWS_PER_DAY, rollupEstimate, THRESHOLD_ROWS, type UsageNumbers } from "../budget";
 import { exactRollupRows, type PendingDayRow, pendingDays, rollupStatements } from "../db/stats";
 import { readUsage } from "../db/write-usage";
 import type { Job, StepCode } from "./job";
@@ -31,8 +25,8 @@ import type { RunCounts } from "./status";
  *   in each of its domain-days: the `link.click_threshold` events (docs/plan-phase-3.md,
  *   section 3, "Delivery", step 10), with the time of the run's webhook claims, so the
  *   webhook step of the same run sends them. Its estimate grows by `THRESHOLD_ROWS`. A
- *   domain-day whose events were cut at `THRESHOLD_EVENTS_MAX` rows adds 1 to
- *   `thresholds_capped`.
+ *   domain-day whose events were cut at `THRESHOLD_EVENTS_MAX` rows (an event is left that
+ *   got no row) adds 1 to `thresholds_capped`. A day with exactly that many events is not cut.
  */
 
 /** Domain-days in one `db.batch()`. */
@@ -127,7 +121,7 @@ export async function rollup(job: Job, webhooksAt: number, counts: RunCounts): P
       }
       if (batches >= MAX_ROLLUP_BATCHES || !job.canCall(1, CALLS_AFTER_ROLLUP)) return "calls";
       const statements: D1PreparedStatement[] = [];
-      /** The place of each click-threshold statement in the batch. */
+      /** The place of each read of a cut of the click-threshold events in the batch. */
       const thresholdAt: number[] = [];
       for (const g of group) {
         const day = rollupStatements(
@@ -136,7 +130,8 @@ export async function rollup(job: Job, webhooksAt: number, counts: RunCounts): P
           g.day,
           g.threshold_hooks === 1 ? webhooksAt : undefined,
         );
-        // The threshold statement comes right after the `link_totals` statement (rollupStatements()).
+        // The threshold statement and the read of its cut come right after the `link_totals`
+        // statement: the read is the third statement from the end (rollupStatements()).
         if (g.threshold_hooks === 1) thresholdAt.push(statements.length + day.length - 3);
         statements.push(...day);
       }
@@ -145,7 +140,8 @@ export async function rollup(job: Job, webhooksAt: number, counts: RunCounts): P
       batches += 1;
       wrote = true;
       for (const i of thresholdAt) {
-        if ((results[i]?.meta?.changes ?? 0) >= THRESHOLD_EVENTS_MAX) counts.thresholdsCapped += 1;
+        const cut = (results[i]?.results[0] as { cut?: unknown } | undefined)?.cut;
+        if (cut === 1) counts.thresholdsCapped += 1;
       }
       // The next pass starts at the first day of the new work list.
       if (lastOfPass) next = takeWorkList(job, results.slice(-2), skipped);

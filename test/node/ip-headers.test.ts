@@ -3,8 +3,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 /**
- * Only src/clicks/input.ts may name CF-Connecting-IP, and no file may name another header
- * that can hold an IP address (docs/plan-phase-2.md, section 1). The test reads the source.
+ * Only src/clicks/input.ts may read CF-Connecting-IP, and no file may name another header
+ * that can hold an IP address (docs/plan-phase-2.md, section 1), except the two constant
+ * writes of the webhook sender. The test reads the source.
  */
 
 /** Header names that can hold the visitor's IP address. */
@@ -24,12 +25,72 @@ const IP_HEADERS = [
 const READER = join("src", "clicks", "input.ts");
 
 /**
- * The webhook sender sets `X-Real-IP` to a fixed address of Cloudflare's Workers, so a
- * receiver in the Worker's own zone never gets the address of the person whose request
- * started the send (src/webhooks/deliver.ts). It may name that header only, and only to
- * write the constant.
+ * The one exception (AGENTS.md): the webhook sender writes the fixed address of Cloudflare's
+ * Workers into `X-Real-IP` and `CF-Connecting-IP`, so a receiver never gets the address of
+ * the person whose request started the send (src/webhooks/deliver.ts). It may name these two
+ * headers only, each one time, only to write the constant, and it may read no header at all.
  */
 const WEBHOOK_SENDER = join("src", "webhooks", "deliver.ts");
+
+/** The only lines of the webhook sender that may name an IP header. */
+const SENDER_WRITES = ['"X-Real-IP": WORKERS_CLIENT_IP,', '"CF-Connecting-IP": WORKERS_CLIENT_IP,'];
+
+/** The only line that may give the constant its value: the address of Cloudflare's Workers. */
+const SENDER_CONSTANT = 'export const WORKERS_CLIENT_IP = "2a06:98c0:3600::103";';
+
+/** A source text without its comments. (No string of the sender has `//` or a comment mark.) */
+function withoutComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+/**
+ * What is wrong with the source of the webhook sender. Empty when it only writes the constant
+ * into the two headers and reads no header.
+ */
+function senderProblems(source: string): string[] {
+  const problems: string[] = [];
+  const code = withoutComments(source);
+  const lines = code.split("\n").map((l) => l.trim());
+
+  // 1. An IP header is named only in the two constant writes, each one time.
+  const naming = lines.filter((l) => ipHeaderNames(l).length > 0);
+  if ([...naming].sort().join("\n") !== [...SENDER_WRITES].sort().join("\n")) {
+    problems.push(`IP header lines: ${JSON.stringify(naming)}`);
+  }
+  if (ipHeaderNames(code).join() !== "cf-connecting-ip,x-real-ip") {
+    problems.push(`IP header names: ${ipHeaderNames(code).join()}`);
+  }
+
+  // 2. The constant is set one time, to the fixed address, and used only in the two writes.
+  const constant = lines.filter((l) => l.includes("WORKERS_CLIENT_IP"));
+  if ([...constant].sort().join("\n") !== [SENDER_CONSTANT, ...SENDER_WRITES].sort().join("\n")) {
+    problems.push(`WORKERS_CLIENT_IP lines: ${JSON.stringify(constant)}`);
+  }
+
+  // 3. No header is read: no headers object of a request or an answer, no `Request`, and the
+  //    local `headers` is only made and passed to `fetch`.
+  const reads: [string, RegExp][] = [
+    ["a .headers property", /\.\s*headers\b/],
+    ["a .header() call", /\.\s*header\s*\(/],
+    ["a Headers object", /\bHeaders\b/],
+    ["a Request", /\bRequest\b|\.req\b|\.raw\b/],
+    ["a read of the local headers", /\bheaders\s*(\.|\[|\?\.)/],
+  ];
+  for (const [what, pattern] of reads) {
+    if (pattern.test(code)) problems.push(`the sender has ${what}`);
+  }
+  const local = lines.filter((l) => /\bheaders\b/.test(l));
+  if (local.join("\n") !== ["const headers = {", "headers,"].join("\n")) {
+    problems.push(`lines with headers: ${JSON.stringify(local)}`);
+  }
+
+  // 4. No other address is written in the file.
+  const addresses = code.match(/\b\d{1,3}(\.\d{1,3}){3}\b|[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,}/gi);
+  if ((addresses ?? []).join() !== "2a06:98c0:3600::103") {
+    problems.push(`addresses: ${JSON.stringify(addresses)}`);
+  }
+  return problems;
+}
 
 /** The IP header names in a source text. `Forwarded` counts only as a quoted header name. */
 function ipHeaderNames(source: string): string[] {
@@ -73,7 +134,8 @@ describe("IP headers in the source", () => {
       for (const file of files(dir)) {
         const names = ipHeaderNames(readFileSync(file, "utf8"));
         if (file === READER) readerNames = names;
-        else if (file === WEBHOOK_SENDER && names.join() === "x-real-ip") continue;
+        // The sender has its own, stricter test below.
+        else if (file === WEBHOOK_SENDER) continue;
         else if (names.length > 0) problems.push(`${file}: ${names.join(", ")}`);
       }
     }
@@ -81,13 +143,59 @@ describe("IP headers in the source", () => {
     expect(readerNames).toEqual(["cf-connecting-ip"]);
   });
 
-  it("the webhook sender only writes a fixed X-Real-IP, the address of Cloudflare's Workers", () => {
+  it("the webhook sender only writes the fixed address of Cloudflare's Workers into X-Real-IP and CF-Connecting-IP", () => {
+    expect(senderProblems(readFileSync(WEBHOOK_SENDER, "utf8"))).toEqual([]);
+  });
+
+  it("the guard of the webhook sender refuses a header that is read, a third header, and another value", () => {
     const source = readFileSync(WEBHOOK_SENDER, "utf8");
-    // The header is written once, with the constant, and never read.
-    expect(source.match(/x-real-ip/gi)?.length).toBeGreaterThan(0);
-    expect(source).toContain('"X-Real-IP": WORKERS_CLIENT_IP,');
-    expect(source).toContain('export const WORKERS_CLIENT_IP = "2a06:98c0:3600::103";');
-    // The sender never reads a header: not of the request that started it, not of the answer.
-    expect(source).not.toMatch(/\.headers\.get\(|request\.headers|\.headers\.entries\(/);
+    const write = '"X-Real-IP": WORKERS_CLIENT_IP,';
+    expect(source).toContain(write);
+    const variants: Record<string, string> = {
+      "a read with the constant as the default": source.replace(
+        write,
+        '"X-Real-IP": h.get("X-Real-IP") ?? WORKERS_CLIENT_IP,',
+      ),
+      "a read in another line": source.replace(
+        write,
+        `${write}\n  "X-Trace": request.headers.get("CF-Connecting-IP") ?? "",`,
+      ),
+      "a third IP header": source.replace(
+        write,
+        `${write}\n  "X-Forwarded-For": WORKERS_CLIENT_IP,`,
+      ),
+      "a header that is not written": source.replace(write, ""),
+      "another value": source.replace(write, '"X-Real-IP": clientAddress,'),
+      "another constant": source.replace("2a06:98c0:3600::103", "203.0.113.7"),
+      "a second assignment": source.replace(write, `${write}\n  WORKERS_CLIENT_IP: "x",`),
+      "a headers object of the answer": source.replace(
+        "httpStatus = res.status;",
+        'httpStatus = res.status; const via = res.headers.get("via");',
+      ),
+      "the headers of the request that started the send": source.replace(
+        "const headers = {",
+        "const headers = { ...incoming.headers,",
+      ),
+      "the local headers read as a value": source.replace(
+        "httpStatus = res.status;",
+        'httpStatus = res.status; const seen = headers["X-Real-IP"];',
+      ),
+      "a Hono header call": source.replace(
+        "httpStatus = res.status;",
+        'httpStatus = res.status; const ua = c.req.header("User-Agent");',
+      ),
+      "a name in a comment only is fine, but an address in code is not": source.replace(
+        "httpStatus = res.status;",
+        'httpStatus = res.status; const where = "198.51.100.4";',
+      ),
+    };
+    for (const [name, text] of Object.entries(variants)) {
+      expect(text, name).not.toBe(source);
+      expect(senderProblems(text), name).not.toEqual([]);
+    }
+    // A comment may name the headers.
+    expect(senderProblems(`${source}\n// X-Real-IP and CF-Connecting-IP are constants.\n`)).toEqual(
+      [],
+    );
   });
 });
