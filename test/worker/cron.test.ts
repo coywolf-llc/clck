@@ -18,7 +18,14 @@ import {
   ROLLUP_ROWS_PER_DAY,
   rollupEstimate,
 } from "../../src/budget";
+import { planGrantDeletes } from "../../src/cron/housekeeping";
 import { runClock, runDailyJob } from "../../src/cron/index";
+import {
+  GRANT_DELETE_ROWS,
+  JOB_GRANT_DOMAINS,
+  JOB_GRANTS_PER_DOMAIN,
+  JOB_GRANTS_PER_RUN,
+} from "../../src/db/oauth-grants";
 import { DOMAIN_TABLES } from "../../src/db/query";
 import { exactRollupRows, rollupStatements } from "../../src/db/stats";
 import type { AppEnv } from "../../src/env";
@@ -42,6 +49,7 @@ import {
   setLinkTotals,
   sortClicksErrors,
 } from "./helpers/db";
+import { seedClient, seedGrant, seedOwner } from "./helpers/oauth";
 import { makeWebhook, receiver } from "./helpers/webhooks";
 
 /**
@@ -1935,5 +1943,269 @@ describe("daily job: webhooks", () => {
         expect(sql).toMatch(/\bdomain_id\b/);
       }
     }
+  });
+});
+
+describe("daily job: ended app grants (Phase 6, Task 14)", () => {
+  let ownerId: number;
+  let clientId: number;
+  /** The line of a run on day `T`: a grant that ended before it is deleted. */
+  const line = at(T) - DAY_MS;
+
+  beforeEach(async () => {
+    await resetDb();
+    ownerId = await seedOwner();
+    clientId = await seedClient({ members: 1 });
+  });
+
+  /**
+   * `n` exchanged grants on one domain whose refresh token ended at `end`, made in SQL. Each has
+   * its own handles, and no code (a refresh clears it).
+   */
+  async function addEndedGrants(domainId: number, n: number, end = line - 1): Promise<void> {
+    await env.DB.prepare(
+      `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?4)
+       INSERT INTO oauth_grants (domain_id, user_id, client_id, resource, scopes, redirect_uri,
+         code_expires_at, code_used_at, access_handle_hash, access_hash, access_expires_at,
+         refresh_handle_hash, refresh_hash, refresh_expires_at, created_at, expires_at)
+       SELECT ?1, ?2, ?3, 'mcp', 'links:read', 'https://app.example/callback', ?5 - 30 * 86400000,
+         ?5 - 30 * 86400000, hex(randomblob(16)), 'a', ?5 - 29 * 86400000, hex(randomblob(16)),
+         'r', ?5, ?5 - 30 * 86400000, ?5 + 60 * 86400000
+       FROM seq`,
+    )
+      .bind(domainId, ownerId, clientId, n, end)
+      .run();
+  }
+
+  async function grantCount(domainId?: number): Promise<number> {
+    const r = await rows<{ n: number }>(
+      domainId === undefined
+        ? "SELECT COUNT(*) AS n FROM oauth_grants"
+        : "SELECT COUNT(*) AS n FROM oauth_grants WHERE domain_id = ?",
+      ...(domainId === undefined ? [] : [domainId]),
+    );
+    return r[0]?.n ?? 0;
+  }
+
+  it("plans at most 100 grants a domain, 500 a run, and 8 rows for each", () => {
+    expect(JOB_GRANTS_PER_DOMAIN).toBe(100);
+    expect(JOB_GRANTS_PER_RUN).toBe(500);
+    expect(JOB_GRANT_DOMAINS).toBe(50);
+    expect(GRANT_DELETE_ROWS).toBe(8);
+    const six = Array.from({ length: 6 }, (_, i) => ({ domain_id: i + 1, n: 100 }));
+    const plan = planGrantDeletes(six, Number.POSITIVE_INFINITY);
+    expect(plan.reduce((sum, d) => sum + d.n, 0)).toBe(500);
+    expect(plan.map((d) => d.domainId)).toEqual([1, 2, 3, 4, 5]);
+    expect(planGrantDeletes([{ domain_id: 7, n: 150 }], Number.POSITIVE_INFINITY)).toEqual([
+      { domainId: 7, n: 100 },
+    ]);
+    // Only what the rows pay for, in the order of the turn.
+    expect(
+      planGrantDeletes(
+        [
+          { domain_id: 1, n: 30 },
+          { domain_id: 2, n: 30 },
+        ],
+        8 * 40 + 7,
+      ),
+    ).toEqual([
+      { domainId: 1, n: 30 },
+      { domainId: 2, n: 10 },
+    ]);
+    expect(planGrantDeletes([{ domain_id: 1, n: 3 }], 7)).toEqual([]);
+    expect(planGrantDeletes([{ domain_id: 1, n: 0 }], 800)).toEqual([]);
+  });
+
+  it("deletes each of the three kinds a day after the end, and keeps live grants", async () => {
+    const d1 = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const d2 = await seedDomain({ hostname: "two.example.com" });
+    const make = (domainId: number, name: string, now: number, exchanged = true) =>
+      seedGrant({ domainId, userId: ownerId, clientId, name, now, exchanged });
+    // The grant itself ended more than a day ago (its refresh token is set later on purpose,
+    // to check the end of the grant by itself).
+    const grantEnded = await make(d1, "g1", at(T) - 10 * DAY_MS);
+    await env.DB.prepare(
+      "UPDATE oauth_grants SET expires_at = ?, refresh_expires_at = ? WHERE id = ?",
+    )
+      .bind(line - 1, at(T) + DAY_MS, grantEnded)
+      .run();
+    // The refresh token ended more than a day ago (no refresh for 30 days).
+    const refreshEnded = await make(d1, "g2", line - 1 - 30 * DAY_MS);
+    // A code that was never exchanged and expired more than a day ago.
+    const codeEnded = await make(d2, "g3", line - 1 - 60_000, false);
+    // Kept: a live grant, a grant whose refresh token ended less than a day ago, a code that
+    // expired less than a day ago, and a live grant whose own code expired long ago.
+    const live = await make(d1, "k1", at(T) - 1_000);
+    const recent = await make(d2, "k2", line + 1 - 30 * DAY_MS);
+    const recentCode = await make(d2, "k3", line + 1 - 60_000, false);
+    const usedCode = await make(d2, "k4", at(T) - 20 * DAY_MS);
+    expect(await grantCount()).toBe(7);
+
+    await runJob(T);
+
+    const left = await rows<{ id: number }>("SELECT id FROM oauth_grants ORDER BY id");
+    expect(left.map((r) => r.id)).toEqual([live, recent, recentCode, usedCode]);
+    expect([grantEnded, refreshEnded, codeEnded].some((id) => left.some((r) => r.id === id))).toBe(
+      false,
+    );
+    expect((await cronStatus())?.steps).toEqual(ALL_OK);
+    // The usage rows stay (they belong to the user and the domain, not to a grant). No audit row:
+    // a grant that ended by itself is not an event.
+    expect(await rows("SELECT * FROM auth_events")).toEqual([]);
+
+    // A day later, the grant whose refresh token ended less than a day before goes too.
+    await runJob(T + 1);
+    const later = await rows<{ id: number }>("SELECT id FROM oauth_grants ORDER BY id");
+    expect(later.map((r) => r.id)).toEqual([live, usedCode]);
+  });
+
+  it.each([
+    ["the Free plan values", {}],
+    ["the Paid plan values", { D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0" }],
+  ])("deletes 500 of 600 ended grants in a run, at most 100 a domain, with %s", async (_, vars) => {
+    const domains: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      domains.push(await seedDomain({ hostname: `d${i}.example.com`, is_primary: i ? 0 : 1 }));
+    }
+    for (const d of domains) await addEndedGrants(d, 100);
+    const live = await seedGrant({
+      domainId: domains[0] as number,
+      userId: ownerId,
+      clientId,
+      name: "live",
+    });
+
+    await runJob(T, vars);
+
+    expect(await grantCount()).toBe(601 - 500);
+    const left = [];
+    for (const d of domains) left.push((await grantCount(d)) - (d === domains[0] ? 1 : 0));
+    expect(left.filter((n) => n === 0)).toHaveLength(5);
+    expect(left.filter((n) => n === 100)).toHaveLength(1);
+
+    // The rest waits for the next run.
+    await runJob(T + 1, vars);
+    expect(await rows("SELECT id FROM oauth_grants")).toEqual([{ id: live }]);
+    expect((await cronStatus())?.steps.housekeeping).toBe("ok");
+  });
+
+  it("deletes at most 100 grants of one domain in a run", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    await addEndedGrants(domainId, 150);
+    await runJob(T);
+    expect(await grantCount()).toBe(50);
+    await runJob(T + 1);
+    expect(await grantCount()).toBe(0);
+  });
+
+  it("deletes fewer with a small budget, and the next run goes on", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    await addEndedGrants(domainId, 80);
+    // A budget with about 190 rows for the job, as the clicks of today have used their limit
+    // and the password checks their share.
+    const budget = ADMIN_RESERVE_ROWS + 200;
+    const vars = { D1_WRITE_BUDGET: String(budget), MAX_CLICKS_PER_DAY: "1" };
+    const share = attemptRowsPerDay({ d1WriteBudget: budget });
+    await env.DB.prepare(
+      "INSERT INTO write_usage (day, click_rows, api_rows, attempt_rows) VALUES (?, 1, ?, ?)",
+    )
+      .bind(T, share, share)
+      .run();
+
+    await runJob(T, vars);
+
+    const after1 = await grantCount();
+    const deleted1 = 80 - after1;
+    expect(deleted1).toBeGreaterThan(0);
+    expect(deleted1).toBeLessThan(80);
+    // Planned at 8 rows each, inside what was left of the budget.
+    const used = 1 + share;
+    expect(deleted1 * GRANT_DELETE_ROWS).toBeLessThanOrEqual(budget - ADMIN_RESERVE_ROWS - used);
+    expect((await writeUsage(T))?.cron_rows ?? 0).toBeLessThanOrEqual(
+      budget - ADMIN_RESERVE_ROWS - used,
+    );
+
+    // With no room at all, nothing is deleted.
+    await env.DB.prepare("UPDATE write_usage SET api_rows = ? WHERE day = ?").bind(budget, T).run();
+    await runJob(T, vars);
+    expect(await grantCount()).toBe(after1);
+
+    // The next day has its own budget, and the job goes on.
+    await runJob(T + 1, vars);
+    expect(await grantCount()).toBeLessThan(after1);
+  });
+
+  it("takes more than 50 domains in turns over the days", async () => {
+    const domains: number[] = [];
+    for (let i = 0; i < 60; i++) {
+      const d = await seedDomain({ hostname: `d${i}.example.com`, is_primary: i ? 0 : 1 });
+      domains.push(d);
+      await addEndedGrants(d, 1);
+    }
+
+    await runJob(T);
+    expect(await grantCount()).toBe(10);
+
+    // The next day's turn starts where this one ended, so it reaches the 10 that are left.
+    await runJob(T + 1);
+    expect(await grantCount()).toBe(0);
+    expect(domains).toHaveLength(60);
+  });
+
+  it("makes the same number of D1 calls, reports the rows that D1 reports, and names one domain in each statement", async () => {
+    const d1 = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const d2 = await seedDomain({ hostname: "two.example.com" });
+    const linkId = await seedLink(d1, "one", "https://e.org/");
+    await addManyClicks(d1, linkId, T - 1, 5);
+
+    const without = spyDb();
+    await runJob(T, {}, without.db);
+    await resetDb();
+    ownerId = await seedOwner();
+    clientId = await seedClient({ members: 1 });
+    const e1 = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const e2 = await seedDomain({ hostname: "two.example.com" });
+    const link2 = await seedLink(e1, "one", "https://e.org/");
+    await addManyClicks(e1, link2, T - 1, 5);
+    await addEndedGrants(e1, 12);
+    await addEndedGrants(e2, 7);
+    expect(d2).toBeGreaterThan(d1);
+
+    // The rows that each call wrote, as D1 reports them.
+    let written = 0;
+    const spy = spyDb();
+    const counting = new Proxy(spy.db, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (s: D1PreparedStatement[]) => {
+            const results = await target.batch(s);
+            for (const r of results) written += r.meta.rows_written;
+            return results;
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const result = await runDailyJob({ ...env, DB: counting } as AppEnv, runClock(at(T)));
+
+    expect(await grantCount()).toBe(0);
+    expect(spy.calls).toBe(without.calls);
+    expect(result.calls).toBe(without.calls);
+    expect(result.written).toBe(written);
+    const cronRows = (await writeUsage(T))?.cron_rows ?? 0;
+    expect(cronRows).toBeGreaterThanOrEqual(written);
+    expect(cronRows).toBeLessThanOrEqual(written + 3);
+
+    // The read is in the first call, and the deletes are in the housekeeping call: one for
+    // each domain, each naming its domain.
+    const first = spy.batches[0] ?? [];
+    expect(first.some((sql) => sql.includes("FROM oauth_grants g"))).toBe(true);
+    const deletes = spy.sql.filter((sql) => sql.includes("DELETE FROM oauth_grants"));
+    expect(deletes).toHaveLength(2);
+    for (const sql of spy.sql.filter((q) => /\boauth_grants\b/.test(q))) {
+      expect(sql).toMatch(/\bg\.domain_id = (?:t\.id|\?1)\b/);
+    }
+    for (const sql of deletes) expect(sql).toMatch(/\+domain_id = \?1\b/);
   });
 });

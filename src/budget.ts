@@ -32,7 +32,7 @@ import type { Config } from "./config";
  *   budget with no room for one click (`clicksOff()`) records no click at all.
  * - The daily job checks the budget before each domain-day of the rollup (with its
  *   click-threshold events), before pruning, before the storage guard deletes, before its
- *   webhook sends and expiries, and before it deletes old webhook deliveries (src/cron/). It also keeps the rows that today's
+ *   webhook sends and expiries, and before it deletes ended app grants and old webhook deliveries (src/cron/). It also keeps the rows that today's
  *   clicks can still need (`jobRowsLeft()`), as the import gate does
  *   (shared/importers/sql.ts), so the job never takes a click's row. What does not fit
  *   waits for the next day.

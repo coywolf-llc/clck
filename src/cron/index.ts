@@ -3,7 +3,7 @@ import { dayOf } from "../../shared/day";
 import { readConfig } from "../config";
 import type { AppEnv } from "../env";
 import { checksRuntime, runChecks } from "./checks";
-import { housekeeping } from "./housekeeping";
+import { type EndedGrants, endedGrantsRead, housekeeping, NO_ENDED_GRANTS } from "./housekeeping";
 import { CallLimitReached, Job, type StepCode } from "./job";
 import { prune } from "./prune";
 import { rollup } from "./rollup";
@@ -16,14 +16,15 @@ import { sendWebhooks } from "./webhooks";
  * The daily job (spec section 13, docs/plan-phase-2.md, Task 4). The Cron Trigger runs it
  * at 06:17 UTC. The steps run in this order:
  *
- * 1. `cron_status` gets the start time, so a run that dies is visible.
+ * 1. `cron_status` gets the start time, so a run that dies is visible. The same call reads the
+ *    domains with app grants that ended a day ago or more, for step 8.
  * 2. Salts of days before today are deleted.
  * 3. and 4. Rollup of past days into the daily tables, within the write budget. A domain
  *    with a webhook for click thresholds also gets its `link.click_threshold` events.
  * 5. Pruning of raw clicks older than `RAW_CLICK_RETENTION_DAYS`, within the budget.
  * 6. The storage guard.
  * 7. Webhooks: due deliveries are sent, and old ones expire (docs/plan-phase-3.md, Task 10).
- * 8. Housekeeping, also of finished webhook deliveries.
+ * 8. Housekeeping, also of ended app grants and of finished webhook deliveries.
  * 9. Every D1 call adds the rows that earlier calls wrote to `write_usage.cron_rows`.
  * 10. `cron_status` gets the end time, the lag, one code for each step, and the webhook
  *    numbers.
@@ -56,10 +57,13 @@ export async function runDailyJob(env: AppEnv, now: () => number): Promise<JobRe
   const startedAt = now();
   const job = new Job(env.DB, readConfig(env), dayOf(startedAt));
 
+  const grantsRead = endedGrantsRead(job, startedAt);
+  let grants: EndedGrants = NO_ENDED_GRANTS;
   try {
-    await writeStart(job, startedAt);
+    const [turn] = await writeStart(job, startedAt, [grantsRead.statement]);
+    grants = grantsRead.take(turn);
   } catch {
-    // The end status is written anyway.
+    // The end status is written anyway. Ended grants wait for the next run.
   }
 
   // The webhook claims of the run, and the click-threshold events, use one time: the start.
@@ -69,7 +73,7 @@ export async function runDailyJob(env: AppEnv, now: () => number): Promise<JobRe
   const pruned = await step(() => prune(job));
   const storage = await storageGuard(job);
   const hooks = await step(() => sendWebhooks(job, env, startedAt, now, counts));
-  const cleaned = await step(() => housekeeping(job, now()));
+  const cleaned = await step(() => housekeeping(job, now(), grants));
 
   const steps: StepCodes = {
     salts,

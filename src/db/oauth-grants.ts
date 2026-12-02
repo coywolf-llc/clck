@@ -1,3 +1,4 @@
+import { DAY_MS } from "../../shared/day";
 import type { GrantRole, SwitchKey } from "../../shared/oauth";
 import type { AuthEventType } from "../auth/events";
 import { all, first, type Param } from "./query";
@@ -855,5 +856,84 @@ export function grantRedirects(
      WHERE g.domain_id = ?1 AND g.client_id = ?2 ORDER BY g.id`,
     domainId,
     clientId,
+  );
+}
+
+/*
+ * The daily job (docs/plan-phase-6.md, Task 14): grants that ended are deleted a day after their
+ * end, for each domain, in limited steps, within the write budget. An ended grant works for
+ * nothing before it is deleted: every check reads its ends. Until it is deleted, it counts in
+ * the caps of Q176, so the job keeps those caps from filling with dead rows.
+ */
+
+/** A grant is deleted this long after it ended (the Apps screen shows it as ended until then). */
+export const ENDED_GRANT_KEEP_MS = DAY_MS;
+/** The most grants that one run of the daily job deletes on one domain. */
+export const JOB_GRANTS_PER_DOMAIN = GRANT_DELETE_STEP;
+/** The most grants that one run of the daily job deletes in all. */
+export const JOB_GRANTS_PER_RUN = 500;
+/** The domains that one run looks at. An install with more takes them in turns over the days. */
+export const JOB_GRANT_DOMAINS = 50;
+
+/**
+ * SQL: true when the grant `g` ended before `before` (a parameter): the grant itself, its
+ * refresh token, or its code that was never exchanged. The same ends as the `ended` state of the
+ * Apps screen (src/routes/admin-api/oauth.ts). A refresh token's end is null before the exchange.
+ */
+function endedBeforeSql(before: string): string {
+  return `(g.expires_at < ${before} OR g.refresh_expires_at < ${before}
+           OR (g.code_used_at IS NULL AND g.code_expires_at < ${before}))`;
+}
+
+/** A domain of this run's turn, and how many of its grants ended before the run's line. */
+export interface EndedGrantCount {
+  domain_id: number;
+  n: number;
+}
+
+/**
+ * The domains of this run's turn, each with the number of its grants that ended before `before`
+ * (0 for most), in the order of the turn. One read for the first call of the run, so the
+ * housekeeping step needs no call of its own. The turn is `JOB_GRANT_DOMAINS` domains in the
+ * order of their IDs, starting at `today * JOB_GRANT_DOMAINS` (modulo the number of domains):
+ * so each day starts where the day before ended, and every domain gets its turn within
+ * ceil(domains / 50) days. Each count names one domain (the index `oauth_grants_domain_user`);
+ * no read walks the grants of the install.
+ */
+export function endedGrantTurn(db: D1Database, before: number, today: number): D1PreparedStatement {
+  return numbered(
+    db,
+    `SELECT t.id AS domain_id,
+       (SELECT COUNT(*) FROM oauth_grants g
+        WHERE g.domain_id = t.id AND ${endedBeforeSql("?1")}) AS n
+     FROM (SELECT id,
+             (ROW_NUMBER() OVER (ORDER BY id) - 1 - ?2 % COUNT(*) OVER () + COUNT(*) OVER ())
+               % COUNT(*) OVER () AS turn
+           FROM domains) t
+     WHERE t.turn < ?3
+     ORDER BY t.turn`,
+    [before, today * JOB_GRANT_DOMAINS, JOB_GRANT_DOMAINS],
+  );
+}
+
+/**
+ * The delete of at most `limit` grants of one domain that ended before `before`, oldest ID
+ * first. The job plans `GRANT_DELETE_ROWS` rows for each, within what is left of its budget.
+ * No audit row: the grant ended by itself, as an expired session does.
+ */
+export function deleteEndedGrants(
+  db: D1Database,
+  domainId: number,
+  before: number,
+  limit: number,
+): D1PreparedStatement {
+  return numbered(
+    db,
+    `DELETE FROM oauth_grants
+     WHERE +domain_id = ?1
+       AND id IN (SELECT g.id FROM oauth_grants g
+                  WHERE g.domain_id = ?1 AND ${endedBeforeSql("?2")}
+                  ORDER BY g.id LIMIT ?3)`,
+    [domainId, before, Math.max(0, Math.min(Math.trunc(limit), JOB_GRANTS_PER_DOMAIN))],
   );
 }
