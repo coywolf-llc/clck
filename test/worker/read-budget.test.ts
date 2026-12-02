@@ -310,10 +310,12 @@ describe("rows read on a domain with many links", () => {
     const plain = await within<{ broken: number }>(200, "GET", `${d}/links?limit=10`);
     expect(plain.broken).toBe(3);
     // "Check on the next run" reads the link by its ID.
-    const one = await env.DB.prepare("SELECT id FROM links WHERE domain_id = ? AND slug = 'old1'")
+    const one = await env.DB.prepare(
+      "SELECT id, destination FROM links WHERE domain_id = ? AND slug = 'old1'",
+    )
       .bind(domainId)
-      .first<number>("id");
-    await within(200, "POST", `${d}/links/${one}/check`, {});
+      .first<{ id: number; destination: string }>();
+    await within(200, "POST", `${d}/links/${one?.id}/check`, { destination: one?.destination });
   });
 
   it("the health list of the checks run reads about 2 rows for each link of the install (docs/setup.md)", async () => {

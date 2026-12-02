@@ -19,6 +19,7 @@ import {
   getLink,
   linkPasswordHasher,
   removeLink,
+  ServiceError,
   searchLinks,
   toView,
 } from "../../links/service";
@@ -230,10 +231,24 @@ function apiActor(externalKey: string | null, ua: string | null = null): Actor {
  * `app` (Q182: the link is held from the checks run until a person saves it).
  */
 function actorOf(c: ApiContext, externalKey: string | null): Actor {
-  const actor = apiActor(externalKey, requestUa(c.req));
   const caller = c.get("caller");
-  return caller.kind === "oauth" ? { ...actor, userId: caller.call.userId, app: true } : actor;
+  if (caller.kind !== "oauth") return apiActor(externalKey, requestUa(c.req));
+  // An app never gets the source `emdash`, and never an EmDash key (Phase 6 review, R4; Q175):
+  // EmDash uses an API token, and an app must not label its links as EmDash's or take the
+  // keys that EmDash will ask for. The key is compared as it is stored (trimmed), in any case.
+  if (externalKey?.trim().toLowerCase().startsWith(EMDASH_KEY_PREFIX)) {
+    throw new ServiceError(
+      400,
+      "external_key_reserved",
+      "An external_key that starts with emdash: is for the EmDash integration, which uses an API token. An app cannot use it.",
+      "external_key",
+    );
+  }
+  return { userId: caller.call.userId, source: "api", ua: requestUa(c.req), app: true };
 }
+
+/** The start of the external keys of the EmDash contract (docs/spec.md, section 11). */
+const EMDASH_KEY_PREFIX = "emdash:";
 
 /** The browser and OS of a request, for an audit row (never the full user agent). */
 const requestUa = (req: { header(name: string): string | undefined }) =>

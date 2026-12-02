@@ -60,6 +60,7 @@ import {
   LINK_SORTS,
   type LinkSort,
   linkPasswordHasher,
+  onlyKnownFields,
   passwordLockFor,
   removeLink,
   ServiceError,
@@ -698,8 +699,18 @@ export function manageRoutes(app: AdminApp): void {
   // link waits for the run too. A `pending` link keeps its time, so the 24 hours of the "not
   // checked yet" page still count (Q116). 409 when both are off.
   app.post("/domains/:domainId/links/:id/check", requireDomainRole("editor"), async (c) => {
-    // No field: a body with one is refused before anything is read or written.
-    await noFields(c.req.raw);
+    // One field, and no other: the destination that the page showed (Phase 6 review, R2).
+    const body = await jsonBody(c.req.raw);
+    onlyKnownFields(body, ["destination"]);
+    const shown = body.destination;
+    if (typeof shown !== "string" || shown === "") {
+      throw new ServiceError(
+        400,
+        "invalid_request",
+        "Send destination: the destination of the link as the page shows it.",
+        "destination",
+      );
+    }
     const domain = c.get("domain");
     const steps = { health: readConfig(c.env).linkHealth, safety: safetyKey(c.env) !== null };
     if (!steps.health && !steps.safety) {
@@ -710,9 +721,22 @@ export function manageRoutes(app: AdminApp): void {
       );
     }
     const id = Number(c.req.param("id"));
-    const queued = Number.isSafeInteger(id) && (await queueCheck(c.env.DB, domain.id, id, steps));
-    if (!queued) return jsonError(404, "not_found", "There is no such link on this domain.");
-    return json({ queued: true, health: steps.health, safety: steps.safety });
+    const known = Number.isSafeInteger(id);
+    if (known && (await queueCheck(c.env.DB, domain.id, id, steps, shown))) {
+      return json({ queued: true, health: steps.health, safety: steps.safety });
+    }
+    // Nothing was written. Read why: no such link, or another destination than the page showed
+    // (an app or another person changed it). A hold is never cleared for a destination that
+    // the person did not see.
+    const now = known ? await findLinkById(c.env.DB, domain.id, id) : null;
+    if (!now || now.deleted_at !== null) {
+      return jsonError(404, "not_found", "There is no such link on this domain.");
+    }
+    return jsonError(
+      409,
+      "destination_changed",
+      "The destination of this link changed after this page was loaded. Nothing was queued. Read the destination as it is now, then ask again.",
+    );
   });
 
   app.delete("/domains/:domainId/links/:id", requireDomainRole("editor"), async (c) => {

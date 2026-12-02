@@ -129,6 +129,8 @@ const BODIES: Record<string, unknown> = {
   // "Add channel" (Phase 3, Task 3): editors add channel links.
   "POST /domains/:domainId/links/:id/channels": { channels: ["seeded"] },
   "PATCH /domains/:domainId/links/:id": { title: "Changed", ...RULES },
+  // "Check on the next run" names the destination that the page showed (review R2).
+  "POST /domains/:domainId/links/:id/check": { destination: "https://example.com/a" },
   // UTM templates and channels (Phase 3, Task 2): editors change them (Q88).
   "POST /domains/:domainId/channels": { key: "made", name: "Made", source: "made", suffix: "md" },
   "PATCH /domains/:domainId/channels/:key": { name: "Changed" },

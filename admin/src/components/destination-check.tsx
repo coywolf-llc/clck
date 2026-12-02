@@ -6,7 +6,7 @@ import {
   type ThreatType,
   threatName,
 } from "../../../shared/safe-browsing";
-import { apiFetch, errorMessage } from "../api/client";
+import { ApiError, apiFetch, errorMessage } from "../api/client";
 import {
   CHECKS_RUN_TIME,
   type CheckBadge,
@@ -136,6 +136,8 @@ export interface DestinationCheckProps {
   /** The link that exists, or null for a new link. */
   link: {
     id: number;
+    /** The saved destination, as this page shows it. "Check on the next run" sends it. */
+    destination: string;
     health?: HealthResult;
     safety?: SafetyResult;
     /** An app made the link or changed its destination (Q182). */
@@ -147,6 +149,11 @@ export interface DestinationCheckProps {
   canQueue: boolean;
   /** The destination in the form differs from the saved one: the results are for the old one. */
   changed?: boolean;
+  /**
+   * The server refused "Check on the next run" because the link has another destination now
+   * (an app or another person changed it): the screen reads the link again.
+   */
+  onStale?: () => void;
 }
 
 /**
@@ -202,11 +209,23 @@ export function DestinationCheck(props: DestinationCheckProps) {
     setBusy(true);
     setQueued("");
     try {
-      await apiFetch(`/domains/${props.domainId}/links/${link.id}/check`, { method: "POST" });
+      // The destination that this page shows: the server queues the link, and ends the hold of
+      // an app's link, only while the link still has it.
+      await apiFetch(`/domains/${props.domainId}/links/${link.id}/check`, {
+        method: "POST",
+        body: { destination: link.destination },
+      });
       setQueued(`Queued for the next run (${CHECKS_RUN_TIME}).`);
       setReleased(true);
     } catch (error) {
-      setQueued(`Not queued. ${errorMessage(error)}`);
+      if (error instanceof ApiError && error.code === "destination_changed") {
+        setQueued(
+          "Not queued. The destination of this link changed after this page was loaded. The page now shows the link as it is. Read the destination, then click again.",
+        );
+        props.onStale?.();
+      } else {
+        setQueued(`Not queued. ${errorMessage(error)}`);
+      }
     } finally {
       setBusy(false);
     }

@@ -580,7 +580,7 @@ Each domain has its own API at `https://<domain>/api/v1`. A token works on one d
 
 To make a token, you must have signed in in the last 15 minutes. When your sign-in is older, the card says "For your security, sign in again to make this change." Select **Sign in again**. To revoke a token, you do not need a new sign-in. CLCK writes each new token and each revoked token to its audit log (`auth_events`), with the name of the token and its domain, never the token.
 
-**Apps with OAuth.** An app can also get an access token for the API of one domain with OAuth, after a user approves the app on CLCK's approval screen, so nobody copies a token. It is off after an update: the owner turns on **Apps (OAuth)** in the admin and registers or allows each app. The app asks for the resource `https://<domain>/api/v1`. Its token works on that domain and that resource only, with the scopes that the user approved, and only as far as the user's role on the domain allows at the time of each request: an app of a viewer can read links and clicks, and never write. A token for another domain gets `403` (`wrong_domain`), and a token for the AI tools endpoint of the domain gets `403` (`wrong_resource`). A role that goes down narrows the token at once, and a role that is removed ends the user's app approvals for that domain. While OAuth is on, a `401` has `WWW-Authenticate` with `resource_metadata="https://<domain>/.well-known/oauth-protected-resource/api/v1"`, so an app can find where to sign in. A link that an app makes has the user who approved the app as its maker, and the source `api`. The YOURLS-compatible API takes API tokens only.
+**Apps with OAuth.** An app can also get an access token for the API of one domain with OAuth, after a user approves the app on CLCK's approval screen, so nobody copies a token. It is off after an update: the owner turns on **Apps (OAuth)** in the admin and registers or allows each app. The app asks for the resource `https://<domain>/api/v1`. Its token works on that domain and that resource only, with the scopes that the user approved, and only as far as the user's role on the domain allows at the time of each request: an app of a viewer can read links and clicks, and never write. A token for another domain gets `403` (`wrong_domain`), and a token for the AI tools endpoint of the domain gets `403` (`wrong_resource`). A role that goes down narrows the token at once, and a role that is removed ends the user's app approvals for that domain. While OAuth is on, a `401` has `WWW-Authenticate` with `resource_metadata="https://<domain>/.well-known/oauth-protected-resource/api/v1"`, so an app can find where to sign in. A link that an app makes has the user who approved the app as its maker, and the source `api`. An app cannot use an external key that starts with `emdash:` (`400`, `external_key_reserved`): those keys belong to the EmDash integration, which uses an API token. The YOURLS-compatible API takes API tokens only.
 
 App calls have limits, for each user on each domain (all the apps of that user share them) and for the whole install (all users and all apps, with the AI tools endpoint). A call costs 1 unit, and 1 more for each 1,000 rows that it read after the first 1,000: a search on a domain with 5,000 links costs about 5 units.
 
@@ -703,9 +703,22 @@ The [checks run](#the-checks-run) checks the destinations of your links, a few e
 
 **What is sent.** One `GET` request to the destination, and one to each redirect that it follows. The request has only these headers: `User-Agent: CLCK-LinkCheck/1`, an `Accept` header, and `X-Real-IP` with the fixed address of Cloudflare's Workers (the same as for webhooks). It has no cookie, no `Authorization`, no `Referer`, and not the UTM values of the link, so the check does not count as a campaign visit in the reports of the destination. A cookie that an answer sets is never sent on. The app does not read the body of an answer: it reads only the status and, for a redirect, the `Location` header, which it uses for the next request and never stores. Cloudflare adds `CF-Worker` with the name of the zone of your CLCK domain to each request, so a destination can see that name. If the destination is another link shortener, it can count the check as a click.
 
-**Links of apps.** A link that an app made with an OAuth access token, or whose destination an app changed, is not checked until a person saves it in the admin or selects **Check on the next run**. So an app cannot make the Worker send a request to an address of its choice.
+**Links of apps.** A link that an app made with an OAuth access token, or whose destination an app changed, is not checked until a person saves it in the admin or selects **Check on the next run**. So an app cannot make the Worker send a request to an address of its choice. The [MCP script](#connect-an-ai-tool-mcp) holds each link that it makes in the same way.
 
-**No request from a user's request.** A request to a destination runs only in the checks run, at 06:47 UTC, never in a request of a user or an API client. **Check on the next run** in the admin (`POST /admin/api/domains/{domainId}/links/{id}/check`, for editors) only puts the link first in the next run. So nobody can make the Worker send a request to a place and at a time of their choice.
+**Hold a link from your own program.** `POST /api/v1/links` and `POST /api/v1/links/bulk` take `"hold": true` for a new link, with any token. The link then waits for a person, as a link of an app does. Send it when a program that reads text from other people, such as an AI tool, chose the destination:
+
+```sh
+curl -X POST https://clck.io/api/v1/links \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"destination": "https://example.com/from-a-tool", "hold": true}'
+```
+
+Only `true` is taken (`400` for any other value). A change of a link refuses the field (`400`, `field_not_changeable`), and no API request ends a hold: only a person in the admin does.
+
+**A hold ends only for the destination that the person saw.** When an app changes the destination while a person has the link open, the person's save keeps the hold, and **Check on the next run** answers `409` (`destination_changed`) and queues nothing. The admin then shows the link as it is now. Read the destination, then save or select **Check on the next run** again.
+
+**No request from a user's request.** A request to a destination runs only in the checks run, at 06:47 UTC, never in a request of a user or an API client. **Check on the next run** in the admin (`POST /admin/api/domains/{domainId}/links/{id}/check` with `{ "destination": "<the destination that the page shows>" }`, for editors) only puts the link first in the next run. So nobody can make the Worker send a request to a place and at a time of their choice.
 
 **Which URLs are checked.** A destination, and every redirect again, must be `http` or `https` on the default port (80 or 443), with a public DNS name. The app does not request an IP address in any form, a local or internal name (such as `localhost`, `.local`, `.internal`), another port, a URL with a user name or password, or a hostname of this install (a check of your own short link would count a click). Such a link gets the status `unknown` with the reason. At most 5 redirects are followed. Each request has a time limit of 5 seconds, and a link has 15 seconds in all. Deleted and expired links are not checked. The destinations of [targeting rules and A/B variants](#targeting-and-ab-tests) are not checked: only the link's own destination is. Links with the same destination are checked one time in a run.
 
@@ -1035,6 +1048,7 @@ The error codes of `POST /links`:
 | `400` | `invalid_expiry`, `invalid_max_clicks`, `invalid_password`, `invalid_targeting` | A link rule is not valid (see [Link rules](#link-rules)). `field` names the place. |
 | `409` | `slug_taken`, `slug_taken_deleted`, `slug_taken_yourls` | A slug that you chose, or the slug of a channel link made from it, belongs to another link, a deleted link, or the old YOURLS install. Nothing is made. |
 | `409` | `external_key_deleted` | The main key belongs to a deleted link. |
+| `400` | `external_key_reserved` | An app with an OAuth access token sent a key that starts with `emdash:`. These keys are for EmDash, which uses an API token. |
 | `409` | `external_key_is_channel_link` | The main key is the key of a channel link, for example `emdash:site1:42:bluesky`. |
 | `409` | `external_key_taken` | Another link has the key that a channel link needs. Nothing is made. |
 | `429` | `budget_reached` | Today's write budget is used up. `Retry-After` gives the seconds to 00:00 UTC. |
@@ -1396,7 +1410,11 @@ What the tools cannot do:
 - Give a link an external key. `create_link` has no `external_key` field: with it, an AI model could make the link that another tool, such as EmDash, later gets back as its own. So each call of `create_link` makes new links, also when you repeat it.
 - Make many links at once.
 
-Do these in the admin, or with the REST API directly. `create_link` gets the same checks as every `POST /links`: with a Safe Browsing key, a destination that Google Safe Browsing lists is refused, and the daily write budget applies.
+Do these in the admin, or with the REST API directly.
+
+The script sends `"hold": true` with every `create_link`. So a link that an AI tool makes is not health-checked until a person saves it in the admin or selects **Check on the next run**: a model that read a hostile text cannot make your install send a request to an address of its choice. The link form shows "Made by an app. Not checked until you save it." The link redirects all the same. `hold` is not a field of the tool, so a model cannot leave it out.
+
+`create_link` gets the same checks as every `POST /links`: with a Safe Browsing key, a destination that Google Safe Browsing lists is refused, and the daily write budget applies.
 
 ### 1. Make a token for the MCP script
 

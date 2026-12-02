@@ -626,9 +626,10 @@ describe("Check on the next run, and the health filter", () => {
     )
       .bind(AT, id, foreign)
       .run();
+    const Q = { destination: "https://q.example.org/" };
     const res = await api(`/domains/${primary}/links/${id}/check`, {
       cookie: owner.cookie,
-      body: {},
+      body: Q,
     });
     expect(res.status).toBe(200);
     // No Safe Browsing key in the tests: only link health is queued.
@@ -641,26 +642,36 @@ describe("Check on the next run, and the health filter", () => {
     });
     // A link of another domain, an unknown link, and a body with a field.
     expect(
-      (await api(`/domains/${primary}/links/${foreign}/check`, { cookie: owner.cookie, body: {} }))
-        .status,
+      (
+        await api(`/domains/${primary}/links/${foreign}/check`, {
+          cookie: owner.cookie,
+          body: { destination: "https://f.example.org/" },
+        })
+      ).status,
     ).toBe(404);
     expect((await health(foreign)).health_checked_at).toBe(AT);
     expect(
-      (await api(`/domains/${primary}/links/999999/check`, { cookie: owner.cookie, body: {} }))
+      (await api(`/domains/${primary}/links/999999/check`, { cookie: owner.cookie, body: Q }))
         .status,
     ).toBe(404);
     expect(
       (
         await api(`/domains/${primary}/links/${id}/check`, {
           cookie: owner.cookie,
-          body: { now: true },
+          body: { ...Q, now: true },
         })
       ).status,
     ).toBe(400);
+    // No destination: the page must say what it showed.
+    for (const body of [{}, { destination: "" }, { destination: 7 }]) {
+      expect(
+        (await api(`/domains/${primary}/links/${id}/check`, { cookie: owner.cookie, body })).status,
+      ).toBe(400);
+    }
     // LINK_HEALTH=off.
     const off = await api(`/domains/${primary}/links/${id}/check`, {
       cookie: owner.cookie,
-      body: {},
+      body: Q,
       env: { LINK_HEALTH: "off" } as Partial<AppEnv>,
     });
     expect(off.status).toBe(409);
@@ -670,12 +681,12 @@ describe("Check on the next run, and the health filter", () => {
     // A viewer gets 403, an editor 200.
     const viewer = await memberSession("viewer@example.com", { [primary]: "viewer" });
     expect(
-      (await api(`/domains/${primary}/links/${id}/check`, { cookie: viewer.cookie, body: {} }))
+      (await api(`/domains/${primary}/links/${id}/check`, { cookie: viewer.cookie, body: Q }))
         .status,
     ).toBe(403);
     const editor = await memberSession("editor@example.com", { [primary]: "editor" });
     expect(
-      (await api(`/domains/${primary}/links/${id}/check`, { cookie: editor.cookie, body: {} }))
+      (await api(`/domains/${primary}/links/${id}/check`, { cookie: editor.cookie, body: Q }))
         .status,
     ).toBe(200);
   });

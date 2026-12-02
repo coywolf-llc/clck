@@ -452,7 +452,7 @@ describe("the switches, the scopes, and the role", () => {
     const post = () =>
       rest(restOwner.accessToken, "/links", {
         destination: "https://example.com/post-42",
-        external_key: "emdash:1:42",
+        external_key: "app:1:42",
       });
     const first = await post();
     const again = await post();

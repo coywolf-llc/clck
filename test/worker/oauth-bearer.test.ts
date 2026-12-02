@@ -646,7 +646,7 @@ describe("app_hold (Q182)", () => {
     expect(
       (
         await api(`/domains/${primaryId}/links/${appLink}/check`, {
-          body: {},
+          body: { destination: "https://example.com/a" },
           cookie: owner.cookie,
         })
       ).status,

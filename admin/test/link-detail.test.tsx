@@ -927,7 +927,12 @@ describe("link analytics: destination checks (Task 10)", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Check on the next run" }));
     const status = card.querySelector('[role="status"]') as HTMLElement;
     await waitFor(() => expect(status.textContent).toBe("Queued for the next run (06:47 UTC)."));
-    expect(calls.filter((c) => c.path === "/domains/1/links/7/check")).toHaveLength(1);
+    const sent = calls.filter((c) => c.path === "/domains/1/links/7/check");
+    expect(sent).toHaveLength(1);
+    // The destination that the page shows goes with the request (review R2).
+    expect(sent[0]?.body).toEqual({
+      destination: (CHECKED as { destination: string }).destination,
+    });
   });
 
   it("shows only the date of the last check once Google's answer is no longer valid, with no word of Google (follow-up 1)", async () => {

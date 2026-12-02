@@ -159,7 +159,9 @@ describe.each(["api", "oauth"] as const)("REST API with an %s token", (kind) => 
 
   it("returns the same link for the same external_key (spec section 17)", async () => {
     const tok = await token(aId, ["links:write"]);
-    const body = { destination: "https://example.com/p", external_key: "emdash:site:1" };
+    // EmDash uses an API token. An app (OAuth) cannot use an EmDash key (review R4).
+    const key = kind === "api" ? "emdash:site:1" : "app:site:1";
+    const body = { destination: "https://example.com/p", external_key: key };
     const first = await post(A, tok, body);
     const again = await post(A, tok, { ...body, destination: "https://example.com/other" });
     expect(first.status).toBe(201);
@@ -168,7 +170,7 @@ describe.each(["api", "oauth"] as const)("REST API with an %s token", (kind) => 
     const two = ((await again.json()) as { links: { id: number; destination: string }[] }).links[0];
     expect(two?.id).toBe(one?.id);
     expect(two?.destination).toBe("https://example.com/p");
-    expect(one?.source).toBe("emdash");
+    expect(one?.source).toBe(kind === "api" ? "emdash" : "api");
   });
 
   it("refuses reserved paths as slugs, in any case (spec section 17)", async () => {

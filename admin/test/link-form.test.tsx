@@ -1096,6 +1096,55 @@ describe("destination checks: link health and Safe Browsing (Task 10)", () => {
     }
   });
 
+  it("sends the destination that the page shows, and reads the link again when the server says that it changed (R2)", async () => {
+    goTo("/admin/links/10");
+    // An app moves the link after the page was loaded: the second read has its destination.
+    let reads = 0;
+    const moved = { ...CHECKED, destination: "https://evil.example/?k=1", app_hold: true };
+    const { calls } = mockApi(
+      editRoutes(KEY_ME, CHECKED, {
+        "GET /domains/1/links/10": () => {
+          reads += 1;
+          return {
+            body: { link: reads === 1 ? CHECKED : moved, group: null, password_lock: null },
+          };
+        },
+        "POST /domains/1/links/10/check": (body: unknown) =>
+          (body as { destination: string }).destination === moved.destination
+            ? { body: { queued: true, health: true, safety: true } }
+            : {
+                status: 409,
+                body: { error: { code: "destination_changed", message: "It changed." } },
+              },
+      }),
+    );
+    render(<App />);
+    const field = (await screen.findByLabelText("Long URL")) as HTMLInputElement;
+    await waitFor(() => expect(field.value).toBe(CHECKED.destination));
+    const button = screen.getByRole("button", { name: "Check on the next run" });
+    fireEvent.click(button);
+    const status = button
+      .closest(".destination-check")
+      ?.querySelector('[role="status"]') as HTMLElement;
+    await waitFor(() =>
+      expect(status.textContent).toMatch(/^Not queued\. The destination of this link changed/),
+    );
+    // The request named the destination of the page, and nothing else.
+    const sent = calls.filter((c) => c.path === "/domains/1/links/10/check");
+    expect(sent.map((c) => c.body)).toEqual([{ destination: CHECKED.destination }]);
+    // The form now shows the link as it is, with the note of the hold.
+    await waitFor(() => expect(field.value).toBe(moved.destination));
+    expect(reads).toBe(2);
+    expect(await screen.findByText("Made by an app. Not checked until you save it.")).toBeTruthy();
+    // The person read it and asks again: now it is queued.
+    fireEvent.click(screen.getByRole("button", { name: "Check on the next run" }));
+    await waitFor(() =>
+      expect(
+        calls.filter((c) => c.path === "/domains/1/links/10/check").map((c) => c.body),
+      ).toEqual([{ destination: CHECKED.destination }, { destination: moved.destination }]),
+    );
+  });
+
   it("shows no health badge and no button with LINK_HEALTH off and no key", async () => {
     goTo("/admin/links/10");
     mockApi(editRoutes({ ...ME, linkHealth: false, safeBrowsing: false }, CHECKED));

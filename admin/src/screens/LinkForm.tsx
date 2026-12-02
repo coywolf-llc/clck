@@ -164,6 +164,8 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
   const [saving, setSaving] = useState(false);
   // The link as it is saved, for its stored checks (health and Safe Browsing).
   const [saved, setSaved] = useState<LinkItem | null>(null);
+  // Goes up when the server says that the link changed: the form reads the link again.
+  const [stale, setStale] = useState(0);
   // A save that Safe Browsing refused (422): the threat type, or "" without one.
   const [refused, setRefused] = useState<string | null>(null);
   const checkTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -196,7 +198,7 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
         setLoaded(true);
       })
       .catch((error) => setProblems([{ field: null, message: errorMessage(error) }]));
-  }, [editing, domain.id, props.id]);
+  }, [editing, domain.id, props.id, stale]);
 
   // "Shorten https://…" in the command palette: the destination comes in memory, never in
   // the address bar.
@@ -537,6 +539,7 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
               on={checksOn(me)}
               canQueue={editing}
               changed={editing && saved !== null && destination.trim() !== saved.destination}
+              onStale={() => setStale((n) => n + 1)}
             />
             <Field id="title" label="Title (optional)">
               {(aria) => (

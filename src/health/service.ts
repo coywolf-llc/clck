@@ -51,14 +51,15 @@ export const HEALTH_RESULT_ROWS = 2;
 
 /**
  * "Check on the next run": the link is first in the next checks run, for each step that is on
- * (link health, Safe Browsing). No request is sent. False when the link is not on the domain or
- * is deleted.
+ * (link health, Safe Browsing). No request is sent. False when the link is not on the domain,
+ * is deleted, or no longer has `destination` (what the person saw): then nothing is written.
  */
 export async function queueCheck(
   db: D1Database,
   domainId: number,
   id: number,
   steps: { health: boolean; safety: boolean },
+  destination: string,
 ): Promise<boolean> {
-  return (await queueLinkCheck(db, domainId, id, steps)) !== null;
+  return (await queueLinkCheck(db, domainId, id, steps, destination)) !== null;
 }

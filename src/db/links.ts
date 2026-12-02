@@ -295,6 +295,12 @@ export interface LinkChanges {
    */
   app_hold?: 1 | null;
   /**
+   * With `app_hold: null`: the destination that the person's request read. The hold is cleared
+   * only on a row that still has it when the batch runs (Phase 6 review, R3). So a destination
+   * that an app wrote after the read keeps its hold.
+   */
+  hold_seen?: string;
+  /**
    * The Safe Browsing result of a change of the destination or of the targeting (Q115). Set
    * whenever one of them changes: without a key it clears the result (NULL), so a result never
    * describes a destination that it was not made for.
@@ -473,6 +479,13 @@ export async function updateLinkWithEvent(
   const params: Param[] = [];
   for (const col of CHANGE_COLUMNS) {
     if (col === "destination") continue;
+    if (col === "app_hold" && changes.app_hold === null) {
+      // A clear: only while the row has the destination that the person saw. After a
+      // destination change of this batch, the group statement before this one decided.
+      sets.push("app_hold = CASE WHEN destination = ? THEN NULL ELSE app_hold END");
+      params.push(changes.hold_seen ?? null);
+      continue;
+    }
     if (changes[col] !== undefined) {
       sets.push(`${col} = ?`);
       params.push(changes[col] ?? null);
@@ -542,7 +555,9 @@ export async function updateLinkWithEvent(
         `UPDATE links SET destination = ?3, updated_at = ?4, ${CLEAR_HEALTH},
            safety_status = CASE WHEN targeting IS ?5 THEN ?6 ELSE ?7 END,
            safety_checked_at = ?8, safety_threat = NULL,
-           app_hold = CASE ?9 WHEN 'hold' THEN 1 WHEN 'clear' THEN NULL ELSE app_hold END
+           app_hold = CASE ?9 WHEN 'hold' THEN 1
+                               WHEN 'clear' THEN CASE WHEN destination = ?10 THEN NULL ELSE app_hold END
+                               ELSE app_hold END
          WHERE +domain_id = ?1 AND destination <> ?3
            AND id IN (${GROUP_OF_LINK})`,
         domainId,
@@ -554,6 +569,9 @@ export async function updateLinkWithEvent(
         changes.safety?.other ?? null,
         changes.safety?.checkedAt ?? null,
         changes.app_hold === 1 ? "hold" : changes.app_hold === null ? "clear" : "keep",
+        // The destination that the person saw (the values on the right of `=` are those of
+        // the row before this statement).
+        changes.hold_seen ?? null,
       ),
       stmt(
         db,
@@ -1480,7 +1498,10 @@ export function healthResultStatement(db: D1Database, r: HealthResultRow): D1Pre
 
 /**
  * "Check on the next run" (Q113): the link is first in the next checks run. It sends no
- * request. 1 row written. Null when the link is not on the domain or is deleted.
+ * request. 1 row written. Null when the link is not on the domain or is deleted, or when its
+ * destination is not `destination`, the one that the person's page showed (Phase 6 review, R2):
+ * an app can change the destination after the page was loaded, and a person must never clear
+ * the hold of a destination that they did not see. Then nothing is written.
  *
  * - `health`: `health_checked_at` becomes NULL, and `app_hold` too (Q182): a person asked for
  *   the check of the destination that an app chose.
@@ -1493,6 +1514,7 @@ export async function queueLinkCheck(
   domainId: number,
   id: number,
   steps: { health: boolean; safety: boolean },
+  destination: string,
 ): Promise<{ id: number } | null> {
   return first<{ id: number }>(
     db,
@@ -1501,11 +1523,13 @@ export async function queueLinkCheck(
        app_hold = CASE WHEN ?3 = 1 THEN NULL ELSE app_hold END,
        safety_checked_at = CASE WHEN ?4 = 1 AND safety_status IS NOT 'pending' THEN NULL
                                 ELSE safety_checked_at END
-     WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL RETURNING id`,
+     WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL AND destination = ?5
+     RETURNING id`,
     domainId,
     id,
     steps.health ? 1 : 0,
     steps.safety ? 1 : 0,
+    destination,
   );
 }
 

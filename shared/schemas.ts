@@ -77,6 +77,14 @@ export const LinkCreateSchema = v.object({
   path_passthrough: v.optional(v.boolean()),
   /** Rules and the A/B split (shared/targeting.ts), or null for none. */
   targeting: v.optional(v.unknown()),
+  /**
+   * `true` holds the new links from the link health check until a person saves them in the
+   * admin (`links.app_hold`, Phase 6 review, R1). It can only set the hold: any other value is
+   * refused, and no API request clears a hold.
+   */
+  hold: v.optional(
+    v.literal(true, "hold can only be true. A person clears the hold by saving the link."),
+  ),
 });
 
 /**
@@ -84,7 +92,7 @@ export const LinkCreateSchema = v.object({
  * are applied when a link is made only.
  */
 export const LinkPatchSchema = v.partial(
-  v.omit(LinkCreateSchema, ["slug", "external_key", "template", "channels"]),
+  v.omit(LinkCreateSchema, ["slug", "external_key", "template", "channels", "hold"]),
 );
 
 /**

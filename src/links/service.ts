@@ -169,6 +169,15 @@ export interface Actor {
  * for every other write: a write of an API token or an import, and a change of an app that
  * keeps the destination.
  */
+/**
+ * True when the links that a request makes are held (Q182; Phase 6 review, R1): a write of an
+ * app, or a request with `hold: true`. The MCP script sends it with every `create_link`, so a
+ * link that an AI tool makes with an API token is held as one that it makes with OAuth.
+ */
+export function holdsNewLinks(actor: Actor, input: { hold?: true } | null): boolean {
+  return actor.app === true || input?.hold === true;
+}
+
 function holdOf(actor: Actor, destinationChanges: boolean): 1 | null | undefined {
   if (actor.app) return destinationChanges ? 1 : undefined;
   return actor.source === "admin" ? null : undefined;
@@ -836,7 +845,7 @@ export async function createParsedLink(
     source: actor.source,
     external_key: input.external_key ?? null,
     created_by: actor.userId,
-    app_hold: actor.app ? (1 as const) : null,
+    app_hold: holdsNewLinks(actor, input) ? (1 as const) : null,
   };
 
   const wanted = input.slug ? input.slug : null;
@@ -988,13 +997,14 @@ export async function getLink(
  * The slug and the external key of a link never change. A template and channels are used
  * only when a link is made.
  */
-const FIXED_KEYS = ["slug", "external_key", "template", "channels"] as const;
+const FIXED_KEYS = ["slug", "external_key", "template", "channels", "hold"] as const;
 
 const FIXED_TEXT: Record<(typeof FIXED_KEYS)[number], string> = {
   slug: "The slug of a link cannot change. Delete the link and make a new one.",
   external_key: "The external_key of a link cannot change. Delete the link and make a new one.",
   template: "A template is used only when a link is made. Change the UTM values instead.",
   channels: "Channel links are made with the link, or with Add channel.",
+  hold: "The hold of a link is set only when a link is made. A person clears it by saving the link in the admin.",
 };
 
 /**
@@ -1141,6 +1151,9 @@ export async function changeLink(
   // destination moves with it); a save of a person in the admin clears the hold.
   const hold = holdOf(actor, changes.destination !== undefined);
   if (hold !== undefined) changes.app_hold = hold;
+  // A person clears the hold of the destination that this request read, and of no other
+  // (Phase 6 review, R3): an app can write another destination before the batch runs.
+  if (hold === null) changes.hold_seen = before.destination;
 
   let updated: Awaited<ReturnType<typeof updateLinkWithEvent>>;
   try {

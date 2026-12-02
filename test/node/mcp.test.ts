@@ -897,7 +897,10 @@ describe("the tools", () => {
     ]);
     const bodies = api.requests.map((r) => (r.body === "" ? null : JSON.parse(r.body)));
     expect(bodies.slice(0, 6)).toEqual([null, null, null, null, null, null]);
-    expect(bodies[6]).toEqual(calls[6]?.[1]);
+    // The REST client of the script adds `hold: true` to every create, as the last key
+    // (review R1): the link is not health-checked until a person saves it.
+    expect(bodies[6]).toEqual({ ...(calls[6]?.[1] as Json), hold: true });
+    expect(Object.keys(bodies[6]).at(-1)).toBe("hold");
     // The PATCH body has exactly the three keys that update_link can change.
     expect(bodies[7]).toEqual({ title: "T", note: null, tags: ["a", "b"] });
     expect(Object.keys(bodies[7])).toEqual(["title", "note", "tags"]);
@@ -936,7 +939,9 @@ describe("the tools", () => {
     // create_link has no external_key: a model must not choose the key of another
     // integration (S4). It is refused as a field that the tool does not take.
     p.send(call(102, "create_link", { destination: "https://example.com/", external_key: "k" }));
-    for (const id of [...ids, 100, 101, 102]) {
+    // `hold` is no field of a tool: a model cannot turn it off.
+    p.send(call(103, "create_link", { destination: "https://example.com/", hold: false }));
+    for (const id of [...ids, 100, 101, 102, 103]) {
       const r = resultOf(await p.answer(id));
       expect(r.isError).toBe(true);
       expect((textJson(await p.answer(id)).error as Json).code).toBe("invalid_arguments");
@@ -1475,11 +1480,13 @@ describe("the tool schemas and the OpenAPI document", () => {
     }
   });
 
-  it("create_link takes every field of POST /links but password and external_key, with the same limits", () => {
+  it("create_link takes every field of POST /links but password, external_key, and hold, with the same limits", () => {
     const input = props("LinkInput");
     expect(Object.keys(input)).toContain("external_key");
+    // `hold` is no field of a tool: the REST client of the script sets it (review R1).
+    expect(Object.keys(input)).toContain("hold");
     const expected = Object.keys(input)
-      .filter((k) => k !== "password" && k !== "external_key")
+      .filter((k) => k !== "password" && k !== "external_key" && k !== "hold")
       .sort();
     expect(keys(tool("create_link").inputSchema)).toEqual(expected);
     const mine = tool("create_link").inputSchema.properties as Record<string, Json>;
