@@ -116,7 +116,7 @@ export async function handleRequest(
 
   // 3. The OAuth metadata (Phase 6). Every other path under `/.well-known` is the plain 404,
   //    never the not-found behavior of the domain. An unknown host gets the plain 404 too.
-  if (reserved === ".well-known") return wellKnown(env, hostname, method);
+  if (reserved === ".well-known") return wellKnown(env, url, hostname, isPrimary, method);
 
   // 4. Sign-in and admin: on the primary domain only.
   if (reserved === "login" || reserved === "admin") {

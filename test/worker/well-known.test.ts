@@ -1,16 +1,21 @@
-import { env } from "cloudflare:test";
+import { createExecutionContext, env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { isReservedSlug, RESERVED_PATHS } from "../../shared/reserved";
 import { slugProblem } from "../../shared/slug";
+import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
+import type { AppEnv } from "../../src/env";
 import { resetDb, seedDomain, seedLink } from "./helpers/db";
+import { countingDb } from "./helpers/groups";
+import { seedClient, setSwitch } from "./helpers/oauth";
 import { api, type Owner, setupOwner } from "./helpers/request";
 
 /**
- * `/.well-known/*` (docs/plan-phase-6.md, Task 1, "Step 2b" and Q151): a reserved path on
- * every domain. Every path under it is the plain 404 (the metadata documents come in
- * Task 5), never the not-found behavior of the domain, and `.well-known` is never a slug.
+ * `/.well-known/*` (docs/plan-phase-6.md, Tasks 1 and 5, "Step 2b", Q151, Q179): a reserved
+ * path on every domain. It serves the OAuth metadata documents while the owner's switches are
+ * on. Every other path under it is the plain 404, never the not-found behavior of the domain,
+ * and `.well-known` is never a slug.
  */
 
 const PRIMARY = "https://links.example.com";
@@ -45,7 +50,7 @@ describe("/.well-known/* routing", () => {
     });
   });
 
-  it("answers the plain 404 for every path, never the not-found behavior of the domain", async () => {
+  it("answers the plain 404 for every path while oauth is off, never the not-found behavior of the domain", async () => {
     for (const base of [PRIMARY, OTHER]) {
       for (const path of [
         "/.well-known",
@@ -193,5 +198,204 @@ describe("`.well-known` as a slug (spec section 17)", () => {
       expect(await res.json(), keyword).toMatchObject({ status: "fail", code: "error:keyword" });
     }
     expect(await linkCount()).toBe(0);
+  });
+});
+
+describe("the metadata documents (Task 5)", () => {
+  let primaryId: number;
+  let otherId: number;
+
+  const AS = "/.well-known/oauth-authorization-server";
+  const MCP = "/.well-known/oauth-protected-resource/api/mcp";
+  const REST = "/.well-known/oauth-protected-resource/api/v1";
+
+  beforeEach(async () => {
+    await resetDb();
+    primaryId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    otherId = await seedDomain({
+      hostname: "two.example.net",
+      not_found_mode: "redirect_root",
+      root_mode: "redirect",
+      root_url: "https://example.com/home",
+    });
+  });
+
+  async function document(url: string): Promise<Record<string, unknown>> {
+    const res = await get(url);
+    expect(res.status, url).toBe(200);
+    expect(res.headers.get("Content-Type"), url).toBe("application/json; charset=utf-8");
+    expect(res.headers.get("Cache-Control"), url).toBe("no-store");
+    expect(res.headers.get("X-Content-Type-Options"), url).toBe("nosniff");
+    expect(res.headers.get("Set-Cookie"), url).toBeNull();
+    for (const [name] of res.headers) expect(name.startsWith("access-control-"), name).toBe(false);
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  it("answers 404 for every path while oauth is off, with every domain switch on", async () => {
+    for (const id of [primaryId, otherId]) {
+      for (const key of ["mcp", "mcp_create", "mcp_update"]) await setSwitch(id, key, true);
+    }
+    await seedClient({ kind: "document", client_id: "https://client.example.com/c.json" });
+    for (const base of [PRIMARY, OTHER]) {
+      for (const path of [AS, MCP, REST]) {
+        await expectPlainNotFound(await get(`${base}${path}`), `${base}${path}`);
+      }
+    }
+  });
+
+  it("serves the issuer document on the primary domain only, with the issuer it was read from", async () => {
+    await setSwitch(0, "oauth", true);
+    const doc = await document(`${PRIMARY}${AS}`);
+    expect(doc).toEqual({
+      issuer: PRIMARY,
+      authorization_endpoint: `${PRIMARY}/admin/oauth/authorize`,
+      token_endpoint: `${PRIMARY}/api/oauth/token`,
+      revocation_endpoint: `${PRIMARY}/api/oauth/revoke`,
+      response_types_supported: ["code"],
+      response_modes_supported: ["query"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none", "client_secret_basic", "client_secret_post"],
+      revocation_endpoint_auth_methods_supported: [
+        "none",
+        "client_secret_basic",
+        "client_secret_post",
+      ],
+      scopes_supported: ["links:read", "links:write", "stats:read"],
+      authorization_response_iss_parameter_supported: true,
+      client_id_metadata_document_supported: true,
+    });
+    // RFC 8414 section 3.3: the issuer is the URL of the document without the well-known part.
+    expect(`${doc.issuer}${AS}`).toBe(`${PRIMARY}${AS}`);
+    // No app at all: the metadata document form and `none` are there anyway (Q179).
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM oauth_clients").first("n")).toBe(0);
+    expect(doc).not.toHaveProperty("registration_endpoint");
+    // HEAD: the same headers, no body.
+    const head = await get(`${PRIMARY}${AS}`, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+    // Another domain of the install is not the issuer.
+    await expectPlainNotFound(await get(`${OTHER}${AS}`), "issuer on another domain");
+  });
+
+  it("serves each domain's own resource documents, with the same issuer", async () => {
+    await setSwitch(0, "oauth", true);
+    await setSwitch(primaryId, "mcp", true);
+    await setSwitch(otherId, "mcp", true);
+    for (const [base, host] of [
+      [PRIMARY, "links.example.com"],
+      [OTHER, "two.example.net"],
+    ] as const) {
+      expect(await document(`${base}${MCP}`)).toEqual({
+        resource: `${base}/api/mcp`,
+        authorization_servers: [PRIMARY],
+        scopes_supported: ["links:read", "stats:read"],
+        bearer_methods_supported: ["header"],
+        resource_name: `CLCK links of ${host} (MCP)`,
+      });
+      expect(await document(`${base}${REST}`)).toEqual({
+        resource: `${base}/api/v1`,
+        authorization_servers: [PRIMARY],
+        scopes_supported: ["links:read", "stats:read", "links:write"],
+        bearer_methods_supported: ["header"],
+        resource_name: `CLCK links of ${host} (REST API)`,
+      });
+    }
+  });
+
+  it("answers 404 for the MCP resource while the domain's mcp is off", async () => {
+    await setSwitch(0, "oauth", true);
+    await setSwitch(primaryId, "mcp", true);
+    // The write switches alone do not open the MCP resource.
+    await setSwitch(otherId, "mcp_create", true);
+    await setSwitch(otherId, "mcp_update", true);
+    await document(`${PRIMARY}${MCP}`);
+    await expectPlainNotFound(await get(`${OTHER}${MCP}`), "mcp off");
+    // The REST resource needs only oauth.
+    await document(`${OTHER}${REST}`);
+  });
+
+  it("lists links:write for the MCP resource only with a write switch", async () => {
+    await setSwitch(0, "oauth", true);
+    await setSwitch(otherId, "mcp", true);
+    const scopes = async () => (await document(`${OTHER}${MCP}`)).scopes_supported;
+    expect(await scopes()).toEqual(["links:read", "stats:read"]);
+    await setSwitch(otherId, "mcp_create", true);
+    expect(await scopes()).toEqual(["links:read", "stats:read", "links:write"]);
+    await setSwitch(otherId, "mcp_create", false);
+    await setSwitch(otherId, "mcp_update", true);
+    expect(await scopes()).toEqual(["links:read", "stats:read", "links:write"]);
+    // The switch of another domain changes nothing here.
+    await setSwitch(otherId, "mcp_update", false);
+    await setSwitch(primaryId, "mcp_create", true);
+    expect(await scopes()).toEqual(["links:read", "stats:read"]);
+  });
+
+  it("answers 404 for every other path, a query, and an unknown host", async () => {
+    await setSwitch(0, "oauth", true);
+    await setSwitch(primaryId, "mcp", true);
+    for (const path of [
+      "/.well-known/oauth-protected-resource",
+      "/.well-known/oauth-protected-resource/",
+      "/.well-known/oauth-protected-resource/api",
+      "/.well-known/oauth-protected-resource/api/mcp/",
+      "/.well-known/oauth-protected-resource/API/MCP",
+      "/.well-known/oauth-protected-resource/api/v2",
+      "/.well-known/openid-configuration",
+      "/.well-known/oauth-authorization-server/",
+      "/.well-known/oauth-authorization-server/api/mcp",
+      `${AS}?x=1`,
+      `${MCP}?resource=x`,
+      "/.well-known/",
+      "/.well-known",
+    ]) {
+      await expectPlainNotFound(await get(`${PRIMARY}${path}`), path);
+    }
+    await expectPlainNotFound(await get(`https://unknown.example.org${AS}`), "unknown host");
+    await expectPlainNotFound(await get(`https://unknown.example.org${REST}`), "unknown host");
+  });
+
+  it("reads D1 one time for each request", async () => {
+    await setSwitch(0, "oauth", true);
+    await setSwitch(primaryId, "mcp", true);
+    for (const [url, method, status] of [
+      [`${PRIMARY}${AS}`, "GET", 200],
+      [`${PRIMARY}${MCP}`, "GET", 200],
+      [`${OTHER}${REST}`, "HEAD", 200],
+      [`${OTHER}${MCP}`, "GET", 404],
+      [`${OTHER}/.well-known/openid-configuration`, "GET", 404],
+      [`${OTHER}${AS}`, "POST", 405],
+      [`https://unknown.example.org${AS}`, "GET", 404],
+    ] as const) {
+      const counting = countingDb();
+      const res = await handleRequest(
+        new Request(url, { method }),
+        { ...env, DB: counting.db } as AppEnv,
+        createExecutionContext(),
+      );
+      expect(res.status, url).toBe(status);
+      expect(counting.calls(), url).toBe(1);
+    }
+  });
+
+  it("names the request's protocol and port in local mode", async () => {
+    await resetDb();
+    const local = await seedDomain({ hostname: "localhost", is_primary: 1 });
+    const two = await seedDomain({ hostname: "two.localhost" });
+    await setSwitch(0, "oauth", true);
+    await setSwitch(local, "mcp", true);
+    await setSwitch(two, "mcp", true);
+    const localEnv = { ...env, PRIMARY_DOMAIN: "localhost" } as AppEnv;
+    const read = async (url: string) => {
+      const res = await handleRequest(new Request(url), localEnv, createExecutionContext());
+      expect(res.status, url).toBe(200);
+      return (await res.json()) as Record<string, unknown>;
+    };
+    const as = await read(`http://localhost:8787${AS}`);
+    expect(as.issuer).toBe("http://localhost:8787");
+    expect(as.token_endpoint).toBe("http://localhost:8787/api/oauth/token");
+    const res = await read(`http://two.localhost:8787${MCP}`);
+    expect(res.resource).toBe("http://two.localhost:8787/api/mcp");
+    expect(res.authorization_servers).toEqual(["http://localhost:8787"]);
   });
 });

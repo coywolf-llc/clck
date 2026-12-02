@@ -1,5 +1,6 @@
 import type { SwitchKey } from "../../shared/oauth";
-import { stmt } from "./query";
+import { switchOnSql } from "./oauth-grants";
+import { first, stmt } from "./query";
 
 /*
  * The owner's switches of Phase 6 in `settings` (Q153, src/oauth/settings.ts): a row with the
@@ -19,6 +20,36 @@ export interface DomainSwitches {
 export interface SwitchState {
   oauth: boolean;
   domains: DomainSwitches[];
+}
+
+/** A domain of the install with the switches that decide what its OAuth paths answer. */
+export interface HostSwitches {
+  id: number;
+  hostname: string;
+  is_primary: 0 | 1;
+  /** The install's `oauth` switch. */
+  oauth: 0 | 1;
+  mcp: 0 | 1;
+  mcp_create: 0 | 1;
+  mcp_update: 0 | 1;
+}
+
+/**
+ * The domain of a hostname with the install's `oauth` switch and the domain's MCP switches,
+ * in one statement (the one D1 call of a `/.well-known/*` request). Null for a hostname that
+ * is not a domain of the install.
+ */
+export function hostSwitches(db: D1Database, hostname: string): Promise<HostSwitches | null> {
+  return first<HostSwitches>(
+    db,
+    `SELECT d.id, d.hostname, d.is_primary,
+       ${switchOnSql("0", "oauth")} AS oauth,
+       ${switchOnSql("d.id", "mcp")} AS mcp,
+       ${switchOnSql("d.id", "mcp_create")} AS mcp_create,
+       ${switchOnSql("d.id", "mcp_update")} AS mcp_update
+     FROM domains d WHERE d.hostname = ?1`,
+    hostname,
+  );
 }
 
 /** Every switch: the install's, and each domain's. One batch, one row for each domain. */
