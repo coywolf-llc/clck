@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
 import { canStartSlug, normalizeSlug } from "../../../shared/slug";
 import { apiFetch } from "../api/client";
@@ -173,7 +173,10 @@ export function Palette(props: { open: boolean; onClose: () => void }) {
   const [status, setStatus] = useState("");
   const answers = useRef(new Map<string, JumpLink[]>());
 
-  useEffect(() => {
+  // A layout effect runs in the same task as the key that opened the palette, before the next
+  // key event. A plain effect waits for the next frame, and the keys typed right after ⌘K (or
+  // Ctrl+K) in that time went to the page and were lost.
+  useLayoutEffect(() => {
     const d = ref.current;
     if (!d) return;
     if (props.open && !d.open) {

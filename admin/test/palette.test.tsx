@@ -139,6 +139,22 @@ describe("command palette: the key (review finding 18)", () => {
     expect(document.activeElement).toBe(combobox());
   });
 
+  it("has the focus in its input before the next key, so no typed key is lost", async () => {
+    setPlatform("Win32");
+    mockApi(routes());
+    render(<App />);
+    await ready();
+    // A plain event, not fireEvent: fireEvent runs inside act(), which runs every effect at
+    // once. Only the microtasks of the key's own task run before the next key event: no frame,
+    // no timer. The palette is open with the focus in its input by then.
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }),
+    );
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    expect(palette().open).toBe(true);
+    expect(document.activeElement).toBe(combobox());
+  });
+
   it("opens with Ctrl+K on other platforms, and ⌘K there does nothing", async () => {
     setPlatform("Win32");
     mockApi(routes());
