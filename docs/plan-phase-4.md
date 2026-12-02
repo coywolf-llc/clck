@@ -1270,3 +1270,42 @@ Open questions for Phase 5:
 6. **The `requests` count** of `checks_status` counts a Safe Browsing request that the sender refused to send (a key that is not visible ASCII). Small, but it reads as a sent request.
 7. **The read counter** of the bio page and other public reads (R65, from Phase 2).
 8. **Still not verified** (section 6, "Not verified"): production D1 row counts, the sub-select of the lookup on production D1, `request.cf.country` in production, how Cloudflare counts a `redirect: "manual"` answer toward the 50 requests, and what the Coywolf Pack plugin does with `fathom`.
+
+## Review fixes, round 1
+
+Written on 2026-12-02. Independent reviewers (redirect path and link rules; privacy and security) found the problems below. Round 1 fixes the redirect path, the password form, and link saves: findings D1 to D4 and S1 to S4 and S6. A second round fixes the checks run, the docs, the admin, and the rollback (findings K, F, and S5). Each fix has a test that failed before it.
+
+| Commit | Findings | What it does |
+|---|---|---|
+| `b8acac4` | D1, S4, D3 | Path passthrough refuses more rests. A `POST` of the password form no longer builds the final URL. A save whose final URL would be too long is refused. |
+| `191e6d6` | S2, D2, S1 | One password lock for a group. A correct password gives its place back. Password checks have their own share of the day and a cap of 100 a day. Migration `0016_password_caps.sql`. |
+| `cc00583` | D4, S6 | `Cache-Control: no-store` for redirects of links with rules. The salt of the day in the A/B bucket. |
+| `6841263` | S3 | A failed Safe Browsing check never ends a flag. |
+
+What each fix does:
+
+- **D1, path passthrough.** `restProblem()` (`shared/build-url.ts`) cuts each decoded segment at its first `;` before its test (`..;` is `..` for Tomcat), refuses control characters (`\p{Cc}`: C0, DEL, and C1, so `..%00` is refused), and refuses a segment that is only dots and spaces (Windows drops trailing dots and spaces). It tests the NFKC form of the decoded rest too: `．．` (U+FF0E), `‥` (U+2025), `․` (U+2024), and the fullwidth `／` and `＼`. The lead's list asked for `.` and `..` after NFKC; the fix also refuses `...` and `.. ` and the NFKC forms of `/` and `\` (the most secure option). New cases are in `test/fixtures/path-rest.ts` and the router table of `test/worker/redirect.test.ts`.
+- **S4, the `POST` before the check.** `resolvePost()` checks only `restProblem()` (with path passthrough on). The length of the final URL and its query names no longer change the status of a `POST`. The `GET` after "Continue" still gives the not-found behavior to a final URL of more than 8,192 characters.
+- **D3, a link that could never redirect.** A create, a change, bulk create, a request with channel links, and "Add channel" compute `finalUrl()` of each destination of the link (its own, each rule, each variant) with its UTM values, and for each channel link with the channel's `utm_source` and `utm_medium`. A destination change of a group checks every link of the group with its own UTM values (one read of the group, `groupLinks()`). Too long: `400` (`final_url_too_long`), field `utm`, the place in `targeting`, `destination` (a group link), or `channels`. A template's `{slug}` is filled with the asked slug, or a random one (every random slug has the same length).
+- **S2, one lock for a group.** The counters of a password live on its lock row (`lockRowSql()` in `src/db/links.ts`): the oldest link that is not deleted among the link and the links of its group with the same hash. That is the main link of a group, and the link itself for a link without a group or with its own password. The reservation, the wrong check, the correct check, the lock state, and "Unlock now" name the lock row. 4 channel links now give 5 guesses per lock cycle in all, not 25. The admin shows the lock of the group on each link (`passwordLockFor()`, one small read for a link with a password). The lead allowed "every live link with that hash" or "the main link"; the lock row keeps one row written per check (so a check stays 3 counted rows) and keeps working when the main link changes its password or is deleted (then the next link of the group holds a new count, after an editor's change only).
+- **D2, a correct password.** One statement on the lock row: `password_fails = 0`, 1 less in `password_pending` while the window is the one of the reservation, and 1 less in the checks of the day. Never below 0. A check is still at most 3 rows written (the reservation, its usage row, and the result), and a correct password after no wrong one now writes 3 rows (was 2).
+- **S1, the budget of password checks.**
+  - **Own share** (fixed differently in its number): `attemptRowsPerDay()` in `src/budget.ts` is 1/40 of `D1_WRITE_BUDGET` after the reserve: 2,125 rows with the Free values (2.4% of the budget, 708 checks). The lead's "about 3%" was 2,500 rows (1/34), which with the 7,500 clicks of the Free values (82,500 rows over their life) filled the 85,000 rows exactly, and left no room for the 3 rows of each domain-day of the rollup: the test of the steady worst case (a full day of clicks, rolled up and pruned in one day) failed by 3 rows. With 1/40 it has 375 rows to spare. The checks count their rows in `api_rows` and in the new `write_usage.attempt_rows`, and the gate (`attemptBudgetGate()`) refuses at the share and, as before, at `D1_WRITE_BUDGET` minus the reserve. `maxClicksInBudget()` leaves the share free (the Free click limit stays 7,500; with `MAX_CLICKS_PER_DAY=0` it is 7,534, was 7,727), and so do `jobRowsLeft()` and the import allowance (`ATTEMPT_SHARE_DIVISOR` in `shared/importers/sql.ts`, `scripts/lib/limits.mjs`): they keep the part of the share that today's checks have not used. So password checks never take the rows of clicks or of the daily job. With `D1_WRITE_BUDGET=0` there is no share.
+  - **100 a day for a password** (`PASSWORD_DAY_MAX`, `links.password_day` and `password_day_tries`): past it, `429` with `Retry-After` at the next 00:00 UTC. Lead's choices kept: the cap counts on the lock row, so a group has 100 in all. Two implementation choices: a correct password gives its place back (as D2 does for the minute), so a link that many visitors open with the right password is never closed for the day by them; only wrong checks and checks that Cloudflare ends count. And the cap also applies with the Paid values (it bounds guessing, not only rows; "Paid has no limit" is read as the share). "Unlock now" clears it.
+- **D4, cached redirects.** `uncacheable()` in `src/links/resolve.ts`: a link with an expiry, a click limit, a password, targeting, or a Safe Browsing state other than `ok` or none gets `Cache-Control: no-store` on every redirect (also 302 and 307). Other links keep `private, max-age=90` on 301 and 308. Spec section 8 and section 17 say so.
+- **S6, the salt in the A/B bucket.** The HMAC input of the bucket has today's salt (hex) after the day number. The one lookup reads it in a second sub-select inside `CASE WHEN l.targeting IS NOT NULL AND ?5 = 1`, with `?5` from `UNIQUE_VISITORS`. Before the first click of a day makes the salt, the bucket is random and no address is read. Section 3, "A/B split", above, no longer says that the day number alone is the rule of spec section 9.
+- **S3, a failed check of a flagged link.** `changeLink()` refuses with `503` (`safety_unavailable`, `Retry-After: 60`) when the check failed and the link is flagged. A destination change of a group is refused when any live link of the group is flagged. The write batch starts with `flaggedGateStatement()`, so a flag that the checks run sets while the request waits for Google refuses the batch too, and nothing is written.
+
+Rows read by the redirect lookup, measured on the local D1 after the fixes (one query in every case):
+
+| Link | Free values | `UNIQUE_VISITORS=off` | Paid values |
+|---|---|---|---|
+| No rule, path passthrough, an expiry, or a password | 2 | 2 | 2 |
+| A click limit | 3 | 3 | 2 |
+| Targeting (the salt of the day, also before it exists) | 3 | 2 | 3 |
+| A click limit and targeting | 4 | 3 | 3 |
+| A slug that is not a link | 1 | 1 | 1 |
+
+A password check reads about 19 rows for a link without a group and 39 for a link of a group of 5 (the lock row is found from the index `links_group_channel`), and writes 3 rows at most in both cases.
+
+Test results: 1,964 tests in 80 files (1,896 before round 1). `npm run typecheck` and `npm run lint` pass.
