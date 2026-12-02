@@ -1,5 +1,5 @@
 import { dayOf, formatDay } from "../../../shared/day";
-import { checksOn } from "../../cron/checks";
+import { checksOn } from "../../cron/checks-on";
 import { findLinkById } from "../../db/links";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
