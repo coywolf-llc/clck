@@ -1,5 +1,5 @@
 import { createExecutionContext, env } from "cloudflare:test";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { dayOf, dayStart } from "../../shared/day";
 import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
@@ -21,7 +21,19 @@ import { api, type Owner, PRIMARY, setupOwner } from "./helpers/request";
 
 const LINKS = 5_000;
 const CLICKS_TODAY = 3_000;
-const T = dayOf(Date.now());
+/**
+ * A fixed clock at 12:00 UTC. The routes read `Date.now()`, so the seed and the routes see
+ * the same "today", also when the suite runs at 00:00 UTC.
+ */
+const NOW = Date.UTC(2025, 5, 15, 12, 0, 0);
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+});
+afterAll(() => {
+  vi.useRealTimers();
+});
+const T = dayOf(NOW);
 
 /**
  * The caps for each call, from the plan. The order "Clicks, all time" walks the index
@@ -48,7 +60,7 @@ let busyLink: number;
 
 async function seed(): Promise<void> {
   const db = env.DB;
-  const base = Date.now() - 10 * 86_400_000;
+  const base = NOW - 10 * 86_400_000;
   await db
     .prepare(
       `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?3)

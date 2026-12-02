@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DAY_MS, dayOf, dayStart, formatDay } from "../../shared/day";
 import { createApiToken, type Scope } from "../../src/auth/api-tokens";
 import { runDailyJob } from "../../src/cron/index";
@@ -21,7 +21,20 @@ import { api, memberSession, type Owner, PRIMARY, setupOwner } from "./helpers/r
  * (docs/plan-phase-2.md, Task 5).
  */
 
-const T = dayOf(Date.now());
+/**
+ * A fixed clock at 12:00 UTC. The routes read `Date.now()`, so the tests and the routes see
+ * the same "today", also when the suite runs at 00:00 UTC.
+ */
+const NOW = Date.UTC(2025, 5, 15, 12, 0, 0);
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+});
+afterAll(() => {
+  vi.useRealTimers();
+});
+
+const T = dayOf(NOW);
 const d = (day: number) => formatDay(day);
 const TWO = "https://two.example.net";
 
@@ -425,7 +438,7 @@ describe("reports", () => {
   });
 
   it("gives the last 24 hours by hour from the raw clicks (Q53)", async () => {
-    const now = Date.now();
+    const now = NOW;
     const hourStart = Math.floor(now / 3_600_000) * 3_600_000;
     const at = (ts: number) => ({ domainId: primaryId, linkId: a1, day: dayOf(ts), ts });
     await addClicks([
