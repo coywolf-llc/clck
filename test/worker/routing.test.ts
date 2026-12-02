@@ -46,6 +46,10 @@ describe("routing", () => {
       "/admin/links/1/report",
       "/admin/links/1/report?from=2026-11-01&to=2026-11-30",
       "/admin/report",
+      // The approval screen of an app and the Apps screen (Phase 6, Tasks 12 and 13).
+      "/admin/oauth/authorize",
+      "/admin/oauth/authorize?response_type=code&client_id=clck_app_x&state=a%26b",
+      "/admin/apps",
     ]) {
       it(`redirects ${path} to the primary domain`, async () => {
         const res = await get(`${OTHER}${path}`);
@@ -66,6 +70,8 @@ describe("routing", () => {
         "/admin/bio",
         "/admin/links/1/report",
         "/admin/report",
+        "/admin/oauth/authorize?response_type=code&client_id=clck_app_x",
+        "/admin/apps",
       ]) {
         const res = await get(`${PRIMARY}${path}`);
         expect(res.status).toBe(200);
@@ -81,6 +87,28 @@ describe("routing", () => {
         expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
         expect(res.headers.get("Permissions-Policy")).toContain("publickey-credentials-get=(self)");
       }
+    });
+
+    it("serves the approval screen of an app so that no page can frame it or hold its window", async () => {
+      // docs/plan-phase-6.md, "The approval screen" (Q172, Q181): clickjacking needs a frame,
+      // and a handle to the window would let another site watch or move it.
+      const res = await get(
+        `${PRIMARY}/admin/oauth/authorize?response_type=code&client_id=clck_app_x&state=s`,
+      );
+      expect(res.status).toBe(200);
+      const csp = res.headers.get("Content-Security-Policy") ?? "";
+      expect(csp).toContain("frame-ancestors 'none'");
+      expect(csp).toContain("script-src 'self'");
+      expect(csp).not.toContain("unsafe-inline");
+      expect(res.headers.get("X-Frame-Options")).toBe("DENY");
+      expect(res.headers.get("Cross-Origin-Opener-Policy")).toBe("same-origin");
+      expect(res.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");
+      // No cookie is set or read by the shell, and no CORS header is sent.
+      expect(res.headers.get("Set-Cookie")).toBeNull();
+      expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
+      // Another case of the path is the reserved-path redirect to the lowercase path.
+      const upper = await get(`${PRIMARY}/Admin/OAuth/Authorize?state=s`);
+      expect(upper.status).toBe(302);
     });
 
     it("serves the import Web Worker through the Worker, with its own CSP (S2)", async () => {

@@ -14,6 +14,12 @@ export class ApiError extends Error {
     readonly field: string | null = null,
     /** For `unsafe_destination` (Safe Browsing): the threat type that Google lists. */
     readonly threat: string | null = null,
+    /**
+     * For a refused authorization request of an app (Phase 6, the approval screen): the address
+     * of the app that the server checked, with the error, for "Go back to the app". Only a
+     * request whose redirect address passed the server's checks has one.
+     */
+    readonly redirectTo: string | null = null,
   ) {
     super(message);
   }
@@ -69,6 +75,7 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     data = null;
   }
   if (!res.ok) {
+    const redirectTo = (data as { redirect_to?: unknown } | null)?.redirect_to;
     const error = (
       data as {
         error?: {
@@ -96,6 +103,7 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
       retryAt,
       typeof error?.field === "string" ? error.field : null,
       typeof error?.threat === "string" ? error.threat : null,
+      typeof redirectTo === "string" ? redirectTo : null,
     );
   }
   return data as T;

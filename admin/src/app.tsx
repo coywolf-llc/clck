@@ -6,6 +6,7 @@ import { Palette, usePaletteShortcut } from "./components/palette";
 import { Sidebar } from "./components/sidebar";
 import { lazyScreen } from "./lazy";
 import { Account } from "./screens/Account";
+import { Authorize } from "./screens/Authorize";
 import { Bio } from "./screens/Bio";
 import { Cloudflare } from "./screens/Cloudflare";
 import { Domains } from "./screens/Domains";
@@ -40,6 +41,9 @@ function Routes() {
   if (path === "/admin/setup") return <Setup />;
   // No session: the invited person has no account yet.
   if (path === "/admin/invite") return <Invite />;
+  // The approval screen of an app (Phase 6): one card, outside the sidebar frame. It reads the
+  // session itself, and sends a user without one to the sign-in page and back.
+  if (path === "/admin/oauth/authorize") return <Authorize />;
   if (path === "/admin" || path.startsWith("/admin/")) return <Shell />;
   return (
     <main class="center-page">

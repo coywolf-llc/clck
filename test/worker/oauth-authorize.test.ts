@@ -148,7 +148,13 @@ describe("the read of the approval screen", () => {
     const { res, written } = await rowsWritten("GET", `/oauth/authorization?${q()}`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
-      app: { name: "Claude", kind: "registered", public: true, documentHost: null },
+      app: {
+        name: "Claude",
+        kind: "registered",
+        clientId,
+        public: true,
+        documentHost: null,
+      },
       domain: { id: primaryId, hostname: "links.example.com" },
       resource: "mcp",
       scopes: [
@@ -194,7 +200,13 @@ describe("the read of the approval screen", () => {
     });
     const res = await read(q({ client_id: doc, redirect_uri: "http://localhost:51234/callback" }));
     expect(await res.json()).toMatchObject({
-      app: { name: "Doc app", kind: "document", public: true, documentHost: "client.example.com" },
+      app: {
+        name: "Doc app",
+        kind: "document",
+        clientId: doc,
+        public: true,
+        documentHost: "client.example.com",
+      },
       redirectHost: "localhost",
       loopback: true,
     });

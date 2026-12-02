@@ -287,6 +287,21 @@
     border: 2px solid var(--danger);
   }
 
+  /* The approval screen of an app (Phase 6): "Deny" and "Approve" side by side, the same
+     size, and one under the other at phone width. "Deny" is first. */
+  .consent-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+  }
+  .consent-actions > .button {
+    flex: 1 1 10rem;
+  }
+  /* A long ID or address that may wrap anywhere, so nothing is cut off at phone width. */
+  .break {
+    overflow-wrap: anywhere;
+  }
+
   /* Step lists (domain checks) */
   .steps {
     display: flex;

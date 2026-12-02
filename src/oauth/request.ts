@@ -290,6 +290,12 @@ export function screenView(request: CheckedRequest, labels: (s: OAuthScope) => s
     app: {
       name: client.name,
       kind: client.kind,
+      /**
+       * The client ID: `clck_app_…` of a registered app, or the address of a document app. The
+       * screen shows it, so a person can compare it with what the app's own docs name. Only an
+       * app that passed rows 3 and 4 gets here: a refused app's answer has no client ID.
+       */
+      clientId: client.client_id,
       /** A public app (no secret): the screen shows the warning (R105). */
       public: client.secret_hash === null,
       /** The host of a document app's address, or null. */
