@@ -528,6 +528,59 @@ describe("click counts", () => {
     );
   });
 
+  it("reset: a link whose destination was changed in CLCK goes to 0 too, and nothing else of it (I6)", async () => {
+    const at = Date.UTC(2026, 0, 2);
+    const edited = new Map<string, ExistingLink>([
+      // The owner changed the destination of `a` in CLCK after the import.
+      ["a", own("https://edited.example/", { offset: 5, createdAt: at, tags: ["old"] })],
+      ["b", own("https://example.com/b", { offset: 4, createdAt: at, tags: ["old"] })],
+      // Another kind of link with another destination is kept, also with `reset`.
+      ["c", { destination: "https://edited.example/", source: "admin", deleted: false, offset: 7 }],
+    ]);
+    const text = [
+      "slug,destination,clicks,created_at,tags",
+      "a,https://example.com/a,10,2026-02-01,new",
+      "b,https://example.com/b,10,2026-02-01,new",
+      "c,https://example.com/c,10,2026-02-01,new",
+    ].join("\n");
+    // Without `reset` the link is kept, and the import cannot change its count.
+    const imported = await run(text, { clicks: "import", addTags: true }, { existing: edited });
+    expect(actions(imported)).toEqual([
+      [2, "keep", "other_link", "a"],
+      [3, "match", null, "b"],
+      [4, "keep", "other_link", "c"],
+    ]);
+    const dry = await run(text, { clicks: "reset", addTags: true }, { existing: edited });
+    expect(actions(dry)).toEqual([
+      [2, "match", "other_destination", "a"],
+      [3, "match", null, "b"],
+      [4, "keep", "other_link", "c"],
+    ]);
+    // The list of the reset dialog has both links of the run's own kind.
+    expect(dry.report.offsets.items).toEqual([
+      { line: 2, key: "a", slug: "a", old: 5, new: 0 },
+      { line: 3, key: "b", slug: "b", old: 4, new: 0 },
+    ]);
+    // `a`: its offset only. `b`: its offset, its date, and one tag. Then the call and finish.
+    expect(dry.report.writes.rows).toBe(
+      2 * ROWS.changedOffset +
+        ROWS.changedCreated +
+        ROWS.tag +
+        ROWS.call +
+        ROWS.event +
+        ROWS.call +
+        1,
+    );
+    expect(dry.report.counts.tags).toBe(1);
+    expect(dry.report.rows.items.find((r) => r.slug === "a")).toMatchObject({
+      action: "match",
+      reason: "other_destination",
+    });
+    expect(linksDryRunCsv(dry)).toContain(
+      "The link has another destination in CLCK. Only its click count goes to 0.",
+    );
+  });
+
   it("rejects a click-count setting that is not one of the three", async () => {
     await expect(run(file, { clicks: "all" as unknown as CsvSettings["clicks"] })).rejects.toThrow(
       RangeError,

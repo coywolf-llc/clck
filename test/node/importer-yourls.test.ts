@@ -1228,15 +1228,27 @@ describe("YOURLS importer: writing", () => {
     const second = await dryRun(input(BASIC), s, context({ existing: ours }));
     expect(planned(second, "admin")).toMatchObject({ action: "match", slug: "admin-1" });
     expect(second.report.counts.match).toBe(first.report.counts.match + 1);
-    // Another link with that slug, or a deleted one, is taken: the rename goes on to -2.
-    for (const taken of [
-      { destination: "https://elsewhere.example/", source: "admin", deleted: false },
-      { destination: admin.destination as string, source: "yourls-import", deleted: true },
-    ]) {
-      const other = new Map([["admin-1", taken]]);
-      const third = await dryRun(input(BASIC), s, context({ existing: other }));
-      expect(planned(third, "admin")).toMatchObject({ action: "rename", slug: "admin-2" });
-    }
+    // Another link with that slug is taken: the rename goes on to -2.
+    const other = new Map([
+      ["admin-1", { destination: "https://elsewhere.example/", source: "admin", deleted: false }],
+    ]);
+    const third = await dryRun(input(BASIC), s, context({ existing: other }));
+    expect(planned(third, "admin")).toMatchObject({ action: "rename", slug: "admin-2" });
+    // The owner deleted the link of the earlier import: it stays deleted, and no admin-2 is
+    // made in its place (Phase 5 review, I4).
+    const gone = new Map([
+      [
+        "admin-1",
+        { destination: admin.destination as string, source: "yourls-import", deleted: true },
+      ],
+    ]);
+    const fourth = await dryRun(input(BASIC), s, context({ existing: gone }));
+    expect(planned(fourth, "admin")).toMatchObject({
+      action: "keep",
+      reason: "deleted",
+      slug: "admin-1",
+    });
+    expect(fourth.links.some((l) => l.slug === "admin-2")).toBe(false);
   });
 
   it("refuses a writer that loses a result, and runs import and sync from the file", async () => {

@@ -229,6 +229,19 @@ export function LinksDryRunResult(props: {
             already imported keeps its number.
           </p>
         </ListTable>
+        {kind === "bitly" ? (
+          <ListTable
+            title="Rows whose click count is not imported"
+            total={r.clicksNotImported?.total ?? 0}
+            columns={["Line", "Custom back-half", "Clicks in the file"]}
+            rows={(r.clicksNotImported?.items ?? []).map((x) => [x.line, x.key, x.text])}
+          >
+            <p class="muted small">
+              The row has a custom back-half, and neither of its two links is imported. So no link
+              gets the click count of the row.
+            </p>
+          </ListTable>
+        ) : null}
         <ListTable
           title="Rows without a date"
           total={r.noDate.total}
@@ -257,6 +270,7 @@ export function LinksDryRunResult(props: {
           r.offsets.total +
           r.noClicks.total +
           r.noDate.total +
+          (r.clicksNotImported?.total ?? 0) +
           r.otherAddresses.total +
           r.tagsOverLimit.total ===
           0 ? (

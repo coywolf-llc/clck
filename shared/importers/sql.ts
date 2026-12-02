@@ -641,6 +641,16 @@ const TOMBSTONE_ITEM = `json_extract(j.value, '$.deleted') IS 1`;
  */
 const MATCHED = `l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
       AND l.destination = json_extract(j.value, '$.destination') AND ${LIVE_ITEM}`;
+/**
+ * The same without the destination: a live link of the run's own kind on the slug. Only for
+ * the offset of a run with the click counts set to 0 (`reset`, Q132, Phase 5 review, I6): the
+ * owner may have changed the destination of an imported link in CLCK, and "set to 0" must
+ * still reach its count. The date and the tags of such a link do not change (`MATCHED`).
+ */
+const MATCHED_ANY_DESTINATION = `l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+      AND ${LIVE_ITEM}`;
+/** The links whose offset a batch can change. `reset`: the run sets click counts to 0. */
+const offsetMatch = (reset: boolean | undefined) => (reset ? MATCHED_ANY_DESTINATION : MATCHED);
 /** A null offset or date in the batch is "keep": `<>` with NULL is not true, so no change. */
 const OFFSET_CHANGES = `l.imported_click_offset <> CAST(json_extract(j.value, '$.offset') AS INTEGER)`;
 const CREATED_CHANGES = `l.created_at <> CAST(json_extract(j.value, '$.created_at') AS INTEGER)`;
@@ -711,13 +721,16 @@ export interface LinkPlan {
 
 /**
  * The links of a batch that the batch makes or changes, the tags that it adds, and the runs
- * that it stops. Parameters: ?1 to ?4 (above), ?5 the run.
+ * that it stops. `reset`: the run sets click counts to 0, so the offset of a link of the run's
+ * own kind changes also when its destination is another one (`MATCHED_ANY_DESTINATION`).
+ * Parameters: ?1 to ?4 (above), ?5 the run.
  */
 export function linkPlanStatement(
   domainId: number,
   runId: number,
   linksJson: string,
   target: Pick<KindTarget, "source" | "importKind">,
+  options: { reset?: boolean } = {},
 ): SqlStatement {
   return {
     sql: `WITH ${MATCHED_TAGS}
@@ -727,7 +740,7 @@ export function linkPlanStatement(
         (SELECT COUNT(*) FROM json_each(?2) j
           WHERE ${TOMBSTONE_ITEM} AND ${NEW_SLUG}) AS new_tombstones,
         (SELECT COUNT(*) FROM ${BATCH_LINKS}
-          WHERE ${MATCHED} AND ${OFFSET_CHANGES}) AS changed_links,
+          WHERE ${offsetMatch(options.reset)} AND ${OFFSET_CHANGES}) AS changed_links,
         (SELECT COUNT(*) FROM ${BATCH_LINKS}
           WHERE ${MATCHED} AND ${CREATED_CHANGES}) AS created_links,
         (SELECT COUNT(*) FROM import_runs r
@@ -881,8 +894,11 @@ export function linkWriteStatements(
   target: Pick<KindTarget, "source" | "importKind">,
   run: { runId: number; createdBy: number | null; now: number },
   json: { linksJson: string; newSlugsJson: string },
+  options: { reset?: boolean } = {},
 ): SqlStatement[] {
   const { linksJson } = json;
+  // The links whose offset changes: with `reset`, also a link with another destination.
+  const offsetMatched = offsetMatch(options.reset);
   const own: SqlParam[] = [domainId, linksJson, target.source, target.importKind];
   const update = [...own, bySlugJson(links)];
   return [
@@ -893,7 +909,7 @@ export function linkWriteStatements(
           FROM links l WHERE l.domain_id = ?1 AND l.id = link_totals.link_id)
         WHERE domain_id = ?1 AND link_id IN (
           SELECT l.id FROM ${BATCH_LINKS}
-          WHERE ${MATCHED} AND ${OFFSET_CHANGES})`,
+          WHERE ${offsetMatched} AND ${OFFSET_CHANGES})`,
       params: update,
     },
     {
@@ -901,7 +917,7 @@ export function linkWriteStatements(
         SET imported_click_offset = COALESCE(${byslug("links", "offset")}, imported_click_offset)
         WHERE +domain_id = ?1 AND id IN (
           SELECT l.id FROM ${BATCH_LINKS}
-          WHERE ${MATCHED} AND ${OFFSET_CHANGES})`,
+          WHERE ${offsetMatched} AND ${OFFSET_CHANGES})`,
       params: update,
     },
     {
@@ -982,28 +998,35 @@ export function tagWriteStatement(
   };
 }
 
-/** What a links batch did with one link, from the rows before and after the batch. */
+/**
+ * What a links batch did with one link, from the rows before and after the batch. `reset`: the
+ * run sets click counts to 0, and a live link of the run's own kind with another destination
+ * is `matched` too (its count went to 0, and nothing else of it changed).
+ */
 export function linkStatus(
   sent: { destination: string; deleted?: boolean },
   before: LinkStateRow | undefined,
   after: LinkStateRow | undefined,
   target: Pick<KindTarget, "source" | "importKind">,
+  options: { reset?: boolean } = {},
 ): { id: number | null; status: "created" | "matched" | "kept" } {
   // The run's own kind, the same destination, and live (or, for a tombstone, deleted).
   const tombstone = sent.deleted === true;
-  const ours = (row: LinkStateRow | undefined) =>
+  const ours = (row: LinkStateRow | undefined, anyDestination = false) =>
     row !== undefined &&
     row.id !== null &&
     row.source === target.source &&
     (row.import_kind ?? null) === target.importKind &&
     Boolean(row.deleted) === tombstone &&
-    row.destination === sent.destination;
+    (anyDestination || row.destination === sent.destination);
   if (before?.id === null || before === undefined) {
     return ours(after)
       ? { id: after?.id ?? null, status: "created" }
       : { id: null, status: "kept" };
   }
-  return ours(before) ? { id: before.id, status: "matched" } : { id: null, status: "kept" };
+  return ours(before, options.reset === true && !tombstone)
+    ? { id: before.id, status: "matched" }
+    : { id: null, status: "kept" };
 }
 
 // ---------------------------------------------------------------------------------------

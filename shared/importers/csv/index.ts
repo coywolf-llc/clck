@@ -229,6 +229,12 @@ export interface RowDraft {
   clicks: number | null;
   clicksText: string | null;
   deleted: boolean;
+  /**
+   * Bitly: the other link of the same row, which has the click count of the row (the custom
+   * back-half). When the import does not send that link, this one gets the count: the plan
+   * decides where the count goes after the slug plan (Phase 5 review, I3).
+   */
+  countOn?: RowDraft;
 }
 
 /** A row that the importer skips before the plan. */
@@ -304,12 +310,39 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
       existing: context.existing,
       own: { source: own.source, importKind: own.importKind },
       reservation: context.reservation ?? null,
+      // With the click counts set to 0, a link of the run's own kind goes to 0 also when the
+      // owner changed its destination in CLCK (I6). Nothing else of that link changes.
+      anyDestination: settings.clicks === "reset",
     },
   );
   const itemOf = new Map<RowDraft, SlugPlanItem>();
   planned.forEach((d, i) => {
     itemOf.set(d, plan.items[i] as SlugPlanItem);
   });
+  const isSent = (d: RowDraft): boolean => {
+    const a = itemOf.get(d)?.action;
+    return a === "create" || a === "rename" || a === "match";
+  };
+  // Where the click count of a Bitly row with a custom back-half goes (I3): to the custom link
+  // when the import sends it; else to the other link of the row; and when neither is sent,
+  // the dry run lists the row, so no count is lost without a word.
+  const countOf = new Map<RowDraft, { clicks: number | null; clicksText: string | null }>();
+  const clicksNotImported: CellIssue[] = [];
+  for (const d of f.drafts) {
+    const custom = d.countOn;
+    if (custom === undefined || isSent(custom)) continue;
+    if (isSent(d)) {
+      countOf.set(d, { clicks: custom.clicks, clicksText: custom.clicksText });
+    } else if (!custom.deleted && custom.clicks !== null && custom.clicks > 0) {
+      clicksNotImported.push({
+        line: custom.line,
+        key: cut(custom.key),
+        text: custom.clicksText ?? String(custom.clicks),
+      });
+    }
+  }
+  const clicksOf = (d: RowDraft): number | null => (countOf.get(d) ?? d).clicks;
+  const clicksTextOf = (d: RowDraft): string | null => (countOf.get(d) ?? d).clicksText;
 
   const rows: PlannedRow[] = f.drafts.map((d) => {
     const item = itemOf.get(d);
@@ -318,7 +351,7 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
     const reason: RowReason | null = d.dropped ?? item?.reason ?? null;
     const ok = d.destination?.ok === true ? d.destination : null;
     const existing = action === "match" && slug !== null ? context.existing?.get(slug) : undefined;
-    const offset = d.deleted ? 0 : offsetFor(d.clicks, settings.clicks);
+    const offset = d.deleted ? 0 : offsetFor(clicksOf(d), settings.clicks);
     return {
       line: d.line,
       key: d.key,
@@ -337,7 +370,7 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
       tags: d.tags,
       createdAt: d.createdAt,
       dateText: d.dateText,
-      clicksText: d.clicksText,
+      clicksText: clicksTextOf(d),
       offset,
       oldOffset: existing?.offset ?? null,
       deleted: d.deleted,
@@ -387,12 +420,15 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
       continue;
     }
     const existing = context.existing?.get(r.slug as string);
+    // `reset` and another destination in CLCK: only the count of the link changes (I6).
+    const countOnly = r.reason === "other_destination";
     // Nothing to change: the reader of the domain's links gave the value, and it is the same.
     // A value that the reader did not give is never "the same". A link over the tag limit is
     // sent, so the import says which links keep their tags.
     let same =
       (r.offset === null || (existing?.offset !== undefined && r.offset === existing.offset)) &&
-      (r.createdAt === null ||
+      (countOnly ||
+        r.createdAt === null ||
         (existing?.createdAt !== undefined && r.createdAt === existing.createdAt));
     if (r.offset !== null && r.offset !== r.oldOffset) {
       rowsWritten += ROWS.changedOffset;
@@ -404,10 +440,10 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
         new: r.offset,
       });
     }
-    if (r.createdAt !== null && r.createdAt !== existing?.createdAt) {
+    if (!countOnly && r.createdAt !== null && r.createdAt !== existing?.createdAt) {
       rowsWritten += ROWS.changedCreated;
     }
-    if (settings.addTags && r.tags.length > 0) {
+    if (!countOnly && settings.addTags && r.tags.length > 0) {
       const had = existing?.tags;
       if (had === undefined) {
         same = false;
@@ -457,8 +493,9 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
     }
     // Only a link that the import sends: a skipped or kept row has its own reason.
     if (r.action !== "create" && r.action !== "rename" && r.action !== "match") continue;
-    if (f.hasClicks && d.clicks === null && d.clicksText !== null && !d.deleted) {
-      noClicks.push({ line: r.line, key: cut(r.key), text: d.clicksText });
+    const text = clicksTextOf(d);
+    if (f.hasClicks && clicksOf(d) === null && text !== null && !d.deleted) {
+      noClicks.push({ line: r.line, key: cut(r.key), text });
     }
     if (f.hasDates && d.createdAt === null && d.dateText !== null) {
       noDate.push({ line: r.line, key: cut(r.key), text: d.dateText });
@@ -495,11 +532,13 @@ export function planLinksFile(f: LinksFileInput): LinksDryRun {
       offsetChanges: offsets.length,
       tagsOverLimit: tagsOver.length,
       otherAddresses: otherAddresses.length,
+      clicksNotImported: clicksNotImported.length,
     },
     rows: capped(issues),
     offsets: capped(offsets),
     noClicks: capped(noClicks),
     noDate: capped(noDate),
+    clicksNotImported: capped(clicksNotImported),
     tagsOverLimit: capped(tagsOver),
     collisions: capped(plan.collisions),
     otherAddresses: capped(otherAddresses.map((a) => ({ ...a, key: cut(a.key) }))),
@@ -533,6 +572,8 @@ function oldAddresses(rows: readonly PlannedRow[], context: ImportContext): Othe
   // Where each slug of the import leads: the links that the import makes or matches.
   const made = new Map<string, string | null>();
   for (const r of rows) {
+    // A link that is matched for its count only keeps the destination that it has in CLCK.
+    if (r.reason === "other_destination") continue;
     if ((r.action === "create" || r.action === "rename" || r.action === "match") && r.slug) {
       made.set(r.slug, r.deleted ? null : fullUrl(r));
     }

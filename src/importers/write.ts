@@ -322,6 +322,9 @@ export async function writeLinkBatch(
   let state: RunStateRow | undefined;
   let plan: LinkPlan | undefined;
   let target: Readonly<KindTarget>;
+  // A link-only run with the click counts set to 0 (`reset`): the offset of a link of the
+  // run's kind changes also when its destination is another one (Phase 5 review, I6).
+  let reset = false;
   if (ctx.kind === "yourls") {
     // The caller knows the kind: the run and the plan in one call, as before Phase 5.
     const wanted = KIND_YOURLS;
@@ -340,13 +343,14 @@ export async function writeLinkBatch(
     if (target.linkOnly) {
       // The stored click-count setting decides the offsets (Q132), not the batch.
       const clicks = clickCountsOf(state.settings);
+      reset = clicks === "reset";
       sent = links.map((l) => ({ ...l, offset: offsetFor(l.offset, clicks) }));
     }
     linksJson = linksText(sent);
     plan =
       (await prep(
         ctx.db,
-        linkPlanStatement(ctx.domainId, ctx.runId, linksJson, target),
+        linkPlanStatement(ctx.domainId, ctx.runId, linksJson, target, { reset }),
       ).first<LinkPlan>()) ?? undefined;
     if (!plan) throw new Error("The import state was not read.");
   }
@@ -366,6 +370,7 @@ export async function writeLinkBatch(
     target,
     { runId: ctx.runId, createdBy, now: ctx.now },
     { linksJson, newSlugsJson: plan.new_slugs || "[]" },
+    { reset },
   );
   const statements: SqlStatement[] = [
     progressStatement(ctx.domainId, ctx.runId, {
@@ -391,7 +396,7 @@ export async function writeLinkBatch(
   return links.map((link, i) => {
     const result: LinkWriteResult = {
       slug: link.slug,
-      ...linkStatus(link, before[i], after[i], target),
+      ...linkStatus(link, before[i], after[i], target, { reset }),
     };
     if (result.status === "matched" && over.has(link.slug)) result.tagsOverLimit = true;
     return result;

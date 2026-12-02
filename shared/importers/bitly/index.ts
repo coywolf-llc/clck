@@ -250,6 +250,8 @@ export async function dryRun(
     const parts: [LinkPart, string, ShortLink | null][] = [["link", linkText, link]];
     if (customText !== "" && !same(link, custom)) parts.push(["custom", customText, custom]);
     let here = false;
+    // The drafts of this row on the short domain of the run, by part.
+    const made: Partial<Record<LinkPart, RowDraft>> = {};
     for (const [part, text, short] of parts) {
       if (short === null) {
         drafts.push(droppedDraft(row.line, cut(text), part, "bad_link"));
@@ -263,7 +265,7 @@ export async function dryRun(
       if (part === "custom") customRows += 1;
       const carries = part === "custom" || !countOnCustom;
       const skipped = deleted && settings.deleted === "skip";
-      drafts.push({
+      const draft: RowDraft = {
         line: row.line,
         key: short.backHalf,
         part,
@@ -284,8 +286,14 @@ export async function dryRun(
         clicksText: carries && clicksText !== null ? cut(clicksText, 100) : null,
         // Deleted at Bitly. With "Skip", the row is skipped, and its old address was dead.
         deleted,
-      });
+      };
+      made[part] = draft;
+      drafts.push(draft);
     }
+    // The count is on the custom link. When the import does not send that link (a reserved
+    // path, a case collision, a slug that is another CLCK link), the plan gives the count to
+    // the other link of the row (I3).
+    if (made.link && made.custom) made.link.countOn = made.custom;
     if (here && deleted) deletedRows += 1;
   }
 

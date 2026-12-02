@@ -255,6 +255,8 @@ export const REASON_TEXT: Record<LinkReason, string> = {
   case_collision: "Another keyword is the same in lowercase.",
   deleted: "A deleted CLCK link had this slug. It cannot be used again.",
   other_link: "A CLCK link with another destination has this slug.",
+  // Only a CSV or Bitly import with the click counts set to 0 has this reason.
+  other_destination: "The link has another destination in CLCK.",
   rule: "The link breaks a link rule.",
   yourls_reserved: "YOURLS gave out this keyword, and it is not a CLCK link.",
 };

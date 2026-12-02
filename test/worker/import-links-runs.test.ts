@@ -2084,6 +2084,65 @@ describe("the admin routes of a CSV or Bitly run (Task 5)", () => {
     ).toBe(201);
   });
 
+  it("reset sets the count of a link to 0 also after its destination was changed in CLCK (I6)", async () => {
+    const client = new LinksClient(owner.cookie);
+    const first = [
+      "slug,destination,clicks,created_at,tags",
+      "e1,https://example.com/e1,10,2026-01-02,a",
+      "e2,https://example.com/e2,20,2026-01-02,a",
+    ].join("\n");
+    await client.importAll("csv", first, csvSettings());
+    await seedLink(domainId, "e3", "https://example.com/other");
+    // The owner changes the destination of e1 in CLCK.
+    await env.DB.prepare("UPDATE links SET destination = ? WHERE domain_id = ? AND slug = 'e1'")
+      .bind("https://edited.example/", domainId)
+      .run();
+    const file = [
+      "slug,destination,clicks,created_at,tags",
+      "e1,https://example.com/e1,99,2026-03-03,new",
+      "e2,https://example.com/e2,99,2026-03-03,new",
+      "e3,https://example.com/e3,99,2026-03-03,new",
+    ].join("\n");
+
+    // Without `reset`, the edited link is another link: kept, and its count stays.
+    const kept = await client.importAll("csv", file, csvSettings({ clicks: "import" }));
+    expect(kept.summary.links).toEqual({ created: 0, matched: 1, kept: 0, refused: 0 });
+    expect(await linkRow("e1")).toMatchObject({ imported_click_offset: 10 });
+    expect(await linkRow("e2")).toMatchObject({ imported_click_offset: 99 });
+
+    // With `reset` and the typed name: e1 goes to 0 too. Before, nothing could set it to 0.
+    const reset = csvSettings({ clicks: "reset", addTags: true });
+    const done = await client.importAll("csv", file, reset, HOST);
+    expect(done.dry.report.offsets.items.map((o) => [o.slug, o.old, o.new])).toEqual([
+      ["e1", 10, 0],
+      ["e2", 99, 0],
+    ]);
+    expect(done.summary.links).toEqual({ created: 0, matched: 2, kept: 0, refused: 0 });
+    expect(await linkRow("e1")).toMatchObject({
+      imported_click_offset: 0,
+      // Nothing else of the edited link changes: not its date, and not its destination.
+      created_at: Date.UTC(2026, 0, 2),
+    });
+    expect(await one("SELECT destination FROM links WHERE slug = 'e1'")).toEqual({
+      destination: "https://edited.example/",
+    });
+    expect(await tagsOf("e1")).toEqual(["a"]);
+    // e2 has the same destination: its date and its tags follow the file, as before.
+    expect(await linkRow("e2")).toMatchObject({
+      imported_click_offset: 0,
+      created_at: Date.UTC(2026, 2, 3),
+    });
+    expect(await tagsOf("e2")).toEqual(["a", "new"]);
+    // A link made in the admin is never matched, with any destination.
+    expect(await linkRow("e3")).toMatchObject({ source: "admin", imported_click_offset: 0 });
+    expect(await one("SELECT destination FROM links WHERE slug = 'e3'")).toEqual({
+      destination: "https://example.com/other",
+    });
+    // The rows counted are the rows of the dry run, and `sort_clicks` follows the offsets.
+    expect(await counted(done.run.id)).toBe(done.dry.report.writes.rows);
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
   it("reset needs the typed domain name; then its audit row comes first, and only its own links in the file go to 0", async () => {
     const client = new LinksClient(owner.cookie);
     await client.importAll(

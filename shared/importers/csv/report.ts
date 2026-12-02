@@ -208,6 +208,8 @@ export interface LinksDryRunReport {
     offsetChanges: number;
     tagsOverLimit: number;
     otherAddresses: number;
+    /** Bitly: rows whose click count goes to no link, because no link of the row is imported. */
+    clicksNotImported: number;
   };
   /** Every row that is renamed, kept, or skipped, with its line and the reason. */
   rows: Capped<RowIssue>;
@@ -215,6 +217,11 @@ export interface LinksDryRunReport {
   offsets: Capped<OffsetChange>;
   noClicks: Capped<CellIssue>;
   noDate: Capped<CellIssue>;
+  /**
+   * Bitly: the rows with a custom back-half and a click count above 0 whose two links are both
+   * not imported (skipped or kept). The count of such a row is not imported.
+   */
+  clicksNotImported: Capped<CellIssue>;
   /** "Add tags to links that exist": the links that would go over 20 tags. They get none. */
   tagsOverLimit: Capped<{ line: number; key: string; slug: string; tags: number }>;
   collisions: Capped<PlanCollision>;
@@ -388,6 +395,8 @@ export function reasonText(reason: RowReason, kind: LinkImportKind): string {
       return "A deleted CLCK link has this slug. It cannot be used again.";
     case "other_link":
       return "Another CLCK link has this slug (made another way, or with another destination). It does not change.";
+    case "other_destination":
+      return "The link has another destination in CLCK. Only its click count goes to 0.";
     case "rule":
       return "The link breaks a link rule.";
     case "yourls_reserved":
@@ -469,8 +478,9 @@ export function offsetAfter(row: PlannedRow): number | null {
 
 /**
  * The CSV form of the dry run: one line for every link of the file (Bitly: one for each link of
- * a row), then the old addresses of case collisions (Q137), the columns that are not read, the
- * short domains of a Bitly file, and the blockers. Every value goes through shared/csv.ts.
+ * a row), then the old addresses of case collisions (Q137), the Bitly rows whose click count
+ * is not imported, the columns that are not read, the short domains of a Bitly file, and the
+ * blockers. Every value goes through shared/csv.ts.
  */
 export function linksDryRunCsv(
   dry: Pick<LinksDryRun, "report" | "rows" | "otherAddresses">,
@@ -530,6 +540,14 @@ export function linksDryRunCsv(
     line[6] = "The old address goes to the destination of the link that keeps the slug.";
     line[7] = a.from;
     line[15] = a.to;
+    out.push(line);
+  }
+  for (const c of report.clicksNotImported?.items ?? []) {
+    const line = empty("click_count_not_imported");
+    line[1] = c.line;
+    line[2] = c.key;
+    line[6] = "No link of this row is imported, so its click count is not imported.";
+    line[12] = c.text;
     out.push(line);
   }
   for (const name of report.columns.ignored) {

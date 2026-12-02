@@ -1651,7 +1651,7 @@ https://go.example.com/4aBcDeF,,11/27/2026,Pricing,https://example.com/pricing,7
 https://go.example.com/7gOnE00,,11/23/2026,Old promo,https://example.com/old,50,Deleted
 ```
 
-- **Link** and **Custom Link**: each short link with one back-half becomes a CLCK link with that back-half as its slug. A row with a custom back-half becomes two links with the same destination, so both old addresses go on to work. The click count goes on the custom one.
+- **Link** and **Custom Link**: each short link with one back-half becomes a CLCK link with that back-half as its slug. A row with a custom back-half becomes two links with the same destination, so both old addresses go on to work. The click count goes on the custom one. When the custom one is not imported (for example a reserved path such as `login`, or a slug that is another CLCK link), the click count goes on the other link of the row. When neither link is imported, the dry run lists the row under **Rows whose click count is not imported**.
 - **Date Created**: a day with no time. It is read as 12:00 UTC. `M/D/YYYY` and `YYYY-MM-DD` are read. When a date of the file has a first number over 12, the whole file is read with the day first. A file with both forms stops the dry run, and the text names a line of each.
 - **Destination URL**: the destination. `utm_*` values move to the UTM fields of the link.
 - **Engagements**: the click count (see the click counts below).
@@ -1671,7 +1671,7 @@ https://go.example.com/7gOnE00,,11/23/2026,Old promo,https://example.com/old,50,
 5. Select **Run the dry run**. It writes nothing.
 6. Read the report, then select **Start import**. The admin asks you to sign in again when your sign-in is older than 15 minutes.
 
-The report has the counts, and lists with the line of the file: the rows that are renamed, kept, or skipped, with the reason; the click counts that change, with the old and the new number; the rows without a click count or a readable date; the old addresses that will go to another destination; the short domains of the file; the date samples; the rows to write and the days that they take; and, with a Safe Browsing key, the days that the checks run needs for the new links. **Download dry-run report (CSV)** saves every row.
+The report has the counts, and lists with the line of the file: the rows that are renamed, kept, or skipped, with the reason; the click counts that change, with the old and the new number; the rows without a click count or a readable date; the rows whose click count is not imported; the old addresses that will go to another destination; the short domains of the file; the date samples; the rows to write and the days that they take; and, with a Safe Browsing key, the days that the checks run needs for the new links. **Download dry-run report (CSV)** saves every row.
 
 **Case.** Bitly back-halves are case-sensitive, and a CLCK domain is not, by default. Two back-halves that are the same in lowercase (for example `Promo` and `promo`) are a case collision. The dry run lists each group, and you choose the one that keeps the slug (**Keep the first one of each group** chooses them all). The import cannot start until each group has a choice. The other back-half of a group is skipped or renamed, and its old address still works, because CLCK compares slugs without case: it then goes to the destination of the link that kept the slug. The dry run lists these addresses with both destinations. To keep every back-half, make the domain case-sensitive in **Domains and API** before it has links, then run the dry run again.
 
@@ -1689,6 +1689,8 @@ npm run import:csv -- --file bitly.csv --domain go.example.com --format bitly \
 - Tags, the click history for each day, and the click log: the export does not have them. The link analytics of an imported link starts empty. Its click count is in **Clicks, all time**.
 - Links on another short domain than the one that you choose, such as `bit.ly`.
 - A back-half longer than 100 characters, or with characters that CLCK does not allow (unless you choose **Rename with a -1 suffix**), and a back-half that is a reserved path (for example `admin`).
+- A link that is deleted at Bitly and whose back-half CLCK cannot use as a slug (a reserved path, characters that CLCK does not allow, or the other back-half of a case collision). Such a link is never renamed, also with **Rename with a -1 suffix**: a deleted link on another slug protects no old address.
+- A link that an earlier import made with a `-1` suffix and that you deleted in CLCK. It stays deleted: the next import does not make it again as `-2`. The dry run lists it as kept.
 
 ## Import a CSV file
 
@@ -1812,6 +1814,7 @@ npm run import:csv -- --file links.csv --domain localhost --format csv --local
 - Columns other than the seven above.
 - Clicks for each day: a click count goes into **Clicks, all time**, and the link analytics of an imported link starts empty.
 - Rows without a slug, with a destination that is not `http` or `https`, with a slug that is a reserved path or has characters that CLCK does not allow (unless you choose **Rename with a -1 suffix**), or with too many tags.
+- A link that an earlier import made with a `-1` suffix and that you deleted in CLCK. It stays deleted: the next import does not make it again as `-2`.
 
 ### What a Bitly or CSV import changes
 
@@ -1830,7 +1833,7 @@ The click count of a link goes into **Clicks, all time**, as clicks from before 
 | **Keep the click counts that CLCK has** (default when the file has none) | 0 | Its number does not change. |
 | **Set the click counts to 0** | 0 | 0 |
 
-**Set the click counts to 0** undoes the click counts of an earlier import of the same kind: import the file again with it. It changes only the links of that kind that are in the file. Before the import starts, the admin lists the links that go to 0 and asks you to type the domain name, and the server checks it. The command line does the same with `--clicks reset`: it lists the links and asks for the domain name a second time. **Remove imported clicks** is for a YOURLS import only.
+**Set the click counts to 0** undoes the click counts of an earlier import of the same kind: import the file again with it. It changes only the links of that kind that are in the file. A link whose destination you changed in CLCK after the import goes to 0 too: only its click count changes, and the dry run lists it with the reason. Before the import starts, the admin lists the links that go to 0 and asks you to type the domain name, and the server checks it. The command line does the same with `--clicks reset`: it lists the links and asks for the domain name a second time. **Remove imported clicks** is for a YOURLS import only.
 
 ### Stop an import
 

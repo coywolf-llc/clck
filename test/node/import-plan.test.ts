@@ -271,6 +271,136 @@ describe("the slug plan", () => {
     ]);
   });
 
+  it("never renames a tombstone, so a run after a run makes no admin-1, admin-2, … (I4)", () => {
+    // A Bitly link that is deleted at Bitly, with a key that CLCK cannot have as a slug, or
+    // that loses a case collision. A tombstone on another slug protects no old address.
+    const choices: SlugChoices = {
+      reserved: "rename",
+      invalid: "rename",
+      caseCollisions: { promo: { keep: "promo", others: "rename" } },
+    };
+    const entries = [
+      entry("admin", { deleted: true }),
+      entry("bad~", { deleted: true }),
+      entry("promo"),
+      entry("Promo", { deleted: true }),
+      // A live row with the same choices is renamed, as before.
+      entry("login"),
+    ];
+    const first = plan(entries, { choices, own: BITLY as NonNullable<typeof BITLY> });
+    expect(actions(first)).toEqual([
+      ["skip", "reserved", null],
+      ["skip", "invalid_slug", null],
+      ["create", null, "promo"],
+      ["skip", "case_collision", null],
+      ["rename", "reserved", "login-1"],
+    ]);
+    // A tombstone that an older release made as admin-1 is not found again, and no admin-2
+    // is made: the row is skipped in every run.
+    const existing = new Map<string, ExistingLink>([
+      [
+        "admin-1",
+        {
+          destination: "https://example.com/admin",
+          source: "csv-import",
+          importKind: "bitly",
+          deleted: true,
+        },
+      ],
+    ]);
+    const second = plan(entries, { choices, existing, own: BITLY as NonNullable<typeof BITLY> });
+    expect(actions(second)[0]).toEqual(["skip", "reserved", null]);
+  });
+
+  it("keeps a renamed link that the owner deleted, and makes it on no other slug (I4)", () => {
+    // The renamed slug as the domain stores it: lowercase.
+    const deleted = (key: string): [string, ExistingLink] => [
+      `${key.toLowerCase()}-1`,
+      {
+        destination: `https://example.com/${key}`,
+        source: "csv-import",
+        importKind: "csv",
+        deleted: true,
+      },
+    ];
+    const choices: SlugChoices = {
+      reserved: "rename",
+      caseCollisions: { abc: { keep: "abc", others: "rename" } },
+    };
+    const p = plan([entry("login"), entry("abc"), entry("ABC")], {
+      choices,
+      existing: new Map([deleted("login"), deleted("ABC")]),
+    });
+    expect(actions(p)).toEqual([
+      // Before: `login-2`, a live link in the place of the one that the owner deleted.
+      ["keep", "deleted", "login-1"],
+      ["create", null, "abc"],
+      ["keep", "deleted", "abc-1"],
+    ]);
+    // A deleted link of another kind, or with another destination, is only a taken slug.
+    for (const other of [
+      { destination: "https://example.com/login", source: "admin", deleted: true },
+      {
+        destination: "https://other.example/",
+        source: "csv-import",
+        importKind: "csv",
+        deleted: true,
+      },
+    ]) {
+      expect(
+        actions(plan([entry("login")], { choices, existing: new Map([["login-1", other]]) })),
+      ).toEqual([["rename", "reserved", "login-2"]]);
+    }
+  });
+
+  it("matches a link with another destination only for its count, and only with anyDestination (I6)", () => {
+    const existing = new Map<string, ExistingLink>([
+      [
+        "a",
+        {
+          destination: "https://edited.example/",
+          source: "csv-import",
+          importKind: "csv",
+          deleted: false,
+        },
+      ],
+      ["b", { destination: "https://edited.example/", source: "admin", deleted: false }],
+      [
+        "c",
+        {
+          destination: "https://edited.example/",
+          source: "csv-import",
+          importKind: "bitly",
+          deleted: false,
+        },
+      ],
+      [
+        "d",
+        {
+          destination: "https://edited.example/",
+          source: "csv-import",
+          importKind: "csv",
+          deleted: true,
+        },
+      ],
+    ]);
+    const entries = [entry("a"), entry("b"), entry("c"), entry("d")];
+    expect(actions(plan(entries, { existing }))).toEqual([
+      ["keep", "other_link", "a"],
+      ["keep", "other_link", "b"],
+      ["keep", "other_link", "c"],
+      ["keep", "deleted", "d"],
+    ]);
+    // `reset`: the link of the run's own kind is matched. A link made another way, a link of
+    // another import kind, and a deleted link are kept, as before.
+    expect(actions(plan(entries, { existing, anyDestination: true }))).toEqual([
+      ["match", "other_destination", "a"],
+      ["keep", "other_link", "b"],
+      ["keep", "other_link", "c"],
+      ["keep", "deleted", "d"],
+    ]);
+  });
+
   it("skips a slug that YOURLS gave out and that is not a link (Q54)", () => {
     const reservation = { nextId: 1000n, convert: 36 as const };
     const used = numberToKeyword(46n, 36); // "1a"

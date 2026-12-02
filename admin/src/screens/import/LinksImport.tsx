@@ -663,8 +663,9 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
         }}
       >
         <p>
-          Only links that an earlier {IMPORT_NAME[kind]} made, and that are in this file, change.
-          Links of other imports, and links made in CLCK, keep their numbers.
+          Only links that an earlier {IMPORT_NAME[kind]} made, and that are in this file, change,
+          also a link whose destination you changed in CLCK. Links of other imports, and links made
+          in CLCK, keep their numbers.
         </p>
         {resetList.length > 0 ? (
           <>

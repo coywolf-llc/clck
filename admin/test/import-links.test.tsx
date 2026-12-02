@@ -412,6 +412,34 @@ describe("Import screen: CSV and Bitly", () => {
     });
   });
 
+  it("shows where the click count of a Bitly row goes when its custom back-half is not imported", async () => {
+    mockApi(routes());
+    render(<App />);
+    await chooseSource(/Bitly export/);
+    // The CLCK domain is the short domain of the file, so it is chosen.
+    await chooseFile(
+      "Bitly export (CSV file)",
+      file(
+        [
+          "Link,Custom Link,Date Created,Title,Destination URL,Engagements,Status",
+          "https://links.example.com/3abc,https://links.example.com/login,1/2/2026,T,https://example.com/a,500,Active",
+          "https://links.example.com/admin,https://links.example.com/api,1/2/2026,T,https://example.com/b,70,Active",
+        ].join("\n"),
+        "bitly.csv",
+      ),
+    );
+    await screen.findByRole("group", { name: "Short domain of the links" });
+    await submitDryRun();
+    await dryRunDone();
+    // `login` is a reserved path: the 500 clicks go on `3abc`, the other link of the row.
+    const lost = screen.getByRole("table", { name: "Rows whose click count is not imported" });
+    // Neither `admin` nor `api` is imported: the row is listed, with its count.
+    expect(within(lost).getAllByRole("row")).toHaveLength(2);
+    expect(within(lost).getByText("api")).toBeTruthy();
+    expect(within(lost).getByText("70")).toBeTruthy();
+    expect(screen.getByText("1 new link")).toBeTruthy();
+  });
+
   it("imports a Bitly export: the short domain, tombstones, and no IP address in any request", async () => {
     const { calls } = mockApi(
       routes({

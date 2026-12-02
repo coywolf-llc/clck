@@ -26,6 +26,9 @@ import { isSequentialKeyword } from "./yourls/keywords.ts";
  * |                                                              | `case_collision`. No pick:  |
  * |                                                              | the import cannot start     |
  * | A link of the run's own kind, the same destination, live     | `match`                     |
+ * | The same, with another destination, and the click counts set | `match`,                    |
+ * | to 0 (`anyDestination`)                                      | `other_destination`: only   |
+ * |                                                              | its count changes           |
  * | Another link (another kind or destination)                   | keep, `other_link`          |
  * | A deleted link                                               | keep, `deleted`             |
  * | A slug that YOURLS gave out and that is not a link (Q54)     | skip, `yourls_reserved`     |
@@ -33,7 +36,13 @@ import { isSequentialKeyword } from "./yourls/keywords.ts";
  *
  * A tombstone row (a Bitly link that is deleted at Bitly) is made only on a free slug. A
  * tombstone of the run's own kind with the same destination is `match` (a second run of the
- * same file), and every other link on the slug is `keep`.
+ * same file), and every other link on the slug is `keep`. A tombstone is never renamed: a
+ * tombstone on another slug protects no old address, and every run would make one more
+ * (`admin-1`, `admin-2`, …). It is skipped, with the reason of its key.
+ *
+ * A renamed row finds the link of an earlier import of its key (the run's own kind and the
+ * same destination) on `key-1`: live, it is `match`; deleted by the owner, it is `keep` with
+ * the reason `deleted`, so a deleted link is never made again on `key-2`.
  *
  * No database and no runtime API: the admin runs it in the browser's Web Worker, and the CLI
  * in Node.js.
@@ -52,6 +61,8 @@ export type SlugReason =
   | "case_collision"
   | "deleted"
   | "other_link"
+  /** Matched for its click count only: the link has another destination in CLCK (`reset`). */
+  | "other_destination"
   | "rule"
   | "yourls_reserved";
 
@@ -101,6 +112,12 @@ export interface SlugPlanContext {
   own: OwnKind;
   /** YOURLS keyword numbers of the domain (Q54). Only a link-only run passes them. */
   reservation?: YourlsReservation | null;
+  /**
+   * A link-only run with the click counts set to 0 (`reset`, Q132): a live link of the run's
+   * own kind matches also when the owner changed its destination in CLCK. Only its count
+   * changes (`other_destination`). Without this, such a link could never go back to 0.
+   */
+  anyDestination?: boolean;
 }
 
 /** What the plan does with one row, in the order of the file. */
@@ -182,9 +199,13 @@ export function planSlugs(
   /**
    * `key-1`, `key-2`, … : the first that is free and valid. A link of an earlier import of
    * the same key (the run's own kind and the same destination) is not taken: the import
-   * matches it, so a second import does not make `key-2`.
+   * finds it (`found`), so a second import does not make `key-2`. Also when the owner deleted
+   * that link: a deleted link is never made again on another slug.
    */
-  const rename = (key: string, destination: string): { slug: string; earlier: boolean } | null => {
+  const rename = (
+    key: string,
+    destination: string,
+  ): { slug: string; found: "none" | "live" | "deleted" } | null => {
     for (let n = 1; n <= 1000; n++) {
       const candidate = `${key}-${n}`;
       if (slugProblem(candidate) !== null) return null;
@@ -193,12 +214,11 @@ export function planSlugs(
       const existing = ctx.existing?.get(slug);
       const earlier =
         existing !== undefined &&
-        !existing.deleted &&
         isOwnLink(existing, ctx.own) &&
         existing.destination === destination;
       if (!isTaken(slug) || earlier) {
         taken.add(slug);
-        return { slug, earlier };
+        return { slug, found: !earlier ? "none" : existing.deleted ? "deleted" : "live" };
       }
     }
     return null;
@@ -235,6 +255,16 @@ export function planSlugs(
     const group = !cs && problem === null ? collisionOf.get(e.key.toLowerCase()) : undefined;
     const tombstone = e.deleted === true;
 
+    /** The renamed slug of a row, and what the rename found there. `why`: the reason of the key. */
+    const renameRow = (why: SlugReason): SlugPlanItem => {
+      const r = rename(e.key, e.destination.ok ? e.destination.destination : "");
+      if (!r) return { slug: null, action: "skip", reason: "cannot_rename" };
+      if (r.found === "live") return { slug: r.slug, action: "match", reason: why };
+      // The owner deleted the link of the earlier import: it stays deleted.
+      if (r.found === "deleted") return { slug: r.slug, action: "keep", reason: "deleted" };
+      return { slug: r.slug, action: "rename", reason: why };
+    };
+
     if (e.skip === true) {
       action = "skip";
     } else if (duplicate.has(i)) {
@@ -246,26 +276,19 @@ export function planSlugs(
     } else if (problem !== null) {
       reason = problem === "reserved" ? "reserved" : "invalid_slug";
       const choice = (problem === "reserved" ? choices.reserved : choices.invalid) ?? "skip";
-      let earlier = false;
-      if (choice === "rename") {
-        const r = rename(e.key, e.destination.destination);
-        slug = r?.slug ?? null;
-        earlier = r?.earlier ?? false;
+      action = "skip";
+      // A tombstone is never renamed (see above).
+      if (choice === "rename" && !tombstone) {
+        ({ slug, action, reason } = renameRow(reason));
         renamed = slug !== null;
-        if (!slug) reason = "cannot_rename";
       }
-      action = slug ? (earlier ? "match" : "rename") : "skip";
     } else if (group && group.keep !== e.key) {
       reason = "case_collision";
-      let earlier = false;
-      if (group.keep !== null && group.others === "rename") {
-        const r = rename(e.key, e.destination.destination);
-        slug = r?.slug ?? null;
-        earlier = r?.earlier ?? false;
+      action = "skip";
+      if (group.keep !== null && group.others === "rename" && !tombstone) {
+        ({ slug, action, reason } = renameRow(reason));
         renamed = slug !== null;
-        if (!slug) reason = "cannot_rename";
       }
-      action = slug ? (earlier ? "match" : "rename") : "skip";
     } else {
       slug = normalizeSlug(e.key, cs);
     }
@@ -286,10 +309,19 @@ export function planSlugs(
         action = "keep";
         reason = "deleted";
       } else if (existing) {
-        const same =
-          isOwnLink(existing, ctx.own) && existing.destination === e.destination.destination;
-        action = same ? "match" : "keep";
-        reason = same ? null : "other_link";
+        const own = isOwnLink(existing, ctx.own);
+        const same = own && existing.destination === e.destination.destination;
+        if (same) {
+          action = "match";
+          reason = null;
+        } else if (own && ctx.anyDestination === true) {
+          // `reset`: the count of the link goes to 0, and nothing else of it changes.
+          action = "match";
+          reason = "other_destination";
+        } else {
+          action = "keep";
+          reason = "other_link";
+        }
       } else if (
         ctx.reservation &&
         isSequentialKeyword(slug, ctx.reservation.nextId, ctx.reservation.convert, cs)

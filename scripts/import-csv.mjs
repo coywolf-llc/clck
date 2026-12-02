@@ -440,7 +440,7 @@ export function printLinksReport(io, dry, { noDailyLimit = false } = {}) {
       b.hosts.items.map((h) => [h.host, n(h.rows), h.host === b.host ? "yes" : "no"]),
     );
     p(
-      `${count(b.otherHost, "link is", "links are")} on another short domain, and ${count(b.badLinks, "cell is", "cells are")} not a short link with one back-half. ${count(b.customRows, "row has", "rows have")} a custom back-half: both addresses become links, and the click count goes on the custom one.`,
+      `${count(b.otherHost, "link is", "links are")} on another short domain, and ${count(b.badLinks, "cell is", "cells are")} not a short link with one back-half. ${count(b.customRows, "row has", "rows have")} a custom back-half: both addresses become links, and the click count goes on the custom one (on the other link when the custom one is not imported).`,
     );
     if (b.statuses.items.length > 0) {
       p(
@@ -497,6 +497,12 @@ export function printLinksReport(io, dry, { noDailyLimit = false } = {}) {
     "Rows without a click count (a new link starts at 0, an imported link keeps its number)",
     r.noClicks,
     (x) => `Line ${n(x.line)}: ${safe(x.key)}: ${safe(x.text) || "(empty)"}`,
+  );
+  list(
+    io,
+    "Rows whose click count is not imported (neither the link nor its custom back-half is imported)",
+    r.clicksNotImported ?? { total: 0, items: [] },
+    (x) => `Line ${n(x.line)}: ${safe(x.key)}: ${safe(x.text)} clicks in the file`,
   );
   list(
     io,

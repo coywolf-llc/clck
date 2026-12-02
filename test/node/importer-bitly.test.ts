@@ -299,6 +299,72 @@ describe("the rows of an export", () => {
     expect(dry.report.noClicks.items).toEqual([{ line: 3, key: "c2", text: "" }]);
   });
 
+  it("gives the count to the other link when the custom back-half is not imported (I3)", async () => {
+    const long = "x".repeat(101);
+    const existing = new Map<string, ExistingLink>([
+      ["taken", { destination: "https://example.com/other", source: "admin", deleted: false }],
+    ]);
+    const lines = [
+      // A reserved path, a slug that is another CLCK link, and a slug over 100 characters.
+      "https://brand.example/3abc,https://brand.example/login,1/2/2026,T,https://example.com/a,500,Active",
+      "https://brand.example/4abc,https://brand.example/taken,1/2/2026,T,https://example.com/b,40,Active",
+      `https://brand.example/5abc,https://brand.example/${long},1/2/2026,T,https://example.com/c,30,Active`,
+      // A case collision that the custom back-half loses.
+      "https://brand.example/6abc,https://brand.example/Promo,1/2/2026,T,https://example.com/d,20,Active",
+      "https://brand.example/promo,,1/2/2026,T,https://example.com/e,7,Active",
+      // The custom back-half is imported: the count stays on it, and the other link has 0.
+      "https://brand.example/7abc,https://brand.example/fine,1/2/2026,T,https://example.com/f,10,Active",
+      // A bad count on a row whose custom back-half is not imported: null (keep), not 0.
+      "https://brand.example/8abc,https://brand.example/api,1/2/2026,T,https://example.com/g,many,Active",
+    ];
+    const dry = await run(
+      lines,
+      { choices: { caseCollisions: { promo: { keep: "promo", others: "skip" } } } },
+      { existing },
+    );
+    expect(dry.report.blockers).toEqual([]);
+    expect(dry.links.map((l) => [l.slug, l.imported_click_offset])).toEqual([
+      // Before: 0, and the 500 engagements of the row went to no link.
+      ["3abc", 500],
+      ["4abc", 40],
+      ["5abc", 30],
+      ["6abc", 20],
+      ["promo", 7],
+      ["7abc", 0],
+      ["fine", 10],
+      ["8abc", null],
+    ]);
+    // The CSV of the dry run shows the count on the link that gets it.
+    const row = (slug: string) => dry.rows.find((r) => r.slug === slug);
+    expect(row("3abc")).toMatchObject({ clicksText: "500", offset: 500 });
+    expect(row("7abc")).toMatchObject({ clicksText: null, offset: 0 });
+    expect(dry.report.noClicks.items).toEqual([{ line: 8, key: "8abc", text: "many" }]);
+    expect(dry.report.clicksNotImported).toEqual({ total: 0, items: [] });
+    expect(dry.report.counts.clicksNotImported).toBe(0);
+  });
+
+  it("lists a row whose click count goes to no link, because neither link is imported (I3)", async () => {
+    const dry = await run([
+      // Both are reserved paths.
+      "https://brand.example/admin,https://brand.example/login,1/2/2026,T,https://example.com/a,500,Active",
+      // The same, with no clicks: nothing is lost, so nothing is listed.
+      "https://brand.example/api,https://brand.example/Login,1/2/2026,T,https://example.com/b,0,Active",
+      // A row with one link that is skipped is listed with its reason only.
+      "https://brand.example/robots.txt,,1/2/2026,T,https://example.com/c,9,Active",
+      // Deleted at Bitly: a tombstone has no count.
+      "https://brand.example/_health,https://brand.example/favicon.ico,1/2/2026,T,https://example.com/d,8,Deleted",
+    ]);
+    expect(dry.links).toEqual([]);
+    expect(dry.report.clicksNotImported).toEqual({
+      total: 1,
+      items: [{ line: 2, key: "login", text: "500" }],
+    });
+    expect(dry.report.counts.clicksNotImported).toBe(1);
+    const csv = linksDryRunCsv(dry);
+    expect(csv).toContain('"click_count_not_imported",2,"login"');
+    expect(csv).toContain("No link of this row is imported, so its click count is not imported.");
+  });
+
   it("plans only the picked short domain", async () => {
     const lines = [
       "https://bit.ly/aaa,,1/2/2026,T,https://example.com/1,1,Active",
@@ -410,6 +476,37 @@ describe("deleted links (Q135)", () => {
     expect(renamed.links.map((l) => l.slug)).toEqual(["admin-2"]);
   });
 
+  it("are never renamed: a deleted link with a reserved back-half is skipped in every run (I4)", async () => {
+    const lines = [
+      "https://brand.example/admin,,1/2/2026,T,https://example.com/a,5,Deleted",
+      "https://brand.example/gone,,1/2/2026,T,https://example.com/b,5,Deleted",
+    ];
+    const s = { choices: { reserved: "rename" as const } };
+    const first = await run(lines, s);
+    expect(plan(first)).toEqual([
+      [2, "link", "skip", "reserved", null],
+      [3, "link", "create", null, "gone"],
+    ]);
+    expect(first.links.map((l) => l.slug)).toEqual(["gone"]);
+    // The second run of the same file: `gone` is matched, and no `admin-1` or `admin-2`.
+    const existing = new Map<string, ExistingLink>([
+      [
+        "gone",
+        {
+          destination: "https://example.com/b",
+          source: "csv-import",
+          importKind: "bitly",
+          deleted: true,
+          offset: 0,
+        },
+      ],
+    ]);
+    expect(plan(await run(lines, s, { existing }))).toEqual([
+      [2, "link", "skip", "reserved", null],
+      [3, "link", "match", null, "gone"],
+    ]);
+  });
+
   it("are never a live link: a slug that is a link already is kept as it is", async () => {
     const existing = new Map<string, ExistingLink>([
       [
@@ -472,7 +569,9 @@ describe("case collisions (Q137)", () => {
       [2, "link", "create", null, "sale"],
       [3, "link", "skip", "case_collision", null],
       [4, "link", "skip", "case_collision", null],
-      [5, "link", "rename", "case_collision", "old-1"],
+      // `Old` is deleted at Bitly: a tombstone is never renamed (Phase 5 review, I4), so the
+      // choice "rename" skips it.
+      [5, "link", "skip", "case_collision", null],
       [6, "link", "create", null, "old"],
     ]);
     // `sale` now goes to the destination of `Sale`. `SALE` had the same one. `Old` was deleted
@@ -487,7 +586,7 @@ describe("case collisions (Q137)", () => {
           from: "https://example.com/lower",
           to: "https://example.com/upper",
         },
-        { line: 5, key: "Old", slug: "old-1", from: null, to: "https://example.com/new" },
+        { line: 5, key: "Old", slug: null, from: null, to: "https://example.com/new" },
       ],
     });
     expect(picked.report.counts.otherAddresses).toBe(2);
