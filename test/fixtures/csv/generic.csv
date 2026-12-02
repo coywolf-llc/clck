@@ -1,0 +1,13 @@
+﻿ Note ,Clicks,IP,Destination,SLUG,Title,Tags,Created_At
+first note,12,192.0.2.10,https://example.com/a?utm_source=news&utm_medium=email,launch,Launch day,"news;Launch, day-one",2026-11-28
+,,198.51.100.7, https://example.com/b , spaced ,"=HYPERLINK(""https://evil.example"")",,2026-11-28T10:00:00+01:00
+,abc,2001:db8::1,https://example.com/c,nodate,,,not a date
+,5,203.0.113.5,https://example.com/admin,ADMIN,,,
+,5,192.0.2.11,https://example.com/e,,Empty slug,,
+,5,192.0.2.12,ftp://example.com/f,badurl,,,
+short,row,2001:db8::ff
+,99,198.51.100.99,https://example.com/dup,launch,,,
+,, 203.0.113.250 ,https://example.com/t,toomanytags,,"t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11,t12,t13,t14,t15,t16,t17,t18,t19,t20",
+,1,192.0.2.150,https://example.com/upper,Mixed,,,
+,2,192.0.2.151,https://example.com/lower,mixed,,,
+,  42  ,2001:db8::150,https://example.com/spaces,timed,,,  2026-11-28 10:00:00  

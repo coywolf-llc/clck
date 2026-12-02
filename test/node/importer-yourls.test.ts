@@ -3,9 +3,52 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { dayOf } from "../../shared/day";
-import { linkBatches, splitBatches, totalsBatches } from "../../shared/importers/batches";
+import {
+  BATCH_MAX_CHARS,
+  LINKS_JSON_MAX,
+  linkBatches,
+  splitBatches,
+  totalsBatches,
+} from "../../shared/importers/batches";
+import { emptyUtm } from "../../shared/importers/map";
 import { type DumpEvent, readDump } from "../../shared/importers/mysqldump";
 import {
+  CLEAR_TABLES,
+  clearEndStatement,
+  clearLeftStatement,
+  clearPlanStatement,
+  clearRunsPlanStatement,
+  clearStartStatements,
+  clearStepStatements,
+  domainByHostnameStatement,
+  doneStatement,
+  eventStatement,
+  existingLinksStatement,
+  finishDomainReadStatements,
+  finishDomainStatements,
+  finishLinksStatement,
+  finishPlanStatement,
+  firstKey,
+  gateStatement,
+  holderStatement,
+  kindTarget,
+  linkPlanStatement,
+  linkStateStatement,
+  linkWriteStatements,
+  openRunStatement,
+  pauseStatement,
+  progressStatement,
+  runStateStatement,
+  type SqlStatement,
+  startRunStatements,
+  stopOtherRunsStatement,
+  totalsPlanStatement,
+  totalsWriteStatements,
+  usageReadStatement,
+  usageStatement,
+} from "../../shared/importers/sql";
+import {
+  type ExistingLink,
   ImportBlockedError,
   type ImportContext,
   type ImportLink,
@@ -1030,6 +1073,75 @@ describe("YOURLS importer: writing", () => {
     expect(again.sent.links).toEqual(first.sent.links);
   });
 
+  it("does not send a links batch again when its links are imported and the same (I1)", async () => {
+    const dump = bigDump(250, 2);
+    const first = await dryRun(input(dump), settings(), context());
+    const a = fakeWriter();
+    await writeImport(first, a.writer);
+    expect(a.sent.links.map((b) => b.start)).toEqual([0, 100, 200]);
+    // The links as the reader of the domain's links gives them after that run: with their ID.
+    const ids = new Map(first.links.map((l, i) => [l.slug as string, i + 1]));
+    const existing = (change: (slug: string) => Partial<ExistingLink> = () => ({})) =>
+      new Map(
+        first.links.map((l): [string, ExistingLink] => [
+          l.slug as string,
+          {
+            id: ids.get(l.slug as string) as number,
+            destination: l.destination as string,
+            source: "yourls-import",
+            deleted: false,
+            importKind: null,
+            offset: l.offset,
+            createdAt: l.createdAt,
+            ...change(l.slug as string),
+          },
+        ]),
+      );
+    const again = async (links: Map<string, ExistingLink>) => {
+      const dry = await dryRun(input(dump), settings(), context({ existing: links }));
+      const sent = { links: [] as LinkBatch[], totals: [] as TotalsBatch[] };
+      const summary = await writeImport(dry, {
+        writeLinks: async (batch) => {
+          sent.links.push(structuredClone(batch));
+          return batch.links.map((l) => ({
+            slug: l.slug,
+            id: ids.get(l.slug) as number,
+            status: "matched" as const,
+          }));
+        },
+        writeTotals: async (batch) => {
+          sent.totals.push(structuredClone(batch));
+        },
+      });
+      return { sent, summary };
+    };
+
+    // Only the last links batch is sent, and the totals go to the same IDs as in the first run.
+    const resumed = await again(existing());
+    expect(resumed.sent.links.map((b) => b.start)).toEqual([200]);
+    expect(resumed.summary).toMatchObject({
+      links: { created: 0, matched: 250, kept: 0, refused: 0 },
+      linkBatches: 3,
+      linkBatchesSent: 1,
+    });
+    expect(resumed.sent.totals).toEqual(a.sent.totals);
+
+    // Another offset or date, or a reader without the ID: the batch of the link is sent.
+    expect(
+      (await again(existing((s) => (s === "k5" ? { offset: 99 } : {})))).sent.links.map(
+        (b) => b.start,
+      ),
+    ).toEqual([0, 200]);
+    expect(
+      (await again(existing((s) => (s === "k150" ? { createdAt: 1 } : {})))).sent.links.map(
+        (b) => b.start,
+      ),
+    ).toEqual([100, 200]);
+    const noId = await again(existing((s) => (s === "k5" ? { id: undefined } : {})));
+    expect(noId.sent.links.map((b) => b.start)).toEqual([0, 200]);
+    expect(noId.sent.totals).toEqual(a.sent.totals);
+  });
+
   it("goes on after the total rows that a run wrote (skipTotalsRows)", async () => {
     const dry = await dryRun(input(bigDump(40, 30)), settings(), context());
     const first = fakeWriter();
@@ -1116,15 +1228,27 @@ describe("YOURLS importer: writing", () => {
     const second = await dryRun(input(BASIC), s, context({ existing: ours }));
     expect(planned(second, "admin")).toMatchObject({ action: "match", slug: "admin-1" });
     expect(second.report.counts.match).toBe(first.report.counts.match + 1);
-    // Another link with that slug, or a deleted one, is taken: the rename goes on to -2.
-    for (const taken of [
-      { destination: "https://elsewhere.example/", source: "admin", deleted: false },
-      { destination: admin.destination as string, source: "yourls-import", deleted: true },
-    ]) {
-      const other = new Map([["admin-1", taken]]);
-      const third = await dryRun(input(BASIC), s, context({ existing: other }));
-      expect(planned(third, "admin")).toMatchObject({ action: "rename", slug: "admin-2" });
-    }
+    // Another link with that slug is taken: the rename goes on to -2.
+    const other = new Map([
+      ["admin-1", { destination: "https://elsewhere.example/", source: "admin", deleted: false }],
+    ]);
+    const third = await dryRun(input(BASIC), s, context({ existing: other }));
+    expect(planned(third, "admin")).toMatchObject({ action: "rename", slug: "admin-2" });
+    // The owner deleted the link of the earlier import: it stays deleted, and no admin-2 is
+    // made in its place (Phase 5 review, I4).
+    const gone = new Map([
+      [
+        "admin-1",
+        { destination: admin.destination as string, source: "yourls-import", deleted: true },
+      ],
+    ]);
+    const fourth = await dryRun(input(BASIC), s, context({ existing: gone }));
+    expect(planned(fourth, "admin")).toMatchObject({
+      action: "keep",
+      reason: "deleted",
+      slug: "admin-1",
+    });
+    expect(fourth.links.some((l) => l.slug === "admin-2")).toBe(false);
   });
 
   it("refuses a writer that loses a result, and runs import and sync from the file", async () => {
@@ -1141,6 +1265,22 @@ describe("YOURLS importer: writing", () => {
   it("splits batches by size too", () => {
     expect(splitBatches(["a", "b", "c"], 10, 8).map((b) => b.length)).toEqual([2, 1]);
     expect(linkBatches([])).toEqual([]);
+    // A links batch stays under 250,000 JSON characters (Phase 5 review, I8), far below what
+    // the write step takes: the Worker's own CPU time of a batch grows with its text.
+    expect(BATCH_MAX_CHARS).toBe(250_000);
+    expect(LINKS_JSON_MAX).toBeGreaterThan(BATCH_MAX_CHARS + 100 * 1_000);
+    const big = Array.from({ length: 100 }, (_, i) => ({
+      slug: `s${i}`,
+      destination: `https://example.com/${"p".repeat(4_000)}`,
+      title: null,
+      utm: emptyUtm(),
+      created_at: 1,
+      imported_click_offset: 0,
+    }));
+    const sized = linkBatches(big);
+    expect(sized.flat()).toHaveLength(100);
+    expect(sized.length).toBeGreaterThan(1);
+    for (const b of sized) expect(JSON.stringify(b).length).toBeLessThanOrEqual(BATCH_MAX_CHARS);
     const days = Array.from({ length: 5 }, (_, d) => ({
       link: 1,
       day: d,
@@ -1233,5 +1373,108 @@ describe("Node.js loads the importer core (Q57)", () => {
     );
     const inVitest = await dryRun(input(BASIC), settings(), context());
     expect(JSON.parse(out)).toEqual(JSON.parse(JSON.stringify(inVitest.report)));
+  });
+});
+
+/**
+ * Every statement that a YOURLS import sends, as text, with fixed parameters. Phase 5 made the
+ * importer core work for more than one kind (docs/plan-phase-5.md, Task 1, R98). The file
+ * test/fixtures/yourls/sql.txt is the stored copy: a change to shared/importers/sql.ts that
+ * changes what YOURLS sends fails this test. Update the file on purpose, and read its diff in
+ * the review.
+ */
+function yourlsSqlText(): string {
+  const yourls = kindTarget("yourls");
+  if (!yourls) throw new Error("no yourls kind");
+  const scope = {
+    domainId: 7,
+    runId: 11,
+    today: 20_000,
+    limits: { budget: 90_000, reserve: 5000, maxClicks: 7500 },
+  };
+  const out: string[] = [];
+  const add = (name: string, s: SqlStatement | SqlStatement[]) => {
+    const list = Array.isArray(s) ? s : [s];
+    list.forEach((x, i) => {
+      out.push(`## ${name}${list.length > 1 ? ` [${i}]` : ""}`);
+      out.push(
+        x.sql
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .join("\n"),
+      );
+      out.push(`params: ${JSON.stringify(x.params)}`, "");
+    });
+  };
+  const links = '[{"slug":"a"}]';
+  add("runStateStatement", runStateStatement(scope));
+  for (const m of ["write", "clear", "clearing", "clear_end"] as const) {
+    add(`gateStatement ${m}`, gateStatement(scope, 10, m));
+  }
+  add("usageStatement", usageStatement(20_000, 10));
+  add(
+    "progressStatement",
+    progressStatement(7, 11, { rows: 10, now: 1, linksEnd: 5, totalsEnd: 6, status: "running" }),
+  );
+  add("holderStatement", holderStatement(7, 11));
+  add("pauseStatement", pauseStatement(7, 11, 1));
+  add(
+    "startRunStatements",
+    startRunStatements({
+      domainId: 7,
+      kind: "yourls",
+      source: "admin",
+      fingerprint: "f",
+      settingsJson: "{}",
+      reportJson: "{}",
+      linksTotal: 1,
+      totalsTotal: 2,
+      createdBy: 3,
+      now: 1,
+      nextId: "100",
+      convert: 36,
+    }),
+  );
+  add("linkStateStatement", linkStateStatement(7, '["a"]'));
+  add("linkPlanStatement", linkPlanStatement(7, 11, links, yourls));
+  add("stopOtherRunsStatement", stopOtherRunsStatement(7, 11, 1));
+  add(
+    "linkWriteStatements",
+    linkWriteStatements(
+      7,
+      JSON.parse(links),
+      yourls,
+      { runId: 11, createdBy: 3, now: 1 },
+      { linksJson: links, newSlugsJson: '["a"]' },
+    ),
+  );
+  add("totalsWriteStatements", totalsWriteStatements(7, "[]", "[]"));
+  add("totalsPlanStatement", totalsPlanStatement(7, "[]", "[]"));
+  add("finishPlanStatement", finishPlanStatement(7, 0, 500));
+  add("finishLinksStatement", finishLinksStatement(7, 0, 9));
+  add("finishDomainReadStatements", finishDomainReadStatements(7));
+  add("finishDomainStatements", finishDomainStatements(7, { set: [], zero: [] }));
+  add("doneStatement", doneStatement(7, 11, 1));
+  add("eventStatement", eventStatement(7, "import_finished", 3, "ua", 1));
+  add("clearLeftStatement", clearLeftStatement(7));
+  for (const t of CLEAR_TABLES) {
+    add(`clearPlanStatement ${t.name}`, clearPlanStatement(7, t, firstKey(t), 2000));
+    add(`clearStepStatements ${t.name}`, clearStepStatements(7, t, firstKey(t), firstKey(t)));
+  }
+  add("clearRunsPlanStatement", clearRunsPlanStatement(7, 11));
+  add("clearStartStatements", clearStartStatements(7, 11, 1));
+  add("clearEndStatement", clearEndStatement(7));
+  add("openRunStatement", openRunStatement(7, "f"));
+  add("domainByHostnameStatement", domainByHostnameStatement("h"));
+  add("usageReadStatement", usageReadStatement(20_000));
+  add("existingLinksStatement", existingLinksStatement(7, "", 1001));
+  return out.join("\n");
+}
+
+describe("YOURLS importer: the SQL text (Phase 5, R98)", () => {
+  it("sends the statements of the stored copy", () => {
+    const stored = readFileSync(join("test", "fixtures", "yourls", "sql.txt"), "utf8");
+    expect(yourlsSqlText()).toBe(stored);
   });
 });

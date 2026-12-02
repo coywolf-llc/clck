@@ -1,13 +1,11 @@
 import * as v from "valibot";
 import { CHANNELS_MAX } from "./channels.ts";
-import { DESTINATION_MAX, NOTE_MAX, TITLE_MAX } from "./link-rules.ts";
+import { DESTINATION_MAX, NOTE_MAX, TAG_MAX, TAGS_MAX, TITLE_MAX } from "./link-rules.ts";
 
 /** Request schemas shared by the Worker and the admin interface. */
 
 /** The lengths are link rules (shared/link-rules.ts). */
-export { DESTINATION_MAX, NOTE_MAX, TITLE_MAX };
-export const TAG_MAX = 40;
-export const TAGS_MAX = 20;
+export { DESTINATION_MAX, NOTE_MAX, TAG_MAX, TAGS_MAX, TITLE_MAX };
 export const EXTERNAL_KEY_MAX = 200;
 
 const nullableText = (max: number) =>

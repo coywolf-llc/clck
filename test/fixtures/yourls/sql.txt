@@ -1,0 +1,605 @@
+## runStateStatement
+SELECT r.id, r.kind, r.status, r.fingerprint, r.settings, r.links_total, r.links_done,
+r.totals_total, r.totals_done, r.rows_written, (SELECT f.value FROM settings f
+WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint') AS holder,
+COALESCE((SELECT COUNT(*) FROM import_runs o
+WHERE o.domain_id = ?1 AND o.id <> ?2 AND o.status IN ('running', 'paused')
+AND o.fingerprint <> r.fingerprint), 0) AS other_open, MIN(
+CASE WHEN ?7 > 0 THEN
+?7 - ?8
+- COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+FROM write_usage u WHERE u.day = ?4), 0)
+- CASE WHEN ?9 > 0
+THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
+ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
+- CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
+THEN json_extract(c.value, '$.ended_at') END
+FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
+THEN 0
+ELSE 10 * COALESCE((SELECT u.click_rows FROM write_usage u
+WHERE u.day = ?5), 0) END
+ELSE 9007199254740991 END,
+CASE WHEN COALESCE((SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)), 0) > 0
+THEN (SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)) - COALESCE((SELECT u.import_rows FROM write_usage u WHERE u.day = ?4), 0)
+ELSE 9007199254740991 END) AS allowed, ?3 AS rows
+FROM (SELECT ?2 AS run_id) one
+LEFT JOIN import_runs r ON r.domain_id = ?1 AND r.id = one.run_id
+params: [7,11,0,20000,19999,1728000000000,90000,5000,7500]
+
+## gateStatement write
+INSERT INTO write_usage (day, clicks_stopped)
+SELECT ?4, 2
+WHERE NOT (
+EXISTS (SELECT 1 FROM import_runs g WHERE g.domain_id = ?1 AND g.id = ?2 AND g.kind = 'yourls' AND g.status IN ('running', 'paused')
+AND NOT EXISTS (SELECT 1 FROM settings f
+WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint' AND f.value <> g.fingerprint) AND NOT EXISTS (SELECT 1 FROM import_runs o
+WHERE o.domain_id = ?1 AND o.id <> ?2 AND o.status IN ('running', 'paused')
+AND o.fingerprint <> g.fingerprint))
+AND ?3 <= MIN(
+CASE WHEN ?7 > 0 THEN
+?7 - ?8
+- COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+FROM write_usage u WHERE u.day = ?4), 0)
+- CASE WHEN ?9 > 0
+THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
+ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
+- CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
+THEN json_extract(c.value, '$.ended_at') END
+FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
+THEN 0
+ELSE 10 * COALESCE((SELECT u.click_rows FROM write_usage u
+WHERE u.day = ?5), 0) END
+ELSE 9007199254740991 END,
+CASE WHEN COALESCE((SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)), 0) > 0
+THEN (SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)) - COALESCE((SELECT u.import_rows FROM write_usage u WHERE u.day = ?4), 0)
+ELSE 9007199254740991 END))
+params: [7,11,10,20000,19999,1728000000000,90000,5000,7500]
+
+## gateStatement clear
+INSERT INTO write_usage (day, clicks_stopped)
+SELECT ?4, 2
+WHERE NOT (
+EXISTS (SELECT 1 FROM import_runs g WHERE g.domain_id = ?1 AND g.id = ?2 AND g.kind = 'yourls')
+AND ?3 <= MIN(
+CASE WHEN ?7 > 0 THEN
+?7 - ?8
+- COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+FROM write_usage u WHERE u.day = ?4), 0)
+- CASE WHEN ?9 > 0
+THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
+ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
+- CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
+THEN json_extract(c.value, '$.ended_at') END
+FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
+THEN 0
+ELSE 10 * COALESCE((SELECT u.click_rows FROM write_usage u
+WHERE u.day = ?5), 0) END
+ELSE 9007199254740991 END,
+CASE WHEN COALESCE((SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)), 0) > 0
+THEN (SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)) - COALESCE((SELECT u.import_rows FROM write_usage u WHERE u.day = ?4), 0)
+ELSE 9007199254740991 END))
+params: [7,11,10,20000,19999,1728000000000,90000,5000,7500]
+
+## gateStatement clearing
+INSERT INTO write_usage (day, clicks_stopped)
+SELECT ?4, 2
+WHERE NOT (
+EXISTS (SELECT 1 FROM import_runs g WHERE g.domain_id = ?1 AND g.id = ?2 AND g.kind = 'yourls')
+AND EXISTS (SELECT 1 FROM settings f
+WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint' AND f.value = 'clearing')
+AND ?3 <= MIN(
+CASE WHEN ?7 > 0 THEN
+?7 - ?8
+- COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+FROM write_usage u WHERE u.day = ?4), 0)
+- CASE WHEN ?9 > 0
+THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
+ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
+- CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
+THEN json_extract(c.value, '$.ended_at') END
+FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
+THEN 0
+ELSE 10 * COALESCE((SELECT u.click_rows FROM write_usage u
+WHERE u.day = ?5), 0) END
+ELSE 9007199254740991 END,
+CASE WHEN COALESCE((SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)), 0) > 0
+THEN (SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)) - COALESCE((SELECT u.import_rows FROM write_usage u WHERE u.day = ?4), 0)
+ELSE 9007199254740991 END))
+params: [7,11,10,20000,19999,1728000000000,90000,5000,7500]
+
+## gateStatement clear_end
+INSERT INTO write_usage (day, clicks_stopped)
+SELECT ?4, 2
+WHERE NOT (
+EXISTS (SELECT 1 FROM import_runs g WHERE g.domain_id = ?1 AND g.id = ?2 AND g.kind = 'yourls')
+AND EXISTS (SELECT 1 FROM settings f
+WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint' AND f.value = 'clearing') AND NOT (EXISTS (SELECT 1 FROM daily_dim_stats WHERE domain_id = ?1 AND imported <> 0) OR EXISTS (SELECT 1 FROM daily_link_stats WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)) OR EXISTS (SELECT 1 FROM link_totals WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)) OR EXISTS (SELECT 1 FROM daily_domain_stats WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)) OR EXISTS (SELECT 1 FROM links WHERE domain_id = ?1 AND (imported_click_offset <> 0 AND source = 'yourls-import')))
+AND ?3 <= MIN(
+CASE WHEN ?7 > 0 THEN
+?7 - ?8
+- COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+FROM write_usage u WHERE u.day = ?4), 0)
+- CASE WHEN ?9 > 0
+THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
+ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
+- CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
+THEN json_extract(c.value, '$.ended_at') END
+FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
+THEN 0
+ELSE 10 * COALESCE((SELECT u.click_rows FROM write_usage u
+WHERE u.day = ?5), 0) END
+ELSE 9007199254740991 END,
+CASE WHEN COALESCE((SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)), 0) > 0
+THEN (SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INTEGER)
+FROM import_runs m WHERE m.domain_id = ?1 AND m.id = ?2 AND json_valid(m.settings)) - COALESCE((SELECT u.import_rows FROM write_usage u WHERE u.day = ?4), 0)
+ELSE 9007199254740991 END))
+params: [7,11,10,20000,19999,1728000000000,90000,5000,7500]
+
+## usageStatement
+INSERT INTO write_usage (day, import_rows) VALUES (?1, ?2)
+ON CONFLICT (day) DO UPDATE SET import_rows = import_rows + excluded.import_rows
+params: [20000,10]
+
+## progressStatement
+UPDATE import_runs SET rows_written = rows_written + ?3, updated_at = ?4,
+links_done = MAX(links_done, MIN(links_total, ?5)),
+totals_done = MAX(totals_done, MIN(totals_total, ?6)),
+status = CASE WHEN ?7 IS NOT NULL AND status IN ('running', 'paused') THEN ?7
+ELSE status END
+WHERE domain_id = ?1 AND id = ?2
+params: [7,11,10,1,5,6,"running"]
+
+## holderStatement
+INSERT INTO settings (domain_id, key, value)
+SELECT r.domain_id, 'import_fingerprint', r.fingerprint FROM import_runs r
+WHERE r.domain_id = ?1 AND r.id = ?2
+ON CONFLICT (domain_id, key) DO NOTHING
+params: [7,11]
+
+## pauseStatement
+UPDATE import_runs SET status = 'paused', updated_at = ?3
+WHERE domain_id = ?1 AND id = ?2 AND status = 'running'
+params: [7,11,1]
+
+## startRunStatements [0]
+INSERT INTO import_runs (domain_id, kind, source, status, fingerprint, settings,
+report, links_total, totals_total, created_by, created_at, updated_at)
+VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+RETURNING *
+params: [7,"yourls","admin","f","{}","{}",1,2,3,1]
+
+## startRunStatements [1]
+INSERT INTO settings (domain_id, key, value) VALUES (?1, ?2, ?3)
+ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value
+WHERE settings.value <> excluded.value
+params: [7,"yourls_next_id","100"]
+
+## startRunStatements [2]
+INSERT INTO settings (domain_id, key, value) VALUES (?1, ?2, ?3)
+ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value
+WHERE settings.value <> excluded.value
+params: [7,"yourls_convert","36"]
+
+## linkStateStatement
+SELECT j.value AS slug, l.id, l.source, l.import_kind, l.destination,
+l.deleted_at IS NOT NULL AS deleted, l.imported_click_offset AS offset
+FROM json_each(?2) j
+LEFT JOIN links l ON l.domain_id = ?1 AND l.slug = j.value
+ORDER BY j.key
+params: [7,"[\"a\"]"]
+
+## linkPlanStatement
+WITH m AS MATERIALIZED (
+SELECT l.slug AS slug, l.destination AS destination,
+(SELECT COUNT(*) FROM link_tags y
+WHERE +y.domain_id = ?1 AND y.link_id = l.id) AS had,
+json((SELECT json_group_array(t.value)
+FROM json_each(json_extract(j.value, '$.tags')) t
+WHERE NOT EXISTS (SELECT 1 FROM link_tags x
+WHERE +x.domain_id = ?1 AND x.link_id = l.id AND x.tag = t.value))) AS missing
+FROM json_each(?2) j
+CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+WHERE COALESCE((SELECT json_extract(m.settings, '$.addTags') FROM import_runs m
+WHERE m.domain_id = ?1 AND m.id = ?5 AND json_valid(m.settings)), 0) IS 1 AND l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.value, '$.deleted') IS NOT 1
+AND json_array_length(json_extract(j.value, '$.tags')) > 0)
+SELECT
+(SELECT COUNT(*) FROM json_each(?2) j
+WHERE json_extract(j.value, '$.deleted') IS NOT 1 AND NOT EXISTS (SELECT 1 FROM links l
+WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_links,
+(SELECT COUNT(*) FROM json_each(?2) j
+WHERE json_extract(j.value, '$.deleted') IS 1 AND NOT EXISTS (SELECT 1 FROM links l
+WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_tombstones,
+(SELECT COUNT(*) FROM json_each(?2) j
+CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+WHERE l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.value, '$.deleted') IS NOT 1 AND l.imported_click_offset <> CAST(json_extract(j.value, '$.offset') AS INTEGER)) AS changed_links,
+(SELECT COUNT(*) FROM json_each(?2) j
+CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+WHERE l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.value, '$.deleted') IS NOT 1 AND l.created_at <> CAST(json_extract(j.value, '$.created_at') AS INTEGER)) AS created_links,
+(SELECT COUNT(*) FROM import_runs r
+WHERE r.domain_id = ?1 AND r.id <> ?5 AND r.status IN ('running', 'paused')
+AND r.fingerprint = (SELECT k.fingerprint FROM import_runs k
+WHERE k.domain_id = ?1 AND k.id = ?5)) AS other_runs,
+(SELECT json_group_array(json_extract(j.value, '$.slug')) FROM json_each(?2) j
+WHERE NOT EXISTS (SELECT 1 FROM links l
+WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_slugs,
+(SELECT json_group_array(json_object('slug', json_extract(j.value, '$.slug'),
+'destination', json_extract(j.value, '$.destination'),
+'tags', json(json_extract(j.value, '$.tags'))))
+FROM json_each(?2) j
+WHERE json_extract(j.value, '$.deleted') IS NOT 1 AND json_array_length(json_extract(j.value, '$.tags')) > 0
+AND NOT EXISTS (SELECT 1 FROM links l
+WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_tags,
+(SELECT json_group_array(json_object('slug', m.slug, 'destination', m.destination,
+'tags', json(m.missing)))
+FROM m WHERE m.had + json_array_length(m.missing) <= 20 AND json_array_length(m.missing) > 0) AS matched_tags,
+(SELECT json_group_array(m.slug) FROM m WHERE NOT (m.had + json_array_length(m.missing) <= 20)) AS tags_over
+params: [7,"[{\"slug\":\"a\"}]","yourls-import",null,11]
+
+## stopOtherRunsStatement
+UPDATE import_runs SET status = 'stopped', updated_at = ?3
+WHERE domain_id = ?1 AND id <> ?2 AND status IN ('running', 'paused')
+AND fingerprint = (SELECT r.fingerprint FROM import_runs r
+WHERE r.domain_id = ?1 AND r.id = ?2)
+params: [7,11,1]
+
+## linkWriteStatements [0]
+UPDATE link_totals SET sort_clicks = sort_clicks + (
+SELECT COALESCE(CAST(json_extract(?5, '$."' || l.slug || '".offset') AS INTEGER), l.imported_click_offset)
+- l.imported_click_offset
+FROM links l WHERE l.domain_id = ?1 AND l.id = link_totals.link_id)
+WHERE domain_id = ?1 AND link_id IN (
+SELECT l.id FROM json_each(?2) j
+CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+WHERE l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.value, '$.deleted') IS NOT 1 AND l.imported_click_offset <> CAST(json_extract(j.value, '$.offset') AS INTEGER))
+params: [7,"[{\"slug\":\"a\"}]","yourls-import",null,"{\"a\":{}}"]
+
+## linkWriteStatements [1]
+UPDATE links
+SET imported_click_offset = COALESCE(CAST(json_extract(?5, '$."' || links.slug || '".offset') AS INTEGER), imported_click_offset)
+WHERE +domain_id = ?1 AND id IN (
+SELECT l.id FROM json_each(?2) j
+CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+WHERE l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.value, '$.deleted') IS NOT 1 AND l.imported_click_offset <> CAST(json_extract(j.value, '$.offset') AS INTEGER))
+params: [7,"[{\"slug\":\"a\"}]","yourls-import",null,"{\"a\":{}}"]
+
+## linkWriteStatements [2]
+UPDATE links SET created_at = COALESCE(CAST(json_extract(?5, '$."' || links.slug || '".created_at') AS INTEGER), created_at)
+WHERE +domain_id = ?1 AND id IN (
+SELECT l.id FROM json_each(?2) j
+CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+WHERE l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.value, '$.deleted') IS NOT 1 AND l.created_at <> CAST(json_extract(j.value, '$.created_at') AS INTEGER))
+params: [7,"[{\"slug\":\"a\"}]","yourls-import",null,"{\"a\":{}}"]
+
+## linkWriteStatements [3]
+INSERT INTO links (domain_id, slug, destination, title, note, status_code, query_mode,
+utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, source,
+import_kind, imported_click_offset, created_by, created_at, updated_at, deleted_at)
+SELECT ?1, json_extract(j.value, '$.slug'), json_extract(j.value, '$.destination'),
+json_extract(j.value, '$.title'), json_extract(j.value, '$.note'), d.default_status,
+'pass',
+json_extract(j.value, '$.utm_source'), json_extract(j.value, '$.utm_medium'),
+json_extract(j.value, '$.utm_campaign'), json_extract(j.value, '$.utm_term'),
+json_extract(j.value, '$.utm_content'), json_extract(j.value, '$.utm_extra'),
+?3, ?4,
+CASE WHEN json_extract(j.value, '$.deleted') IS 1 THEN 0
+ELSE COALESCE(CAST(json_extract(j.value, '$.offset') AS INTEGER), 0) END,
+?5,
+COALESCE(CAST(json_extract(j.value, '$.created_at') AS INTEGER),
+(SELECT r.created_at FROM import_runs r WHERE r.domain_id = ?1 AND r.id = ?7)),
+?6,
+CASE WHEN json_extract(j.value, '$.deleted') IS 1 THEN ?6 END
+FROM json_each(?2) j JOIN domains d ON d.id = ?1
+WHERE true
+ON CONFLICT (domain_id, slug) DO NOTHING
+params: [7,"[{\"slug\":\"a\"}]","yourls-import",null,3,1,11]
+
+## linkWriteStatements [4]
+INSERT INTO link_totals (domain_id, link_id, sort_clicks)
+SELECT l.domain_id, l.id, l.imported_click_offset
+FROM json_each(?2) n CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = n.value
+WHERE true
+ON CONFLICT (domain_id, link_id) DO NOTHING
+params: [7,"[\"a\"]"]
+
+## totalsWriteStatements [0]
+INSERT INTO daily_link_stats (domain_id, link_id, day, imported, imported_bots)
+SELECT ?1, l.id, CAST(json_extract(j.value, '$.day') AS INTEGER),
+CAST(json_extract(j.value, '$.imported') AS INTEGER),
+CAST(json_extract(j.value, '$.imported_bots') AS INTEGER)
+FROM json_each(?2) j CROSS JOIN links l ON l.domain_id = ?1
+AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
+AND l.source = 'yourls-import' AND l.deleted_at IS NULL
+WHERE true
+ON CONFLICT (domain_id, link_id, day) DO UPDATE SET imported = excluded.imported,
+imported_bots = excluded.imported_bots
+WHERE daily_link_stats.imported <> excluded.imported
+OR daily_link_stats.imported_bots <> excluded.imported_bots
+params: [7,"[]"]
+
+## totalsWriteStatements [1]
+INSERT INTO daily_dim_stats (domain_id, link_id, day, dim, value, imported)
+SELECT ?1, l.id, CAST(json_extract(j.value, '$.day') AS INTEGER),
+json_extract(j.value, '$.dim'), json_extract(j.value, '$.value'),
+CAST(json_extract(j.value, '$.imported') AS INTEGER)
+FROM json_each(?2) j CROSS JOIN links l ON l.domain_id = ?1
+AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
+AND l.source = 'yourls-import' AND l.deleted_at IS NULL
+WHERE true
+ON CONFLICT (domain_id, link_id, day, dim, value) DO UPDATE SET imported = excluded.imported
+WHERE daily_dim_stats.imported <> excluded.imported
+params: [7,"[]"]
+
+## totalsPlanStatement
+SELECT
+(SELECT COUNT(*) FROM json_each(?2) j CROSS JOIN links l ON l.domain_id = ?1
+AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
+AND l.source = 'yourls-import' AND l.deleted_at IS NULL
+LEFT JOIN daily_link_stats s ON s.domain_id = ?1 AND s.link_id = l.id
+AND s.day = CAST(json_extract(j.value, '$.day') AS INTEGER)
+WHERE s.link_id IS NULL
+OR s.imported <> CAST(json_extract(j.value, '$.imported') AS INTEGER)
+OR s.imported_bots <> CAST(json_extract(j.value, '$.imported_bots') AS INTEGER))
+AS days,
+(SELECT COUNT(*) FROM json_each(?3) j CROSS JOIN links l ON l.domain_id = ?1
+AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
+AND l.source = 'yourls-import' AND l.deleted_at IS NULL
+LEFT JOIN daily_dim_stats s ON s.domain_id = ?1 AND s.link_id = l.id
+AND s.day = CAST(json_extract(j.value, '$.day') AS INTEGER)
+AND s.dim = json_extract(j.value, '$.dim')
+AND s.value = json_extract(j.value, '$.value')
+WHERE s.link_id IS NULL
+OR s.imported <> CAST(json_extract(j.value, '$.imported') AS INTEGER)) AS dims
+params: [7,"[]","[]"]
+
+## finishPlanStatement
+SELECT p.id, (p.missing OR p.t_imported <> p.imported OR p.t_bots <> p.imported_bots
+OR p.t_sort <> p.offset + p.t_clicks + p.imported) AS changes
+FROM (
+SELECT l.id, l.imported_click_offset AS offset, t.link_id IS NULL AS missing,
+COALESCE(t.imported, 0) AS t_imported, COALESCE(t.imported_bots, 0) AS t_bots,
+COALESCE(t.sort_clicks, 0) AS t_sort, COALESCE(t.clicks, 0) AS t_clicks,
+COALESCE(s.imported, 0) AS imported, COALESCE(s.imported_bots, 0) AS imported_bots
+FROM links l
+LEFT JOIN link_totals t ON t.domain_id = l.domain_id AND t.link_id = l.id
+LEFT JOIN (
+SELECT x.link_id, SUM(x.imported) AS imported, SUM(x.imported_bots) AS imported_bots
+FROM daily_link_stats x
+WHERE x.domain_id = ?1 AND x.link_id IN (
+SELECT k.id FROM links k
+WHERE k.domain_id = ?1 AND k.source = 'yourls-import' AND k.id > ?2
+ORDER BY k.id LIMIT ?3)
+GROUP BY x.link_id) s ON s.link_id = l.id
+WHERE l.domain_id = ?1 AND l.source = 'yourls-import' AND l.id > ?2
+ORDER BY l.id LIMIT ?3) p
+params: [7,0,500]
+
+## finishLinksStatement
+INSERT INTO link_totals (domain_id, link_id, imported, imported_bots, sort_clicks)
+SELECT ?1, l.id, COALESCE(s.imported, 0), COALESCE(s.imported_bots, 0),
+l.imported_click_offset + COALESCE(t.clicks, 0) + COALESCE(s.imported, 0)
+FROM links l
+LEFT JOIN link_totals t ON t.domain_id = l.domain_id AND t.link_id = l.id
+LEFT JOIN (
+SELECT x.link_id, SUM(x.imported) AS imported, SUM(x.imported_bots) AS imported_bots
+FROM daily_link_stats x
+WHERE x.domain_id = ?1 AND x.link_id > ?2 AND x.link_id <= ?3
+GROUP BY x.link_id) s ON s.link_id = l.id
+WHERE l.domain_id = ?1 AND l.id > ?2 AND l.id <= ?3 AND l.source = 'yourls-import'
+ON CONFLICT (domain_id, link_id) DO UPDATE SET imported = excluded.imported,
+imported_bots = excluded.imported_bots, sort_clicks = excluded.sort_clicks
+WHERE link_totals.imported <> excluded.imported
+OR link_totals.imported_bots <> excluded.imported_bots
+OR link_totals.sort_clicks <> excluded.sort_clicks
+params: [7,0,9]
+
+## finishDomainReadStatements [0]
+SELECT x.day, SUM(x.imported) AS imported, SUM(x.imported_bots) AS imported_bots
+FROM daily_link_stats x
+WHERE x.domain_id = ?1 AND (x.imported <> 0 OR x.imported_bots <> 0)
+AND x.link_id IN (
+SELECT l.id FROM links l WHERE l.domain_id = ?1 AND l.source = 'yourls-import')
+GROUP BY x.day
+params: [7]
+
+## finishDomainReadStatements [1]
+SELECT day, imported, imported_bots FROM daily_domain_stats
+WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)
+params: [7]
+
+## finishDomainStatements [0]
+INSERT INTO daily_domain_stats (domain_id, day, imported, imported_bots)
+SELECT ?1, CAST(json_extract(j.value, '$.day') AS INTEGER),
+CAST(json_extract(j.value, '$.imported') AS INTEGER),
+CAST(json_extract(j.value, '$.imported_bots') AS INTEGER)
+FROM json_each(?2) j
+WHERE true
+ON CONFLICT (domain_id, day) DO UPDATE SET imported = excluded.imported,
+imported_bots = excluded.imported_bots
+WHERE daily_domain_stats.imported <> excluded.imported
+OR daily_domain_stats.imported_bots <> excluded.imported_bots
+params: [7,"[]"]
+
+## finishDomainStatements [1]
+DELETE FROM daily_domain_stats WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)
+AND day IN (SELECT CAST(j.value AS INTEGER) FROM json_each(?2) j) AND clicks = 0 AND uniques = 0 AND bots = 0
+params: [7,"[]"]
+
+## finishDomainStatements [2]
+UPDATE daily_domain_stats SET imported = 0, imported_bots = 0
+WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)
+AND day IN (SELECT CAST(j.value AS INTEGER) FROM json_each(?2) j)
+params: [7,"[]"]
+
+## doneStatement
+UPDATE import_runs SET status = 'done', updated_at = ?3
+WHERE domain_id = ?1 AND id = ?2 AND status IN ('running', 'paused')
+params: [7,11,1]
+
+## eventStatement
+INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+SELECT ?2, ?3, ?4, ?5, d.hostname FROM domains d WHERE d.id = ?1
+params: [7,3,"import_finished",1,"ua"]
+
+## clearLeftStatement
+SELECT (EXISTS (SELECT 1 FROM daily_dim_stats WHERE domain_id = ?1 AND imported <> 0) OR EXISTS (SELECT 1 FROM daily_link_stats WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)) OR EXISTS (SELECT 1 FROM link_totals WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)) OR EXISTS (SELECT 1 FROM daily_domain_stats WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)) OR EXISTS (SELECT 1 FROM links WHERE domain_id = ?1 AND (imported_click_offset <> 0 AND source = 'yourls-import'))) AS left
+params: [7]
+
+## clearPlanStatement daily_dim_stats
+SELECT link_id, day, dim, value FROM daily_dim_stats
+WHERE domain_id = ?1 AND (link_id, day, dim, value) > (?2, ?3, ?4, ?5) AND imported <> 0
+ORDER BY link_id, day, dim, value LIMIT ?6
+params: [7,-1,-1,"","",2000]
+
+## clearStepStatements daily_dim_stats [0]
+DELETE FROM daily_dim_stats WHERE domain_id = ?1 AND (link_id, day, dim, value) > (?2, ?3, ?4, ?5)
+AND (link_id, day, dim, value) <= (?6, ?7, ?8, ?9) AND imported <> 0 AND clicks = 0
+params: [7,-1,-1,"","",-1,-1,"",""]
+
+## clearStepStatements daily_dim_stats [1]
+UPDATE daily_dim_stats SET imported = 0 WHERE domain_id = ?1 AND (link_id, day, dim, value) > (?2, ?3, ?4, ?5)
+AND (link_id, day, dim, value) <= (?6, ?7, ?8, ?9) AND imported <> 0
+params: [7,-1,-1,"","",-1,-1,"",""]
+
+## clearPlanStatement daily_link_stats
+SELECT link_id, day FROM daily_link_stats
+WHERE domain_id = ?1 AND (link_id, day) > (?2, ?3) AND (imported <> 0 OR imported_bots <> 0)
+ORDER BY link_id, day LIMIT ?4
+params: [7,-1,-1,2000]
+
+## clearStepStatements daily_link_stats [0]
+DELETE FROM daily_link_stats WHERE domain_id = ?1 AND (link_id, day) > (?2, ?3)
+AND (link_id, day) <= (?4, ?5) AND (imported <> 0 OR imported_bots <> 0) AND clicks = 0 AND uniques = 0 AND bots = 0
+params: [7,-1,-1,-1,-1]
+
+## clearStepStatements daily_link_stats [1]
+UPDATE daily_link_stats SET imported = 0, imported_bots = 0 WHERE domain_id = ?1 AND (link_id, day) > (?2, ?3)
+AND (link_id, day) <= (?4, ?5) AND (imported <> 0 OR imported_bots <> 0)
+params: [7,-1,-1,-1,-1]
+
+## clearPlanStatement link_totals
+SELECT link_id FROM link_totals
+WHERE domain_id = ?1 AND (link_id) > (?2) AND (imported <> 0 OR imported_bots <> 0)
+ORDER BY link_id LIMIT ?3
+params: [7,-1,2000]
+
+## clearStepStatements link_totals
+UPDATE link_totals SET sort_clicks = sort_clicks - imported, imported = 0, imported_bots = 0 WHERE domain_id = ?1 AND (link_id) > (?2)
+AND (link_id) <= (?3) AND (imported <> 0 OR imported_bots <> 0)
+params: [7,-1,-1]
+
+## clearPlanStatement daily_domain_stats
+SELECT day FROM daily_domain_stats
+WHERE domain_id = ?1 AND (day) > (?2) AND (imported <> 0 OR imported_bots <> 0)
+ORDER BY day LIMIT ?3
+params: [7,-1,2000]
+
+## clearStepStatements daily_domain_stats [0]
+DELETE FROM daily_domain_stats WHERE domain_id = ?1 AND (day) > (?2)
+AND (day) <= (?3) AND (imported <> 0 OR imported_bots <> 0) AND clicks = 0 AND uniques = 0 AND bots = 0
+params: [7,-1,-1]
+
+## clearStepStatements daily_domain_stats [1]
+UPDATE daily_domain_stats SET imported = 0, imported_bots = 0 WHERE domain_id = ?1 AND (day) > (?2)
+AND (day) <= (?3) AND (imported <> 0 OR imported_bots <> 0)
+params: [7,-1,-1]
+
+## clearPlanStatement links
+SELECT id FROM links
+WHERE domain_id = ?1 AND (id) > (?2) AND (imported_click_offset <> 0 AND source = 'yourls-import')
+ORDER BY id LIMIT ?3
+params: [7,-1,2000]
+
+## clearStepStatements links [0]
+UPDATE link_totals SET sort_clicks = sort_clicks - (
+SELECT l.imported_click_offset FROM links l
+WHERE l.domain_id = ?1 AND l.id = link_totals.link_id)
+WHERE domain_id = ?1 AND link_id IN (
+SELECT id FROM links WHERE domain_id = ?1 AND (id) > (?2)
+AND (id) <= (?3) AND (imported_click_offset <> 0 AND source = 'yourls-import'))
+params: [7,-1,-1]
+
+## clearStepStatements links [1]
+UPDATE links SET imported_click_offset = 0 WHERE domain_id = ?1 AND (id) > (?2)
+AND (id) <= (?3) AND (imported_click_offset <> 0 AND source = 'yourls-import')
+params: [7,-1,-1]
+
+## clearRunsPlanStatement
+SELECT
+(SELECT COUNT(*) FROM import_runs r
+WHERE r.domain_id = ?1 AND r.kind = 'yourls' AND r.status <> 'cleared'
+AND r.fingerprint = (SELECT f.value FROM settings f
+WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint'))
++ (SELECT COUNT(*) FROM import_runs r
+WHERE r.domain_id = ?1 AND r.kind = 'yourls' AND r.id <> ?2
+AND r.status IN ('running', 'paused') AND r.fingerprint IS NOT (SELECT f.value FROM settings f
+WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint')) AS runs
+params: [7,11]
+
+## clearStartStatements [0]
+UPDATE import_runs SET status = 'cleared', updated_at = ?2
+WHERE domain_id = ?1 AND kind = 'yourls' AND status <> 'cleared'
+AND fingerprint = (SELECT f.value FROM settings f
+WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint')
+params: [7,1]
+
+## clearStartStatements [1]
+UPDATE import_runs SET status = 'stopped', updated_at = ?3
+WHERE domain_id = ?1 AND kind = 'yourls' AND id <> ?2
+AND status IN ('running', 'paused')
+params: [7,11,1]
+
+## clearStartStatements [2]
+INSERT INTO settings (domain_id, key, value) VALUES (?1, 'import_fingerprint', ?2)
+ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value
+WHERE settings.value <> excluded.value
+params: [7,"clearing"]
+
+## clearEndStatement
+DELETE FROM settings WHERE domain_id = ?1 AND key = 'import_fingerprint' AND value = ?2
+params: [7,"clearing"]
+
+## openRunStatement
+SELECT * FROM import_runs
+WHERE domain_id = ?1 AND fingerprint = ?2 AND status IN ('running', 'paused')
+ORDER BY id DESC LIMIT 1
+params: [7,"f"]
+
+## domainByHostnameStatement
+SELECT id, hostname, case_sensitive FROM domains WHERE hostname = ?1
+params: ["h"]
+
+## usageReadStatement
+SELECT click_rows, import_rows, cron_rows, api_rows, attempt_rows FROM write_usage WHERE day = ?1
+params: [20000]
+
+## existingLinksStatement
+SELECT id, slug, destination, source, deleted_at IS NOT NULL AS deleted, import_kind,
+imported_click_offset AS offset, created_at, NULL AS tags
+FROM links
+WHERE domain_id = ?1 AND slug > ?2 ORDER BY slug LIMIT ?3
+params: [7,"",1001]

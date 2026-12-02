@@ -109,6 +109,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 5. Run `curl -sI https://<primary domain>/_health`. It must return `200`.
 6. If this update is the first one with webhooks (the deploy applied the migration `0009_webhooks.sql`), tell the user to run both parts of "Check after a deploy" in the "Webhooks" section of `docs/setup.md` one time, before they add a webhook of their own. Part A makes and deletes two DNS records with the setup token. Part B needs a receiver of the user that shows request headers, and checks that no webhook request has the user's IP address. The user runs both. Do not run them for the user, and do not say that either was checked.
 7. If this update is the first one with link checks (the deploy applied `0011_link_rules.sql` and the migrations after it, up to `0017_bio_url_checks.sql`), tell the user about "Checks after the first update with link checks" in the "Update" section of `docs/setup.md`: both Cron Triggers, health checks and private addresses, Safe Browsing (only with a key), Fathom (only with a token), and the password form in Safari and Firefox. Most of them need a day of runs. The user runs them. Do not say that any was checked. Tell the user that `LINK_HEALTH` is `on` by default, and that `npm run cf -- vars set LINK_HEALTH off` stops every request to a link destination.
+8. If this update is the first one with the Bitly and CSV importers, PDF reports, and the MCP script (the deploy applied `0018_import_kind.sql`): it adds one column to `links` (`import_kind`, NULL on every existing link) and no var, secret, or Cron Trigger. Tell the user about "Checks after the update with Bitly and CSV import, PDF reports, and MCP" in the "Update" section of `docs/setup.md`: the header of a real Bitly export, the print dialog, the PDF in their other browsers, and the MCP script in their AI tool. The user runs them. Do not say that any was checked.
 
 ## Add a domain
 
@@ -122,6 +123,10 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 ## Import from YOURLS
 
 Follow "Import from YOURLS" in `docs/setup.md`. The owner imports in the admin (**Import**), or on the command line with `npm run import:yourls`. Ask the user for the dump file, the domain, `YOURLS_URL_CONVERT`, and the time zone of the YOURLS database. You can run the dry run (`--dry-run`) and explain the report. It writes nothing. The import itself asks the user to type the domain name, so tell the user to run it in their own terminal, with the setup token in their shell. Never commit the dump or the CSV report. They hold the user's link data.
+
+## Import from Bitly or a CSV file
+
+Follow "Import from Bitly" or "Import a CSV file" in `docs/setup.md`. The owner imports in the admin (**Import**), or on the command line with `npm run import:csv -- --file <file> --domain <host> --format bitly` (or `--format csv`). Every setting of the admin is an option (see "Import a Bitly or CSV file on the command line"). You can run the dry run (`--dry-run`) and explain the report. It writes nothing. The import asks the user to type the domain name (and a second time for `--clicks reset`), so tell the user to run it in their own terminal, with the setup token in their shell. A domain has one open import at a time: `npm run import:stop -- --domain <host>` stops it after the user types the domain name. Never commit the file or the CSV report.
 
 ## Back up before risky changes
 

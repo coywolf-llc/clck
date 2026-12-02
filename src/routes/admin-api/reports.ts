@@ -99,7 +99,8 @@ export function reportRoutes(app: AdminApp): void {
 
   // Link analytics: totals, series, previous period, breakdowns, the clicks of each targeting
   // rule and A/B variant (`variants`, Phase 4), the Fathom numbers (`fathom`, Phase 4: null
-  // without a Fathom site, and for `range=24h`), the lock of a link password
+  // without a Fathom site, and for `range=24h`), the all-time clicks without bots by where
+  // they come from (`all_time`, Phase 5: null for `range=24h`), the lock of a link password
   // (`password_lock`), and destination history. `range=24h` gives
   // hours from the raw clicks (Q53). A link in a group also has `group`: each link of the
   // group with its own clicks, and the total (Q93).
@@ -130,8 +131,10 @@ export function reportRoutes(app: AdminApp): void {
         password_lock: lock,
         ...r,
         group: g,
-        // Fathom has days, not hours.
+        // Fathom has days, not hours. The all-time clicks are for ranges of days: here the
+        // raw clicks of the last hours would be read two times.
         fathom: null,
+        all_time: null,
         today: formatDay(dayOf(now)),
         destination_history: h,
       });
@@ -142,7 +145,11 @@ export function reportRoutes(app: AdminApp): void {
     const today = dayOf(now);
     const range = parseRange({ from: c.req.query("from"), to: c.req.query("to") }, today);
     const [r, h, g, f] = await runParts(c.env.DB, [
-      linkReportPart(c.env.DB, domain.id, found.link, range, bots),
+      // With `all_time`: the clicks of the link since it was made, the imported clicks, and
+      // the clicks from before the import (Task 12 of Phase 5), as the links list counts them.
+      linkReportPart(c.env.DB, domain.id, found.link, range, bots, {
+        offset: found.link.imported_click_offset,
+      }),
       history,
       group(range),
       fathomLinkPart(c.env.DB, domain, found.link, range),

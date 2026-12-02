@@ -8,6 +8,8 @@ import {
   type BarPoint,
   type BreakdownItem,
   BreakdownList,
+  barSummary,
+  dayPoints,
   type Stat,
   StatCards,
 } from "../components/charts";
@@ -20,6 +22,7 @@ import { FathomFunnel } from "../components/funnel";
 import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
 import { PasswordLockNote } from "../components/redirect-rules";
+import { reportQuery } from "../components/report-doc";
 import { TableWrap } from "../components/table";
 import {
   checksOn,
@@ -32,6 +35,8 @@ import {
   shortText,
 } from "../links";
 import {
+  type AllTime,
+  allTimeParts,
   changeText,
   countryName,
   dateTime,
@@ -43,7 +48,6 @@ import {
   type SeriesDay,
   type SeriesHour,
   shareText,
-  shortDate,
   type Totals,
   UTC_NOTE,
   type VariantNumbers,
@@ -52,10 +56,10 @@ import { useApp } from "../state";
 import type { ChannelItem } from "../templates";
 
 /** The five breakdowns, in the order of the screen (spec section 14). */
-const DIMS = ["referrer_host", "country", "device", "browser", "os"] as const;
-type Dim = (typeof DIMS)[number];
+export const DIMS = ["referrer_host", "country", "device", "browser", "os"] as const;
+export type Dim = (typeof DIMS)[number];
 
-const DIM_TITLES: Record<Dim, string> = {
+export const DIM_TITLES: Record<Dim, string> = {
   referrer_host: "Referrers",
   country: "Countries",
   device: "Devices",
@@ -93,10 +97,12 @@ interface Common {
    * the range is the last 24 hours.
    */
   fathom?: FathomLinkNumbers | null;
+  /** The all-time clicks without bots (Phase 5), or null for the last 24 hours. */
+  all_time?: AllTime | null;
 }
 
-/** `GET …/links/:id/stats?from&to`. */
-interface DayStats extends Common {
+/** `GET …/links/:id/stats?from&to`. The report view of a link reads it too. */
+export interface DayStats extends Common {
   from: string;
   to: string;
   days: number;
@@ -279,6 +285,19 @@ export function LinkDetail(props: { id: number }) {
               />
               Include bots
             </label>
+            {isHours(report) ? null : (
+              // The report view of the same range, for print and "Save as PDF" (Q140).
+              <a
+                class="button small"
+                href={`/admin/links/${props.id}/report?${reportQuery({
+                  from: report.from,
+                  to: report.to,
+                  bots: report.bots_included,
+                })}`}
+              >
+                Export PDF
+              </a>
+            )}
           </DateRange>
           <Report
             report={report}
@@ -466,6 +485,15 @@ function Report(props: {
       sub: "From the YOURLS import",
     });
   }
+  // "Clicks, all time", as in the links list, with the clicks from before CLCK named (Phase 5).
+  const allTime = !hours && r.all_time ? r.all_time : null;
+  if (allTime) {
+    stats.push({
+      label: "Clicks, all time",
+      value: formatNumber(allTime.total),
+      sub: allTimeParts(allTime) ?? "Since the link was made, without bots",
+    });
+  }
   // The Fathom cards (LinkDetail.dc.html, Q118): on the days that Fathom numbers are stored for.
   const fathom = !hours && r.fathom && r.fathom.campaign && r.fathom.days > 0 ? r.fathom : null;
   if (fathom) {
@@ -492,32 +520,17 @@ function Report(props: {
           previous: prev ? { long: dateTime(prev.hour), value: prev.clicks } : undefined,
         };
       })
-    : r.series.map((d, i) => {
-        const prev = r.previous.series[i];
-        return {
-          label: shortDate(d.date),
-          long: longDate(d.date),
-          value: d.clicks + d.imported,
-          previous: prev
-            ? { long: longDate(prev.date), value: prev.clicks + prev.imported }
-            : undefined,
-        };
-      });
-  const total = points.reduce((a, p) => a + p.value, 0);
-  const peak = points.reduce<BarPoint | null>((a, p) => (!a || p.value > a.value ? p : a), null);
-  const first = points[0];
-  const last = points[points.length - 1];
+    : dayPoints(r.series, r.previous.series);
   const title = hours ? "Clicks per hour" : "Clicks per day";
-  let summary = `${title}, ${first?.long ?? ""} to ${last?.long ?? ""}: ${formatNumber(total)} in all.`;
-  if (peak && peak.value > 0) summary += ` The most: ${formatNumber(peak.value)}, ${peak.long}.`;
-  if (compare) {
-    const before = points.reduce((a, p) => a + (p.previous?.value ?? 0), 0);
-    summary += ` Previous period: ${formatNumber(before)}.`;
-  }
+  const summary = barSummary(title, points, compare);
 
   return (
     <>
-      <StatCards stats={stats} label={`Totals of the last ${period}`} busy={busy} />
+      <StatCards
+        stats={stats}
+        label={`Totals of the last ${period}${allTime ? ", and all-time clicks" : ""}`}
+        busy={busy}
+      />
 
       <section class="card report-card" aria-labelledby="chart-title">
         <div class="report-card-head">
@@ -529,7 +542,7 @@ function Report(props: {
         </div>
         {hours ? (
           <p class="muted small">
-            The last 24 hours, by hour (UTC). CSV files are for ranges of days.
+            The last 24 hours, by hour (UTC). CSV files and PDF reports are for ranges of days.
           </p>
         ) : !hours && r.totals.imported > 0 ? (
           <p class="muted small">The columns include imported clicks.</p>
@@ -681,7 +694,7 @@ function listText(items: string[]): string {
 }
 
 /** "bluesky / social", "bluesky", or "None". */
-function utmPair(source: string | null, medium: string | null): string {
+export function utmPair(source: string | null, medium: string | null): string {
   if (source && medium) return `${source} / ${medium}`;
   return source ?? medium ?? "None";
 }

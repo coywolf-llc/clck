@@ -2,6 +2,7 @@ import { type CsvValue, toCsv } from "../../csv.ts";
 import { formatDay } from "../../day.ts";
 import type { Utm } from "../../utm.ts";
 import type { DumpProblemCode } from "../mysqldump.ts";
+import type { SlugAction, SlugReason } from "../plan.ts";
 import type { YourlsConvert } from "./keywords.ts";
 import type { DestinationReason } from "./map.ts";
 import type { PluginMapping } from "./plugins.ts";
@@ -18,19 +19,11 @@ import type { PluginMapping } from "./plugins.ts";
  * such as `=1+1` is shown as text by a spreadsheet.
  */
 
-/** What happens to a link of the dump. */
-export type LinkAction = "create" | "rename" | "match" | "keep" | "skip";
+/** What happens to a link of the dump (the slug plan of shared/importers/plan.ts). */
+export type LinkAction = SlugAction;
 
-export type LinkReason =
-  | "duplicate"
-  | "invalid_destination"
-  | "reserved"
-  | "invalid_slug"
-  | "cannot_rename"
-  | "case_collision"
-  | "deleted"
-  | "other_link"
-  | "rule";
+/** Why. The YOURLS importer never gives `yourls_reserved`: it reads no stored keyword numbers. */
+export type LinkReason = SlugReason;
 
 /** One row of `yourls_url`, and what the import does with it. */
 export interface PlannedLink {
@@ -262,7 +255,10 @@ export const REASON_TEXT: Record<LinkReason, string> = {
   case_collision: "Another keyword is the same in lowercase.",
   deleted: "A deleted CLCK link had this slug. It cannot be used again.",
   other_link: "A CLCK link with another destination has this slug.",
+  // Only a CSV or Bitly import with the click counts set to 0 has this reason.
+  other_destination: "The link has another destination in CLCK.",
   rule: "The link breaks a link rule.",
+  yourls_reserved: "YOURLS gave out this keyword, and it is not a CLCK link.",
 };
 
 function iso(ms: number): string {

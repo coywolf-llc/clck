@@ -1,8 +1,9 @@
 import { dayOf } from "../../day.ts";
-import { checkLink } from "../../link-rules.ts";
-import { normalizeSlug, slugProblem } from "../../slug.ts";
+import { slugProblem } from "../../slug.ts";
 import { linkBatches, totalsBatches } from "../batches.ts";
+import { emptyUtm, type MappedDestination, mapDestination, mapTitle } from "../map.ts";
 import { type DumpLimits, readDump, type SqlValue, type TableSpec } from "../mysqldump.ts";
+import { type PlanCollision, planSlugs, type SlugPlanItem } from "../plan.ts";
 import { TimeZone } from "../timezone.ts";
 import {
   type DumpInput,
@@ -21,10 +22,6 @@ import { type DetectResult, detect, PREFIX_PATTERN, yourlsTableNames } from "./d
 import { parseNextId, reservedWithoutLink, type YourlsConvert } from "./keywords.ts";
 import {
   clickOffset,
-  emptyUtm,
-  type MappedDestination,
-  mapDestination,
-  mapTitle,
   parseCounter,
   type ReadTime,
   readClickTime,
@@ -38,7 +35,6 @@ import {
   type DryRunReport,
   dayText,
   type LinkAction,
-  type LinkReason,
   type PlannedLink,
   PROBLEM_TEXT,
   REPORT_LIST_MAX,
@@ -177,6 +173,13 @@ export interface YourlsDryRun {
    * on the dump and the settings of the fingerprint, not on the links of the domain.
    */
   totalsTotal: number;
+  /**
+   * The links that are imported already and that this import does not change (the same
+   * offset and the same date), by slug, with the ID of the link. A links batch of such links
+   * only is not sent again (`writeImport`). The reader of the domain's links gives the IDs;
+   * without them the map is empty and every batch is sent.
+   */
+  unchanged?: ReadonlyMap<string, number>;
 }
 
 interface UrlEntry {
@@ -384,17 +387,29 @@ export async function dryRun(
     const totals = aggregator.totals(link.keyword, 0);
     totalsTotal += totals.days.length + totals.dims.length;
   }
-  return { report, links: plan.links, totals: aggregator, totalsTotal };
+  const unchanged = new Map<string, number>();
+  for (const link of plan.links) {
+    if (link.action !== "match" || link.slug === null) continue;
+    const existing = context.existing?.get(link.slug);
+    if (
+      existing?.id !== undefined &&
+      Number.isSafeInteger(existing.id) &&
+      existing.id > 0 &&
+      existing.offset === link.offset &&
+      existing.createdAt === link.createdAt
+    ) {
+      unchanged.set(link.slug, existing.id);
+    }
+  }
+  return { report, links: plan.links, totals: aggregator, totalsTotal, unchanged };
 }
 
-interface CollisionGroup {
-  slug: string;
-  keywords: string[];
-  keep: string | null;
-  others: "skip" | "rename" | null;
-}
+type CollisionGroup = PlanCollision;
 
-/** What happens to each link, in the order of the dump. */
+/** The links of a YOURLS run: the source `yourls-import`, no import kind (sql.ts, `kindTarget`). */
+const YOURLS_OWN = { source: "yourls-import", importKind: null } as const;
+
+/** What happens to each link, in the order of the dump. The slug plan is shared/importers/plan.ts. */
 function planLinks(
   entries: UrlEntry[],
   aggregator: ClickAggregator,
@@ -402,154 +417,27 @@ function planLinks(
   choices: YourlsChoices,
   context: ImportContext,
 ): { links: PlannedLink[]; collisions: CollisionGroup[]; unresolvedCollisions: boolean } {
-  // Every keyword of the dump is taken, also one that is skipped (docs/plan-phase-2.md).
-  const taken = new Set<string>();
-  const seen = new Set<string>();
-  const duplicate = new Set<number>();
-  entries.forEach((e, i) => {
-    if (seen.has(e.keyword)) duplicate.add(i);
-    seen.add(e.keyword);
-    taken.add(normalizeSlug(e.keyword, cs));
-  });
-  const isTaken = (slug: string) => taken.has(slug) || context.existing?.get(slug) !== undefined;
-
-  /**
-   * `keyword-1`, `keyword-2`, … : the first that is free and valid. A link of an earlier
-   * import of the same keyword (the source `yourls-import` and the same destination) is not
-   * taken: the import matches it, so a second import does not make `keyword-2`.
-   */
-  const rename = (
-    keyword: string,
-    destination: string,
-  ): { slug: string; earlier: boolean } | null => {
-    for (let n = 1; n <= 1000; n++) {
-      const candidate = `${keyword}-${n}`;
-      if (slugProblem(candidate) !== null) return null;
-      const slug = normalizeSlug(candidate, cs);
-      if (taken.has(slug)) continue;
-      const existing = context.existing?.get(slug);
-      const earlier =
-        existing !== undefined &&
-        !existing.deleted &&
-        existing.source === "yourls-import" &&
-        existing.destination === destination;
-      if (!isTaken(slug) || earlier) {
-        taken.add(slug);
-        return { slug, earlier };
-      }
-    }
-    return null;
-  };
-
-  // Case collisions: keywords that can be imported and are the same in lowercase.
-  const groups = new Map<string, string[]>();
-  if (!cs) {
-    entries.forEach((e, i) => {
-      if (duplicate.has(i) || !e.destination.ok || slugProblem(e.keyword) !== null) return;
-      const key = e.keyword.toLowerCase();
-      const list = groups.get(key);
-      if (list) list.push(e.keyword);
-      else groups.set(key, [e.keyword]);
-    });
-  }
-  const collisions: CollisionGroup[] = [];
-  let unresolvedCollisions = false;
-  for (const [slug, keywords] of groups) {
-    if (keywords.length < 2) continue;
-    const choice = choices.caseCollisions?.[slug];
-    const ok = choice !== undefined && keywords.includes(choice.keep);
-    if (!ok) unresolvedCollisions = true;
-    collisions.push({
-      slug,
-      keywords,
-      keep: ok ? choice.keep : null,
-      others: ok ? choice.others : null,
-    });
-  }
-  const collisionOf = new Map(collisions.map((c) => [c.slug, c]));
-
-  const links: PlannedLink[] = [];
-  entries.forEach((e, i) => {
-    let action: LinkAction = "create";
-    let reason: LinkReason | null = null;
-    let slug: string | null = null;
-    let renamed = false;
-    const problem = slugProblem(e.keyword);
-    const group = !cs && problem === null ? collisionOf.get(e.keyword.toLowerCase()) : undefined;
-
-    if (duplicate.has(i)) {
-      action = "skip";
-      reason = "duplicate";
-    } else if (!e.destination.ok) {
-      action = "skip";
-      reason = "invalid_destination";
-    } else if (problem !== null) {
-      reason = problem === "reserved" ? "reserved" : "invalid_slug";
-      const choice = (problem === "reserved" ? choices.reserved : choices.invalid) ?? "skip";
-      let earlier = false;
-      if (choice === "rename") {
-        const r = rename(e.keyword, e.destination.destination);
-        slug = r?.slug ?? null;
-        earlier = r?.earlier ?? false;
-        renamed = slug !== null;
-        if (!slug) reason = "cannot_rename";
-      }
-      action = slug ? (earlier ? "match" : "rename") : "skip";
-    } else if (group && group.keep !== e.keyword) {
-      reason = "case_collision";
-      let earlier = false;
-      if (group.keep !== null && group.others === "rename") {
-        const r = rename(e.keyword, e.destination.destination);
-        slug = r?.slug ?? null;
-        earlier = r?.earlier ?? false;
-        renamed = slug !== null;
-        if (!slug) reason = "cannot_rename";
-      }
-      action = slug ? (earlier ? "match" : "rename") : "skip";
-    } else {
-      slug = normalizeSlug(e.keyword, cs);
-    }
-
-    // A slug that is a CLCK link already. A renamed slug is a free slug, or the link of an
-    // earlier import of this keyword (matched above).
-    if (slug !== null && !renamed && e.destination.ok) {
-      const existing = context.existing?.get(slug);
-      if (existing?.deleted) {
-        action = "keep";
-        reason = "deleted";
-      } else if (existing) {
-        const same =
-          existing.source === "yourls-import" && existing.destination === e.destination.destination;
-        action = same ? "match" : "keep";
-        reason = same ? null : "other_link";
-      }
-    }
-
-    const destination = e.destination.ok ? e.destination.destination : null;
-    const utm = e.destination.ok ? e.destination.utm : emptyUtm();
-
-    // The last gate: the rules of every link (shared/link-rules.ts).
-    if ((action === "create" || action === "rename" || action === "match") && slug !== null) {
-      const check = checkLink({ slug, destination: destination ?? "", title: e.title, utm }, cs);
-      if (!check.ok) {
-        action = "skip";
-        reason = "rule";
-      }
-    }
-
+  const plan = planSlugs(
+    entries.map((e) => ({ key: e.keyword, destination: e.destination, title: e.title })),
+    choices,
+    // The keyword numbers of an earlier import are not read: the dump has its own (Q54).
+    { caseSensitive: cs, existing: context.existing, own: YOURLS_OWN },
+  );
+  const links = entries.map((e, i): PlannedLink => {
+    const item = plan.items[i] as SlugPlanItem;
     const rows = aggregator.rowsOf(e.keyword);
     const counter = e.counter ?? 0;
     const time = typeof e.time === "object" && e.time !== null ? e.time : null;
-    links.push({
+    return {
       keyword: e.keyword,
-      slug: action === "skip" ? null : slug,
-      action,
-      reason,
+      slug: item.slug,
+      action: item.action,
+      reason: item.reason,
       destinationProblem: e.destination.ok
         ? null
         : { reason: e.destination.reason, url: e.badUrl ?? "" },
-      destination,
-      utm,
+      destination: e.destination.ok ? e.destination.destination : null,
+      utm: e.destination.ok ? e.destination.utm : emptyUtm(),
       title: e.title,
       createdAt: time?.ms ?? aggregator.firstClick(e.keyword) ?? context.now,
       timestampDump: e.timestampDump,
@@ -557,9 +445,9 @@ function planLinks(
       counter,
       logRows: rows,
       offset: clickOffset(counter, rows),
-    });
+    };
   });
-  return { links, collisions, unresolvedCollisions };
+  return { links, collisions: plan.collisions, unresolvedCollisions: plan.unresolvedCollisions };
 }
 
 /** A link that the import writes and that gets click totals. */
@@ -768,9 +656,15 @@ function importLink(link: PlannedLink): ImportLink {
 /**
  * Writes a dry run: the links in batches of 100, then the totals in batches of 1,000 rows,
  * by link ID, only for links that the writer reports as `created` or `matched`. Refuses a
- * dry run with a blocker. A batch that the run already wrote is skipped with
- * `skipTotalsBatches` or `skipTotalsRows` (links are sent again: the writer finds them as
- * `matched`).
+ * dry run with a blocker. A totals batch that the run already wrote is skipped with
+ * `skipTotalsBatches` or `skipTotalsRows`.
+ *
+ * A links batch is not sent when the dry run found every link of it as imported with the same
+ * offset and the same date (`dry.unchanged`, Phase 5 review, I1): its links count as `matched`,
+ * and their totals go to the IDs that the reader of the domain's links gave. So a run that
+ * goes on does not send the links batches that it wrote. The last links batch is always sent:
+ * it sets the progress and the status of the run row. Every other batch is sent, and the
+ * writer finds a link that exists as `matched`.
  *
  * The position of a total row (`start` and `end` of a batch, and `skipTotalsRows`) counts the
  * rows of every link of the dump, in the order of the dump: also of a link that is skipped
@@ -789,6 +683,7 @@ export async function writeImport(
   const summary: ImportSummary = {
     links: { created: 0, matched: 0, kept: 0, refused: 0 },
     linkBatches: 0,
+    linkBatchesSent: 0,
     totalsBatches: 0,
     totalsBatchesSent: 0,
     totalsRows: 0,
@@ -796,10 +691,22 @@ export async function writeImport(
 
   const ids = new Map<string, number>();
   const batches = linkBatches(planned.map(importLink));
+  const unchanged = dry.unchanged;
   let linkStart = 0;
   for (const [index, links] of batches.entries()) {
-    const results: LinkWriteResult[] = await writer.writeLinks({ index, start: linkStart, links });
+    const start = linkStart;
     linkStart += links.length;
+    summary.linkBatches += 1;
+    if (
+      index < batches.length - 1 &&
+      unchanged !== undefined &&
+      links.every((l) => unchanged.has(l.slug))
+    ) {
+      for (const l of links) ids.set(l.slug, unchanged.get(l.slug) as number);
+      summary.links.matched += links.length;
+      continue;
+    }
+    const results: LinkWriteResult[] = await writer.writeLinks({ index, start, links });
     if (results.length !== links.length) {
       throw new Error("The writer must give one result for each link of a batch.");
     }
@@ -811,7 +718,7 @@ export async function writeImport(
         ids.set(sent.slug, r.id as number);
       }
     });
-    summary.linkBatches += 1;
+    summary.linkBatchesSent += 1;
   }
 
   const skip = options.skipTotalsBatches ?? 0;

@@ -1,4 +1,4 @@
-import { openRunStatement } from "../../shared/importers/sql";
+import { openRunStatement, openRunsStatement } from "../../shared/importers/sql";
 import type { YourlsConvert } from "../../shared/importers/yourls/keywords";
 import { all, first, stmt } from "./query";
 import type { ImportRunRow } from "./types";
@@ -45,6 +45,19 @@ export function findOpenRun(
   // The same statement as the command-line importer (shared/importers/sql.ts).
   const s = openRunStatement(domainId, fingerprint);
   return first<ImportRunRow>(db, s.sql, ...s.params);
+}
+
+/** An open run of a domain, as `openRunsStatement` reads it: no settings and no report. */
+export type OpenRunRow = Omit<ImportRunRow, "settings" | "report" | "domain_id" | "created_by">;
+
+/**
+ * The open runs of a domain (`running` or `paused`), oldest first, with their kind. A domain
+ * has at most one open run that writes (Q131): another one with another fingerprint refuses
+ * a new run, and the gate of every batch refuses it too.
+ */
+export async function listOpenRuns(db: D1Database, domainId: number): Promise<OpenRunRow[]> {
+  const s = openRunsStatement(domainId);
+  return all<OpenRunRow>(db, s.sql, ...s.params);
 }
 
 /** The domain's `import_fingerprint`: the import whose numbers it holds, `clearing`, or null. */

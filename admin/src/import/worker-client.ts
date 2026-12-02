@@ -1,11 +1,21 @@
 import type { ExistingLink, ImportSummary, LinkWriteResult } from "../../../shared/importers/types";
 import type { DetectResult } from "../../../shared/importers/yourls/detect";
 import type { YourlsSettings } from "../../../shared/importers/yourls/index";
-import type { DryRunDone, FromWorker, ToWorker, WriteFailure, WriteRequest } from "./engine";
+import type {
+  DryRunDone,
+  FromWorker,
+  LinksDetected,
+  LinksDryRunDone,
+  LinksSettings,
+  ReservationText,
+  ToWorker,
+  WriteFailure,
+  WriteRequest,
+} from "./engine";
 
 /**
- * The page side of the import worker: one method for each operation, and the batches that
- * the worker asks the page to send. The worker is a module Web Worker from the same origin
+ * The page side of the import worker: one method for each operation of each kind (a YOURLS
+ * dump, or a CSV file or Bitly export), and the batches that the worker asks the page to send. The worker is a module Web Worker from the same origin
  * (`new Worker(new URL(…, import.meta.url), { type: "module" })`), which Vite builds to a file
  * of /admin/workers/, served by the Worker with its own CSP (src/routes/admin-shell.ts).
  */
@@ -25,6 +35,13 @@ export class ImportFailure extends Error {
 
 type Waiter = (message: FromWorker) => void;
 
+/** The worker itself failed (its file did not load, or it threw outside a step). */
+const WORKER_FAILURE: WriteFailure = {
+  status: 0,
+  code: "worker",
+  message: "The file could not be read. Try again.",
+};
+
 export class ImportSession {
   private readonly worker: Worker;
   private waiter: Waiter | null = null;
@@ -33,16 +50,26 @@ export class ImportSession {
   onProgress: ((read: number, total: number) => void) | null = null;
   /** Each batch that is sent, for the progress of the import. */
   onBatch: ((request: WriteRequest) => void) | null = null;
+  private failed = false;
 
   constructor(worker: Worker = createImportWorker()) {
     this.worker = worker;
     this.worker.onmessage = (event: MessageEvent<FromWorker>) => this.dispatch(event.data);
     this.worker.onerror = () => {
-      this.waiter?.({
-        type: "failed",
-        error: { status: 0, code: "worker", message: "The file could not be read. Try again." },
-      });
+      // A worker whose file did not load (an old tab after a deploy, a dropped connection)
+      // fires `error` one time and then answers nothing. The session is dead from here: the
+      // step that waits gets the failure, and every later step fails at once instead of
+      // waiting for an answer that never comes. The screen makes a new session.
+      this.failed = true;
+      const waiter = this.waiter;
+      this.waiter = null;
+      waiter?.({ type: "failed", error: WORKER_FAILURE });
     };
+  }
+
+  /** True after the worker failed. A dead session answers no step: make a new one. */
+  get dead(): boolean {
+    return this.failed;
   }
 
   private dispatch(message: FromWorker): void {
@@ -87,6 +114,10 @@ export class ImportSession {
     expected: T,
   ): Promise<Extract<FromWorker, { type: T }>> {
     return new Promise((resolve, reject) => {
+      if (this.failed) {
+        reject(new ImportFailure(WORKER_FAILURE));
+        return;
+      }
       this.waiter = (answer) => {
         if (answer.type === expected) resolve(answer as Extract<FromWorker, { type: T }>);
         else if (answer.type === "failed") reject(new ImportFailure(answer.error));
@@ -117,6 +148,39 @@ export class ImportSession {
         now: Date.now(),
       },
       "dryRunDone",
+    );
+    return answer.result;
+  }
+
+  /** The header of a CSV file or of a Bitly export. Throws ImportFailure (code `file`). */
+  async detectLinks(kind: LinksSettings["kind"], file: Blob): Promise<LinksDetected> {
+    return (await this.run({ type: "detectLinks", kind, file }, "detectedLinks")).result;
+  }
+
+  /** The dry run of a CSV file or a Bitly export. Throws ImportFailure (code `file`). */
+  async dryRunLinks(o: {
+    file: File;
+    settings: LinksSettings;
+    caseSensitive: boolean;
+    existing: Map<string, ExistingLink>;
+    hostname: string;
+    reservation: ReservationText | null;
+    freePlanValues: boolean;
+  }): Promise<LinksDryRunDone> {
+    const answer = await this.run(
+      {
+        type: "dryRunLinks",
+        file: o.file,
+        fileName: o.file.name,
+        settings: o.settings,
+        caseSensitive: o.caseSensitive,
+        existing: [...o.existing],
+        now: Date.now(),
+        hostname: o.hostname,
+        reservation: o.reservation,
+        freePlanValues: o.freePlanValues,
+      },
+      "linksDryRunDone",
     );
     return answer.result;
   }

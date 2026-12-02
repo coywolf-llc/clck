@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error plain JavaScript module without types
@@ -140,5 +141,66 @@ describe("docs/setup.md", () => {
   it("says when the daily job deletes an invite, as the code does (C5)", () => {
     expect(setupDoc).toContain("deletes an invite 30 days after its 7 days are over");
     expect(setupDoc).not.toContain("30 days after it ended");
+  });
+});
+
+describe("files with the owner's links (Phase 5 review, F2)", () => {
+  /** True when the ignore rules of the repository cover the path (tracked or not). */
+  const ignored = (path: string): boolean => {
+    try {
+      execFileSync("git", ["check-ignore", "--no-index", "-q", path], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it("are ignored by git when they land in the repository folder", () => {
+    for (const name of [
+      // The names that docs/setup.md and the admin use for an export and for a dry-run report.
+      "bitly.csv",
+      "bitly-export-2026-12-02.csv",
+      "links.csv",
+      "links-2.csv",
+      "links-dry-run.csv",
+      "csv-dry-run.csv",
+      "bitly-dry-run.csv",
+      "yourls-dry-run.csv",
+      "scripts/links-dry-run.csv",
+      "docs/bitly.csv",
+      // Any CSV file in the top folder, whatever its name.
+      "export.csv",
+      "My Links (1).csv",
+      // The YOURLS dump (Phase 2).
+      "yourls.sql",
+      "dump.sql",
+    ]) {
+      expect(ignored(name), name).toBe(true);
+    }
+    // The fixtures of the tests are made up, and stay in the repository.
+    for (const name of [
+      "test/fixtures/csv/generic.csv",
+      "test/fixtures/bitly/current.csv",
+      "test/fixtures/yourls/basic.sql",
+      "migrations/0018_import_kind.sql",
+    ]) {
+      expect(ignored(name), name).toBe(false);
+    }
+    // No CSV file is committed outside the fixtures.
+    const tracked = execFileSync("git", ["ls-files", "*.csv"], { encoding: "utf8" })
+      .split("\n")
+      .filter(Boolean);
+    expect(tracked.filter((f) => !f.startsWith("test/fixtures/"))).toEqual([]);
+  });
+
+  it("are outside the repository folder in every command of docs/setup.md", () => {
+    // Each Bitly or CSV file that a command reads or writes: `--file`, `--report`, `head`.
+    const paths = [
+      ...setupDoc.matchAll(/(?:--file|--report|head -c 600|head -3)\s+(\S+\.csv)/g),
+    ].map((m) => m[1] as string);
+    const importCsv = paths.filter((p) => !p.includes("yourls"));
+    expect(importCsv.length).toBeGreaterThanOrEqual(8);
+    for (const p of importCsv) expect(p, p).toMatch(/^~\/Downloads\//);
+    expect(setupDoc).toContain("Keep the export outside the folder of this repository");
   });
 });

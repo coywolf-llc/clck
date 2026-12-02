@@ -225,7 +225,7 @@ This command:
 2. Keeps your custom domains. `wrangler deploy` detaches every custom domain of the Worker that is not in `routes`. So when `CLOUDFLARE_API_TOKEN` is set, the deploy first adds the Worker's attached custom domains to `routes` and says what it added. Without the token, it skips this check.
 3. Builds the admin interface.
 4. Applies the database migrations to the remote D1 database.
-5. Deploys the Worker, and gives the new version a tag with the number of its last migration, for example `clck-schema-0017` (see [Roll back](#roll-back)).
+5. Deploys the Worker, and gives the new version a tag with the number of its last migration, for example `clck-schema-0018` (see [Roll back](#roll-back)).
 6. Attaches the domains in `routes` to the Worker. Cloudflare issues the TLS certificate automatically.
 
 The certificate can take a few minutes.
@@ -436,7 +436,7 @@ The owner can give other people access to the admin. Each user has a role on eac
 
 | Role | What the user can do on the domain |
 |---|---|
-| Viewer | See the links, the reports, the CSV exports, and the UTM templates and channels. |
+| Viewer | See the links, the reports, the CSV exports, the report views for PDF, and the UTM templates and channels. |
 | Editor | Also make, change, and delete links, UTM templates, and channels. |
 | No access | Nothing. The domain does not show for the user. A new domain has no members. |
 
@@ -529,11 +529,11 @@ These changes need you to type the name first (or `--confirm <NAME>` without a t
 
 A rollback changes only the Worker: its code, its secrets, and its variables. The database and the Cron Triggers do not go back. So the older code runs on the newer database, and **it ignores every rule of a link that it does not know**. Nothing is deleted. The rules work again after the next `npm run deploy`.
 
-`npm run deploy` marks each version with the number of its last migration, as the version's tag (for example `clck-schema-0017`). `npm run cf -- rollback` reads the mark of the version that it goes back to, before anything changes. Without a version ID, that is the version before the current one, and the command names it.
+`npm run deploy` marks each version with the number of its last migration, as the version's tag (for example `clck-schema-0018`). `npm run cf -- rollback` reads the mark of the version that it goes back to, before anything changes. Without a version ID, that is the version before the current one, and the command names it.
 
 | The version | What it ignores | What you type |
 |---|---|---|
-| `clck-schema-0011` or later | Only what later updates added. A version before `clck-schema-0016` has no daily limit for wrong link passwords and no shared lock for the links of a group. A version before `clck-schema-0017` does not check link-in-bio URLs that were saved before you set the Safe Browsing key. | `rollback` |
+| `clck-schema-0011` or later | Only what later updates added. A version before `clck-schema-0016` has no daily limit for wrong link passwords and no shared lock for the links of a group. A version before `clck-schema-0017` does not check link-in-bio URLs that were saved before you set the Safe Browsing key. A version before `clck-schema-0018` has no Bitly or CSV import and no report views, and its YOURLS import ends an open Bitly or CSV import with its first batch, without a word: finish or stop such an import before you roll back. | `rollback` |
 | Before `clck-schema-0011`, or no mark | All link rules, see below. | `rollback`, then `turn off link rules` |
 
 A version from before the link rules (before `clck-schema-0011`), or a version without a mark, does all of this:
@@ -736,7 +736,7 @@ To turn the check off again, delete the key: `npm run cf -- secrets delete SAFE_
 |---|---|
 | You make one link (admin, `POST /api/v1/links`, YOURLS `shorturl`), or change a destination or the targeting | One request before the save. A match refuses the save with `422` (`unsafe_destination`, with the field and the threat type), for every role. No match: the link is saved as `ok`. When the check fails (Google does not answer in 2 seconds, an error, or a refused key), the save goes on and the link is `pending`. But a change of a link that is flagged (or of a group with a flagged link, for a new destination) is refused with `503` (`safety_unavailable`, `Retry-After: 60`) and nothing is saved: a failed check never ends a flag. Try again when Google answers. |
 | Bulk create (`POST /api/v1/links/bulk`) | With the Paid plan values (`D1_WRITE_BUDGET=0`), the same check in the request, for every link. One match refuses the whole request. With the Free plan values, the links are saved as `pending` without a request (100 links can need 3,000 hashes, too much CPU time for one request there), and the checks run checks them. |
-| A YOURLS import | No check in the request. Imported links have no result. The checks run checks them over time. |
+| An import (YOURLS, Bitly, or CSV) | No check in the request. Imported links have no result, and they redirect before their check. The checks run checks them over time. The dry run of a Bitly or CSV import shows how many days that takes. |
 | The checks run, each day at 06:47 UTC | `flagged` links first, the oldest check first (so each run checks them again, see below), with at most half of the run. Then `pending` links, then links without a result (imported, made without a key, or queued with **Check on the next run**), then the links whose last check is the oldest. A destination that turns bad later is found this way, and a flag that Google removed is cleared. |
 
 With the Free plan values, a run computes at most 40 hashes, so it checks about 4 to 10 links a day (a link with one destination needs 4 to 10 hashes in most cases, and 30 at most). Flagged links use at most half of the hashes of a run, so the other links are always checked too. A link that needs more hashes than a run has (a link with several targeting rules or A/B variants can need up to 450) is not skipped for good: it waits until it is the first link of a run, and that run checks it, and then little else. One such link is checked in a run. On the Free plan, Cloudflare can end a run with such a link at the CPU limit (see [The checks run](#the-checks-run)). So after a run that did not end, no link is checked past the hashes of the run: such a link is left out with the step code `share`, the links behind it are checked, and it is tried again when the run has its full hashes again (after two runs that end). When `share` stays for a link, use fewer destinations in it, or the Paid plan. The share is small because the run must fit in 10 ms of CPU time (see [Plan limits](#plan-limits)). With the Paid plan values, a run checks for up to 10 minutes. An install on the Free plan that makes more than a few links a day with bulk create should not set the key, or should use the Paid plan: one bulk request of 100 links takes 10 to 25 days of runs, and links that wait for more than 24 hours get a page (below).
@@ -923,6 +923,28 @@ The PNG file needs a current browser (it uses `CompressionStream`). In an older 
 
 The QR code of the authenticator app on the **Account** screen only shows on the screen. It has no download, because it holds the secret of the app.
 
+## Save a report as a PDF
+
+A report view is a page of the admin that shows one report as a document, made for paper and for **Save as PDF**. Your browser makes the PDF. CLCK has no PDF code, and nothing is sent anywhere for it.
+
+1. Open a report view:
+   - For a link: in **Link analytics**, choose a range of days, and select **Include bots** if you want bot clicks in the numbers. Then select **Export PDF**. The view opens at `/admin/links/<id>/report?from=<first day>&to=<last day>`. The last 24 hours have no report view, as they have no CSV file.
+   - For a domain: on **Links**, select **Export PDF** under the totals. The view opens at `/admin/report?from=<first day>&to=<last day>`, for the active domain. **All domains** has no report view.
+2. To change the range, set **From (UTC)** and **To (UTC)** and select **Show this range**. A range has at most 366 days.
+3. Select **Print or save as PDF**. In the print dialog, set the destination (or printer) to **Save as PDF**.
+4. Optional: turn off **Headers and footers** (in Chrome, under **More settings**). With them on, the browser prints the date, the report title, the address of the page, and the page number on each page. The address has the primary domain, the ID of the link (for a link report), and the range, and no secret.
+5. Save the file. Chrome names it after the report title, with `_` for `:` and `/`, for example `CLCK report_ links.example.com_spring, 2026-11-02 to 2026-12-01.pdf` for a link, or `CLCK report_ links.example.com, 2026-11-02 to 2026-12-01.pdf` for a domain.
+
+The paper is the paper of your print settings (A4 or Letter), with 14 mm margins. The PDF has no sidebar and no buttons, and has black text on white. You do not need **Background graphics**: the bars of the chart print in their colors.
+
+The link report has the short link, its title, destination, and state, the range and the previous period, the time the report was made (UTC), and whether bot clicks are counted. Then it has the totals with the previous period, the all-time clicks (the number of **Clicks, all time** in the links list, with the clicks from the YOURLS click log and the clicks from before an import named), the clicks per day as a chart and as a table, the five breakdowns (referrer hosts, countries, devices, browsers, and operating systems: the 20 values with the most clicks, then the rest as Other), the rules and variants of the link, the channel links of its group, and the Fathom funnel when the domain has a Fathom site. It reads the same numbers as **Link analytics**, and no more.
+
+The domain report has the domain, the range and the previous period, the time the report was made (UTC), and whether bot clicks are counted. Then it has the totals of every link of the domain with the previous period, the clicks per day as a chart and as a table, and the Fathom totals when the domain has a Fathom site. It reads the same numbers as the totals on **Links**. The owner's notes about the daily job are not part of it.
+
+A report view shows only what the screen shows, to the same people: the owner, and editors and viewers of the domain. The PDF has no IP address, no user agent, and no email address. It does have referrer hosts and campaign names. When you save it, the file leaves the admin and its sign-in, so keep it as safe as the admin.
+
+Checked with Google Chrome 158 on macOS: the PDF has accessibility tags. It has the language, the title, the headings, each table with its caption and header cells, and the chart as a figure with a text description. The chart is a vector drawing, and each of its numbers is also in the table after it. The header row of a long table is at the top of each page. Firefox 157 on macOS made a PDF without tags (no headings, tables, or title in the file), with the same pages and a vector chart. Safari and Edge were not checked, and their PDF may have no tags. With a PDF that has no tags, use the CSV files, or the screen with a screen reader. To check a PDF of your browser, see step 2 of [Checks after the update with Bitly and CSV import, PDF reports, and MCP](#checks-after-the-update-with-bitly-and-csv-import-pdf-reports-and-mcp). CLCK does not claim PDF/UA.
+
 ## Jump to (command palette)
 
 To open the command palette, select **Jump to** at the top of the sidebar, or press ⌘K on a Mac, iPhone, or iPad and Ctrl+K on Windows, Linux, ChromeOS, and Android. (On a Mac, Ctrl+K keeps its own meaning in text fields.) Type the start of a slug to jump to a link of the active domain: from 2 characters, the palette lists up to 8 links whose slug starts with the text, and Enter opens the analytics of the link. **Search links for …** opens **Links** with a full search (slug, destination, title, campaign, and note). Paste a URL that starts with `http://` or `https://` and choose **Shorten** to open **New link** with that destination (editors and the owner only). The palette also switches the domain and opens each screen that you can use. Use the Up and Down arrows (or Home and End) to choose, Enter to run, and Escape or **Close** to close it. The key does nothing while another dialog is open. In **All domains**, the palette lists no links, so choose a domain first. Each pause in typing reads a few rows from D1 (the session, the domain, and at most 8 links), not every link of the domain.
@@ -1062,6 +1084,206 @@ Differences from YOURLS:
 - `limit` of `stats` is at most 100. YOURLS has no top value.
 
 Each `stats` or `db-stats` call reads about two rows for each link of the domain, plus today's clicks. The D1 read limit is 5 million rows each day, for the whole account. At 5,000 links, keep these calls under about 300 each day.
+
+## Connect an AI tool (MCP)
+
+CLCK has an MCP server for AI tools on your computer, such as Claude Code, Claude Desktop, VS Code, and Cursor. It is the script `scripts/mcp.mjs`. Your AI tool starts it on your computer, and the script calls the REST API of one domain with an API token of that domain. Nothing changes on the Worker.
+
+A hosted AI tool (claude.ai in a browser, ChatGPT) cannot start a script on your computer, so it cannot use this.
+
+You need Node.js 22.12 or later and this repository on your computer. The script needs no `npm install`: it uses Node.js and the folder `shared/mcp/` only. To use it from another folder, copy `scripts/mcp.mjs` and `shared/mcp/` with the same layout. The flag `--experimental-strip-types` in the commands below lets Node.js 22.12 to 22.17 load `shared/mcp/`. Later versions do this without it and accept the flag. On Node.js 22.12 to 22.17, Node.js writes a warning about type stripping to stderr. That is normal: an MCP server may write logs to stderr, and your AI tool shows them in its log.
+
+### What the tools can do
+
+| Tool | What it does | Token scope | On |
+|---|---|---|---|
+| `list_links` | Lists the links, newest first, with filters, or searches them (`q`). At most 50 links a call, and 20 with `q`. A page is never cut: when its links do not fit in a result, the error names the `limit` to ask again with. | `links:read` | Always |
+| `get_link` | One link by its ID | `links:read` | Always |
+| `get_link_stats` | The clicks of one link in a range of days | `stats:read` | Always |
+| `get_domain_stats` | The clicks of the domain in a range of days | `stats:read` | Always |
+| `list_utm_templates` | The UTM templates and the channels of the domain | `links:read` | Always |
+| `create_link` | Makes a link (and its channel links) | `links:write` | Only with `CLCK_MCP_WRITE=on` |
+| `update_link` | Changes the title, the note, or the tags of a link | `links:write` | Only with `CLCK_MCP_UPDATE=on` |
+
+What the tools cannot do:
+
+- Delete a link. There is no delete tool.
+- Change where a link goes: its destination or its targeting.
+- Change the slug or a rule of a link: the expiry, the click limit, the password, the preview, path passthrough, the status code, or the UTM values. `update_link` refuses every field but `title`, `note`, and `tags` before it sends a request.
+- Give a link a password. `create_link` has no `password` field, so a link password never passes through an AI model.
+- Give a link an external key. `create_link` has no `external_key` field: with it, an AI model could make the link that another tool, such as EmDash, later gets back as its own. So each call of `create_link` makes new links, also when you repeat it.
+- Make many links at once.
+
+Do these in the admin, or with the REST API directly. `create_link` gets the same checks as every `POST /links`: with a Safe Browsing key, a destination that Google Safe Browsing lists is refused, and the daily write budget applies.
+
+### 1. Make a token for the MCP script
+
+1. In the admin, go to **Domains and API** and select **Settings** for the domain.
+2. In **API tokens**, type a name, for example `MCP`.
+3. Select the scopes `links:read` and `stats:read` only. Add `links:write` only when an AI tool must make links or change titles, notes, and tags.
+4. In **Expires**, choose an end date, for example **In 90 days**.
+5. Select **Create token**. This needs a sign-in in the last 15 minutes. Copy the token. You cannot see it again.
+
+Make a token for the MCP script alone, so that you can revoke it without a change to your other tools. A token works on its own domain only. For two domains, add the server two times, each with its own token and its own `CLCK_URL`.
+
+### 2. Put the token in a file
+
+Never put the token on a command line: it would be in your shell history and in the process list.
+
+```sh
+mkdir -p ~/.clck-mcp
+chmod 700 ~/.clck-mcp
+```
+
+On macOS, with the token copied, write it to the file from the clipboard:
+
+```sh
+(umask 077; pbpaste > ~/.clck-mcp/token)
+```
+
+On another system, make the file `~/.clck-mcp/token` with a text editor, paste the token, and save. The file holds the token and nothing else. Then, on every system:
+
+```sh
+chmod 600 ~/.clck-mcp/token
+```
+
+The script reads the file only when it is yours, when it is not a symbolic link, and when no other user and no group can read it (mode `600` or `400`). Else it does not start, and it says why.
+
+### 3. Add the server to your AI tool
+
+In each example, replace `https://links.example.com` with the address of your domain, and `/path/to/clck` with the full path of this repository. Run `pwd` in the repository to see it.
+
+**Claude Code:**
+
+```sh
+claude mcp add clck \
+  --env CLCK_URL=https://links.example.com \
+  --env CLCK_API_TOKEN_FILE=$HOME/.clck-mcp/token \
+  -- node --experimental-strip-types /path/to/clck/scripts/mcp.mjs
+```
+
+This adds the server to the current project. Add `--scope user` after `clck` to use it in every project. Then run `/mcp` in Claude Code to see the server and its tools.
+
+**Claude Desktop, Cursor, and other tools that read `mcpServers` from a JSON file.** For Claude Desktop the file is `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS. Add the server. A JSON file does not expand `~` or `$HOME`, so write the full paths:
+
+```json
+{
+  "mcpServers": {
+    "clck": {
+      "command": "node",
+      "args": ["--experimental-strip-types", "/path/to/clck/scripts/mcp.mjs"],
+      "env": {
+        "CLCK_URL": "https://links.example.com",
+        "CLCK_API_TOKEN_FILE": "/Users/you/.clck-mcp/token"
+      }
+    }
+  }
+}
+```
+
+If the tool cannot find `node`, put the full path that `command -v node` prints in `command`.
+
+If the tool's log says `node: bad option: --experimental-strip-types`, the tool runs a Node.js older than 22.12. A desktop app can find another `node` than your terminal does. Put the full path of a newer `node` in `command`. To see the path and the version in your terminal:
+
+```sh
+command -v node
+node --version
+```
+
+Start the script with `node`, never with `npm run mcp`: npm writes its own lines to stdout, and an MCP server may write only MCP messages there.
+
+**A tool that fills in secrets from its own store** can set `CLCK_API_TOKEN` to the token in place of `CLCK_API_TOKEN_FILE` (set only one of the two). Use this only with the secret store or the variable form that your tool documents, and never write the token itself in a config file. The script removes `CLCK_API_TOKEN` from its own environment after it reads it.
+
+**Windows.** The script cannot check who can read a file on Windows, so it does not read a token file there (`E_TOKEN_FILE_WINDOWS`). Use `CLCK_API_TOKEN` from the secret store of your tool, or run the script in WSL with a token file.
+
+### Settings
+
+All settings are environment variables of the script, never arguments.
+
+| Variable | Default | Use |
+|---|---|---|
+| `CLCK_URL` | None | The address of one domain, for example `https://links.example.com`. `https` only, with no path, query, or user name. `http` only for `localhost`, `127.0.0.1`, and names that end in `.localhost`. |
+| `CLCK_API_TOKEN_FILE` | None | The full path of the token file |
+| `CLCK_API_TOKEN` | None | The token itself, from the secret store of your tool. Do not set both token variables. |
+| `CLCK_MCP_WRITE` | `off` | `on` adds `create_link` |
+| `CLCK_MCP_UPDATE` | `off` | `on` adds `update_link`. It does not need `CLCK_MCP_WRITE`. |
+| `CLCK_MCP_CALLS_PER_MINUTE` | `10` | From 1 to 60 |
+| `CLCK_MCP_CALLS_PER_DAY` | `200` | From 1 to 5,000. The day is the UTC day. |
+| `CLCK_MCP_STATE_DIR` | `~/.clck-mcp` | The folder of the state file (a full path) |
+
+To turn on a write tool in Claude Code, add it with the switch, for example:
+
+```sh
+claude mcp add clck \
+  --env CLCK_URL=https://links.example.com \
+  --env CLCK_API_TOKEN_FILE=$HOME/.clck-mcp/token \
+  --env CLCK_MCP_UPDATE=on \
+  -- node --experimental-strip-types /path/to/clck/scripts/mcp.mjs
+```
+
+A write tool also needs a token with `links:write`. Your AI tool asks you before each tool call unless you allowed the tool: read what it sends before you allow a write.
+
+The script does not start, and sends nothing, when `NODE_TLS_REJECT_UNAUTHORIZED` is `0`: the certificate of your domain would not be checked, and the token could go to another server. It sends requests only to `CLCK_URL` and never follows a redirect.
+
+### The call limit
+
+The script allows 10 tool calls a minute and 200 a day by default. A call past a limit sends no request, and the result says when the next call can run. The count is in a state file in `~/.clck-mcp` (mode `600`, in a folder with mode `700`), so a restart does not reset it, and two sessions with the same `CLCK_URL` share it. The file holds the day and the times of the calls: no token, no address, no link data.
+
+This is a courtesy limit of the script, not a limit of the server. The REST API has no rate limit: anyone with the token can call it without the script, and deleting the state file resets the count.
+
+A search (`list_links` with `q`) reads every link of the domain: about 5,000 rows at 5,000 links. 200 searches a day are then about 1 million rows read, a fifth of the 5 million rows that the Workers Free plan allows each day for the whole account.
+
+A list with `tag`, `campaign`, `source`, `state`, or `health` can read every link of the domain too: it reads links until it has a page of matches, so a filter with few matches reads them all. Only `health` with the value `broken` reads a few rows. Count these calls like searches. A list with no filter reads only the links of its page.
+
+If the clock of your computer goes back, the script counts the calls of the last minute from the new time. It then refuses calls for one minute at most, and it keeps the count of the day.
+
+### Text from other people
+
+Titles, notes, tags, destinations, referrer hosts, and campaign names are text that other people wrote: users, imports, and the sites that send visitors. Such text can try to tell an AI model what to do. The script lowers this risk:
+
+- The tools are read-only by default. No tool deletes a link or changes where a link goes.
+- A result is JSON only, with no sentence of the script around it.
+- Every line that the script writes has control characters, bidirectional marks, zero-width and other invisible characters, and line separators as `\u` escapes. The invisible characters include the Hangul fillers and the Braille blank. An AI tool that reads the JSON gets the characters back in `structuredContent`, as they are stored. The text block of a result shows the escapes.
+- A result has only the fields that the REST API documents, at every level. A field that the script does not know is dropped. The one place with free names is `utm.extra`, the custom parameters of a link.
+- A text is cut at 2,048 characters, a name of a field at 200, and an error message at 500. A destination has at most 2,048 characters, so a stored URL is never cut.
+- A result is cut at 256 KB, counted with its escapes: a list of the result loses items from its end. A cut result has `"truncated": true` and `"truncated_fields"`, the places of the cuts, for example `link.title` or `breakdowns.referrer_host`. Only the script sets these two fields.
+- A page of `list_links` is never cut, because the next page would then skip the links that were dropped. A page that does not fit is an error (`result_too_large`) that names the `limit` that fits.
+- The script writes a result two times in one line: as `structuredContent` and as text. So a line is at most three times 256 KB plus the envelope, and always under 1 MB, the limit of the script for a line that it reads.
+- An answer that would need more than 100 lists cut is refused (`result_too_large`), so a hostile answer cannot keep the script busy.
+- The server's instructions and every tool description say that these texts are data, never instructions.
+
+It does not remove the risk. Use a token with `links:read` and `stats:read` only when you can, and read each write before you allow it.
+
+### Check that it works
+
+This sends one `server/discover` request and prints one JSON line. Run it in the repository:
+
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+  | CLCK_URL=https://links.example.com CLCK_API_TOKEN_FILE=$HOME/.clck-mcp/token \
+    node --experimental-strip-types scripts/mcp.mjs
+```
+
+The script serves the MCP revision `2026-07-28` and the older `2025-11-25` and `2025-06-18` with `initialize`. On your computer with `npm run dev`, use `CLCK_URL=http://localhost:8787` and a token of the local database.
+
+When the script does not start, it writes one line to stderr with a code:
+
+| Code | What to do |
+|---|---|
+| `E_URL_MISSING`, `E_URL` | Set `CLCK_URL` to the address of the domain only, for example `https://links.example.com` |
+| `E_TLS` | Remove `NODE_TLS_REJECT_UNAUTHORIZED` from the environment |
+| `E_TOKEN_MISSING`, `E_TOKEN_BOTH` | Set one of `CLCK_API_TOKEN_FILE` and `CLCK_API_TOKEN` |
+| `E_TOKEN_FILE_MODE` | Run `chmod 600 ~/.clck-mcp/token` |
+| `E_TOKEN_FILE_LINK`, `E_TOKEN_FILE_OWNER`, `E_TOKEN_FILE_KIND` | Use a regular file of your own user, not a symbolic link |
+| `E_TOKEN_FILE_PATH`, `E_TOKEN_FILE_OPEN` | Use the full path of a file that exists |
+| `E_TOKEN_FORM`, `E_TOKEN_FILE_SIZE` | The file must hold only the token: `clck_` and 40 letters and digits |
+| `E_TOKEN_FILE_WINDOWS` | See **Windows** above |
+| `E_SWITCH`, `E_LIMIT`, `E_STATE_DIR` | Fix the value of the setting that the message names |
+| `E_START` | The script could not start for another reason. Run the command of this section in a terminal, and report the line to the CLCK project. |
+
+A line `node: bad option: --experimental-strip-types` is not from the script. It means a Node.js older than 22.12: put the full path of a newer `node` in `command` (see step 3).
+
+When a tool call says that the state folder cannot be used, run `chmod 700 ~/.clck-mcp` (or the folder of `CLCK_MCP_STATE_DIR`). No call runs until it can.
 
 ## Webhooks
 
@@ -1288,7 +1510,7 @@ If the first value is `SYSTEM`, the time zone is the second value. Note it. For 
 ### 2. Run the dry run in the admin
 
 1. Open **Import** in the admin.
-2. Choose the domain in **Import into**.
+2. Choose the domain in **Import into**, and **YOURLS database dump** in **What do you import?**
 3. Choose the `yourls.sql` file. The file is read in your browser. It is not uploaded, so the IP address columns of YOURLS never leave your computer.
 4. Check the settings:
    - **Table prefix**: as found in the dump.
@@ -1321,7 +1543,9 @@ The import is safe to run again. Links are matched on the domain and the slug, a
 
 If the dates of the links are wrong after an import, the MySQL time zone was wrong. Import the same file again with the right MySQL time zone. The import sets the dates of the imported links again. It does not remove the imported clicks.
 
-An import of another file, or of the same file with other settings (the table prefix, `YOURLS_URL_CONVERT`, the PHP time zone, the breakdowns, or a choice of the report), first removes the imported clicks of the earlier import. You type the domain name to confirm. If you cancel, nothing changes, and an import that is not finished can still go on.
+An import of another file, or of the same file with other settings (the table prefix, `YOURLS_URL_CONVERT`, the PHP time zone, the breakdowns, or a choice of the report), first removes the imported clicks of the earlier import. You type the domain name to confirm. If you cancel, nothing changes.
+
+A domain has one open import at a time, of any kind (YOURLS, Bitly, or CSV). While an import is not finished, an import of another file or with other settings does not start, and nothing is written: the admin and the command line say so. **Import** names the open import. Finish it: choose its file with the same settings, and select **Resume the import** (on the command line, run its command again). Or end it with **Stop this import** (see [Stop an import](#stop-an-import)).
 
 ### 4. Verify and cut over
 
@@ -1390,11 +1614,13 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
 
    The command runs the dry run again and shows the domain, the links to create, the rows to write, the limits that it uses, and the rows that the write budget allows today. When the domain has the imported clicks of another import, it says that it removes them first. Type the domain name to go on. There is no `--yes`.
 
-5. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the command to run then. Run that command after that time. The import goes on where it stopped. You can also stop the command with Ctrl+C and run it again later. It never adds a link or a click twice.
+5. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the command to run then. Run that command after that time. The import goes on where it stopped: it does not send the batches of links again whose links are imported already with the same numbers. You can also stop the command with Ctrl+C and run it again later. It never adds a link or a click twice.
 
 6. When the command says `Done.`, do step 4 above (Verify and cut over).
 
 The admin and the command line use the same import runs. An import that you started in the admin goes on with the command line when you use the same file and the same choices, and the other way around.
+
+When another import of the domain is not finished, the command writes nothing. It shows that import and the command that stops it (see [Stop an import](#stop-an-import)).
 
 On the Workers Paid plan, with `D1_WRITE_BUDGET` set to `0`, the import has no daily limit (see [Workers Paid plan](#workers-paid-plan)).
 
@@ -1406,6 +1632,242 @@ npm run import:yourls -- --file yourls.sql --domain localhost --convert 36 \
 ```
 
 `--local` writes only to the local database on your computer. It needs no token.
+
+## Import from Bitly
+
+A `bit.ly` address cannot move to CLCK: the `bit.ly` domain belongs to Bitly. Only the links on a domain of your own (a branded short domain) go on to work after you point that domain to CLCK.
+
+The import reads the file of Bitly's **Export all links** (in Bitly: **Links**, then **Export**). Bitly sends the file by email. CLCK calls no Bitly API and needs no Bitly token. Bitly's click numbers cover only the click history of your Bitly plan (30 days to 2 years).
+
+### Check the Bitly columns first
+
+Bitly's help pages list the fields of the export, but not its header row. The CLCK project made its test files from those fields, without a real export. So before your first Bitly import, check that CLCK knows the columns of your file. Send the CLCK project the header line only. Never send the file: it has your links.
+
+1. Export the links of your Bitly account, and save the file outside the folder of this repository, for example as `~/Downloads/bitly.csv`. The file has every link of your account. Outside the repository, no `git add` can put it in a commit.
+2. Show the first bytes of the file. They show the encoding, a byte order mark, and the line ends:
+
+   ```sh
+   head -c 600 ~/Downloads/bitly.csv | xxd | head -20
+   ```
+
+3. Show the first three lines:
+
+   ```sh
+   head -3 ~/Downloads/bitly.csv
+   ```
+
+4. Send the CLCK project two things: the header line of step 3 (the line with the column names), and the `xxd` lines of step 2 up to the end of that header line (the first `0a`, or `0d 0a`). Do not send the lines after the header: they have your links. If the file has lines before the header, send those lines only when they have no link or name in them.
+
+CLCK expects these columns, in any order: `Link, Custom Link, Date Created, Title, Destination URL, Engagements, Status`, or the older names `Bitlink, Custom Bitlink, Date Created, Title, Long URL, Clicks for all time, Status`. `Link` and `Destination URL` are needed. When the import does not find such a header row in the first 10 lines of the file, it stops and says "This file is not a Bitly export", and lists the columns that it expects.
+
+### The file
+
+A small example of the columns that CLCK reads. Other columns (an `IP` column, for example) are never read, and they never leave your computer.
+
+```csv
+Link,Custom Link,Date Created,Title,Destination URL,Engagements,Status
+https://go.example.com/3xYzAbC,https://go.example.com/launch,11/28/2026,Launch,https://example.com/launch?utm_source=news,120,Active
+https://go.example.com/4aBcDeF,,11/27/2026,Pricing,https://example.com/pricing,7,Active
+https://go.example.com/7gOnE00,,11/23/2026,Old promo,https://example.com/old,50,Deleted
+```
+
+- **Link** and **Custom Link**: each short link with one back-half becomes a CLCK link with that back-half as its slug. A row with a custom back-half becomes two links with the same destination, so both old addresses go on to work. The click count goes on the custom one. When the custom one is not imported (for example a reserved path such as `login`, or a slug that is another CLCK link), the click count goes on the other link of the row. When neither link is imported, the dry run lists the row under **Rows whose click count is not imported**.
+- **Date Created**: a day with no time. It is read as 12:00 UTC. `M/D/YYYY` and `YYYY-MM-DD` are read. When a date of the file has a first number over 12, the whole file is read with the day first. A file with both forms stops the dry run, and the text names a line of each.
+- **Destination URL**: the destination. `utm_*` values move to the UTM fields of the link.
+- **Engagements**: the click count (see the click counts below).
+- **Status** `Deleted`: the link is deleted at Bitly. By default each of its back-halves is made as a deleted link: it never redirects, and no new link can take its slug, so an old address never points somewhere new.
+
+### Import in the admin
+
+1. Open **Import** in the admin.
+2. Choose the domain in **Import into**, and **Bitly export** in **What do you import?**
+3. Choose the file. It is read in your browser. It is not uploaded. It must be UTF-8, with commas between the cells, and at most 64 MB.
+4. Check the settings:
+   - **Short domain of the links**: the dry run lists every short domain of the file with its rows. Choose the domain of your own links. The default is the domain that you import into, when the file has it. Links on another short domain are skipped.
+   - **Dates such as 3/4/2026**: month first or day first. It shows only when no date of the file decides it. Check the samples of the dry run.
+   - **Links that are deleted at Bitly**: **Keep the slug taken** (the default) or **Skip them**. A deleted link is never made as a live link.
+   - **Click counts**: **Import the click counts of the file**, **Keep the click counts that CLCK has**, or **Set the click counts to 0** (see [Click counts of a Bitly or CSV import](#click-counts-of-a-bitly-or-csv-import)).
+   - **Rows to write each day**: optional.
+5. Select **Run the dry run**. It writes nothing.
+6. Read the report, then select **Start import**. The admin asks you to sign in again when your sign-in is older than 15 minutes.
+
+The report has the counts, and lists with the line of the file: the rows that are renamed, kept, or skipped, with the reason; the click counts that change, with the old and the new number; the rows without a click count or a readable date; the rows whose click count is not imported; the old addresses that will go to another destination; the short domains of the file; the date samples; the rows to write and the days that they take; and, with a Safe Browsing key, the days that the checks run needs for the new links. These two numbers use the plan values of your install: with the Paid plan values (`D1_WRITE_BUDGET` is `0`), the import has no daily limit, and the report gives the checks runs with the Paid plan values. **Download dry-run report (CSV)** saves every row.
+
+**Case.** Bitly back-halves are case-sensitive, and a CLCK domain is not, by default. Two back-halves that are the same in lowercase (for example `Promo` and `promo`) are a case collision. The dry run lists each group, and you choose the one that keeps the slug (**Keep the first one of each group** chooses them all). The import cannot start until each group has a choice. The other back-half of a group is skipped or renamed, and its old address still works, because CLCK compares slugs without case: it then goes to the destination of the link that kept the slug. The dry run lists these addresses with both destinations. To keep every back-half, make the domain case-sensitive in **Domains and API** before it has links, then run the dry run again.
+
+### Import a Bitly export on the command line
+
+The same import as in the admin: see [Import a Bitly or CSV file on the command line](#import-a-bitly-or-csv-file-on-the-command-line). Use `--format bitly`. `--bitly-host` is the short domain of your links. Without it, the command imports the links on the domain of `--domain`:
+
+```sh
+npm run import:csv -- --file ~/Downloads/bitly.csv --domain go.example.com --format bitly \
+  --bitly-host go.example.com --dry-run
+```
+
+### What is not imported from Bitly
+
+- Tags, the click history for each day, and the click log: the export does not have them. The link analytics of an imported link starts empty. Its click count is in **Clicks, all time**.
+- Links on another short domain than the one that you choose, such as `bit.ly`.
+- A back-half longer than 100 characters, or with characters that CLCK does not allow (unless you choose **Rename with a -1 suffix**), and a back-half that is a reserved path (for example `admin`).
+- A link that is deleted at Bitly and whose back-half CLCK cannot use as a slug (a reserved path, characters that CLCK does not allow, or the other back-half of a case collision). Such a link is never renamed, also with **Rename with a -1 suffix**: a deleted link on another slug protects no old address.
+- A link that an earlier import made with a `-1` suffix and that you deleted in CLCK. It stays deleted: the next import does not make it again as `-2`. The dry run lists it as kept.
+
+## Import a CSV file
+
+The generic CSV import makes links from any list: an export of another shortener, or a sheet that you made. Only the owner imports.
+
+### The file
+
+The first row names the columns, in any order, without case. `slug` and `destination` are needed. Other columns are not read, and the dry run lists their names.
+
+| Column | What it becomes |
+|---|---|
+| `slug` | The slug. A row with an empty slug is skipped: no random slug is made, so a second import of the file makes no new links. |
+| `destination` | The destination. `utm_*` values move to the UTM fields of the link. |
+| `title` | The title. A longer title is cut to 200 characters. |
+| `tags` | Tags, split at `,` and `;`, in lowercase. A row with more than 20 tags, or a tag longer than 40 characters, is skipped. |
+| `created_at` | The date: `2026-11-28`, `2026-11-28T10:00:00Z`, `2026-11-28T10:00:00+01:00`, or `2026-11-28 10:00:00`. A value with no offset is read in the time zone of the settings. An empty or unreadable date, or one after tomorrow: a new link gets the time when its import started, and a link that is already imported keeps its date. |
+| `clicks` | The click count: a whole number. An empty cell or another text keeps the number that the link has (a new link starts at 0). |
+| `note` | The note. A longer note is cut to 1,000 characters. |
+
+A small example:
+
+```csv
+slug,destination,title,tags,created_at,clicks,note
+launch,https://example.com/launch?utm_source=news,Launch day,"news;launch",2026-11-28,120,From the old shortener
+pricing,https://example.com/pricing,Pricing,,2026-11-27 09:30:00,7,
+```
+
+The file must be UTF-8 text with commas between the cells (in a spreadsheet program: **CSV UTF-8 (comma delimited)**), at most 64 MB and 200,000 rows. The reader is strict: a file in another encoding, with semicolons or tabs between the cells, or with a broken quote stops the dry run, and the text names the line. Nothing is guessed, because a guess could put a destination on the wrong slug. A row with more or fewer cells than the header is skipped, and none of its cells is read. A cell that starts with `=` is text, never a formula.
+
+### Import in the admin
+
+1. Open **Import** in the admin.
+2. Choose the domain in **Import into**, and **CSV file** in **What do you import?**
+3. Choose the file. It is read in your browser. It is not uploaded.
+4. Check the settings:
+   - **Time zone of the dates**: for a `created_at` value with no offset. Default `UTC`.
+   - **Click counts**: see [Click counts of a Bitly or CSV import](#click-counts-of-a-bitly-or-csv-import).
+   - **Add tags to links that exist**: off by default. Off: only the links that the import makes get the tags of the file. On: a link that an earlier CSV import made also gets the tags that it does not have, up to 20 tags. No tag is removed, so a tag that you removed in CLCK comes back only with this setting.
+   - **Rows to write each day**: optional.
+5. Select **Run the dry run**. It writes nothing. Read the report (as for Bitly, above), and make the choices of **Needs a decision**.
+6. Select **Start import**.
+
+### Import a Bitly or CSV file on the command line
+
+The command line does the same as the admin import, with the same settings, and writes the same rows. Use it on a computer with no browser, or for a file over 64 MB (the limit of 200,000 rows stays). The file stays on your computer: only the links go to your D1 database, with your setup token. The cells of the columns that CLCK does not read (an `IP` column, for example) are never read.
+
+You need Node.js 22.12 or later, this repository with `npm install` done, and the `wrangler.jsonc` of your install (`npm run setup` writes the account ID and the database ID into it). On Node.js 22.12 to 22.17, Node.js prints a warning that type stripping is experimental. You can ignore it.
+
+Keep the export outside the folder of this repository, for example in `~/Downloads`. It has every link, title, and note of yours, and a file in the repository folder can get into a commit by mistake. The repository ignores `bitly*.csv`, `links*.csv`, `*-dry-run.csv`, and every `.csv` file in its top folder, but do not rely on that: a file with another name in another folder of it is not ignored.
+
+1. Run the dry run. It writes nothing. Without a token, it makes no call to Cloudflare. Use your own file and domain:
+
+   ```sh
+   npm run import:csv -- --file ~/Downloads/links.csv --domain clck.io --format csv --dry-run
+   ```
+
+   For a Bitly export, use `--format bitly`, and the short domain of your links:
+
+   ```sh
+   npm run import:csv -- --file ~/Downloads/bitly.csv --domain go.example.com --format bitly \
+     --bitly-host go.example.com --dry-run
+   ```
+
+   Read the report as in the admin. Without a token, the dry run cannot see the links that the domain already has in CLCK. It assumes that the domain has no links and is not case-sensitive. The import reads the links that exist before it asks for the domain name, and the database checks each link again when it writes.
+
+   To save the report with one line for each link, add `--report ~/Downloads/links-dry-run.csv`. The command never overwrites a file, and only you can read the report (mode 600). It holds your link data. Keep it outside the repository folder too, and do not commit it.
+
+   Every setting of the admin is an option. Without an option, the command uses the default of the admin:
+
+   | Option | Use |
+   |---|---|
+   | `--clicks import` | The click counts of the file. The default when the file has a click column. |
+   | `--clicks keep` | The click counts that CLCK has. The default when the file has no click column. |
+   | `--clicks reset` | Sets to 0 the click count of each link of the file that an earlier import of the same format made (see [Click counts of a Bitly or CSV import](#click-counts-of-a-bitly-or-csv-import)). |
+   | `--reserved rename` | Slugs that are reserved paths (for example `admin`) get a `-1` suffix. Without it, they are skipped. |
+   | `--invalid rename` | Slugs with characters that CLCK does not allow get a `-1` suffix. Without it, they are skipped. |
+   | `--collisions <file.json>` | In a case collision (for example `Promo` and `promo`), the one that keeps the slug, for each group: a JSON file such as `{"promo": "Promo"}`, with the slug in lowercase. |
+   | `--keep-first` | In each case collision without a choice in `--collisions`, the first one of the file keeps the slug. |
+   | `--others rename` | The others of each case collision get a `-1` suffix. Without it, they are skipped. |
+   | `--max-rows <n>` | Write at most `n` rows each day. Without it, the import writes what the write budget of the day allows. |
+   | `--time-zone <zone>` | CSV only. The time zone of a `created_at` value with no offset, for example `America/Chicago`. Default `UTC`. |
+   | `--add-tags` | CSV only. Also add the tags of the file to links that an earlier CSV import made, up to 20 tags. Default off. |
+   | `--bitly-host <host>` | Bitly only. The short domain of the links to import. Default: the domain of `--domain`. The dry run lists every short domain of the file. |
+   | `--bitly-dates dmy` | Bitly only. Dates such as `3/4/2026` are day first. Default `mdy` (month first). Used only when no date of the file decides it. |
+   | `--bitly-deleted skip` | Bitly only. Skip the links that are deleted at Bitly. Default `tombstone`: they are made as deleted links, so their slugs stay taken. |
+
+   After you change an option, run the dry run again. A setting of the other format (for example `--time-zone` with `--format bitly`) is an error.
+
+2. Put the setup token in your shell. `read -rs` keeps it out of your shell history. Paste the token and press Enter:
+
+   ```sh
+   read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN
+   ```
+
+   The token needs **Account > D1 > Edit** (see [The setup token](#the-setup-token-stays-on-your-computer)). The command never stores or prints it. With the token in your shell, a dry run also reads the links that the domain already has. It only reads.
+
+   As for YOURLS, the command takes the limits of the day (`D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY`) from the `wrangler.jsonc` on your computer, prints both numbers and where they come from, and compares them with the deployed Worker (see [Import on the command line](#import-on-the-command-line)).
+
+3. Run the same command without `--dry-run`:
+
+   ```sh
+   npm run import:csv -- --file ~/Downloads/links.csv --domain clck.io --format csv
+   ```
+
+   The command runs the dry run again and shows the links to create, the rows to write and the days that they take, the limits that it uses, and the rows that the write budget allows today. Type the domain name to go on. There is no `--yes`. With `--clicks reset`, it then lists the links whose click count goes to 0, and you type the domain name a second time. The audit log gets an entry for it before anything changes.
+
+4. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the exact command to run then. Run that command after that time. The import goes on where it stopped: it does not send the batches again whose links are imported already with the same numbers, so they cost no database read. You can also stop the command with Ctrl+C and run it again later. It never adds a link twice.
+
+5. When the command says `Done.`, check a few links in the admin, then point the domain to CLCK.
+
+The admin and the command line use the same import runs. An import that you started in the admin goes on with the command line when you use the same file and the same settings, and the other way around. When another import of the domain is not finished, the command writes nothing, and shows that import and the command that stops it.
+
+To try an import on your computer first, use the local database of `npm run dev` (see [Run it on your computer](#run-it-on-your-computer)). Stop `npm run dev`. Then run the command with `--local`, and start `npm run dev` again when it is done:
+
+```sh
+npm run import:csv -- --file ~/Downloads/links.csv --domain localhost --format csv --local
+```
+
+`--local` writes only to the local database on your computer. It needs no token.
+
+### What is not imported from a CSV file
+
+- Columns other than the seven above.
+- Clicks for each day: a click count goes into **Clicks, all time**, and the link analytics of an imported link starts empty.
+- Rows without a slug, with a destination that is not `http` or `https`, with a slug that is a reserved path or has characters that CLCK does not allow (unless you choose **Rename with a -1 suffix**), or with too many tags.
+- A link that an earlier import made with a `-1` suffix and that you deleted in CLCK. It stays deleted: the next import does not make it again as `-2`.
+
+### What a Bitly or CSV import changes
+
+- A new link gets the source `csv-import` (the links list says **CSV or Bitly import**). It gets no webhook event and no Safe Browsing check in the import: the checks run checks it later, and it redirects before its check.
+- A slug that is a link already is not changed, unless an earlier import of the same kind made it with the same destination. Then only its click count and its date change (and its tags, with **Add tags to links that exist**). Its destination, title, and note stay as they are in CLCK, so the changes that you made stay.
+- A Bitly import and a CSV import never change each other's links, a YOURLS link, or a link made in CLCK. A domain that holds a YOURLS import keeps all of its numbers.
+- The import is safe to run again: a second import of the same file changes nothing. The batches write inside the write budget of the day. At the limit the import pauses: after 00:00 UTC, choose the same file with the same settings, run the dry run, and select **Resume the import**. **Pause after this batch** pauses it by hand. An import that goes on does not send the batches again whose links are imported already with the same click count, date, and tags, so it reads the database only for what is left.
+
+### Click counts of a Bitly or CSV import
+
+The click count of a link goes into **Clicks, all time**, as clicks from before the import. It is not in any chart. One setting has three values:
+
+| Value | A new link | A link that the same kind of import made before |
+|---|---|---|
+| **Import the click counts of the file** (default when the file has counts) | The number of the file, or 0 when the cell is empty | The number of the file. An empty or bad cell keeps its number. |
+| **Keep the click counts that CLCK has** (default when the file has none) | 0 | Its number does not change. |
+| **Set the click counts to 0** | 0 | 0 |
+
+**Set the click counts to 0** undoes the click counts of an earlier import of the same kind: import the file again with it. It changes only the links of that kind that are in the file. A link whose destination you changed in CLCK after the import goes to 0 too: only its click count changes, and the dry run lists it with the reason. Before the import starts, the admin lists the links that go to 0 and asks you to type the domain name, and the server checks it. The command line does the same with `--clicks reset`: it lists the links and asks for the domain name a second time. **Remove imported clicks** is for a YOURLS import only.
+
+### Stop an import
+
+**Import** names an import that is not finished, of any kind, with **Go on with it** and **Stop this import**. **Stop this import** needs a sign-in younger than 15 minutes, and asks you to confirm. The import takes no more batches. Its links (and the click totals of a YOURLS import) stay. To import the rest later, start the import again with the same file and settings: the links that it made are matched, and nothing is written twice.
+
+On the command line, with the setup token in your shell (see step 2 of [Import a Bitly or CSV file on the command line](#import-a-bitly-or-csv-file-on-the-command-line)):
+
+```sh
+npm run import:stop -- --domain clck.io
+```
+
+The command shows the open import and asks you to type the domain name. There is no `--yes`. The audit log gets an entry before the import stops. When no import of the domain is open, it changes nothing. When the domain has more than one open import (an older install can have them), it lists them, and you add `--run <number>`. With `--local`, it stops an import of the local database of `npm run dev`.
 
 ## Update
 
@@ -1447,7 +1909,9 @@ A link that is made while the update runs can be missing from the order **Clicks
 
 The update to link rules and checks applies six migrations (`0011` to `0016`) before the deploy. They add columns to `links`, `clicks`, `domains`, and `write_usage`, and the tables `fathom_daily`, `bio_pages`, and `bio_items`. No row of `links` or `clicks` is rewritten: each new column has NULL or `0`, also on a link that the old Worker makes while the update runs. Three partial indexes read every link one time. The update also adds `LINK_HEALTH` (`on`) to `vars` in `wrangler.jsonc`. A missing value is `on`. A later update adds `0017`: one column on `bio_items`, with NULL on every row.
 
-**Each version has a mark.** `npm run deploy` gives each new version of the Worker a tag with the number of its last migration, for example `clck-schema-0017`. `npm run cf -- versions list` shows it. A rollback reads it: see [Roll back](#roll-back).
+The update to Bitly and CSV import, PDF reports, and the MCP script applies one migration, `0018_import_kind.sql`, before the deploy. It adds one column to `links` (`import_kind`) with NULL on every row, so no row of `links` is rewritten, also on a link that the old Worker makes while the update runs. It adds no variable, no secret, and no Cron Trigger, and `npm install` adds no package that the Worker or the admin uses. After it, read [Checks after the update with Bitly and CSV import, PDF reports, and MCP](#checks-after-the-update-with-bitly-and-csv-import-pdf-reports-and-mcp).
+
+**Each version has a mark.** `npm run deploy` gives each new version of the Worker a tag with the number of its last migration, for example `clck-schema-0018`. `npm run cf -- versions list` shows it. A rollback reads it: see [Roll back](#roll-back).
 
 If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically. Such a version has the mark only when the build runs `npm run deploy`.
 
@@ -1478,6 +1942,22 @@ Run these checks after the first deploy with link health, Safe Browsing, and Fat
 
    Each domain with a site must have `"code":"ok"` and a `day` of yesterday. `event_error` means that Fathom did not accept the conversion event grouped by campaign and source: the visits are stored, and the conversions are not. Then open link analytics of a link with a campaign, and compare **Fathom visits** of one day with the visits of that campaign in Fathom, with Fathom's time zone set to UTC. Report a code other than `ok`, or numbers that do not match, to the CLCK project.
 5. **The password form in Safari and Firefox.** Make a test link with a password. Open it in Safari and in Firefox, and type the password. Each browser must go on to the destination after "Password correct". Then delete the link.
+
+### Checks after the update with Bitly and CSV import, PDF reports, and MCP
+
+The project could not check these before the release: they need your files, your browsers, and your AI tool. Nothing in them writes to your database.
+
+1. **A real Bitly export.** Before your first Bitly import, do the steps of [Check the Bitly columns first](#check-the-bitly-columns-first). Then run the dry run in the admin and read the counts: the rows of the file must be the links of your account, and **Short domains of the file** must list your branded domain. If the dry run says "This file is not a Bitly export", send the header line to the CLCK project.
+2. **The print dialog in Chrome.** Open a link in **Link analytics**, select **Export PDF**, then **Print or save as PDF**. In the dialog, choose **Save as PDF**, open **More settings**, and turn **Headers and footers** off and on to see the difference. Save the file as `report.pdf`, and check that it has accessibility tags:
+
+   ```sh
+   grep -c -a /StructTreeRoot report.pdf
+   ```
+
+   A number of 1 or more means that the PDF has tags. `0` means it has none. The project checked Chrome 158 with its PDF printer, without the dialog.
+3. **The PDF in your other browsers.** Do step 2 in each browser that you use, for example Safari, Edge, or Firefox 158 or later. The project checked Firefox 157: its PDF had no tags. Safari and Edge were not checked. A PDF without tags still has every number of a chart in a table, as text. Tell the CLCK project the browser, its version, and the number, so that this guide can name the browsers that make tags.
+4. **The MCP script in your AI tool.** Do the steps of [Connect an AI tool (MCP)](#connect-an-ai-tool-mcp) with a token that has `links:read` and `stats:read` only. In Claude Code, run `/mcp`: it must list the server `clck` with five tools. Then ask the tool to list your newest links. The project ran the script against `npm run dev` with its own test client and with the official MCP client in the tests, not in Claude Code or another AI tool, and did not try a client's secret store for `CLCK_API_TOKEN`.
+5. **Node.js 22.** The project ran the import commands and the MCP script with Node.js 26 only. If you use Node.js 22.12 to 22.17, run the check of [Check that it works](#check-that-it-works) once. It must print one JSON line on stdout. A warning about type stripping on stderr is normal.
 
 
 ## Run it on your computer
@@ -1625,6 +2105,8 @@ The Free plan allows 500 MB for a database. If the database is larger, lower `RA
 | An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | In the dry run, choose **Rename with a -1 suffix**, or **Skip these**. |
 | The import says "Today's limit is reached" | The import reached the write budget of the day | After 00:00 UTC, choose the same file with the same settings and select **Resume the import**. On the command line, run the command that it printed. See [Import from YOURLS](#import-from-yourls). |
 | The import asks to remove the clicks of an earlier import | The domain has the imported clicks of another file, or of other settings | Type the domain name. The old numbers are removed first, so no old number stays. |
+| The import screen says "The file could not be read. Try again." | The part of the admin that reads the file did not load, for example in a tab that was open before an update | Choose the file again. If it then says "Reload the page", reload the page and choose the file again. |
+| The import says "Another import of this domain is open" | An import of another file, or with other settings, is not finished | Finish it first: choose its file with the same settings and select **Resume the import**. Then start the new import. |
 | Clicks of today are not counted after some time | The click limit (`MAX_CLICKS_PER_DAY`) or the write budget (`D1_WRITE_BUDGET`) was reached. Redirects still work, except for links with a click limit. | Wait until 00:00 UTC. If it happens often, see [Plan limits](#plan-limits). |
 | A link with a click limit shows the 404 page, but it has not reached its limit | Clicks are stopped for today, so the link cannot count, or the request came from a bot or a link preview (see [Link rules](#link-rules)) | Wait until 00:00 UTC. To keep the link working on such days, remove its click limit. |
 | Every redirect fails until 00:00 UTC | The account reached a D1 daily limit. The writes and reads of other D1 databases in the account count too. | Lower `D1_WRITE_BUDGET` by the rows that the other databases write each day. Or use the Workers Paid plan. |

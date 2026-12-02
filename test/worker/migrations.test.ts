@@ -704,6 +704,8 @@ const NEW_COLUMNS: Record<string, Record<string, Value>> = {
     // 0016_password_caps.sql
     password_day: null,
     password_day_tries: 0,
+    // 0018_import_kind.sql: no old link was made by a CSV or Bitly import (Q130).
+    import_kind: null,
   },
   clicks: { variant: null },
   // 0013_fathom.sql

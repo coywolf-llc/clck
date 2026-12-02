@@ -31,6 +31,10 @@ export type AuthEventType =
   | "import_started"
   | "import_cleared"
   | "import_finished"
+  // Phase 5: the owner stopped an open import, and a CSV or Bitly import that sets its click
+  // counts to 0 (written before the run row). The target is the hostname.
+  | "import_stopped"
+  | "import_offsets_reset"
   | "cf_baseline_applied"
   | "cf_security_level_changed"
   | "cf_browser_check_changed"

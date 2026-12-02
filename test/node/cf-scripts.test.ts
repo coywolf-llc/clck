@@ -946,7 +946,7 @@ describe("npm run cf", () => {
     const names = readdirSync("migrations");
     const last = Math.max(...names.map((n) => Number(n.slice(0, 4))));
     expect(schemaLevel("migrations")).toBe(last);
-    expect(last).toBeGreaterThanOrEqual(17);
+    expect(last).toBeGreaterThanOrEqual(18);
     expect(deployArgs("migrations")).toEqual(["deploy", "--tag", versionTag(last)]);
     expect(deployArgs("migrations", ["--dry-run"])).toEqual([
       "deploy",

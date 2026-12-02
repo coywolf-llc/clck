@@ -617,6 +617,49 @@ export function linkTotalRows(
   );
 }
 
+/** The all-time numbers of one link, for link analytics (`linkAllTimeRow`). */
+export interface LinkAllTimeRow {
+  /** Live clicks without bots up to `rollup_day` (`link_totals.clicks`). */
+  clicks: number;
+  /** Imported clicks of the YOURLS click log (`link_totals.imported`). */
+  imported: number;
+  /** Raw clicks without bots after `rollup_day` on the days that are not `?3` to `?4`. */
+  raw: number;
+}
+
+/**
+ * The all-time numbers of the link `?2` (docs/plan-phase-5.md, Task 12): its `link_totals`
+ * row, one row read by its key, and its raw clicks without bots after `rollup_day` on the
+ * days that are not from `?3` to `?4`. The link report reads the raw clicks of those days
+ * already (`linkRawRows`), so no raw click is read two times, and a report that reaches
+ * today reads no raw click here. A link with no `link_totals` row has 0.
+ */
+export function linkAllTimeRow(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  coveredFrom: number,
+  coveredTo: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH RECURSIVE ${rawDays(
+      "(SELECT MIN(f.day) FROM clicks f WHERE f.domain_id = ?1)",
+      "(SELECT MAX(f.day) FROM clicks f WHERE f.domain_id = ?1)",
+    )}
+     SELECT COALESCE(t.clicks, 0) AS clicks, COALESCE(t.imported, 0) AS imported,
+       (SELECT COUNT(*) FROM days d
+        CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.day AND c.link_id = ?2
+        WHERE (d.day < ?3 OR d.day > ?4) AND c.is_bot = 0) AS raw
+     FROM (SELECT 1) o
+     LEFT JOIN link_totals t ON t.domain_id = ?1 AND t.link_id = ?2`,
+    domainId,
+    linkId,
+    coveredFrom,
+    coveredTo,
+  );
+}
+
 /** Live clicks without bots of one link on one raw day. */
 export interface LinkRawDayRow {
   link_id: number;

@@ -7,6 +7,13 @@ dist/
 backup*.sql
 # The dry-run report of a YOURLS import holds link data.
 yourls-*.csv
+# A Bitly export, a CSV file of links, and the dry-run report of an import hold every link,
+# title, and note of the owner. docs/setup.md says to keep them outside this folder; these
+# lines are for a file that lands here anyway. No CSV file belongs in the top folder.
+*-dry-run.csv
+bitly*.csv
+links*.csv
+/*.csv
 coverage/
 .DS_Store
 !migrations/*.sql

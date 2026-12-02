@@ -12,7 +12,18 @@ import type { DayTotal, DimTotal, ImportLink } from "./types.ts";
 
 export const LINKS_PER_BATCH = 100;
 export const TOTALS_PER_BATCH = 1000;
-export const BATCH_MAX_CHARS = 900_000;
+/**
+ * The most JSON characters of a batch that an importer sends. The Worker reads the request,
+ * checks each link, and makes the JSON text for D1, so its own CPU time grows with this size:
+ * the Workers Free plan allows 10 ms for a request (Phase 5 review, I8: 900,000 before).
+ */
+export const BATCH_MAX_CHARS = 250_000;
+/**
+ * The most JSON characters of the links of one batch as the write step stores them
+ * (src/importers/write.ts refuses a larger batch). A stored link has a few more keys than a
+ * sent one (each UTM field by name), so this is above `BATCH_MAX_CHARS` with room for them.
+ */
+export const LINKS_JSON_MAX = 400_000;
 
 /** Splits items into batches of at most `maxItems` and `maxChars` (JSON length). */
 export function splitBatches<T>(

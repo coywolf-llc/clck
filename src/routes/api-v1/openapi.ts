@@ -83,7 +83,15 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       utm,
       tags: { type: "array", items: { type: "string" } },
       note: { type: ["string", "null"] },
-      source: { enum: ["admin", "api", "emdash", "yourls-import", "csv-import"] },
+      source: {
+        enum: ["admin", "api", "emdash", "yourls-import", "csv-import"],
+        description: "csv-import: a link of a CSV or a Bitly import (import_kind says which).",
+      },
+      import_kind: {
+        enum: ["csv", "bitly", null],
+        description:
+          "Read-only. The import that made the link: csv (a CSV file) or bitly (a Bitly export). Null for every other link.",
+      },
       external_key: { type: ["string", "null"] },
       group_id: {
         type: ["integer", "null"],

@@ -4,11 +4,11 @@ import { LocationProvider, useLocation } from "preact-iso";
 import { ApiError, errorMessage } from "./api/client";
 import { Palette, usePaletteShortcut } from "./components/palette";
 import { Sidebar } from "./components/sidebar";
+import { lazyScreen } from "./lazy";
 import { Account } from "./screens/Account";
 import { Bio } from "./screens/Bio";
 import { Cloudflare } from "./screens/Cloudflare";
 import { Domains } from "./screens/Domains";
-import { Import } from "./screens/Import";
 import { Invite } from "./screens/Invite";
 import { LinkDetail } from "./screens/LinkDetail";
 import { LinkForm } from "./screens/LinkForm";
@@ -19,6 +19,12 @@ import { Setup } from "./screens/Setup";
 import { Templates } from "./screens/Templates";
 import { Users } from "./screens/Users";
 import { AppProvider, loadMe, type Me, useApp } from "./state";
+
+// Screens that few visits open, in chunks of their own (docs/plan-phase-5.md, Task 12): the
+// import screen (owner only) with its settings of three kinds, and the two report views.
+const Import = lazyScreen(() => import("./screens/Import").then((m) => m.Import));
+const LinkReport = lazyScreen(() => import("./screens/LinkReport").then((m) => m.LinkReport));
+const DomainReport = lazyScreen(() => import("./screens/DomainReport").then((m) => m.DomainReport));
 
 export function App() {
   return (
@@ -115,6 +121,11 @@ function Screen() {
   if (edit) return <LinkForm id={Number(edit[1])} />;
   const stats = /^\/admin\/links\/(\d+)\/stats$/.exec(path);
   if (stats) return <LinkDetail id={Number(stats[1])} />;
+  // The report view of a link, for print and "Save as PDF" (Q140). Viewers and up.
+  const report = /^\/admin\/links\/(\d+)\/report$/.exec(path);
+  if (report) return <LinkReport id={Number(report[1])} />;
+  // The report view of the active domain (Q141). Viewers and up.
+  if (path === "/admin/report") return <DomainReport />;
   if (path === "/admin/templates") return <Templates />;
   if (path === "/admin/bio") return <Bio />;
   if (path === "/admin/domains")

@@ -1,0 +1,7 @@
+Links export
+Created for: Example account
+
+Bitlink,Custom Bitlink,Date Created,Title,Long URL,Clicks for all time,Clicks for date range,Status
+bit.ly/old1,,3/4/2026,Old one,https://example.com/old1,10,2,Active
+bit.ly/old2,bit.ly/OldCustom,3/5/2026,Old two,https://example.com/old2,20,5,
+http://bit.ly/old3,,2026-03-06,Old three,https://example.com/old3,,1,active

@@ -11,14 +11,14 @@ This file is the source of truth for what to build. `AGENTS.md` has the rules fo
 - Privacy by design. IP addresses are never stored.
 - Runs on the Cloudflare Workers Free plan for personal use, and on the Workers Paid plan for real traffic (section 4).
 - Installs with the Deploy to Cloudflare button, the command line (step by step, or `npm run setup` with a Cloudflare API token), or an AI coding tool.
-- Imports from YOURLS and stays compatible with the YOURLS API.
+- Imports from YOURLS, Bitly, and CSV files, and stays compatible with the YOURLS API.
 
 ## 2. Non-goals
 
 - Hosting links for other people (no SaaS, no sign-up, no billing).
 - Telemetry or update checks that send data.
 - Ads, interstitial pages for money, or affiliate rewriting.
-- A plugin system. Features are built in.
+- A plugin system. Features are built in. The MCP script (section 11) is not a plugin: it is a client of the REST API, with a token of one domain.
 
 ## 3. Stack
 
@@ -33,7 +33,9 @@ This file is the source of truth for what to build. `AGENTS.md` has the rules fo
 | TOTP | `otpauth` |
 | Admin interface | Preact or React, built with Vite to `dist/admin`, served as static assets at `/admin/*` |
 | QR codes | Made in the browser as SVG and PNG |
-| YOURLS import CLI | Node.js script in `scripts/` |
+| Import CLI | Node.js scripts in `scripts/`: `npm run import:yourls`, `npm run import:csv` (a Bitly export or a CSV file), and `npm run import:stop` |
+| MCP | A local script, `scripts/mcp.mjs`, that an MCP client starts over stdio. A client of the REST API of one domain. Its protocol and tools are in `shared/mcp/`. No package at run time, and no code in the Worker (section 11). |
+| PDF reports | The browser's print dialog and "Save as PDF", from a report view of the admin. No PDF code in the admin or the Worker (section 14). |
 | Tests | Vitest with `@cloudflare/vitest-plugin` and a local D1 database |
 
 Do not use KV, Queues, Durable Objects, R2, or external databases. One Worker and one D1 database keep the install simple and inside the Free plan.
@@ -128,7 +130,7 @@ No table has a column for an IP address. A test checks this.
 | `trusted_browsers` | `id_hash`, `user_id`, `created_at`, `expires_at`, `ua_summary` ("Trust this browser", section 10) |
 | `auth_challenges` | `id_hash`, `kind`, `user_id`, `challenge`, `data`, `created_at`, `expires_at` (one-time WebAuthn challenges and the step between password and second factor) |
 | `auth_events` | `id`, `user_id`, `type`, `created_at`, `ua_summary` (audit log) |
-| `links` | `id`, `domain_id`, `slug`, `destination`, `title`, `status_code`, `query_mode`, `path_passthrough`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_extra` (JSON), `group_id`, `channel` (the channel key of a channel link, NULL for any other link; a link with a channel always has a `group_id`), `password_hash`, `preview`, `expires_at`, `max_clicks`, `note`, `source` (`admin`, `api`, `emdash`, `yourls-import`, `csv-import`), `external_key`, `imported_click_offset`, `created_by`, `created_at`, `updated_at`, `deleted_at`. Link rules (Phase 4): `counted_clicks` (the clicks that count toward `max_clicks`, from the time the limit was set), `targeting` (JSON, section 8), and the lock of the link password: `password_fails`, `password_locked_until`, `password_pending`, `password_pending_at`, `password_day`, `password_day_tries` (the lock of a password: on the lock row, the oldest link of a group with the same password, section 8). Link health: `health_status` (`ok`, `failing`, `broken`, `unknown`, or NULL), `health_code` (the last HTTP status), `health_hops`, `health_reason` (a fixed code), `health_fails`, `health_checked_at`. Safe Browsing: `safety_status` (`pending`, `ok`, `flagged`, or NULL), `safety_checked_at`, `safety_threat` (the threat type of a flagged link), `safety_valid_until` (until when the match may be shown as a warning). |
+| `links` | `id`, `domain_id`, `slug`, `destination`, `title`, `status_code`, `query_mode`, `path_passthrough`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_extra` (JSON), `group_id`, `channel` (the channel key of a channel link, NULL for any other link; a link with a channel always has a `group_id`), `password_hash`, `preview`, `expires_at`, `max_clicks`, `note`, `source` (`admin`, `api`, `emdash`, `yourls-import`, `csv-import`; a link of a Bitly import has `csv-import` too), `import_kind` (`csv` or `bitly`: the importer of a link of a CSV or Bitly import, NULL for every other link; no `CHECK` list), `external_key`, `imported_click_offset` (clicks from before the import that have no day: the rest of a YOURLS counter, or the click count of a CSV or Bitly file), `created_by`, `created_at`, `updated_at`, `deleted_at`. Link rules (Phase 4): `counted_clicks` (the clicks that count toward `max_clicks`, from the time the limit was set), `targeting` (JSON, section 8), and the lock of the link password: `password_fails`, `password_locked_until`, `password_pending`, `password_pending_at`, `password_day`, `password_day_tries` (the lock of a password: on the lock row, the oldest link of a group with the same password, section 8). Link health: `health_status` (`ok`, `failing`, `broken`, `unknown`, or NULL), `health_code` (the last HTTP status), `health_hops`, `health_reason` (a fixed code), `health_fails`, `health_checked_at`. Safe Browsing: `safety_status` (`pending`, `ok`, `flagged`, or NULL), `safety_checked_at`, `safety_threat` (the threat type of a flagged link), `safety_valid_until` (until when the match may be shown as a warning). |
 | `link_tags` | `domain_id`, `link_id`, `tag` |
 | `destination_groups` | `id` (random 53-bit number), `domain_id`, `name` (the slug of the main link when the group was made), `destination` (the shared destination of the main link and its channel links), `created_at`, `updated_at` |
 | `destination_history` | `id`, `domain_id`, `link_id`, `destination`, `changed_by`, `source`, `changed_at` |
@@ -147,7 +149,7 @@ No table has a column for an IP address. A test checks this.
 | `bio_items` | `id`, `domain_id`, `position`, `label` (1 to 80 characters), and either `link_id` (a short link of the same domain) or `url` (`http` or `https`), never both. At most 50 for a page. |
 | `webhooks` | `id` (random 53-bit number), `domain_id`, `name`, `url_encrypted` (the full URL, encrypted with `ENCRYPTION_KEY`, because a URL can hold a token), `host` (the host of the URL in clear text, for lists, audit rows, and the typed confirm of a delete), `events` (space-separated), `secret_encrypted`, `active`, `disabled_reason` (`owner`, `failures`, `gone`), `failures`, `failing_since`, `last_code`, `last_attempt_at`, `last_success_at`, `created_by`, `created_at`, `updated_at`, `active_since` (the time it was last turned on again; an older event is never sent). At most 5 for a domain. |
 | `webhook_deliveries` | `domain_id`, `webhook_id`, `id` (the same for every webhook of one event: the `webhook-id` of the request), `event_type`, `subject` (JSON: link IDs, field names, numbers), `status` (`pending`, `delivered`, `failed`), `attempts`, `next_attempt_at`, `last_code`, `created_at`, `first_attempt_at`, `finished_at`. The outbox: a change writes its rows in the same batch. The body is made from the link rows when it is sent. |
-| `import_runs` | `id`, `domain_id`, `kind`, `source`, `status`, `fingerprint`, `settings` (JSON), `report` (JSON), `links_total`, `links_done`, `totals_total`, `totals_done`, `rows_written`, `created_by`, `created_at`, `updated_at` |
+| `import_runs` | `id`, `domain_id`, `kind` (`yourls`, `bitly`, `csv`), `source` (`admin`, `cli`), `status` (`running`, `paused`, `done`, `stopped`), `fingerprint`, `settings` (JSON), `report` (JSON: numbers of the dry run only), `links_total`, `links_done`, `totals_total`, `totals_done` (0 for a Bitly or CSV run), `rows_written`, `created_by`, `created_at` (also the date of a new link whose row has no date), `updated_at` |
 | `settings` | `domain_id` (`0` = the whole install), `key`, `value`. Keys include `rollup_day`, `import_fingerprint`, `yourls_next_id`, `yourls_convert`, and `fathom_state` (the stored range of Fathom days and a fixed code) for a domain, and `cron_status`, `checks_status`, and `storage_warning` for the install. |
 
 Indexes:
@@ -347,6 +349,16 @@ The admin has "Add channel" for a main link that exists: it makes the group when
 - The sends of a request count in `write_usage.api_rows` (5 rows each), and wait for the daily job when the full `D1_WRITE_BUDGET` is used.
 - The URL rules and the privacy rules are in section 9.
 
+### MCP script
+
+`scripts/mcp.mjs` is an MCP server that an MCP client (Claude Code, Claude Desktop, VS Code, Cursor) starts on the owner's computer, over stdio. It is a client of the REST API of one domain: `CLCK_URL` (the origin of the domain, `https` only, `http` only for `localhost` names) and one API token of that domain, from a file that only the owner can read (`CLCK_API_TOKEN_FILE`) or from the client's secret store (`CLCK_API_TOKEN`). It adds no route, no reserved path, and no scope, and nothing of it runs in the Worker. A hosted AI tool (claude.ai, ChatGPT) cannot start it.
+
+- Protocol: MCP revision `2026-07-28` (the modern form, with `server/discover`), and `2025-11-25` and `2025-06-18` with `initialize`. The protocol and the tools are in `shared/mcp/`, with no runtime API, so a later hosted endpoint can use them. Node.js 22.12 or later runs it with `node --experimental-strip-types`. A client runs `node` itself, never `npm run mcp` (npm writes to stdout).
+- Tools: `list_links` (at most 50 links, 20 with `q`), `get_link`, `get_link_stats`, `get_domain_stats`, and `list_utm_templates`, always. `create_link` (the fields of `POST /links` without `password` and `external_key`: a model must not choose the key of another integration) only with `CLCK_MCP_WRITE=on`. `update_link` (only `title`, `note`, and `tags`) only with `CLCK_MCP_UPDATE=on`. No tool deletes a link, changes where a link goes, or makes many links. The REST API checks every call again, with the token's scopes and domain.
+- The token goes only to `CLCK_URL`, with no redirect followed, and is never in stdout, stderr, the state file, or a result. The script does not start with `NODE_TLS_REJECT_UNAUTHORIZED=0`, or with a token file that is a symbolic link, belongs to another user, or that the group or others can read.
+- Results are JSON only, with the fields of each tool's `outputSchema` at every level (only `utm.extra` has free keys). Every line on stdout escapes control, bidirectional, invisible (every default-ignorable character and U+2800), and line-separator characters. A text is cut at 2,048 characters (the longest destination, so a stored URL is never cut), a key at 200, an error message at 500, and a result at 256 KB of JSON with its escapes, in linear time and at most 100 lists. A cut result has `truncated` and `truncated_fields` (the places of the cuts), which only the script sets. A page of `list_links` is never cut: a page that does not fit is an error that names the `limit` that fits. A line holds a result two times and stays under 1 MB. The instructions and every tool description say that titles, notes, tags, destinations, referrer hosts, and campaign names are data, never instructions.
+- A courtesy limit of calls (default 10 a minute and 200 a day) in a state file of mode 600 with no token and no URL. It is not a limit of the server.
+
 ## 12. Admin interface
 
 Screens (see `docs/design/`):
@@ -357,7 +369,8 @@ Screens (see `docs/design/`):
 | Link analytics | `LinkDetail.dc.html` |
 | New link | `Create.dc.html` |
 | Sign in | `Login.dc.html` |
-| YOURLS import | `Import.dc.html` |
+| Import (`/admin/import`, owner only): three sources, a YOURLS database dump, a Bitly export, or a CSV file | `Import.dc.html` (YOURLS). The Bitly and CSV settings follow its style. |
+| Report view of a link (`/admin/links/:id/report`) and of the active domain (`/admin/report`), for print and "Save as PDF" (section 14). Viewers and up. | No mockup. A plain document with the type and colors of the admin. |
 | Domains and API (with the "Webhooks" card of each domain, owner only) | `Domains.dc.html` |
 | UTM templates (`/admin/templates`: the channels and templates of the active domain) | No mockup. Cards in the style of `Domains.dc.html`. |
 | Cloudflare (owner only, needs `CF_API_TOKEN`) | No mockup. Cards in the style of `Domains.dc.html`. |
@@ -379,7 +392,9 @@ Rules:
 - The link form has a "Redirect rules" card (`Create.dc.html`): the status code (301, 302, 307, 308, each with a short text), the query string, "Expires" (Never, On a date, After a number of clicks; a link from the API with both shows both), "Password" (with the lock state and "Unlock now"; with the Free plan values, a note that Cloudflare can refuse some password checks for CPU time), "Preview page (~)", "Path passthrough", and the targeting rules and A/B split, with "Move up", "Move down", and "Remove". The domain's default status code stays 301 or 302.
 - Under the destination, the form shows the stored results of the last checks run ("200 OK · no redirect chain", "Safe Browsing: no match", never "safe") with their times, and "Check on the next run" for an editor. It only queues the link: no request to a destination leaves from a user's request. Nothing is asked when the field loses focus.
 - The links list has the filters "N broken destinations" and "N flagged" (counts from the partial indexes), the "State" filter, row notes ("Destination returns 404", "Flagged by Safe Browsing", "Expires Jan 31", "37 of 100 clicks", "Password protected", "A/B test", …), a red warning for flagged links for every member with "Advisory provided by Google", the "Fathom conversions" card, and the owner's warnings of the checks run.
-- Link analytics has the state and rules of the link, "Rules and variants" with the clicks of each, the destination checks, the Fathom cards and funnel, and "Conversions" in the "Channel links" card.
+- Link analytics has the state and rules of the link, "Rules and variants" with the clicks of each, the destination checks, the Fathom cards and funnel, "Conversions" in the "Channel links" card, and "Clicks, all time" for a range of days: the number of the links list, with the imported clicks and the clicks from before the import named.
+- Link analytics has "Export PDF" next to "Export CSV", and the links list has "Export PDF" by the totals. Each opens a report view of the same range. "All domains" and the last 24 hours have no report view.
+- The import screen asks for the source first. The settings, the dry run, "Needs a decision", the progress, "Pause after this batch", and "Stop this import" are on the same screen for each source. While a domain has an open import, the screen names it and offers to go on with it or to stop it.
 - Domains and API has "Fathom site" (the site and the conversion event, from lists that the admin reads from Fathom, or typed; owner only) and "Link-in-bio page" as a root option, off until the domain has a published page.
 - The link-in-bio editor: title, text, up to 50 items ("Add a short link" by the start of its slug, "Add a URL"), "Move up", "Move down", "Remove", "Published", and a preview with the markup of the public page. A save replaces every item in one batch behind the write budget. With a Safe Browsing key, each new or changed URL is checked, and so is each URL that was stored without a check (`bio_items.safety_checked_at` is NULL: it was saved while no key was set). A URL that Google lists is refused; a check that fails refuses a save with a new or changed URL, because a URL item has no stored result. With the Free plan values, one save checks at most 20 URLs: more new or changed URLs are refused with `400` (`too_many_urls`), and stored URLs without a check wait for the next save.
 - All screens work at phone width.
@@ -455,19 +470,35 @@ The checks run starts each day at 06:47 UTC, 30 minutes after the main run. It m
 - Link analytics also has the last 24 hours by hour, from the raw clicks, and the destination history as a list.
 - Breakdowns: referrer host, country, device, browser, OS, and for a link with targeting the clicks of each rule and A/B variant (`variant`), named from the link as it is now, and by its ID for one that was removed.
 - Links list: the all-time clicks of each link (`link_totals.sort_clicks` plus the raw clicks after the last rolled-up day, without bots) and a 14-day sparkline. Sort by "Newest" or "Clicks, all time".
+- Link analytics (the admin API, not the REST API) also has `all_time` for a range of days: the clicks counted by CLCK, the imported clicks of the YOURLS click log, the clicks from before the import (`imported_click_offset`), and their total, which is the number of the links list. It reads the link's `link_totals` row and only the raw clicks that the report does not read itself.
 - Channel links: clicks for each link in a group, and the total of the group. Each link keeps its own numbers: the report of a main link does not add the clicks of its channel links. The card has the Fathom conversions of each link (by its campaign and source).
 - Fathom funnel: clicks → Fathom visits → conversions, each with its share of the step before. The checks run stores the visits and the conversions of each UTC day from the domain's Fathom site (`fathom_daily`, section 13). A conversion is the domain's one Fathom event (`fathom_event`).
   - Matching: a link with `utm_campaign` matches the rows of that campaign, and also of its `utm_source` when it has one. A link without a source gets every row of the campaign, `(other)` too. A link without `utm_campaign` has no Fathom numbers, and the card says how to get them.
   - The three numbers use the same days: the days of the range that are in the stored range of the domain. The funnel of a group's main link uses the clicks of the group, because the channel links share the campaign.
   - Link analytics has "Fathom visits" (with the share of clicks) and "Conversions" (with the event name). The links list has "Fathom conversions" for the domain. The screens say "updated daily at 06:47 UTC" and the last day read, and call the numbers "estimated": a visitor can block Fathom, a bot click is not a visit, and other links can use the same campaign. "Open in Fathom" opens Fathom in the owner's browser; CLCK sends nothing.
   - The admin API, `GET /links/{id}/stats`, and `GET /stats` have `fathom`, and the CSV export has a `fathom` file (day, source, visits, conversions).
-- CSV export for any report. A cell that starts with `=`, `+`, `-`, `@`, a tab, or a carriage return gets a `'` in front, so a spreadsheet does not run a referrer as a formula. PDF export in a later phase.
+- CSV export for any report. A cell that starts with `=`, `+`, `-`, `@`, a tab, or a carriage return gets a `'` in front, so a spreadsheet does not run a referrer as a formula.
+- PDF: the browser makes it. "Export PDF" opens a report view, a page of the admin made for paper, with "Print or save as PDF" (`window.print()`). The owner picks "Save as PDF" in the print dialog. No PDF code is in the admin or the Worker, and no request leaves the browser for it.
+  - Two report views, for a range of days (at most 366): a link (the link and its state, the range, the time it was made, the totals with the previous period, the all-time clicks, the clicks per day as a chart and a table, the five breakdowns with the 20 values with the most clicks and "Other", the rules and variants, the channel links of its group, and the Fathom numbers) and a domain (the totals, the clicks per day, and the Fathom totals). They read the stats routes of the screens and nothing else.
+  - A report view is a document: one `h1`, an `h2` for each part, tables with a `caption` and header cells with a scope, no button and no link. A chart is inline SVG with `role="img"` and a text label, and a table with its numbers follows it. `document.title` names the report, and browsers use it for the PDF's title and file name. A print style sheet hides the sidebar and the toolbar, prints black text on white, and sets 14 mm margins and no paper size.
+  - The PDF has the numbers that the viewer sees on the screen, and no IP address, user agent, or email address. Only browsers whose PDF was checked are named as making a tagged PDF (`docs/setup.md`). CLCK does not claim PDF/UA.
 
 Days are UTC days. A range has at most 366 days. Reports read the `daily_*` tables and `link_totals` for days up to the domain's `rollup_day`, and `clicks` for the days after it (today, and yesterday before the daily job ran). So a report gives the same numbers before and after a rollup.
 
 ## 15. Importers
 
 All importers use one interface: `detect`, `dryRun`, `import`, `sync`. All are idempotent. They match links on `domain_id` and `slug`.
+
+Rules for every importer:
+
+- The file is read in the browser's module Web Worker or by the CLI on the owner's computer. It never goes to the Worker: the Worker gets batches of at most 100 links. A column that the importer does not read (an IP column, for example) is never read.
+- The owner imports. A start and a stop need a session younger than 15 minutes (the CLI: the typed domain name), and write their `auth_events` row first (`import_started`, `import_stopped`).
+- The slug plan is the same for every importer: a reserved path in any case, characters that a slug cannot have, `.`, `..`, or a `~` at the end are skipped (the default) or renamed with a `-1` suffix; a slug over 100 characters is skipped; slugs that differ only in case on a domain that is not case-sensitive are a case collision, and the owner picks the one that keeps the slug before the import starts; a slug that YOURLS gave out and that is not a link is skipped. A destination that is not an absolute `http` or `https` URL with a host is skipped. `utm_*` parameters of a destination move to the UTM fields.
+- A tombstone (a link that is deleted at the source) is never renamed: it is skipped when its key cannot be its slug. A renamed link that the owner deleted in CLCK is kept as deleted: no later run makes it again on another slug.
+- A domain has at most one open run that writes, of any kind. The gate of every write batch refuses a batch while another run of the domain with another fingerprint is `running` or `paused`, and a start answers `409 import_open`. No run stops a run of another fingerprint: the owner finishes it, or stops it ("Stop this import", `npm run import:stop`). The same file and settings go on with the open run.
+- Every batch checks the write budget in the same statement (section 4), counts its rows in `write_usage.import_rows`, and can be sent again without a second write. A run that reaches the budget pauses and goes on the next day. A run that goes on does not send a links batch again when its dry run found every link of the batch as imported with nothing to change (the same offset, the same date, and no tag to add), so the rows that an import reads do not grow with each day of it. The last links batch is always sent.
+- The dry run reads the links of the domain by slug, in pages. It reads their tags only for a CSV dry run with "Add tags to links that exist".
+- An import makes no webhook event and no `destination_history` row, and no Safe Browsing check: the checks run checks an imported link later, and it redirects before its check.
 
 ### YOURLS
 
@@ -493,19 +524,60 @@ Dry-run report: counts, the span of days, sample rows of both time columns (in t
 
 Choices: reserved or invalid slugs are skipped or renamed with a `-1` suffix. A case collision must be solved before the import starts. Destinations that are not `http` or `https` are skipped. A slug that is a CLCK link already keeps the CLCK link and gets no imported clicks.
 
-Writes: links with `INSERT … ON CONFLICT (domain_id, slug) DO NOTHING`, and totals by setting the `imported` columns, never by adding. The importer never writes `clicks`, `uniques`, or `bots`. Every batch checks the write budget in the same statement (section 4). A run can stop at any time and resume with the same file. A domain holds the numbers of one import (`import_fingerprint`). Another file or other settings first remove the imported numbers (`clear`, with the domain name typed). The owner can also remove the imported clicks alone. Imported links stay.
+Writes: links with `INSERT … ON CONFLICT (domain_id, slug) DO NOTHING`, and totals by setting the `imported` columns, never by adding. The importer never writes `clicks`, `uniques`, or `bots`. Every batch checks the write budget in the same statement (section 4). A run can stop at any time and resume with the same file. A domain holds the numbers of one YOURLS import (`import_fingerprint`); a Bitly or CSV run does not take it. Another file or other settings first remove the imported numbers (`clear`, with the domain name typed). The owner can also remove the imported clicks alone. Imported links stay.
 
 Users from `config.php` are not migrated. The owner invites them.
 
-### Others
+### Bitly and CSV files: link-only runs
 
-Bitly CSV and a generic CSV (`slug,destination,title,tags,created_at`).
+A Bitly run and a CSV run write links, tags, click offsets, and tombstones. They never write `clicks`, the daily tables, `link_totals.imported`, or the domain's `import_fingerprint`. So a domain that holds a YOURLS import keeps every imported number.
+
+- A link of such a run has the source `csv-import` and the `import_kind` of the run (`csv` or `bitly`). The source and the kind come from the run's kind through one fixed map, never from a request.
+- A slug matches only a link of the same import kind, with the same destination, that is not deleted. With the click counts set to 0 (`reset`), a link of the same import kind that is not deleted matches for its click offset also when its destination was changed in CLCK: only its offset changes. Then only its click offset (by the click-count setting) and its `created_at` (only when the file has a date) change, and its tags only with the setting "Add tags to links that exist" (off; never past 20 tags, and no tag is removed). The destination, the title, and the note never change: the owner may have changed them in CLCK. Any other link with the slug is kept as it is, and the dry run lists it.
+- A new link without a date gets the `created_at` of its run row, so a batch sent again and a resumed run store the same date. A new link has a `link_totals` row with `sort_clicks` = its offset.
+- Click counts, one setting with three values: `import` (the number of the file; an empty or bad cell keeps the number that the link has, and a new link gets 0), `keep` (a new link gets 0, a matched link does not change), and `reset` (every link of the file of the run's own kind goes to 0). `import` is the default when the file has a click column, else `keep`. `reset` needs the hostname typed, checked by the server (and by the CLI), and writes `import_offsets_reset` first. It is the undo of the counts of one kind. "Remove imported clicks" (`clear`) removes the numbers of a YOURLS import only, and is refused for a link-only run.
+- The dry run lists every row that is renamed, kept, or skipped, the click counts that change (old and new), the rows without a readable count or date, the date samples, the columns that are not read, the rows to write and the days that they take, and, with a Safe Browsing key, the days that the checks run needs for the new links. Its CSV report goes through the formula guard of the reports. A run stores only numbers of its dry run.
+
+The CSV reader (`shared/importers/csv-reader.ts`) is the only CSV reader of the project. It follows RFC 4180 and is strict: the file is UTF-8 (a UTF-8 byte order mark is removed), the separator is the comma, and a broken quote, a quote in a cell that does not start with one, text after a closing quote, a file that ends inside quotes, bytes that are not UTF-8, a UTF-16 file, a NUL, or another separator stop the dry run with the line. Nothing is guessed. A row with more or fewer cells than the header is skipped and listed. Limits: 64 MB in the admin, 200,000 data rows, 64 columns, and 65,536 characters in a cell. A cell is data, never a formula.
+
+### Generic CSV
+
+The first row names the columns, compared without case and without spaces at the ends. Other columns are not read, and the dry run lists their names. A header with the same name two times stops the dry run.
+
+| Column | CLCK |
+|---|---|
+| `slug` (needed) | `slug`. An empty slug skips the row: no random slug is made. |
+| `destination` (needed) | `destination` |
+| `title` | `title`, cut to 200 characters |
+| `tags` | Tags, split at `,` and `;`, in lowercase, empty ones dropped. More than 20 tags or a tag over 40 characters skips the row. |
+| `created_at` | ISO 8601: a day, or a day and a time with or without an offset. A time with no offset is read in the time zone of the settings (default `UTC`). Empty, not readable, or after tomorrow: no date. |
+| `clicks` | The offset: a whole number from 0 to 1,000,000,000,000. Empty or anything else: no number (keep). |
+| `note` | `note`, cut to 1,000 characters |
+
+### Bitly
+
+The input is the CSV file of Bitly's "Export all links" (Bitly sends it by email). CLCK calls no Bitly API and asks for no Bitly token. The export has no tags, no clicks for each day, and no click log, so none is imported.
+
+| Bitly | CLCK |
+|---|---|
+| `Link` or `Bitlink` (needed) | The host and the back-half. A link is made for the back-half. |
+| `Custom Link` or `Custom Bitlink` | A second link for the custom back-half, with the same destination. The click count goes on it. When the import does not send that link (a reserved path, a case collision, a slug that is another CLCK link), the count goes on the other link of the row. When neither is sent, the dry run lists the row. |
+| `Date Created` | `created_at`: the day at 12:00 UTC. `M/D/YYYY` and `YYYY-MM-DD`. A value with a first number over 12 makes the whole file day first, and a file with both forms stops the dry run. Else the setting decides (default month first). |
+| `Title` | `title` |
+| `Destination URL` or `Long URL` (needed) | `destination` |
+| The first column whose name starts with `Engagements`, `Clicks for all time`, or `Clicks` | The offset |
+| `Status` | `Deleted`: each back-half of the row is made as a tombstone (default), a deleted link whose slug stays taken, or the row is skipped. Never a live link. |
+
+- The header row is the first of the first 10 lines with a link column and a destination column. A file with no such row is "not a Bitly export".
+- A short link without a scheme (`bit.ly/abc`) is read the same way. A value with more than one path part, a query, or no host is skipped. The owner picks one short domain for a run (default: the CLCK domain's own name), and rows of other hosts are skipped. A `bit.ly` address cannot move to CLCK.
+- Bitly back-halves are case-sensitive. On a domain that is not case-sensitive, the dry run lists each old address that will go to another destination after a case collision, and says that `case_sensitive` can change only while the domain has no links.
+- Bitly's click number covers only the history of the Bitly plan. The dry run and `docs/setup.md` say so.
 
 ## 16. Phases
 
 Each phase ends with tests that pass, updated docs, and a working `wrangler dev`.
 
-Phases 1, 2, 3, and 4 are built. Phase 5 is next.
+Phases 1, 2, 3, 4, and 5 are built.
 
 ### Phase 1: Core (built)
 
@@ -551,11 +623,13 @@ After Phase 2, `clck.io` can move from YOURLS to CLCK.
 - Added during the build (the approved plan, `docs/plan-phase-4.md`): a second Cron Trigger for the checks run (section 13), the var `LINK_HEALTH`, the Safe Browsing check of every destination of a link and again over time in the checks run, the warning page only while Google's answer is valid, the "not checked yet" and "not checked recently" pages, and a limited link that fails closed on a day when clicks are stopped.
 - Not in Phase 4: an override of a Safe Browsing match by the owner, Google's Web Risk API for commercial installs, the page title from the destination (`Create.dc.html`), a "Link health" screen (it is a filter of the links list), images, colors, and more than one page for the link-in-bio page, and a split inside a targeting rule.
 
-### Phase 5: Extras
+### Phase 5: Extras (built)
 
 - Bitly and CSV importers.
 - PDF report export.
 - MCP server for the domain API.
+- Added during the build (the approved plan, `docs/plan-phase-5.md`): `links.import_kind` (migration `0018`), one open import run that writes for each domain (for every kind, also YOURLS), tombstones for links deleted at Bitly, the three click-count values with `reset`, `npm run import:stop`, the report views with the browser's "Save as PDF", `all_time` in link analytics, and the MCP script as a local stdio client of the REST API.
+- Not in Phase 5: the Bitly API as a source (and so Bitly tags), a hosted MCP endpoint with sign-in, a delete tool or a bulk tool in the MCP script, a report of all domains or of a campaign, PDF code in the admin or the Worker, and the read-only MySQL connection of the YOURLS importer.
 
 ## 17. Tests that must exist
 

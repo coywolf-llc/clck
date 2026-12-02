@@ -3,3 +3,9 @@ declare module "*.sql?raw" {
   const text: string;
   export default text;
 }
+
+/** The CSV and Bitly fixtures of the Phase 5 importers. */
+declare module "*.csv?raw" {
+  const text: string;
+  export default text;
+}

@@ -7,7 +7,8 @@ import { createEngine, type FromWorker, type ToWorker } from "../src/import/engi
 import { goTo, type Handler, ME, memberMe, mockApi } from "./helpers";
 
 /**
- * The import screen (docs/plan-phase-2.md, Task 12). The Web Worker runs in the test's own
+ * The import screen with a YOURLS dump (docs/plan-phase-2.md, Task 12). The CSV and Bitly
+ * steps of Phase 5 are in import-links.test.tsx. The Web Worker runs in the test's own
  * thread here (the same engine as admin/src/import-worker.ts), with the real importer core
  * and the fixture dump. The admin API is mocked.
  */
@@ -58,9 +59,22 @@ class FakeWorker {
     FakeWorker.created.push(this);
   }
   postMessage(message: ToWorker): void {
+    if (this.broken) {
+      // A worker whose file did not load: one `error` event, and no answer to any message.
+      if (!this.errored) setTimeout(() => this.onerror?.(), 0);
+      this.errored = true;
+      return;
+    }
     setTimeout(() => void this.handle(message), 0);
   }
-  terminate(): void {}
+  terminate(): void {
+    this.terminated = true;
+  }
+  /** The next workers that are made fail to load (Phase 5 review, F6). */
+  static breakNext = 0;
+  terminated = false;
+  private errored = false;
+  private readonly broken = FakeWorker.breakNext-- > 0;
 }
 
 const STATE_EMPTY = {
@@ -129,8 +143,8 @@ async function dryRun(): Promise<void> {
   // The screen is busy until the state of the domain is read again.
   await waitFor(() =>
     expect(
-      (screen.getByRole("button", { name: "Run the dry run again" }) as HTMLButtonElement).disabled,
-    ).toBe(false),
+      screen.getByRole("button", { name: "Run the dry run again" }).getAttribute("aria-disabled"),
+    ).toBeNull(),
   );
 }
 
@@ -143,6 +157,7 @@ describe("Import screen", () => {
     localStorage.clear();
     clearReportCache();
     FakeWorker.created = [];
+    FakeWorker.breakNext = 0;
     vi.stubGlobal("Worker", FakeWorker);
     goTo("/admin/import");
   });
@@ -154,9 +169,13 @@ describe("Import screen", () => {
   it("reads the dump in a module worker of the same origin, and the dry run writes nothing", async () => {
     const { calls } = mockApi(routes());
     render(<App />);
+    expect(await screen.findByRole("heading", { level: 1, name: "Import links" })).toBeTruthy();
+    // Step 1 is the source (Phase 5): a YOURLS dump is the first choice.
+    const source = screen.getByRole("group", { name: "What do you import?" });
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Import from YOURLS" }),
-    ).toBeTruthy();
+      (within(source).getByRole("radio", { name: /YOURLS database dump/ }) as HTMLInputElement)
+        .checked,
+    ).toBe(true);
     const steps = screen.getByRole("list", { name: "Import steps" });
     expect(within(steps).getAllByRole("listitem")).toHaveLength(5);
     expect(steps.querySelector('[aria-current="step"]')?.textContent).toContain("Source");
@@ -177,6 +196,58 @@ describe("Import screen", () => {
     // The dry run read the domain's links and the runs, and sent no write request.
     expect(calls.every((c) => c.method === "GET")).toBe(true);
     expect(calls.map((c) => c.path)).toContain("/domains/1/import/links?after=");
+  });
+
+  it("keeps Run the dry run on before a file is chosen, and says what is missing at the file field", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    const input = (await screen.findByLabelText("mysqldump file")) as HTMLInputElement;
+    const button = screen.getByRole("button", { name: "Run the dry run" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    expect(button.hasAttribute("aria-disabled")).toBe(false);
+    fireEvent.click(button);
+    const error = await screen.findByText("Choose a file first.");
+    expect(error.closest("p")?.id).toBe("import-file-error");
+    expect(input.getAttribute("aria-describedby")).toContain("import-file-error");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    expect(FakeWorker.created).toHaveLength(0);
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+
+    // With a file the message goes. While the file is read, the button is `aria-disabled`,
+    // not `disabled`, and a press starts nothing.
+    fireEvent.change(input, {
+      target: { files: [new File([BASIC], "yourls.sql", { type: "application/sql" })] },
+    });
+    await waitFor(() => expect(screen.queryByText("Choose a file first.")).toBeNull());
+    await waitFor(() => expect(button.getAttribute("aria-disabled")).toBe("true"));
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    await screen.findByText(/YOURLS tables found with the prefix yourls_/);
+    await waitFor(() => expect(button.hasAttribute("aria-disabled")).toBe(false));
+    expect(screen.queryByRole("heading", { name: "Dry run result" })).toBeNull();
+  });
+
+  it("makes a new worker after a worker error, so the next try does not wait for ever (F6)", async () => {
+    mockApi(routes());
+    render(<App />);
+    const input = (await screen.findByLabelText("mysqldump file")) as HTMLInputElement;
+    const choose = () =>
+      fireEvent.change(input, {
+        target: { files: [new File([BASIC], "yourls.sql", { type: "application/sql" })] },
+      });
+    FakeWorker.breakNext = 1;
+    choose();
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The file could not be read. Try again.",
+    );
+    await waitFor(() => expect(input.disabled).toBe(false));
+    expect(FakeWorker.created).toHaveLength(1);
+    expect(FakeWorker.created[0]?.terminated).toBe(true);
+    // The second try has a new worker, and the whole dry run works.
+    await dryRun();
+    expect(FakeWorker.created).toHaveLength(2);
+    expect(importButton().disabled).toBe(false);
   });
 
   it("blocks the import while the MySQL time zone is missing", async () => {
@@ -352,7 +423,7 @@ describe("Import screen", () => {
     mockApi(routes({ "GET /me": () => ({ body: memberMe({ 1: "editor" }) }) }));
     render(<App />);
     expect(await screen.findByRole("link", { name: "Links" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Import from YOURLS" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Import links" })).toBeNull();
     expect(FakeWorker.created).toHaveLength(0);
   });
 });

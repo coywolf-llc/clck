@@ -1,0 +1,5 @@
+﻿slug,destination,title,tags,created_at
+launch,https://example.com/launch?utm_source=news,"Launch, day one","news;launch",2026-11-28
+q,https://example.com/q,"She said ""hi""",,2026-11-28T10:00:00Z
+multi,https://example.com/m,"Line one
+line two",a,

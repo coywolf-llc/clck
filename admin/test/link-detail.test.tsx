@@ -267,6 +267,27 @@ describe("link analytics", () => {
     expect(screen.queryByRole("link", { name: /Export CSV/ })).toBeNull();
   });
 
+  it("opens the report view of the same range with Export PDF, for ranges of days only", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
+    expect(screen.getByRole("link", { name: "Export PDF" }).getAttribute("href")).toBe(
+      "/admin/links/7/report?from=2026-11-02&to=2026-12-01",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "7 days" }));
+    await waitFor(() => expect(statsCalls(calls)).toHaveLength(2));
+    await waitFor(() =>
+      expect(screen.getByRole("link", { name: "Export PDF" }).getAttribute("href")).toBe(
+        "/admin/links/7/report?from=2026-11-25&to=2026-12-01",
+      ),
+    );
+    // The last 24 hours have no report view, as they have no CSV.
+    fireEvent.click(screen.getByRole("button", { name: "24 h" }));
+    expect(await screen.findByRole("heading", { name: "Clicks per hour" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Export PDF" })).toBeNull();
+    expect(screen.getByText(/CSV files and PDF reports are for ranges of days/)).toBeTruthy();
+  });
+
   it("shows referrers as text, never as links", async () => {
     mockApi(routes());
     render(<App />);
@@ -328,6 +349,43 @@ describe("link analytics", () => {
     render(<App />);
     expect(await screen.findByText("Imported clicks")).toBeTruthy();
     expect(screen.getByText("40")).toBeTruthy();
+  });
+
+  it("shows Clicks, all time, with the clicks from before CLCK named, for ranges of days only (Phase 5)", async () => {
+    mockApi({
+      ...routes(),
+      "GET /domains/1/links/7/stats": () => ({
+        body: dayReport({ all_time: { clicks: 108, imported: 7, offset: 40, total: 155 } }),
+      }),
+      "GET /domains/1/links/7/stats?range=24h": () => ({
+        body: { ...hourReport(), all_time: null },
+      }),
+    });
+    render(<App />);
+    const card = (await screen.findByText("Clicks, all time")).closest(".stat-card") as HTMLElement;
+    expect(within(card).getByText("155")).toBeTruthy();
+    expect(
+      within(card).getByText(
+        "108 counted by CLCK, 7 from the YOURLS click log, 40 from before the import",
+      ),
+    ).toBeTruthy();
+    expect(document.querySelector(".stat-cards")?.getAttribute("aria-label")).toBe(
+      "Totals of the last 7 days, and all-time clicks",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "24 h" }));
+    await waitFor(() => expect(screen.queryByText("Clicks, all time")).toBeNull());
+  });
+
+  it("says that the all-time clicks have no imported part when there is none", async () => {
+    mockApi({
+      ...routes(),
+      "GET /domains/1/links/7/stats": () => ({
+        body: dayReport({ all_time: { clicks: 28, imported: 0, offset: 0, total: 28 } }),
+      }),
+    });
+    render(<App />);
+    const card = (await screen.findByText("Clicks, all time")).closest(".stat-card") as HTMLElement;
+    expect(within(card).getByText("Since the link was made, without bots")).toBeTruthy();
   });
 
   it("says when the link is not on the active domain", async () => {

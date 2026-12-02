@@ -1,4 +1,4 @@
-import { slugProblem } from "../../slug.ts";
+import { caseCollisionGroups } from "../plan.ts";
 import type { YourlsDryRun } from "./index.ts";
 
 /**
@@ -18,18 +18,12 @@ export interface CollisionGroup {
 
 /** Every case collision group of a dry run, in the order of the dump. */
 export function collisionGroups(dry: YourlsDryRun, caseSensitive: boolean): CollisionGroup[] {
-  if (caseSensitive) return [];
-  const groups = new Map<string, string[]>();
-  for (const l of dry.links) {
-    if (l.reason === "duplicate" || l.destination === null || slugProblem(l.keyword) !== null) {
-      continue;
-    }
-    const key = l.keyword.toLowerCase();
-    const list = groups.get(key);
-    if (list) list.push(l.keyword);
-    else groups.set(key, [l.keyword]);
-  }
-  return [...groups]
-    .filter(([, keywords]) => keywords.length > 1)
-    .map(([slug, keywords]) => ({ slug, keywords }));
+  // The same groups as the slug plan (shared/importers/plan.ts).
+  return caseCollisionGroups(
+    dry.links.map((l) => ({
+      key: l.keyword,
+      skip: l.reason === "duplicate" || l.destination === null,
+    })),
+    caseSensitive,
+  );
 }

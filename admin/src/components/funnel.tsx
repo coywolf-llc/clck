@@ -22,7 +22,7 @@ export function fathomDaysText(f: { from: string | null; to: string | null }): s
 }
 
 /** What the funnel of a link matches, in words. */
-function matchText(f: FathomLinkNumbers): string {
+export function matchText(f: FathomLinkNumbers): string {
   if (!f.campaign) return "";
   if (f.group)
     return `Matched by utm_campaign=${f.campaign}, every source: the clicks of the group`;

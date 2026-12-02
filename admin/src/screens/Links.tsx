@@ -10,6 +10,7 @@ import { ConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
+import { reportQuery } from "../components/report-doc";
 import { TableWrap } from "../components/table";
 import { focusSoon } from "../focus";
 import {
@@ -925,6 +926,15 @@ function Overview(props: { domainId: number }) {
       {r.usage && !busy ? <OwnerNotes usage={r.usage} today={r.today} series={r.series} /> : null}
       <div class="stack-sm">
         <StatCards stats={stats} label={`Totals of the last ${period}`} busy={busy} />
+        <div class="cluster">
+          {/* The report view of the domain for these days, for print and "Save as PDF" (Q141). */}
+          <a
+            class="button small"
+            href={`/admin/report?${reportQuery({ from: r.from, to: r.to, bots: r.bots_included })}`}
+          >
+            Export PDF<span class="visually-hidden"> of the totals of the last {period}</span>
+          </a>
+        </div>
         <p class="muted small">
           {UTC_NOTE} Bot clicks are not counted. Your own clicks are not counted while you are
           signed in, but only on the primary domain. IP addresses are never stored.

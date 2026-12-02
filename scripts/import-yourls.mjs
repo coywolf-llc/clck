@@ -20,28 +20,14 @@
 //
 // Node.js loads the TypeScript files of shared/ and src/ with type stripping (Q57):
 // `npm run import:yourls` runs `node --experimental-strip-types scripts/import-yourls.mjs`.
+// The parts that `npm run import:csv` and `npm run import:stop` use too are in
+// scripts/lib/import-run.mjs (docs/plan-phase-5.md, Task 7).
 
-import { randomBytes } from "node:crypto";
-import {
-  createReadStream,
-  existsSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { dayOf, formatDay } from "../shared/day.ts";
+import { fileURLToPath } from "node:url";
 import { Fingerprint } from "../shared/importers/fingerprint.ts";
-import { checkImportLink } from "../shared/importers/link-row.ts";
-import {
-  domainByHostnameStatement,
-  eventStatement,
-  existingLinksStatement,
-  openRunStatement,
-  usageReadStatement,
-} from "../shared/importers/sql.ts";
+import { eventStatement } from "../shared/importers/sql.ts";
 import { TimeZone } from "../shared/importers/timezone.ts";
 import { collisionGroups } from "../shared/importers/yourls/collisions.ts";
 import { detect, PREFIX_PATTERN } from "../shared/importers/yourls/detect.ts";
@@ -64,20 +50,61 @@ import {
   clearStep,
   finishStep,
   ImportStop,
-  nextMidnight,
   parseClearCursor,
   parseFinishCursor,
-  pauseRun,
   readRunState,
   startRun,
-  writeLinkBatch,
   writeTotalsBatch,
 } from "../src/importers/write.ts";
 import { parseJsonc } from "./jsonc.mjs";
-import { CfError, createCf, listAccounts } from "./lib/cf-api.mjs";
-import { checkBatchRollback, checkParamTypes, createD1Rest, D1RestError } from "./lib/d1-rest.mjs";
-import { normalizeHostname } from "./lib/hostname.mjs";
+import {
+  askDomainName,
+  budgetStop,
+  CLI_UA,
+  checkDeployedLimits,
+  checkDomain,
+  checkLeft,
+  checkMaxRows,
+  clip,
+  againCommand as commandAgain,
+  count,
+  ensureRollback,
+  errorExit,
+  guardIo,
+  isMain,
+  LIST_MAX,
+  list,
+  n,
+  openDatabase,
+  PROGRESS_EVERY,
+  parseFlags,
+  prep,
+  printBudget,
+  readBudget,
+  readChunks,
+  readDeployedLimits,
+  readDomain,
+  readExisting,
+  readOpenRun,
+  refuseOtherOpenRun,
+  Stop,
+  safe,
+  skipOrRename,
+  stopMessage,
+  table,
+  UsageError,
+  writeCheckedLinks,
+} from "./lib/import-run.mjs";
 import { createIo } from "./lib/io.mjs";
+
+export {
+  CLI_UA,
+  openLocalD1,
+  readDeployedLimits,
+  safe,
+  UsageError,
+  writeCheckedLinks,
+} from "./lib/import-run.mjs";
 
 export const USAGE = `Usage: npm run import:yourls -- --file <dump.sql> --domain <host> --convert <36|62> [options]
 
@@ -107,10 +134,6 @@ Run:
 Set CLOUDFLARE_API_TOKEN to your setup token to write. The import asks you to type the
 domain name before it writes. There is no --yes. See docs/setup.md, "Import from YOURLS".`;
 
-/** The audit log shows this where it shows the browser of a sign-in. */
-export const CLI_UA = "Command line";
-
-const READ_CHUNK = 1024 * 1024;
 /**
  * Counters of the click totals that the dry run holds in memory: twice the browser's limit
  * (shared/importers/yourls/index.ts, about 140 bytes each, so about 840 MB at most). Node.js
@@ -118,11 +141,7 @@ const READ_CHUNK = 1024 * 1024;
  * import: a dump that needs more stops the dry run with a blocker.
  */
 const CLI_MAX_ENTRIES = 2 * DEFAULT_MAX_ENTRIES;
-const EXISTING_PAGE = 1000;
-const LIST_MAX = 10;
-const PROGRESS_EVERY = 10;
 const KEEP_FILE_MAX = 10 * 1024 * 1024;
-const PLACEHOLDER_DATABASE = "00000000-0000-0000-0000-000000000000";
 
 const VALUE_FLAGS = new Set([
   "file",
@@ -141,79 +160,23 @@ const VALUE_FLAGS = new Set([
 ]);
 const BOOLEAN_FLAGS = new Set(["dry-run", "local", "all-dims", "keep-first", "help"]);
 
-/** A problem with the command line. Nothing was read or written. */
-export class UsageError extends Error {}
-
-/** The command stops here, with this message and exit code. */
-class Stop extends Error {
-  constructor(message, code = 1) {
-    super(message);
-    this.code = code;
-  }
-}
-
-const camel = (flag) => flag.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-
 /** The flags of the command line. Throws UsageError for an unknown or broken flag. */
 export function parseImportArgs(argv) {
-  const out = { keep: [] };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "--") continue;
-    if (!arg.startsWith("--")) throw new UsageError(`Unexpected argument: ${safe(arg)}`);
-    let flag = arg.slice(2);
-    let value;
-    const eq = flag.indexOf("=");
-    if (eq !== -1) {
-      value = flag.slice(eq + 1);
-      flag = flag.slice(0, eq);
-    }
-    if (flag === "yes" || flag === "y" || flag === "confirm") {
-      throw new UsageError(
-        "There is no --yes or --confirm. The import asks you to type the domain name before it writes.",
-      );
-    }
-    if (flag === "timezone") {
-      throw new UsageError(
-        "--timezone is replaced by two settings: --php-timezone (default UTC) and --mysql-timezone. See docs/setup.md.",
-      );
-    }
-    if (BOOLEAN_FLAGS.has(flag)) {
-      if (value !== undefined) throw new UsageError(`--${flag} takes no value.`);
-      out[camel(flag)] = true;
-      continue;
-    }
-    if (!VALUE_FLAGS.has(flag)) throw new UsageError(`Unknown option --${safe(flag)}.`);
-    if (value === undefined) {
-      value = argv[i + 1];
-      i++;
-      if (value === undefined || value.startsWith("--")) {
-        throw new UsageError(`--${flag} needs a value.`);
-      }
-    }
-    if (flag === "keep") out.keep.push(value);
-    else if (out[camel(flag)] !== undefined) throw new UsageError(`--${flag} is given twice.`);
-    else out[camel(flag)] = value;
-  }
-  return out;
+  return parseFlags(argv, {
+    values: VALUE_FLAGS,
+    booleans: BOOLEAN_FLAGS,
+    repeat: ["keep"],
+    refuse: (flag) =>
+      flag === "timezone"
+        ? "--timezone is replaced by two settings: --php-timezone (default UTC) and --mysql-timezone. See docs/setup.md."
+        : null,
+  });
 }
-
-const choice = (value, flag) => {
-  if (value === undefined) return "skip";
-  if (value !== "skip" && value !== "rename") throw new UsageError(`--${flag} is skip or rename.`);
-  return value;
-};
 
 /** The checked options. Throws UsageError. */
 export function checkOptions(flags) {
   if (!flags.file) throw new UsageError("--file is missing: the mysqldump file of YOURLS.");
-  if (!flags.domain) throw new UsageError("--domain is missing: the CLCK domain to import into.");
-  const raw = flags.domain.trim().toLowerCase();
-  // `localhost` has one label. It is a domain only in the local database of wrangler dev.
-  const host =
-    normalizeHostname(flags.domain) ??
-    (flags.local && /^(?!-)[a-z0-9-]{1,63}(?<!-)$/.test(raw) ? raw : null);
-  if (!host) throw new UsageError("--domain is a hostname, for example clck.io.");
+  const host = checkDomain(flags.domain, flags.local);
   if (flags.convert !== "36" && flags.convert !== "62") {
     throw new UsageError(
       "--convert is 36 or 62: YOURLS_URL_CONVERT in the config.php of YOURLS. YOURLS uses 36 when it is not set.",
@@ -233,13 +196,7 @@ export function checkOptions(flags) {
       "--mysql-timezone is not a time zone. Use the value of: SELECT @@global.time_zone, @@system_time_zone;",
     );
   }
-  let maxRows = 0;
-  if (flags.maxRows !== undefined) {
-    if (!/^\d{1,10}$/.test(flags.maxRows) || Number(flags.maxRows) < 1) {
-      throw new UsageError("--max-rows is a whole number of rows, 1 or more.");
-    }
-    maxRows = Math.min(Number(flags.maxRows), 1_000_000_000);
-  }
+  const maxRows = checkMaxRows(flags.maxRows);
   return {
     file: flags.file,
     host,
@@ -248,9 +205,9 @@ export function checkOptions(flags) {
     php,
     mysql: flags.mysqlTimezone ?? null,
     dims: flags.allDims ? "all" : "basic",
-    reserved: choice(flags.reserved, "reserved"),
-    invalid: choice(flags.invalid, "invalid"),
-    others: choice(flags.others, "others"),
+    reserved: skipOrRename(flags.reserved, "reserved"),
+    invalid: skipOrRename(flags.invalid, "invalid"),
+    others: skipOrRename(flags.others, "others"),
     keep: flags.keep,
     keepFile: flags.keepFile ?? null,
     keepFirst: Boolean(flags.keepFirst),
@@ -261,49 +218,8 @@ export function checkOptions(flags) {
   };
 }
 
-/**
- * A text from the dump, safe to print: control characters and bidirectional overrides become
- * `?`, so a hostile dump cannot move the cursor or hide text in the terminal.
- */
-export function safe(text) {
-  return String(text ?? "").replace(/[\p{Cc}\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, "?");
-}
-
-const n = (value) => Number(value).toLocaleString("en-US");
-const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}...` : text);
-
-/** One argument for a shell command line. */
-function shellArg(arg) {
-  return /^[A-Za-z0-9_\-.,:/=@%+]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
-}
-
 /** The command to run again: the same arguments, without --report (its file exists now). */
-export function againCommand(argv) {
-  const out = [];
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--report") {
-      i++;
-      continue;
-    }
-    if (a.startsWith("--report=") || a === "--") continue;
-    out.push(shellArg(a));
-  }
-  return `npm run import:yourls -- ${out.join(" ")}`;
-}
-
-/** The file as text chunks. Each chunk's bytes go to `onBytes` first (the fingerprint). */
-async function* readChunks(path, onBytes) {
-  const decoder = new TextDecoder("utf-8");
-  for await (const buffer of createReadStream(path, { highWaterMark: READ_CHUNK })) {
-    const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-    if (onBytes) await onBytes(bytes);
-    const text = decoder.decode(bytes, { stream: true });
-    if (text) yield text;
-  }
-  const rest = decoder.decode();
-  if (rest) yield rest;
-}
+export const againCommand = (argv) => commandAgain("import:yourls", argv);
 
 /** Reads the dump once: the dry run and the fingerprint of the same bytes. */
 async function readDryRun(path, settings, context, rowsPerDay) {
@@ -316,171 +232,7 @@ async function readDryRun(path, settings, context, rowsPerDay) {
 }
 
 // ---------------------------------------------------------------------------------------
-// The database
-
-const prep = (db, s) => db.prepare(s.sql).bind(...s.params);
-
-/** The ID of the D1 database in wrangler.jsonc (binding DB). */
-function databaseOf(config) {
-  const entry = (config.d1_databases ?? []).find((d) => d.binding === "DB");
-  return { id: String(entry?.database_id ?? ""), name: String(entry?.database_name ?? "") };
-}
-
-/**
- * True when the database has the schema that this importer writes: `write_usage.api_rows`
- * (migration 0008) is its newest column. SQLite keeps the columns of a table, also the added
- * ones, in the table's SQL text. A database of an older CLCK would fail later with a raw
- * SQL error ("no such column"), so the import stops before its first statement.
- */
-async function schemaIsCurrent(db) {
-  const row = await db
-    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'write_usage'")
-    .first();
-  return /\bapi_rows\b/.test(String(row?.sql ?? ""));
-}
-
-/** The local D1 database of `wrangler dev`, with wrangler's own local runtime. */
-export async function openLocalD1({ configPath, persistPath }) {
-  const { getPlatformProxy } = await import("wrangler");
-  const proxy = await getPlatformProxy({
-    configPath,
-    persist: persistPath ? { path: persistPath } : true,
-    // Never a remote binding: --local writes only to the database on this computer.
-    remoteBindings: false,
-  });
-  return { db: proxy.env.DB, close: () => proxy.dispose() };
-}
-
-/**
- * The database to read and write: the local D1 with --local, the D1 `query` API with the
- * token, or null (a dry run without a token makes no API call).
- */
-async function openDatabase(o, ctx) {
-  const { deps, config, token } = ctx;
-  if (o.local) {
-    const local = await (deps.openLocal ?? openLocalD1)({
-      configPath: deps.configPath,
-      persistPath: deps.localPersistPath,
-    });
-    const tables = await local.db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'import_runs'")
-      .first();
-    if (!tables) {
-      await local.close();
-      throw new Stop("The local database has no CLCK tables. Run npm run db:migrate:local first.");
-    }
-    if (!(await schemaIsCurrent(local.db))) {
-      await local.close();
-      throw new Stop(
-        "The local database is from an older version of CLCK. Run npm run db:migrate:local first.",
-      );
-    }
-    return { ...local, remote: false, label: "the local database of wrangler dev" };
-  }
-  if (!token) return null;
-  const database = databaseOf(config);
-  if (!database.id || database.id === PLACEHOLDER_DATABASE) {
-    throw new Stop(
-      "wrangler.jsonc has no database ID (d1_databases, binding DB). Run npm run setup first.",
-    );
-  }
-  const text = (v) => (typeof v === "string" ? v.trim() : "");
-  let accountId =
-    text(config.account_id) ||
-    text(config.vars?.CF_ACCOUNT_ID) ||
-    text(deps.env.CLOUDFLARE_ACCOUNT_ID);
-  if (!accountId) {
-    const accounts = await listAccounts(createCf(token, { fetch: deps.fetch }));
-    if (accounts.length !== 1) {
-      throw new Stop(
-        "The token can see more than one account. Set account_id in wrangler.jsonc, or run npm run setup.",
-      );
-    }
-    accountId = accounts[0].id;
-  }
-  const db = createD1Rest(token, {
-    accountId,
-    databaseId: database.id,
-    fetch: deps.fetch,
-    ...(deps.d1 ?? {}),
-  });
-  if (!(await checkParamTypes(db))) {
-    throw new Stop(
-      "The D1 API did not bind a number as a number. The import compares numbers in its statements, so it stops here. Nothing was written. Please open an issue.",
-    );
-  }
-  if (!(await schemaIsCurrent(db))) {
-    throw new Stop(
-      "The database in Cloudflare is from an older version of CLCK. Run npm run deploy first. It applies the database migrations. Nothing was written.",
-    );
-  }
-  return {
-    db,
-    close: async () => {},
-    remote: true,
-    accountId,
-    label: `the D1 database ${safe(database.name || database.id)} in Cloudflare`,
-  };
-}
-
-async function readDomain(db, host) {
-  const domain = await prep(db, domainByHostnameStatement(host)).first();
-  if (!domain) {
-    throw new Stop(
-      `${host} is not a domain in CLCK. Add it in the admin first: Domains and API > Add a domain.`,
-    );
-  }
-  return {
-    id: Number(domain.id),
-    hostname: String(domain.hostname),
-    caseSensitive: domain.case_sensitive === 1,
-  };
-}
-
-/** The links of the domain, for the dry run: slug, destination, source, deleted. */
-async function readExisting(db, domainId) {
-  const out = new Map();
-  let after = "";
-  for (;;) {
-    const page = (await prep(db, existingLinksStatement(domainId, after, EXISTING_PAGE)).all())
-      .results;
-    for (const l of page) {
-      out.set(String(l.slug), {
-        destination: String(l.destination),
-        source: String(l.source),
-        deleted: l.deleted === 1,
-      });
-    }
-    if (page.length < EXISTING_PAGE) return out;
-    after = String(page[page.length - 1].slug);
-  }
-}
-
-// ---------------------------------------------------------------------------------------
 // The report
-
-function table(io, header, rows) {
-  const all = [header, ...rows].map((r) => r.map((c) => clip(safe(c ?? "-"), 40)));
-  const widths = header.map((_, i) => Math.max(...all.map((r) => r[i].length)));
-  for (const r of all)
-    io.print(
-      `    ${r
-        .map((c, i) => c.padEnd(widths[i]))
-        .join("  ")
-        .trimEnd()}`,
-    );
-}
-
-function list(io, title, capped, line) {
-  if (capped.total === 0) return;
-  io.print(`${title}: ${n(capped.total)}`);
-  for (const item of capped.items.slice(0, LIST_MAX)) io.print(`  - ${line(item)}`);
-  if (capped.total > LIST_MAX) {
-    io.print(
-      `  ... and ${n(capped.total - LIST_MAX)} more. The CSV report (--report) lists every link.`,
-    );
-  }
-}
 
 const BLOCKER_HELP = {
   php_time_zone: "Pass --php-timezone with a name such as UTC.",
@@ -629,17 +381,6 @@ export function printReport(io, report, { noDailyLimit = false } = {}) {
 // ---------------------------------------------------------------------------------------
 // The command
 
-/** Prints only texts without the token. */
-function guardIo(io, token) {
-  if (!token) return io;
-  const clean = (text) => String(text).split(token).join("[token]");
-  return {
-    ...io,
-    print: (text = "") => io.print(clean(text)),
-    warn: (text) => io.warn(clean(text)),
-  };
-}
-
 /** The keywords of --keep and --keep-file. */
 function keepList(o) {
   const out = [...o.keep];
@@ -689,38 +430,6 @@ function runSettings(settings, maxRows) {
   };
 }
 
-function stopMessage(stop) {
-  switch (stop.problem) {
-    case "clear_needed":
-      return "This domain now holds the clicks of another import. Run the command again to see what it does.";
-    case "not_open":
-      return "This import was stopped, because another import of this domain started (in the admin or on the command line). Run the command again to start a new one.";
-    case "no_run":
-      return "The import run is gone. Run the command again.";
-    default:
-      return `The import stopped (${stop.problem}).`;
-  }
-}
-
-/** A text that ends with a period. */
-const sentence = (text) => (/[.!?]$/.test(text) ? text : `${text}.`);
-
-function d1Message(error) {
-  switch (error.kind) {
-    case "timeout":
-    case "network":
-      return `${error.message} The last batch may or may not be written. Run the same command again: the import goes on where it stopped, and it never adds a link or a click twice.`;
-    case "query":
-      return `D1 refused a statement: ${sentence(error.message)} Nothing of that batch was written. The import stopped. Run the same command again to go on.`;
-    case "invalid_token":
-      return "Cloudflare does not accept the token in CLOUDFLARE_API_TOKEN. Use your setup token (docs/setup.md, The setup token).";
-    case "permission":
-      return `Cloudflare refused: ${sentence(error.message)} The setup token needs the permission D1 Edit (docs/setup.md, The setup token).`;
-    default:
-      return `${sentence(error.message)} Nothing more was sent. Run the same command again later.`;
-  }
-}
-
 /**
  * Runs the importer. Returns the exit code: 0 when it is done (or the dry run is done), 2 when
  * the write budget of the day stopped it (run it again after 00:00 UTC), 1 for a problem.
@@ -732,13 +441,14 @@ export async function runImport(argv, deps) {
   const io = guardIo(deps.io, token);
   const now = deps.now ?? (() => Date.now());
   let session = null;
+  let o = null;
   try {
     const flags = parseImportArgs(argv);
     if (flags.help) {
       io.print(USAGE);
       return 0;
     }
-    const o = checkOptions(flags);
+    o = checkOptions(flags);
     if (!existsSync(o.file) || !statSync(o.file).isFile()) {
       throw new UsageError(`--file: ${safe(o.file)} is not a file.`);
     }
@@ -822,20 +532,18 @@ export async function runImport(argv, deps) {
     }
 
     // What can be written today.
+    // The kind saves one read of the run for each links batch. The gate checks it in SQL.
     const scope = (runId) => ({
       db: session.db,
       config: { d1WriteBudget: limits.d1WriteBudget, maxClicksPerDay: limits.maxClicksPerDay },
       now: now(),
       domainId: domain.id,
       runId,
+      kind: "yourls",
     });
-    let budget = null;
-    if (session) {
-      const state = await readRunState(scope(0));
-      const usage = await prep(session.db, usageReadStatement(dayOf(now()))).first();
-      const open = await prep(session.db, openRunStatement(domain.id, fingerprint)).first();
-      budget = { state, usage, open };
-    }
+    const budget = session
+      ? await readBudget(scope(0), await readOpenRun(session.db, domain.id, fingerprint, "yourls"))
+      : null;
 
     if (o.dryRun) {
       io.print("");
@@ -852,6 +560,10 @@ export async function runImport(argv, deps) {
 
     if (report.blockers.length > 0)
       throw new Stop("Nothing was written. Fix the points above, then run the command again.");
+
+    // One open run that writes for a domain (Q131): another file or other settings wait
+    // until the open run is finished or stopped. Nothing is written.
+    await refuseOtherOpenRun(session.db, domain, fingerprint, "yourls", session.local);
 
     // 3. What the import does, and the typed domain name.
     const { state, open } = budget;
@@ -882,27 +594,14 @@ export async function runImport(argv, deps) {
       );
     }
     const left = printBudget(io, limits, budget, o.maxRows, report.writes.rows, now(), source);
-    if (deployed && !sameLimits(limits, deployed)) {
-      throw new Stop(
-        "Nothing was written. The import checks its limit with the numbers of wrangler.jsonc, so they must be the numbers of the Worker. Make them the same: run npm run deploy, or change the vars in wrangler.jsonc. Then run the command again.",
-      );
-    }
-    if (left <= 0) {
-      throw new Stop(
-        `Today's limit is reached. Nothing was written. Run the same command again after ${new Date(nextMidnight(now())).toISOString()} (00:00 UTC):\n  ${againCommand(argv)}`,
-        2,
-      );
-    }
+    checkDeployedLimits(limits, deployed);
+    checkLeft(left, now(), againCommand(argv));
     io.print("");
-    if (!io.interactive) {
-      throw new Stop(
-        "Run this command in a terminal: it asks you to type the domain name before it writes. There is no --yes. Nothing was written.",
-      );
-    }
-    io.print(`Nothing is written until you type the domain name. Press Ctrl+C to stop.`);
-    if (!(await io.typed(o.host))) {
-      throw new Stop("The name did not match. Nothing was written.");
-    }
+    await askDomainName(
+      io,
+      o.host,
+      "Nothing is written until you type the domain name. Press Ctrl+C to stop.",
+    );
 
     // 4. The run: the audit event first, then the run row (or the open run goes on). Over the
     // API, the rollback of a failed batch is checked first (scripts/lib/d1-rest.mjs).
@@ -930,13 +629,9 @@ export async function runImport(argv, deps) {
     const runId = Number(run.id);
     const step = () => scope(runId);
 
-    const stopForBudget = async (error, wrote) => {
-      if (wrote) await pauseRun(step());
-      return new Stop(
-        `Today's limit is reached. The import wrote what fits today and stopped.\nRun the same command again after ${new Date(error.retryAt ?? nextMidnight(now())).toISOString()} (00:00 UTC). It goes on where it stopped:\n  ${againCommand(argv)}`,
-        2,
-      );
-    };
+    const stopForBudget = (error, wrote) => budgetStop(step(), error, wrote, againCommand(argv));
+    const stopText = (error) =>
+      stopMessage(error, { host: o.host, kindName: "YOURLS", local: o.local });
 
     // 5. Remove the numbers of another import first (the typed name above covers it).
     if (needsClear) {
@@ -1003,7 +698,7 @@ export async function runImport(argv, deps) {
     } catch (error) {
       if (error instanceof ImportStop) {
         if (error.problem === "budget") throw await stopForBudget(error, true);
-        throw new Stop(stopMessage(error));
+        throw new Stop(stopText(error));
       }
       throw error;
     } finally {
@@ -1019,218 +714,29 @@ export async function runImport(argv, deps) {
     io.print(
       `  Links created: ${n(summary.links.created)}. Already imported: ${n(summary.links.matched)}. Kept as CLCK links: ${n(summary.links.kept)}. Refused: ${n(summary.links.refused)}.`,
     );
+    const notSent = summary.linkBatches - summary.linkBatchesSent;
+    if (notSent > 0) {
+      io.print(
+        `  ${count(notSent, "batch of links was", "batches of links were")} not sent again: every link in them is imported already, with the same numbers.`,
+      );
+    }
     io.print(`  Rows written by this import (all of its runs): ${n(final.rows_written ?? 0)}.`);
     io.print(
       "Check a few links in the admin, then point the domain to CLCK (docs/setup.md, Import from YOURLS).",
     );
     return 0;
   } catch (error) {
-    if (error instanceof UsageError) {
-      io.warn(error.message);
-      io.warn("Run npm run import:yourls -- --help to see the options.");
-      return 1;
-    }
-    if (error instanceof Stop) {
-      io.warn(error.message);
-      return error.code;
-    }
-    if (error instanceof D1RestError) {
-      io.warn(d1Message(error));
-      return 1;
-    }
-    if (error instanceof ImportStop) {
-      io.warn(stopMessage(error));
-      return 1;
-    }
-    if (error instanceof CfError) {
-      io.warn(
-        error.kind === "invalid_token"
-          ? "Cloudflare does not accept the token in CLOUDFLARE_API_TOKEN."
-          : `Cloudflare refused: ${error.message}`,
-      );
-      return 1;
-    }
-    io.warn(error instanceof Error ? error.message : String(error));
-    return 1;
+    return errorExit(io, error, {
+      script: "import:yourls",
+      stopText: (stop) =>
+        stopMessage(stop, { host: o?.host ?? "", kindName: "YOURLS", local: Boolean(o?.local) }),
+    });
   } finally {
     await session?.close();
   }
 }
 
-/**
- * Writes one batch of links of the importer core, as the admin import route does: each link
- * goes through the link rules (shared/importers/link-row.ts), and the links that pass are
- * written by writeLinkBatch() of src/importers/write.ts. Returns one result for each link, in
- * order, with the slug as it was sent.
- */
-export async function writeCheckedLinks(step, links, linksEnd, caseSensitive) {
-  // The ranges that the admin route accepts for a batch (src/routes/admin-api/import.ts).
-  const whole = (v, max) => Number.isSafeInteger(v) && v >= 0 && v <= max;
-  for (const link of links) {
-    if (!whole(link.created_at, step.now + 86_400_000)) {
-      throw new Stop(
-        `The date of the link ${safe(link.slug)} is not valid, or later than tomorrow. Check the time zones. Nothing of this batch was written.`,
-      );
-    }
-    if (!whole(link.imported_click_offset, 1e15)) {
-      throw new Stop(
-        `The click counter of the link ${safe(link.slug)} is not valid. Nothing of this batch was written.`,
-      );
-    }
-  }
-  const checked = links.map((link) => ({
-    sent: link.slug,
-    check: checkImportLink(link, caseSensitive),
-  }));
-  const slugs = new Set();
-  for (const { check } of checked) {
-    if (!check.ok) continue;
-    if (slugs.has(check.link.slug))
-      throw new Stop("A slug is twice in a batch. Nothing of it was written.");
-    slugs.add(check.link.slug);
-  }
-  const ok = checked.flatMap(({ check }) => (check.ok ? [check.link] : []));
-  const written = ok.length > 0 ? await writeLinkBatch(step, ok, linksEnd, null) : [];
-  const bySlug = new Map(written.map((r) => [r.slug, r]));
-  return checked.map(({ sent, check }) => {
-    if (!check.ok) {
-      return {
-        slug: sent,
-        id: null,
-        status: "refused",
-        code: check.code,
-        field: check.field,
-        message: check.message,
-      };
-    }
-    const r = bySlug.get(check.link.slug);
-    return { slug: sent, id: r?.id ?? null, status: r?.status ?? "kept" };
-  });
-}
-
-/** The import batches need D1 to roll back a failed batch. Checked once, before the first write. */
-async function ensureRollback(db) {
-  if (!(await checkBatchRollback(db, randomBytes(8).toString("hex")))) {
-    throw new Stop(
-      "The D1 API did not roll back a batch whose second statement failed. The budget check of the import needs that, so it writes nothing. Please open an issue.",
-    );
-  }
-}
-
-const sameLimits = (a, b) =>
-  a.d1WriteBudget === b.d1WriteBudget && a.maxClicksPerDay === b.maxClicksPerDay;
-
-/**
- * The limit vars of the deployed Worker, or null when they cannot be read. One GET of the
- * Worker's settings with the setup token (its documented permission Workers Scripts Edit
- * covers the read). A var that the Worker does not have is its default, as in the Worker.
- * It only reads, and any problem gives null: the caller then says that it could not compare.
- */
-export async function readDeployedLimits(token, accountId, config, fetchImpl) {
-  const name = String(config.vars?.WORKER_NAME || config.name || "").trim();
-  if (!/^[A-Za-z0-9_-]{1,63}$/.test(name) || !/^[0-9a-f]{32}$/i.test(String(accountId))) {
-    return null;
-  }
-  try {
-    const cf = createCf(token, { fetch: fetchImpl });
-    const { result } = await cf.get(`/accounts/${accountId}/workers/scripts/${name}/settings`);
-    if (!Array.isArray(result?.bindings)) return null;
-    const vars = {};
-    for (const b of result.bindings) {
-      if (b?.type === "plain_text" && typeof b.name === "string" && typeof b.text === "string") {
-        vars[b.name] = b.text;
-      }
-    }
-    const read = readConfig(vars);
-    return { d1WriteBudget: read.d1WriteBudget, maxClicksPerDay: read.maxClicksPerDay };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Prints what the import can write today, and where its limits come from. Returns the rows
- * that it can write (Infinity for no limit).
- */
-function printBudget(io, limits, budget, maxRows, rows, at, source) {
-  const { state, usage, open } = budget;
-  const today = formatDay(dayOf(at));
-  let runMax = maxRows;
-  if (open) {
-    let stored = 0;
-    try {
-      stored = Number(JSON.parse(open.settings)?.maxRowsPerDay) || 0;
-    } catch {
-      stored = 0;
-    }
-    if (stored !== maxRows) {
-      io.print(
-        stored > 0
-          ? `This import started with --max-rows ${n(stored)}. That limit stays for it.`
-          : "This import started without --max-rows. It stays without one.",
-      );
-    }
-    runMax = stored;
-  }
-  const imported = Number(usage?.import_rows ?? 0);
-  const used =
-    Number(usage?.click_rows ?? 0) +
-    imported +
-    Number(usage?.cron_rows ?? 0) +
-    Number(usage?.api_rows ?? 0);
-  let left =
-    limits.d1WriteBudget === 0 ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(state.allowed));
-  if (runMax > 0) left = Math.min(left, Math.max(0, runMax - imported));
-  if (limits.d1WriteBudget === 0) {
-    io.print("D1_WRITE_BUDGET is 0 (Workers Paid plan): the import has no daily limit of its own.");
-  } else {
-    io.print(
-      `Today (${today} UTC): the write budget is ${n(limits.d1WriteBudget)} rows. Clicks, imports, the daily job, and the APIs used ${n(used)}.`,
-    );
-  }
-  io.print(
-    `These limits come from wrangler.jsonc on this computer: D1_WRITE_BUDGET=${limits.d1WriteBudget}, MAX_CLICKS_PER_DAY=${limits.maxClicksPerDay}.`,
-  );
-  if (source.local) {
-    io.print("With --local, they are not compared with a deployed Worker.");
-  } else if (!source.deployed) {
-    io.warn(
-      "The command could not read the vars of the deployed Worker, so it cannot compare them. If the Worker runs with other numbers, the import uses the wrong limit. If you changed wrangler.jsonc, run npm run deploy first.",
-    );
-  } else if (sameLimits(limits, source.deployed)) {
-    io.print("The deployed Worker has the same limits.");
-  } else {
-    io.warn(
-      `The deployed Worker has D1_WRITE_BUDGET=${source.deployed.d1WriteBudget}, MAX_CLICKS_PER_DAY=${source.deployed.maxClicksPerDay}. wrangler.jsonc on this computer has other numbers.`,
-    );
-  }
-  if (runMax > 0) io.print(`This import writes at most ${n(runMax)} rows a day.`);
-  if (Number.isFinite(left)) {
-    io.print(
-      `The import can write about ${n(left)} rows today (after the reserve for the admin, the clicks and the link password checks that can still come today, and the daily job).`,
-    );
-    if (left < rows) {
-      io.print(
-        "That is less than the import needs. It stops at the limit. Then run the same command again after 00:00 UTC. It goes on where it stopped.",
-      );
-    }
-  }
-  return left;
-}
-
-function isMain() {
-  if (!process.argv[1]) return false;
-  try {
-    return (
-      pathToFileURL(realpathSync(process.argv[1])).href ===
-      pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href
-    );
-  } catch {
-    return false;
-  }
-}
-
-if (isMain()) {
+if (isMain(import.meta.url)) {
   const io = createIo();
   const code = await runImport(process.argv.slice(2), {
     env: process.env,

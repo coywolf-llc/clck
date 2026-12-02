@@ -420,6 +420,92 @@ describe("rows read on a domain with many links", () => {
 });
 
 /**
+ * The rows that a links batch of a CSV or Bitly import reads through the admin route
+ * (docs/plan-phase-5.md, Task 5). "Under 150 rows for each statement" cannot hold for a batch
+ * of 100 links: the read of the link state alone reads 2 rows for each link of the batch. So
+ * the rule for an import batch is the one of Task 1: no statement reads more at 5,000 links
+ * than at 100 links, beyond a small constant (`GROWTH`, an index level), and each statement
+ * reads under `BATCH_STATEMENT_ROWS`. A statement that walked the links of the domain would
+ * read about 5,000 rows more at 5,000 links, and fail both.
+ */
+describe("rows read by an import batch on a domain with many links (Phase 5)", () => {
+  const GROWTH = 10;
+  const BATCH_STATEMENT_ROWS = 3_000;
+
+  /**
+   * A batch of 100 links (50 matched with a new count and a new date, 50 new with 3 tags
+   * each, "Add tags to links that exist") on a domain with `size` CSV links, each with one
+   * tag. Returns the rows that each statement of the request read.
+   */
+  async function readsAt(size: number): Promise<{ sql: string; rowsRead: number }[]> {
+    await resetDb();
+    owner = await setupOwner();
+    domainId = (await env.DB.prepare("SELECT id FROM domains WHERE is_primary = 1").first<number>(
+      "id",
+    )) as number;
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+       INSERT INTO links (domain_id, slug, destination, status_code, source, import_kind,
+         created_at, updated_at)
+       SELECT ?1, 's' || i, 'https://example.com/' || i, 301, 'csv-import', 'csv', i, i FROM n`,
+    )
+      .bind(domainId, size)
+      .run();
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO link_totals (domain_id, link_id, sort_clicks) SELECT domain_id, id, 0 FROM links",
+      ),
+      env.DB.prepare(
+        "INSERT INTO link_tags (domain_id, link_id, tag) SELECT domain_id, id, 'old' FROM links",
+      ),
+    ]);
+    const now = Date.now();
+    const run = await env.DB.prepare(
+      `INSERT INTO import_runs (domain_id, kind, source, status, fingerprint, settings,
+         links_total, totals_total, created_at, updated_at)
+       VALUES (?1, 'csv', 'admin', 'running', ?2, ?3, 100, 0, ?4, ?4) RETURNING id`,
+    )
+      .bind(domainId, "a".repeat(64), JSON.stringify({ clicks: "import", addTags: true }), now)
+      .first<number>("id");
+    const links = Array.from({ length: 100 }, (_, i) => {
+      const n = i < 50 ? i + 1 : i;
+      return {
+        slug: i < 50 ? `s${n}` : `new${n}`,
+        destination: `https://example.com/${n}`,
+        title: null,
+        created_at: Date.UTC(2026, 0, 2),
+        imported_click_offset: 2,
+        tags: ["a", "b", "c"],
+      };
+    });
+    meter = readMeter();
+    const r = await call("POST", `/admin/api/domains/${domainId}/import/runs/${run}/links`, {
+      start: 0,
+      links,
+    });
+    const text = await r.res.text();
+    expect(r.res.status, `${r.log}\n${text}`).toBe(200);
+    const results = (JSON.parse(text) as { results: { status: string }[] }).results;
+    expect(results.filter((x) => x.status === "matched")).toHaveLength(50);
+    expect(results.filter((x) => x.status === "created")).toHaveLength(50);
+    return meter.log.map((l) => ({ sql: l.sql, rowsRead: l.rowsRead }));
+  }
+
+  it("does not read more at 5,000 links than at 100, and no statement walks the domain", async () => {
+    const small = await readsAt(100);
+    const large = await readsAt(5_000);
+    expect(large.map((s) => s.sql)).toEqual(small.map((s) => s.sql));
+    const log = large.map((s) => `${String(s.rowsRead).padStart(6)} ${s.sql}`).join("\n");
+    large.forEach((s, i) => {
+      expect(s.rowsRead - (small[i]?.rowsRead ?? 0), `${s.sql}\n${log}`).toBeLessThanOrEqual(
+        GROWTH,
+      );
+      expect(s.rowsRead, `${s.sql}\n${log}`).toBeLessThan(BATCH_STATEMENT_ROWS);
+    });
+  });
+});
+
+/**
  * The rows that the tag filter of the links list reads (review finding C1). D1 counts every
  * row that a statement visits, and the account has a limit of rows read for each day: 5
  * million on the Workers Free plan. At the limit no query runs, so every redirect fails

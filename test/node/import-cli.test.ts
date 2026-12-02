@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
 // @ts-expect-error plain JavaScript module without types
 import * as cli from "../../scripts/import-yourls.mjs";
@@ -35,6 +35,10 @@ import { LINK_RULE_CASES } from "../fixtures/link-rules";
  * statements and their answers are real. `--local` writes to a local D1 database, and one test
  * compares it with an import of the same dump through the Worker's admin API.
  */
+
+// Each local D1 and each run of the CLI starts a process. A slow CI runner can take more than
+// the default 5 seconds for a test (or 10 for a hook).
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 const HOST = "links.example.com";
 const TOKEN = "setup-token-SECRET-0123456789abcdef";
@@ -599,6 +603,30 @@ describe("import through the D1 query API", () => {
       expect(writes(api.calls)).toEqual([]);
     }
     expect(await rows(d1.db, "SELECT * FROM import_runs")).toEqual([]);
+    expect(await rows(d1.db, "SELECT * FROM links")).toEqual([]);
+  });
+
+  it("writes nothing while another import of the domain is open (Q131, Phase 5)", async () => {
+    // A CSV import that is not finished, of another file.
+    await d1.db
+      .prepare(
+        `INSERT INTO import_runs (domain_id, kind, source, status, fingerprint, settings,
+           links_total, links_done, created_at, updated_at)
+         VALUES (?1, 'csv', 'admin', 'paused', ?2, '{}', 40, 12, 0, 0)`,
+      )
+      .bind(domainId, "c".repeat(64))
+      .run();
+    const before = await rows(d1.db, "SELECT * FROM import_runs");
+    const api = fakeD1Api(d1.db);
+    const res = await runCli(ARGS, { token: TOKEN, fetch: api.fetch, answers: [HOST] });
+    expect(res.code, res.text()).toBe(1);
+    expect(res.text()).toContain(`Another import of ${HOST} is open (run`);
+    expect(res.text()).toContain("csv, 12 of 40 links");
+    expect(res.text()).toContain("Nothing was written.");
+    expect(res.text()).not.toContain("[asked to type");
+    expect(writes(api.calls)).toEqual([]);
+    expect(await rows(d1.db, "SELECT * FROM import_runs")).toEqual(before);
+    expect(await rows(d1.db, "SELECT * FROM auth_events")).toEqual([]);
     expect(await rows(d1.db, "SELECT * FROM links")).toEqual([]);
   });
 

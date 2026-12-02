@@ -374,6 +374,25 @@ describe("schema", () => {
     }
   });
 
+  it("links.import_kind has no CHECK list and no index, and a new link has NULL (Q130)", async () => {
+    const row = await env.DB.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'links'",
+    ).first<{ sql: string }>();
+    expect(row?.sql).toMatch(/\bimport_kind TEXT\b/);
+    expect(row?.sql).not.toMatch(/CHECK\s*\(\s*import_kind\b/i);
+    const indexes = await env.DB.prepare(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'links'",
+    ).all<{ name: string; sql: string | null }>();
+    expect(indexes.results.filter((i) => /import_kind/.test(i.sql ?? ""))).toEqual([]);
+    const a = await seedDomain({ hostname: "a.example" });
+    const id = await seedLink(a, "x", "https://example.com/");
+    expect(
+      await env.DB.prepare("SELECT import_kind FROM links WHERE domain_id = ? AND id = ?")
+        .bind(a, id)
+        .first(),
+    ).toEqual({ import_kind: null });
+  });
+
   it("a bio item is a short link or a URL, never both and never neither", async () => {
     const a = await seedDomain({ hostname: "a.example" });
     const link = await seedLink(a, "x", "https://example.com/");

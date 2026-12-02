@@ -1,7 +1,6 @@
-import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
-import type { ExistingLink, LinkWriteResult } from "../../../shared/importers/types";
+import type { ImportKind, LinkWriteResult } from "../../../shared/importers/types";
 import type { DetectResult } from "../../../shared/importers/yourls/detect";
 import type { YourlsChoices, YourlsSettings } from "../../../shared/importers/yourls/index";
 import {
@@ -9,42 +8,117 @@ import {
   type DryRunReport,
   REASON_TEXT,
 } from "../../../shared/importers/yourls/report";
-import { ApiError, apiFetch, errorMessage } from "../api/client";
+import { apiFetch, errorMessage } from "../api/client";
 import { TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, Field } from "../components/forms";
 import { PageHeading } from "../components/page";
 import { TableWrap } from "../components/table";
 import type { DryRunDone, WriteRequest } from "../import/engine";
-import { ImportFailure, ImportSession } from "../import/worker-client";
-import { useApp } from "../state";
+import { type DomainInfo, useApp } from "../state";
+import { LinksImport } from "./import/LinksImport";
+import {
+  Count,
+  count,
+  DomainSelect,
+  downloadText,
+  failureOf,
+  type ImportState,
+  ImportSteps,
+  Issue,
+  loadExisting,
+  NO_FILE,
+  n,
+  OPEN,
+  OpenRunNote,
+  type Progress,
+  ProgressNote,
+  type RunView,
+  SkipOrRename,
+  SourceChoice,
+  StopDialog,
+  size,
+  stopImportRun,
+  time,
+  timeZones,
+  useImportSession,
+} from "./import/shared";
 
 /**
- * YOURLS import (Import.dc.html, docs/plan-phase-2.md Task 12). Owner only.
+ * The import screen (Import.dc.html, docs/plan-phase-2.md Task 12, docs/plan-phase-5.md
+ * Task 6). Owner only. Step 1 is the source: a YOURLS database dump (this file), or a Bitly
+ * export or a CSV file (./import/LinksImport.tsx). The YOURLS steps are the ones of Phase 2.
  *
- * The dump is read and parsed in this browser, in a Web Worker: the file is never uploaded,
+ * The file is read and parsed in this browser, in a Web Worker: the file is never uploaded,
  * so its IP address columns never leave the computer. The dry run writes nothing. Nothing is
  * written before the owner selects Import. The import sends links and daily click totals in
  * batches, inside the write budget of the day; when the budget is used up, the owner comes
  * back the next day and selects Resume with the same file.
  */
 
-interface RunView {
-  id: number;
-  status: string;
-  fingerprint: string;
-  settings: Partial<YourlsSettings> & { maxRowsPerDay?: number };
-  linksTotal: number;
-  linksDone: number;
-  totalsTotal: number;
-  totalsDone: number;
-  createdAt: string;
-  updatedAt: string;
+/** The settings of a YOURLS run, as stored. */
+type YourlsRunSettings = Partial<YourlsSettings> & { maxRowsPerDay?: number };
+
+/**
+ * The screen: the domain, the source, and the steps of the source. An open run of another
+ * kind can be continued from here ("Go on with it"): the screen switches to its kind, with
+ * its settings.
+ */
+export function Import() {
+  const { me, active } = useApp();
+  const primary = me.domains.find((d) => d.isPrimary) ?? me.domains[0];
+  const [domainId, setDomainId] = useState<number | undefined>(
+    active === "all" ? primary?.id : active,
+  );
+  const domain = me.domains.find((d) => d.id === domainId) ?? primary;
+  const [source, setSource] = useState<ImportKind>("yourls");
+  /** The open run that the owner chose to go on with: its settings fill the form. */
+  const [goOn, setGoOn] = useState<RunView | null>(null);
+  /** The source changed: the new source step puts the focus back on its radio button. */
+  const [sourceFocus, setSourceFocus] = useState(false);
+  if (!domain) return null;
+  const common: SourceProps = {
+    domain,
+    domains: me.domains,
+    onDomain: (id: number) => {
+      setGoOn(null);
+      setDomainId(id);
+    },
+    onSource: (kind: ImportKind) => {
+      setGoOn(null);
+      setSourceFocus(true);
+      setSource(kind);
+    },
+    onGoOn: (run: RunView) => {
+      setSourceFocus(false);
+      setSource(run.kind);
+      setGoOn(run);
+    },
+    goOn,
+    sourceFocus,
+  };
+  // The heading stays when the source changes: only the steps of the source are new.
+  return (
+    <section class="stack" aria-labelledby="page-title">
+      <PageHeading title="Import links" />
+      {source === "yourls" ? (
+        <YourlsImport key={`yourls-${goOn?.id ?? 0}`} {...common} />
+      ) : (
+        <LinksImport key={`${source}-${goOn?.id ?? 0}`} kind={source} {...common} />
+      )}
+    </section>
+  );
 }
 
-interface ImportState {
-  runs: RunView[];
-  holder: { state: "none" | "import" | "clearing"; runId: number | null };
-  budget: { allowed: number | null; resetsAt: string };
+/** What the import screen of each source gets from the screen. */
+export interface SourceProps {
+  domain: DomainInfo;
+  domains: DomainInfo[];
+  onDomain: (id: number) => void;
+  onSource: (kind: ImportKind) => void;
+  onGoOn: (run: RunView) => void;
+  goOn: RunView | null;
+  /** Put the focus on the checked source radio button when the step appears. */
+  sourceFocus: boolean;
 }
 
 interface Form {
@@ -74,42 +148,8 @@ const DEFAULT_FORM: Form = {
   keep: {},
 };
 
-const STEPS = ["Source", "Settings", "Dry run", "Import", "Verify and cut over"];
 /** Case collision groups that are shown one by one. The others keep their first keyword. */
 const GROUPS_SHOWN = 50;
-const OPEN = new Set(["running", "paused"]);
-
-const n = (value: number) => value.toLocaleString("en-US");
-
-/** A number with the singular or the plural form of a word: "1 link", "2 links". */
-const count = (value: number, one: string, many: string) =>
-  `${n(value)} ${value === 1 ? one : many}`;
-
-function size(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.ceil(bytes / 1024)} KB`;
-  return `${bytes} bytes`;
-}
-
-function time(iso: string): string {
-  return new Date(iso).toLocaleString("en-US", {
-    dateStyle: "medium",
-    timeStyle: "short",
-    timeZone: "UTC",
-  });
-}
-
-/** The time zones of this browser, for the suggestions of the time zone fields. */
-function timeZones(): string[] {
-  try {
-    const list = (Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf?.(
-      "timeZone",
-    );
-    return list && list.length > 0 ? ["UTC", ...list] : ["UTC"];
-  } catch {
-    return ["UTC"];
-  }
-}
 
 /** The settings of the importer from the form, with a choice for every collision group. */
 function settingsOf(form: Form, groups: { slug: string; keywords: string[] }[]): YourlsSettings {
@@ -139,7 +179,7 @@ function settingsOf(form: Form, groups: { slug: string; keywords: string[] }[]):
 
 /** The form of an open run, so the same file and settings give the same fingerprint. */
 function formOf(run: RunView): Form {
-  const s = run.settings;
+  const s = (run.settings ?? {}) as YourlsRunSettings;
   const groups = s.choices?.caseCollisions ?? {};
   const first = Object.values(groups)[0];
   return {
@@ -156,78 +196,38 @@ function formOf(run: RunView): Form {
   };
 }
 
-/** The domain's links for the dry run, page by page. */
-async function loadExisting(domainId: number): Promise<Map<string, ExistingLink>> {
-  const out = new Map<string, ExistingLink>();
-  let after = "";
-  for (;;) {
-    const page = await apiFetch<{
-      links: (ExistingLink & { slug: string })[];
-      next: string | null;
-    }>(`/domains/${domainId}/import/links?after=${encodeURIComponent(after)}`);
-    for (const l of page.links) {
-      out.set(l.slug, { destination: l.destination, source: l.source, deleted: l.deleted });
-    }
-    if (!page.next) return out;
-    after = page.next;
-  }
-}
-
-/** Turns an API error into the failure that the worker passes on. */
-function failureOf(error: unknown): ImportFailure {
-  if (error instanceof ImportFailure) return error;
-  if (error instanceof ApiError) {
-    return new ImportFailure({
-      status: error.status,
-      code: error.code,
-      message: error.message,
-      ...(error.retryAt ? { retryAt: error.retryAt } : {}),
-    });
-  }
-  return new ImportFailure({ status: 0, code: "network", message: errorMessage(error) });
-}
-
 type Outcome =
   | { kind: "done"; links: number }
   | { kind: "budget"; retryAt: string | null }
   | { kind: "cleared" }
   | { kind: "error"; message: string };
 
-interface Progress {
-  label: string;
-  value: number;
-  max: number;
-}
-
-export function Import() {
-  const { me, active, toast } = useApp();
+/** The YOURLS steps (Phase 2). */
+function YourlsImport(props: SourceProps) {
+  const { toast } = useApp();
   const { route } = useLocation();
-  const primary = me.domains.find((d) => d.isPrimary) ?? me.domains[0];
-  const [domainId, setDomainId] = useState<number | undefined>(
-    active === "all" ? primary?.id : active,
-  );
-  const domain = me.domains.find((d) => d.id === domainId) ?? primary;
+  const domain: DomainInfo | undefined = props.domain;
   const [state, setState] = useState<ImportState | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [detected, setDetected] = useState<DetectResult | null>(null);
-  const [form, setForm] = useState<Form>(DEFAULT_FORM);
+  const [form, setForm] = useState<Form>(() =>
+    props.goOn?.kind === "yourls" ? formOf(props.goOn) : DEFAULT_FORM,
+  );
+  const [stopping, setStopping] = useState<RunView | null>(null);
   const [dry, setDry] = useState<DryRunDone | null>(null);
   const [dryKey, setDryKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [reauth, setReauth] = useState(false);
   const [confirm, setConfirm] = useState<null | "before_import" | "remove">(null);
-  const session = useRef<ImportSession | null>(null);
+  const importSession = useImportSession();
   const confirmed = useRef<((typed: string | null) => void) | null>(null);
   const zones = useMemo(timeZones, []);
 
-  const worker = (): ImportSession => {
-    session.current ??= new ImportSession();
-    return session.current;
-  };
-  useEffect(() => () => session.current?.terminate(), []);
+  const worker = importSession.worker;
 
   const loadState = async () => {
     if (!domain) return;
@@ -262,21 +262,26 @@ export function Import() {
     setDetected(null);
     setOutcome(null);
     setProblem(null);
+    setFileError(null);
     if (!chosen) return;
-    if (openRun) setForm(formOf(openRun));
+    // The open YOURLS run goes on with its settings (an open run of another kind does not).
+    const ownOpen = openRun?.kind === "yourls" ? openRun : null;
+    if (ownOpen) setForm(formOf(ownOpen));
     setBusy("detect");
     const w = worker();
     w.onProgress = onReadProgress("Reading the file");
     try {
       const found = await w.detect(chosen);
+      importSession.ok();
       setDetected(found);
-      if (found.prefix !== null && !openRun)
+      if (found.prefix !== null && !ownOpen)
         setForm((f) => ({ ...f, prefix: found.prefix as string }));
       if (found.candidates.length === 0) {
         setProblem("This file has no YOURLS tables. Make the dump with mysqldump.");
       }
     } catch (e) {
-      setProblem(errorMessage(e));
+      // A worker that failed is ended here, so choosing the file again makes a new one.
+      setProblem(importSession.failed(e).message);
     } finally {
       setBusy(null);
       setProgress(null);
@@ -285,7 +290,14 @@ export function Import() {
 
   const runDryRun = async (event?: Event) => {
     event?.preventDefault();
-    if (!file || !domain) return;
+    // The button stays focusable while a step runs (`aria-disabled`), so the guard is here.
+    if (busy !== null || !domain) return;
+    if (!file) {
+      // The button is on before a file is chosen, and says what is missing, at the field.
+      setFileError(NO_FILE);
+      document.getElementById("import-file")?.focus();
+      return;
+    }
     setBusy("dryRun");
     setOutcome(null);
     setProblem(null);
@@ -302,11 +314,12 @@ export function Import() {
       // The key of the settings that this dry run used. A first dry run that finds case
       // collisions blocks the import: the owner checks the choice for each group, and runs
       // the dry run again with it.
+      importSession.ok();
       setDry(result);
       setDryKey(JSON.stringify([domain.id, settings]));
       await loadState();
     } catch (e) {
-      setProblem(errorMessage(e));
+      setProblem(importSession.failed(e).message);
     } finally {
       setBusy(null);
       setProgress(null);
@@ -315,15 +328,7 @@ export function Import() {
 
   const downloadCsv = async () => {
     try {
-      const text = await worker().csv();
-      const url = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "yourls-dry-run.csv";
-      document.body.append(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      downloadText("yourls-dry-run.csv", await worker().csv());
     } catch (e) {
       setProblem(errorMessage(e));
     }
@@ -359,7 +364,12 @@ export function Import() {
     if (f.code === "reauth_required") setReauth(true);
     else if (f.code === "budget_reached")
       setOutcome({ kind: "budget", retryAt: f.retryAt ?? null });
-    else setOutcome({ kind: "error", message: f.message });
+    else {
+      // A worker that failed held the dry run: it is gone, and the next dry run makes a new one.
+      const lost = importSession.failed(e);
+      if (lost.workerLost) setDry(null);
+      setOutcome({ kind: "error", message: lost.message });
+    }
   };
 
   const runImport = async () => {
@@ -485,6 +495,36 @@ export function Import() {
     }
   };
 
+  /** "Stop this import": a fresh session, and the audit row first (on the server). */
+  const stopRun = async () => {
+    const run = stopping;
+    setStopping(null);
+    if (!run || !domain) return;
+    setBusy("stop");
+    setOutcome(null);
+    setReauth(false);
+    try {
+      await stopImportRun(domain.id, run.id);
+      toast("The import is stopped.");
+      // The button had the focus, and it is gone with the run: the heading takes it.
+      document.getElementById("page-title")?.focus();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(null);
+      await loadState();
+    }
+  };
+
+  const goOn = (run: RunView) => {
+    if (run.kind !== "yourls") {
+      props.onGoOn(run);
+      return;
+    }
+    setForm(formOf(run));
+    document.getElementById("import-file")?.focus();
+  };
+
   const signInAgain = async () => {
     try {
       await apiFetch("/auth/sign-out", { body: {} });
@@ -498,26 +538,8 @@ export function Import() {
   const report = current ? dry?.report : null;
 
   return (
-    <section class="stack" aria-labelledby="page-title">
-      <PageHeading title="Import from YOURLS" />
-      <ol class="import-steps" aria-label="Import steps">
-        {STEPS.map((label, i) => (
-          <li
-            class="import-step"
-            key={label}
-            aria-current={i === step ? "step" : undefined}
-            data-done={i < step ? "" : undefined}
-          >
-            <span class="import-step-mark" aria-hidden="true">
-              {i < step ? "✓" : i + 1}
-            </span>
-            <span>
-              {label}
-              {i < step ? <span class="visually-hidden"> (done)</span> : null}
-            </span>
-          </li>
-        ))}
-      </ol>
+    <>
+      <ImportSteps step={step} />
 
       {reauth ? (
         <div class="note warn stack-sm" role="alert">
@@ -535,48 +557,40 @@ export function Import() {
         </p>
       ) : null}
       <OutcomeNote outcome={outcome} />
-      <div role="status" class="stack-sm">
-        {progress ? (
-          <>
-            <label for="import-progress">{progress.label}</label>
-            <progress id="import-progress" value={progress.value} max={progress.max} />
-          </>
-        ) : null}
-      </div>
+      <ProgressNote progress={progress} />
 
-      {state ? (
-        <DomainImport
-          state={state}
+      {openRun ? (
+        <OpenRunNote
+          run={openRun}
+          kind="yourls"
           disabled={disabled}
-          onRemove={removeImported}
-          openRun={openRun}
+          onGoOn={goOn}
+          onStop={setStopping}
         />
       ) : null}
+      {state ? <DomainImport state={state} disabled={disabled} onRemove={removeImported} /> : null}
 
       <div class="import-layout">
         <div class="stack import-main">
           <form class="card stack" onSubmit={runDryRun} noValidate>
             <h2>Source</h2>
-            <div class="field">
-              <label for="import-domain">Import into</label>
-              <select
-                id="import-domain"
-                class="select"
-                value={String(domain?.id ?? "")}
-                disabled={disabled}
-                onChange={(e) => setDomainId(Number((e.currentTarget as HTMLSelectElement).value))}
-              >
-                {me.domains.map((d) => (
-                  <option key={d.id} value={String(d.id)}>
-                    {d.hostname}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <DomainSelect
+              domains={props.domains}
+              value={domain?.id}
+              disabled={disabled}
+              onChange={props.onDomain}
+            />
+            <SourceChoice
+              value="yourls"
+              disabled={disabled}
+              focus={props.sourceFocus}
+              onChange={props.onSource}
+            />
             <Field
               id="import-file"
               label="mysqldump file"
               hint="The file is read in this browser. It is not uploaded."
+              error={fileError}
             >
               {(aria) => (
                 <input
@@ -730,7 +744,11 @@ export function Import() {
               </p>
             </div>
             <div class="cluster">
-              <button type="submit" class="button primary" disabled={disabled || !file}>
+              <button
+                type="submit"
+                class="button primary"
+                aria-disabled={disabled ? "true" : undefined}
+              >
                 {dry ? "Run the dry run again" : "Run the dry run"}
               </button>
               <span class="muted small">The dry run writes nothing.</span>
@@ -828,7 +846,13 @@ export function Import() {
           </p>
         )}
       </TypedConfirmDialog>
-    </section>
+      <StopDialog
+        run={stopping}
+        hostname={domain?.hostname ?? ""}
+        onConfirm={() => void stopRun()}
+        onClose={() => setStopping(null)}
+      />
+    </>
   );
 }
 
@@ -874,26 +898,13 @@ function OutcomeNote(props: { outcome: Outcome | null }) {
   );
 }
 
-/** What the domain holds: an import, a removal that is not finished, or an open run. */
-function DomainImport(props: {
-  state: ImportState;
-  openRun: RunView | null;
-  disabled: boolean;
-  onRemove: () => void;
-}) {
-  const { state, openRun } = props;
+/** What the domain holds: the clicks of a YOURLS import, or a removal that is not finished. */
+function DomainImport(props: { state: ImportState; disabled: boolean; onRemove: () => void }) {
+  const { state } = props;
   const holder = state.runs.find((r) => r.id === state.holder.runId);
-  if (state.holder.state === "none" && !openRun) return null;
+  if (state.holder.state === "none") return null;
   return (
     <div class="card stack-sm">
-      {openRun ? (
-        <p>
-          <strong>An import is not finished</strong> (
-          {openRun.status === "paused" ? "paused" : "running"}, {n(openRun.linksDone)} of{" "}
-          {n(openRun.linksTotal)} links, {n(openRun.totalsDone)} of {n(openRun.totalsTotal)} total
-          rows). Choose the same file, run the dry run with the same settings, and select Resume.
-        </p>
-      ) : null}
       {state.holder.state === "import" ? (
         <p>
           This domain has imported clicks
@@ -903,93 +914,16 @@ function DomainImport(props: {
       {state.holder.state === "clearing" ? (
         <p>A removal of imported clicks is not finished. Select the button to go on.</p>
       ) : null}
-      {state.holder.state !== "none" ? (
-        <div>
-          <button
-            type="button"
-            class="button danger"
-            disabled={props.disabled}
-            onClick={props.onRemove}
-          >
-            Remove imported clicks
-          </button>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function Count(props: { label: string; value: number }) {
-  return (
-    <div class="stat-card">
-      <dt>{props.label}</dt>
-      <dd class="stat-value">{n(props.value)}</dd>
-    </div>
-  );
-}
-
-/** One issue of the dry run: a title, a short text, and the list behind it. */
-function Issue(props: {
-  level: "Conflict" | "Check" | "Info";
-  title: string;
-  detail: ComponentChildren;
-  items?: string[];
-  more?: number;
-  children?: ComponentChildren;
-}) {
-  return (
-    <li class="import-issue">
-      <span
-        class={`badge ${props.level === "Conflict" ? "warn" : props.level === "Check" ? "accent" : ""}`}
-      >
-        {props.level}
-      </span>
-      <div class="stack-sm import-issue-text">
-        <strong>{props.title}</strong>
-        <span class="muted small">{props.detail}</span>
-        {props.items && props.items.length > 0 ? (
-          <details>
-            <summary>Show the list</summary>
-            <ul class="import-list">
-              {props.items.map((item, i) => (
-                <li key={i}>{item}</li>
-              ))}
-            </ul>
-            {props.more ? (
-              <p class="muted small">And {n(props.more)} more in the CSV report.</p>
-            ) : null}
-          </details>
-        ) : null}
+      <div>
+        <button
+          type="button"
+          class="button danger"
+          disabled={props.disabled}
+          onClick={props.onRemove}
+        >
+          Remove imported clicks
+        </button>
       </div>
-      {props.children ? <div class="import-issue-action">{props.children}</div> : null}
-    </li>
-  );
-}
-
-function SkipOrRename(props: {
-  id: string;
-  label: string;
-  value: "skip" | "rename";
-  disabled: boolean;
-  onChange: (value: "skip" | "rename") => void;
-}) {
-  return (
-    <div class="field">
-      <label for={props.id} class="visually-hidden">
-        {props.label}
-      </label>
-      <select
-        id={props.id}
-        class="select"
-        value={props.value}
-        disabled={props.disabled}
-        onChange={(e) =>
-          props.onChange((e.currentTarget as HTMLSelectElement).value as "skip" | "rename")
-        }
-      >
-        <option value="skip">Skip these</option>
-        <option value="rename">Rename with a -1 suffix</option>
-      </select>
     </div>
   );
 }
