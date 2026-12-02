@@ -795,7 +795,7 @@ describe("ending grants", () => {
     const mine = await listUserGrants(env.DB, d1, editor);
     expect(mine).toHaveLength(1);
     expect(mine[0]).toMatchObject({ app_name: "Claude", exchanged: 1, user_email: null });
-    const all = await listDomainGrants(env.DB, d1);
+    const all = (await listDomainGrants(env.DB, d1)).rows;
     expect(all.map((g) => g.user_email).sort()).toEqual([
       "editor@example.com",
       "owner@example.com",

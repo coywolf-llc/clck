@@ -223,9 +223,13 @@ export function DocumentApp(props: { full: boolean; onMade: (name: string) => Pr
 export function ReadAgain(props: {
   app: AppView;
   onDone: () => Promise<void>;
+  /** A request of the save failed: the row reads the app again (it can be off now). */
+  onFailed: () => Promise<void>;
   onCancel: () => void;
 }) {
   const [read, setRead] = useState<DocumentRead | null>(null);
+  // Whether the app is off when the save is done: as it was when this panel opened (F1).
+  const [endDisabled] = useState(props.app.disabled);
   const change = useChange();
   const progress = useProgress();
   const titleId = useId();
@@ -251,7 +255,7 @@ export function ReadAgain(props: {
             hash: doc.hash,
             confirm,
             id: props.app.id,
-            disabled: props.app.disabled,
+            disabled: endDisabled,
           },
         },
         progress.onStep,
@@ -259,6 +263,7 @@ export function ReadAgain(props: {
     });
     progress.clear();
     if (ok) await props.onDone();
+    else await props.onFailed();
   };
 
   const removed = props.app.redirectHosts.filter((h) => !read?.redirectHosts.includes(h));

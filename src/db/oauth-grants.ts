@@ -717,29 +717,93 @@ export function listUserGrants(
   );
 }
 
+/** The grants of one page of the owner's list ("All connected apps"). */
+export const GRANT_PAGE = 100;
+
+/** Where the next page of the owner's list starts: after this user and grant. */
+export interface GrantCursor {
+  userId: number;
+  id: number;
+}
+
 /**
- * Every grant of one domain, with the email address of its user, newest first (the owner's
- * list). It reads the grants that it returns.
+ * One page of the grants of one domain, with the email address of each user (the owner's list;
+ * Phase 6 review, C6): at most `limit` grants after `after`, in the order of the index
+ * `oauth_grants_domain_user`, which is the user and then the grant (oldest first for each
+ * user). So a page reads the rows that it returns, not every grant of the domain: an order by
+ * the time of the approval has no index, and would read and sort them all for each page. One
+ * grant more than `limit` is read to know whether a next page exists.
  */
-export function listDomainGrants(db: D1Database, domainId: number): Promise<GrantListRow[]> {
-  return all<GrantListRow>(
+export async function listDomainGrants(
+  db: D1Database,
+  domainId: number,
+  after: GrantCursor | null = null,
+  limit = GRANT_PAGE,
+): Promise<{ rows: GrantListRow[]; next: GrantCursor | null }> {
+  const take = Math.max(1, Math.min(Math.trunc(limit), GRANT_PAGE));
+  const rows = await all<GrantListRow>(
     db,
     `SELECT ${LIST_COLUMNS}, u.email AS user_email
-     FROM oauth_grants g ${LIST_JOINS}
-     WHERE g.domain_id = ?1
-     ORDER BY g.created_at DESC, g.id DESC`,
+     FROM oauth_grants g INDEXED BY oauth_grants_domain_user ${LIST_JOINS}
+     WHERE g.domain_id = ?1 AND (g.user_id, g.id) > (?2, ?3)
+     ORDER BY g.user_id, g.id
+     LIMIT ?4`,
     domainId,
+    after?.userId ?? 0,
+    after?.id ?? 0,
+    take + 1,
+  );
+  const page = rows.slice(0, take);
+  const last = page[page.length - 1];
+  return {
+    rows: page,
+    next: rows.length > take && last ? { userId: last.user_id, id: last.id } : null,
+  };
+}
+
+/** A grant of the user's own list over every domain: with the hostname of its domain. */
+export interface OwnGrantRow extends GrantListRow {
+  hostname: string;
+}
+
+/**
+ * The grants of one user on every domain that the user can open, newest first ("Connected
+ * apps"; Phase 6 review, F5): one read in place of one request for each domain. The owner has
+ * every domain; another user the domains with a role row (`user_domains`). A grant on a domain
+ * that the user lost is not shown here: it works for nothing, and the owner's list has it. It
+ * reads the user's own grants through the index `oauth_grants_user`, at most
+ * `GRANTS_PER_USER_DOMAIN` on each domain, and no grant of another user.
+ */
+export function listOwnGrants(db: D1Database, userId: number): Promise<OwnGrantRow[]> {
+  return all<OwnGrantRow>(
+    db,
+    `SELECT ${LIST_COLUMNS}, NULL AS user_email, d.hostname
+     FROM oauth_grants g INDEXED BY oauth_grants_user
+       JOIN domains d ON d.id = g.domain_id
+       ${LIST_JOINS}
+     WHERE g.user_id = ?1
+       AND (u.role = 'owner'
+            OR EXISTS (SELECT 1 FROM user_domains m
+                       WHERE m.user_id = ?1 AND m.domain_id = g.domain_id))
+     ORDER BY g.created_at DESC, g.id DESC`,
+    userId,
   );
 }
 
-/** The grants of each app, over every domain (the registry). One read of the grants. */
+/**
+ * The grants of each app, over every domain (the registry). For each app, the count walks the
+ * index `oauth_grants_client_domain` only: it covers the app and the domain, so no row of
+ * `oauth_grants` is read (Phase 6 review, C6: half the rows of the read before).
+ */
 export async function grantCountsByClient(db: D1Database): Promise<Map<number, number>> {
   const rows = await all<{ client_id: number; n: number }>(
     db,
-    `SELECT g.client_id, COUNT(*) AS n FROM domains d JOIN oauth_grants g ON g.domain_id = d.id
-     GROUP BY g.client_id`,
+    `SELECT c.id AS client_id,
+       (SELECT COUNT(*) FROM oauth_grants g INDEXED BY oauth_grants_client_domain
+        WHERE g.client_id = c.id AND g.domain_id IN (SELECT d.id FROM domains d)) AS n
+     FROM oauth_clients c`,
   );
-  return new Map(rows.map((r) => [r.client_id, r.n]));
+  return new Map(rows.filter((r) => r.n > 0).map((r) => [r.client_id, r.n]));
 }
 
 /** The grants that a counted step ends on one domain ("Deletes of many grants"). */
@@ -1011,22 +1075,65 @@ export function deadUserGrantsStatement(db: D1Database, userId: number): D1Prepa
     .bind(userId);
 }
 
+/** The most redirect URIs of grants that one step of a removal names (the rest: next step). */
+export const REDIRECT_STEP_URIS = 200;
+
 /**
- * The ID and the redirect URI of each grant of an app on one domain (the removal of a redirect
- * URI: the code matches each with the loopback rule of `matchRedirectUri()`). Never shown.
+ * Each redirect URI that a grant of an app has, on any domain (the removal of a redirect URI:
+ * the code matches each with the loopback rule of `matchRedirectUri()`). One read of the app's
+ * own grants. Never shown.
  */
-export function grantRedirects(
-  db: D1Database,
-  domainId: number,
-  clientId: number,
-): Promise<{ id: number; redirect_uri: string }[]> {
-  return all<{ id: number; redirect_uri: string }>(
+export async function clientGrantRedirects(db: D1Database, clientId: number): Promise<string[]> {
+  const rows = await all<{ redirect_uri: string }>(
     db,
-    `SELECT g.id, g.redirect_uri FROM oauth_grants g
-     WHERE g.domain_id = ?1 AND g.client_id = ?2 ORDER BY g.id`,
-    domainId,
+    `SELECT DISTINCT g.redirect_uri FROM domains d
+       JOIN oauth_grants g ON g.domain_id = d.id AND g.client_id = ?1`,
     clientId,
   );
+  return rows.map((r) => r.redirect_uri);
+}
+
+/** The first domain with grants of an app that have one of some redirect URIs. */
+export interface DomainRedirectGrants {
+  domain_id: number;
+  hostname: string;
+  /** At most `limit` grants of that domain, oldest ID first. */
+  ids: number[];
+  /** Such grants of the app on every domain. */
+  total: number;
+}
+
+/**
+ * The grants of an app whose redirect URI is one of `uris`, on the first domain that has one
+ * (the lowest ID), in one statement over every domain (Phase 6 review, C5: one D1 call for
+ * each domain was more calls than the Workers Free plan gives a request). Null: no such grant.
+ */
+export async function firstDomainWithRedirects(
+  db: D1Database,
+  clientId: number,
+  uris: readonly string[],
+  limit = GRANT_DELETE_STEP,
+): Promise<DomainRedirectGrants | null> {
+  if (uris.length === 0) return null;
+  const rows = await all<{ id: number; domain_id: number; hostname: string; total: number }>(
+    db,
+    `SELECT g.id, g.domain_id, d.hostname, COUNT(*) OVER () AS total
+     FROM domains d JOIN oauth_grants g ON g.domain_id = d.id AND g.client_id = ?1
+     WHERE g.redirect_uri IN (SELECT value FROM json_each(?2))
+     ORDER BY g.domain_id, g.id
+     LIMIT ?3`,
+    clientId,
+    JSON.stringify(uris),
+    Math.max(1, Math.min(Math.trunc(limit), GRANT_DELETE_STEP)),
+  );
+  const first = rows[0];
+  if (!first) return null;
+  return {
+    domain_id: first.domain_id,
+    hostname: first.hostname,
+    ids: rows.filter((r) => r.domain_id === first.domain_id).map((r) => r.id),
+    total: first.total,
+  };
 }
 
 /*

@@ -1138,6 +1138,8 @@ describe("migrations over a database with data", () => {
       ["oauth_grants_domain_user", "(domain_id, user_id)"],
       ["oauth_grants_client_domain", "(client_id, domain_id)"],
       ["oauth_grants_user", "(user_id)"],
+      // 0021 (review C7): the removal of a user finds the user's usage rows by an index.
+      ["oauth_usage_user", "(user_id)"],
     ]) {
       const row = await env.DB.prepare(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",

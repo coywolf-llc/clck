@@ -37,6 +37,9 @@ function grant(over: Partial<GrantView> = {}): GrantView {
   };
 }
 
+/** A grant of `GET /oauth/grants/mine`: with the hostname of its domain. */
+const mine = (over: Partial<GrantView> = {}) => ({ ...grant(over), hostname: "links.example.com" });
+
 const APP: AppView = {
   id: 3,
   clientId: "clck_app_AAAAAAAAAAAAAAAAAAAAAA",
@@ -78,11 +81,11 @@ const SETTINGS = {
 function ownerRoutes(extra: Record<string, Handler> = {}): Record<string, Handler> {
   return {
     "GET /me": () => ({ body: ME }),
-    "GET /domains/1/oauth/grants?mine=1": () => ({ body: { grants: [grant()], oauth: true } }),
-    "GET /domains/2/oauth/grants?mine=1": () => ({ body: { grants: [], oauth: true } }),
+    "GET /oauth/grants/mine": () => ({ body: { grants: [mine()], oauth: true } }),
     "GET /domains/1/oauth/grants": () => ({
       body: {
         grants: [grant(), grant({ id: 8, userId: 5, userEmail: "ed@example.com" })],
+        next_cursor: null,
         oauth: true,
       },
     }),
@@ -120,16 +123,15 @@ describe("who sees what", () => {
       goTo("/admin/apps");
       const { calls } = mockApi({
         "GET /me": () => ({ body: me }),
-        "GET /domains/1/oauth/grants?mine=1": () => ({
-          body: { grants: [grant({ userId: 5 })], oauth: true },
+        "GET /oauth/grants/mine": () => ({
+          body: { grants: [mine({ userId: 5 })], oauth: true },
         }),
-        "GET /domains/2/oauth/grants?mine=1": () => ({ body: { grants: [], oauth: true } }),
       });
       await openApps();
       await screen.findByText("Claude");
       expect(h2s()).toEqual(["Connected apps"]);
-      // Only the user's own lists were read; no owner route.
-      expect(calls.every((c) => c.path === "/me" || c.path.endsWith("?mine=1"))).toBe(true);
+      // Only the user's own list was read, in one request (review F5); no owner route.
+      expect(calls.map((c) => c.path).sort()).toEqual(["/me", "/oauth/grants/mine"]);
       cleanup();
     }
   });
@@ -181,22 +183,22 @@ describe("connected apps", () => {
   it("says when the role or the app gives less than the approval shows", async () => {
     mockApi({
       "GET /me": () => ({ body: memberMe({ 1: "viewer" }) }),
-      "GET /domains/1/oauth/grants?mine=1": () => ({
+      "GET /oauth/grants/mine": () => ({
         body: {
           grants: [
-            grant({
+            mine({
               id: 1,
               scopes: ["links:read", "stats:read", "links:write"],
               scopesNow: ["links:read", "stats:read"],
               roleLimits: true,
             }),
-            grant({
+            mine({
               id: 2,
               app: { ...grant().app, name: "Closed", members: false },
               appClosed: true,
               scopesNow: [],
             }),
-            grant({ id: 3, app: { ...grant().app, name: "Old" }, state: "ended" }),
+            mine({ id: 3, app: { ...grant().app, name: "Old" }, state: "ended" }),
           ],
           oauth: false,
         },
@@ -219,8 +221,8 @@ describe("connected apps", () => {
     let gone = false;
     const { calls } = mockApi(
       ownerRoutes({
-        "GET /domains/1/oauth/grants?mine=1": () => ({
-          body: { grants: gone ? [] : [grant()], oauth: true },
+        "GET /oauth/grants/mine": () => ({
+          body: { grants: gone ? [] : [mine()], oauth: true },
         }),
         "DELETE /domains/1/oauth/grants/7": () => {
           gone = true;
@@ -259,8 +261,8 @@ describe("connected apps", () => {
     const other = grant({ id: 8, userId: 5, userEmail: "ed@example.com" });
     mockApi(
       ownerRoutes({
-        "GET /domains/1/oauth/grants?mine=1": () => ({
-          body: { grants: gone ? [] : [own], oauth: true },
+        "GET /oauth/grants/mine": () => ({
+          body: { grants: gone ? [] : [{ ...own, hostname: "links.example.com" }], oauth: true },
         }),
         "GET /domains/1/oauth/grants": () => ({
           body: { grants: gone ? [other] : [own, other], oauth: true },
@@ -289,6 +291,93 @@ describe("connected apps", () => {
     const heading = card("Connected apps").querySelector("h2") as HTMLElement;
     expect(heading.getAttribute("tabindex")).toBe("-1");
     expect(document.activeElement).toBe(heading);
+  });
+});
+
+describe("lists that load in parts (F5, C6)", () => {
+  it("keeps the approvals on the page when a later load fails, and shows the error", async () => {
+    let fail = false;
+    mockApi(
+      ownerRoutes({
+        "GET /oauth/grants/mine": () =>
+          fail
+            ? { status: 500, body: { error: { code: "internal", message: "Try again." } } }
+            : { body: { grants: [mine()], oauth: true } },
+        "DELETE /domains/1/oauth/grants/8": () => {
+          fail = true;
+          return { status: 204 };
+        },
+      }),
+    );
+    await openApps();
+    const title = "All connected apps on links.example.com";
+    await waitFor(() => expect(card(title).textContent).toContain("ed@example.com"));
+    // A revoke in the owner's card reads both cards again; the read of this card now fails.
+    fireEvent.click(
+      within(card(title)).getByRole("button", {
+        name: "Revoke Claude on links.example.com for ed@example.com",
+      }),
+    );
+    const dialog = (
+      await screen.findByRole("heading", { name: "Revoke Claude on links.example.com?" })
+    ).closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Revoke" }));
+    const own = card("Connected apps");
+    const alert = await within(own).findByRole("alert");
+    expect(alert.textContent).toBe("The list could not be read again. Try again.");
+    // What was loaded stays.
+    expect(
+      within(own).getByRole("button", { name: "Revoke Claude on links.example.com" }),
+    ).toBeTruthy();
+  });
+
+  it("shows the owner 100 approvals, and the next ones with Show more approvals", async () => {
+    const page = (from: number, n: number) =>
+      Array.from({ length: n }, (_, i) =>
+        grant({ id: from + i, userId: 5, userEmail: `u${from + i}@example.com` }),
+      );
+    let failNext = true;
+    const { calls } = mockApi(
+      ownerRoutes({
+        "GET /domains/1/oauth/grants": () => ({
+          body: { grants: page(1, 100), next_cursor: "5.100", oauth: true },
+        }),
+        "GET /domains/1/oauth/grants?cursor=5.100": () => {
+          if (failNext) {
+            failNext = false;
+            return { status: 500, body: { error: { code: "internal", message: "Try again." } } };
+          }
+          return { body: { grants: page(101, 30), next_cursor: null, oauth: true } };
+        },
+      }),
+    );
+    await openApps();
+    const title = "All connected apps on links.example.com";
+    const rows = () => card(title).querySelectorAll("tbody tr").length;
+    await waitFor(() => expect(rows()).toBe(100));
+    const more = within(card(title)).getByRole("button", { name: "Show more approvals" });
+    expect(card(title).textContent).toContain(
+      "100 shown, in the order of the users. There are more.",
+    );
+    // The next page fails: the error shows, and the 100 stay with the button.
+    fireEvent.click(more);
+    const alert = await within(card(title)).findByRole("alert");
+    expect(alert.textContent).toBe("The next approvals could not be read. Try again.");
+    expect(rows()).toBe(100);
+    fireEvent.click(within(card(title)).getByRole("button", { name: "Show more approvals" }));
+    await waitFor(() => expect(rows()).toBe(130));
+    expect(within(card(title)).queryByRole("alert")).toBeNull();
+    // At the end, the button goes, and a status region says what was added.
+    expect(within(card(title)).queryByRole("button", { name: "Show more approvals" })).toBeNull();
+    const status = [...card(title).querySelectorAll('[role="status"]')].map((e) => e.textContent);
+    expect(status).toContain("30 more shown, 130 in all. That is every approval of this domain.");
+    expect(
+      calls.filter((c) => c.path.startsWith("/domains/1/oauth/grants")).map((c) => c.path),
+    ).toEqual([
+      "/domains/1/oauth/grants",
+      "/domains/1/oauth/grants?cursor=5.100",
+      "/domains/1/oauth/grants?cursor=5.100",
+    ]);
   });
 });
 
@@ -325,6 +414,14 @@ describe("the app registry", () => {
     expect(field.value).toBe(SECRET);
     expect(field.readOnly).toBe(true);
     expect(liveRegionText()).not.toContain(SECRET);
+    // The focus moved to the note of the new secret (Q2): a group whose name has no secret.
+    // Never to the field itself, which a screen reader would read aloud with its value.
+    const note = field.closest(".note") as HTMLElement;
+    await waitFor(() => expect(document.activeElement).toBe(note));
+    expect(note.getAttribute("role")).toBe("group");
+    expect(note.getAttribute("aria-label")).toBe("The client secret is shown below. Copy it now.");
+    expect(note.getAttribute("aria-label")).not.toContain(SECRET);
+    expect(document.activeElement).not.toBe(field);
     expect(form.textContent).toContain("clck_app_NEW");
     expect(calls.find((c) => c.path === "/oauth/apps" && c.method === "POST")?.body).toEqual({
       name: "My tool",
@@ -332,6 +429,96 @@ describe("the app registry", () => {
       confidential: true,
       members: false,
     });
+  });
+
+  it("moves the focus to the row of a new public app, which has no secret (Q2)", async () => {
+    const made = {
+      ...APP,
+      id: 9,
+      name: "Open tool",
+      clientId: "clck_app_OPEN",
+      confidential: false,
+    };
+    let listed = false;
+    mockApi(
+      ownerRoutes({
+        "GET /oauth/apps": () => ({ body: { apps: listed ? [APP, made] : [APP], max: 50 } }),
+        "POST /oauth/apps": () => {
+          listed = true;
+          return { status: 201, body: { app: made, secret: null } };
+        },
+      }),
+    );
+    await openApps();
+    const form = (await screen.findByRole("heading", { name: "Register an app" })).closest(
+      "form",
+    ) as HTMLElement;
+    fireEvent.input(within(form).getByLabelText("Name"), { target: { value: "Open tool" } });
+    fireEvent.input(within(form).getByLabelText("Redirect addresses"), {
+      target: { value: "https://tool.example/cb" },
+    });
+    fireEvent.click(within(form).getByLabelText(/^Public/));
+    fireEvent.click(within(form).getByRole("button", { name: "Register the app" }));
+    const heading = await screen.findByRole("heading", { level: 3, name: /^Open tool/ });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    expect(heading.getAttribute("tabindex")).toBe("-1");
+  });
+
+  it("shows an app as off, and says what to do, when a step of an address change fails (F1)", async () => {
+    // The first request ends approvals and turns the app off; the second one fails.
+    let sent = 0;
+    let disabled = false;
+    const { calls } = mockApi(
+      ownerRoutes({
+        "GET /oauth/apps": () => ({ body: { apps: [{ ...APP, disabled }], max: 50 } }),
+        "PATCH /oauth/apps/3": () => {
+          sent += 1;
+          if (sent === 1) {
+            disabled = true;
+            return { status: 202, body: { done: false, grantsLeft: 3 } };
+          }
+          if (sent === 2) {
+            return {
+              status: 429,
+              body: { error: { code: "budget_reached", message: "No room." } },
+            };
+          }
+          disabled = false;
+          return { body: { app: APP } };
+        },
+      }),
+    );
+    await openApps();
+    const row = await waitFor(() => {
+      const r = card("Apps").querySelector(".app-row") as HTMLElement;
+      expect(r).toBeTruthy();
+      return r;
+    });
+    expect(row.textContent).not.toContain("Disabled");
+    fireEvent.click(within(row).getByRole("button", { name: "Edit Claude" }));
+    const uris = await within(row).findByLabelText("Redirect addresses");
+    fireEvent.input(uris, { target: { value: "https://claude.ai/new" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Save the app" }));
+    // The row was read again: it shows the app as it is on the server now, and why.
+    const note = await within(row).findByText(
+      "The app is off until the change is done. Save the change again, then turn the app on if it should be on.",
+    );
+    expect(note.getAttribute("role")).toBe("status");
+    expect(within(row).getByText("Disabled")).toBeTruthy();
+    expect(row.textContent).toContain("No room.");
+    expect(within(row).getByRole("button", { name: "Enable Claude" })).toBeTruthy();
+    // The form is still open with what was typed. The second try ends as the first one asked:
+    // the app on, not off because the row now shows it off.
+    fireEvent.click(within(row).getByRole("button", { name: "Save the app" }));
+    await waitFor(() => expect(sent).toBe(3));
+    const bodies = calls.filter((c) => c.method === "PATCH").map((c) => c.body);
+    expect(bodies).toEqual([
+      { redirect_uris: ["https://claude.ai/new"], disabled: false },
+      { redirect_uris: ["https://claude.ai/new"], disabled: false },
+      { redirect_uris: ["https://claude.ai/new"], disabled: false },
+    ]);
+    await waitFor(() => expect(row.textContent).not.toContain("The app is off until"));
+    await waitFor(() => expect(within(row).queryByText("Disabled")).toBeNull());
   });
 
   it("ties each error to its field, before and after the server", async () => {
@@ -405,7 +592,12 @@ describe("the app registry", () => {
     expect(
       within(chatgpt as HTMLElement).getByRole("button", { name: /^Read again/ }),
     ).toBeTruthy();
-    const members = within(claude as HTMLElement).getByLabelText("Members may approve it");
+    // Each row names its app in the label of the switch (Q2): no two switches share a name.
+    const members = within(claude as HTMLElement).getByLabelText("Members may approve Claude");
+    expect(
+      within(chatgpt as HTMLElement).getByLabelText("Members may approve ChatGPT"),
+    ).toBeTruthy();
+    expect(screen.getAllByLabelText(/^Members may approve/)).toHaveLength(3);
     expect(
       document.getElementById(members.getAttribute("aria-describedby") ?? "")?.textContent,
     ).toBe(MEMBERS_TEXT);
@@ -422,7 +614,7 @@ describe("the app registry", () => {
       return c;
     });
     const claude = registry.querySelector(".app-row") as HTMLElement;
-    fireEvent.click(within(claude).getByLabelText("Members may approve it"));
+    fireEvent.click(within(claude).getByLabelText("Members may approve Claude"));
     const dialog = (
       await screen.findByRole("heading", { name: "Let members approve Claude?" })
     ).closest("dialog") as HTMLElement;

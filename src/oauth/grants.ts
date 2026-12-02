@@ -10,12 +10,14 @@ import {
   updateClientStatement,
 } from "../db/oauth-clients";
 import {
+  clientGrantRedirects,
   domainsWithClientGrants,
   endGrantSetStatements,
   endUserGrantsStatements,
+  firstDomainWithRedirects,
   GRANT_DELETE_STEP,
   type GrantSet,
-  grantRedirects,
+  REDIRECT_STEP_URIS,
   type UserGrantReads,
 } from "../db/oauth-grants";
 import type { OAuthClientRow } from "../db/types";
@@ -139,26 +141,34 @@ export async function removeAppStep(
   return { done: false, left: Math.max(0, total - n) };
 }
 
-/** The grants of an app on each domain whose redirect URI is one that the change removes. */
+/**
+ * The grants of an app that a change of its redirect URIs ends, on the first domain that has
+ * some: the grants whose redirect URI one of `removed` matches (the loopback rule of
+ * `matchRedirectUri()`) and none of `kept` does. Two D1 calls, whatever the number of domains
+ * (Phase 6 review, C5): the redirect URIs that the app's grants have, and the grants of the
+ * first domain with one of the URIs that go. At most `REDIRECT_STEP_URIS` URIs in one step; a
+ * loopback app can have more (one for each port), and the next step takes the next ones.
+ */
 async function grantsOfRemovedUris(
   db: D1Database,
   app: OAuthClientRow,
   removed: readonly string[],
   kept: readonly string[],
-): Promise<{ domain_id: number; hostname: string; ids: number[] }[]> {
-  const out: { domain_id: number; hostname: string; ids: number[] }[] = [];
-  if (removed.length === 0) return out;
-  for (const domain of await domainsWithClientGrants(db, app.id)) {
-    const ids = (await grantRedirects(db, domain.domain_id, app.id))
-      .filter(
-        (g) =>
-          matchRedirectUri(g.redirect_uri, removed) !== null &&
-          matchRedirectUri(g.redirect_uri, kept) === null,
-      )
-      .map((g) => g.id);
-    if (ids.length > 0) out.push({ domain_id: domain.domain_id, hostname: domain.hostname, ids });
-  }
-  return out;
+): Promise<{ domain_id: number; hostname: string; ids: number[]; left: number } | null> {
+  if (removed.length === 0) return null;
+  const gone = (await clientGrantRedirects(db, app.id)).filter(
+    (uri) => matchRedirectUri(uri, removed) !== null && matchRedirectUri(uri, kept) === null,
+  );
+  const found = await firstDomainWithRedirects(db, app.id, gone.slice(0, REDIRECT_STEP_URIS));
+  if (!found) return null;
+  // With more URIs than one step names, grants are left that this step did not count.
+  const more = gone.length > REDIRECT_STEP_URIS ? 1 : 0;
+  return {
+    domain_id: found.domain_id,
+    hostname: found.hostname,
+    ids: found.ids,
+    left: Math.max(found.total - found.ids.length, more),
+  };
 }
 
 /** A change of an app that the owner asked for, with the state it must end in. */
@@ -188,11 +198,10 @@ export async function changeAppStep(
   const newUris =
     change.redirect_uris === undefined ? oldUris : (JSON.parse(change.redirect_uris) as string[]);
   const removed = oldUris.filter((u) => !newUris.includes(u));
-  const pending = await grantsOfRemovedUris(db, app, removed, newUris);
-  const domain = pending[0];
+  const domain = await grantsOfRemovedUris(db, app, removed, newUris);
   if (domain) {
     const ids = domain.ids.slice(0, GRANT_DELETE_STEP);
-    const left = pending.reduce((sum, d) => sum + d.ids.length, 0) - ids.length;
+    const left = domain.left;
     await runGated(
       db,
       stepStatements(

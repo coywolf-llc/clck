@@ -43,6 +43,13 @@ export interface GrantView {
 interface GrantsAnswer {
   grants: GrantView[];
   oauth: boolean;
+  /** The owner's list: the cursor of the next 100, or null at the end. */
+  next_cursor?: string | null;
+}
+
+/** A grant of `GET /oauth/grants/mine`: with the hostname of its domain. */
+interface OwnGrantView extends GrantView {
+  hostname: string;
 }
 
 const ACCESS: Record<GrantView["resource"], string> = {
@@ -217,29 +224,37 @@ export interface GrantCardProps {
   onRevoked: () => void;
 }
 
-/** "Connected apps": the user's own grants, read for each domain that the user can see. */
+/**
+ * "Connected apps": the user's own grants on every domain that the user can see, in one
+ * request (Phase 6 review, F5). A load that fails shows its error and keeps the list that was
+ * loaded before.
+ */
 export function ConnectedApps(props: GrantCardProps) {
   const { me } = useApp();
-  const [grants, setGrants] = useState<GrantView[] | null>(null);
+  const [grants, setGrants] = useState<OwnGrantView[] | null>(null);
   const [oauthOff, setOauthOff] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const hostname = (id: number) => me.domains.find((d) => d.id === id)?.hostname ?? "";
+  // The hostname comes with each grant, so a domain that is not in the sidebar yet has one.
+  const hostname = (id: number) =>
+    grants?.find((g) => g.domainId === id)?.hostname ??
+    me.domains.find((d) => d.id === id)?.hostname ??
+    "";
 
   const load = async () => {
     try {
-      const answers = await Promise.all(
-        me.domains.map((d) => apiFetch<GrantsAnswer>(`/domains/${d.id}/oauth/grants?mine=1`)),
+      const answer = await apiFetch<{ grants: OwnGrantView[]; oauth: boolean }>(
+        "/oauth/grants/mine",
       );
-      setGrants(answers.flatMap((a) => a.grants));
-      setOauthOff(answers.some((a) => !a.oauth));
+      setGrants(answer.grants);
+      setOauthOff(!answer.oauth);
       setProblem(null);
     } catch (error) {
-      setProblem(errorMessage(error));
+      setProblem(`The list could not be read again. ${errorMessage(error)}`);
     }
   };
   useEffect(() => {
     void load();
-  }, [me.domains, props.version]);
+  }, [props.version]);
   const heading = useRef<HTMLHeadingElement>(null);
   const revoke = useRevoke(props.onRevoked, hostname, heading);
 
@@ -282,28 +297,63 @@ export function ConnectedApps(props: GrantCardProps) {
   );
 }
 
-/** "All connected apps" (the owner): every grant of the active domain, with its user. */
+/**
+ * "All connected apps" (the owner): the grants of the active domain with their users, 100 at a
+ * time (Phase 6 review, C6), in the order of the user and then the approval. "Show more" reads
+ * the next 100. A load that fails shows its error and keeps what is on the page.
+ */
 export function AllConnectedApps(props: GrantCardProps) {
   const { domain } = useApp();
   const [grants, setGrants] = useState<GrantView[] | null>(null);
+  const [next, setNext] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  // Said in a status region that is always on the page.
+  const [said, setSaid] = useState("");
   const hostname = () => domain?.hostname ?? "";
+  // An answer for a domain that is no longer the active one is dropped.
+  const shown = useRef<number | null>(null);
+  shown.current = domain?.id ?? null;
 
-  const load = async () => {
-    if (!domain) return;
+  /** Reads the first page, or with `more` the page after the last grant on the page. */
+  const load = async (more: boolean) => {
+    if (!domain || (more && (next === null || busy))) return;
+    const id = domain.id;
+    setBusy(true);
     try {
-      const answer = await apiFetch<GrantsAnswer>(`/domains/${domain.id}/oauth/grants`);
-      setGrants(answer.grants);
+      const query = more ? `?cursor=${encodeURIComponent(next ?? "")}` : "";
+      const answer = await apiFetch<GrantsAnswer>(`/domains/${id}/oauth/grants${query}`);
+      if (shown.current !== id) return;
+      const all = more ? [...(grants ?? []), ...answer.grants] : answer.grants;
+      setGrants(all);
+      setNext(answer.next_cursor ?? null);
       setProblem(null);
+      if (more) {
+        setSaid(
+          `${answer.grants.length} more shown, ${all.length} in all.${
+            answer.next_cursor ? "" : " That is every approval of this domain."
+          }`,
+        );
+      }
     } catch (error) {
-      setProblem(errorMessage(error));
+      if (shown.current !== id) return;
+      setProblem(
+        more
+          ? `The next approvals could not be read. ${errorMessage(error)}`
+          : `The list could not be read again. ${errorMessage(error)}`,
+      );
+    } finally {
+      setBusy(false);
     }
   };
   useEffect(() => {
     setGrants(null);
+    setNext(null);
+    setSaid("");
+    setProblem(null);
   }, [domain?.id]);
   useEffect(() => {
-    void load();
+    void load(false);
   }, [domain?.id, props.version]);
   const heading = useRef<HTMLHeadingElement>(null);
   const revoke = useRevoke(props.onRevoked, hostname, heading);
@@ -318,7 +368,8 @@ export function AllConnectedApps(props: GrantCardProps) {
       ) : (
         <>
           <p class="muted">
-            Every approval of every user on this domain. A revoke takes the access away at once.
+            Every approval of every user on this domain, 100 at a time, in the order of the users. A
+            revoke takes the access away at once.
           </p>
           {problem || revoke.problem ? (
             <p class="error-text" role="alert">
@@ -340,6 +391,24 @@ export function AllConnectedApps(props: GrantCardProps) {
               onRevoke={revoke.ask}
             />
           )}
+          {grants !== null && next !== null ? (
+            <div class="cluster-sm">
+              <button
+                type="button"
+                class="button"
+                aria-disabled={busy ? "true" : undefined}
+                onClick={() => void load(true)}
+              >
+                Show more approvals
+              </button>
+              <span class="small muted">
+                {grants.length} shown, in the order of the users. There are more.
+              </span>
+            </div>
+          ) : null}
+          <p class="small muted" role="status">
+            {said}
+          </p>
         </>
       )}
       {revoke.dialog}

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { MEMBERS_TEXT } from "../../../../shared/oauth";
 import { apiFetch, apiSteps } from "../../api/client";
 import { CopyButton } from "../../components/copy";
@@ -8,7 +8,7 @@ import { SecretNote } from "../../components/secret";
 import { useApp } from "../../state";
 import { ReadAgain } from "./DocumentApp";
 import { fieldOf, nameProblems, REDIRECT_HINT, uriLines, uriProblems } from "./RegisterApp";
-import { AS_SWITCH, day, useChange, useProgress } from "./shared";
+import { AS_SWITCH, appTitleId, day, UNFINISHED_TEXT, useChange, useProgress } from "./shared";
 
 /**
  * One app of the registry (docs/plan-phase-6.md, "Admin: the Apps screen"): its name, kind,
@@ -39,8 +39,17 @@ export interface AppView {
 
 type Panel = "none" | "edit" | "read";
 
-function EditApp(props: { app: AppView; onDone: () => Promise<void>; onCancel: () => void }) {
+function EditApp(props: {
+  app: AppView;
+  onDone: () => Promise<void>;
+  /** A request of the change failed: the row reads the app again (it can be off now). */
+  onFailed: () => Promise<void>;
+  onCancel: () => void;
+}) {
   const { app } = props;
+  // Whether the app is off when the change is done: as it was when this form opened. A step
+  // that failed leaves the app off, and a second try of this form must not keep it off.
+  const [endDisabled] = useState(app.disabled);
   const [name, setName] = useState(app.name);
   const [uris, setUris] = useState(app.redirectUris.join("\n"));
   const [problems, setProblems] = useState<Problem[]>([]);
@@ -64,8 +73,8 @@ function EditApp(props: { app: AppView; onDone: () => Promise<void>; onCancel: (
     if (name.trim() !== app.name) body.name = name.trim();
     if (lines.join("\n") !== app.redirectUris.join("\n")) {
       body.redirect_uris = lines;
-      // The state of the app when the change is done: as it is now.
-      body.disabled = app.disabled;
+      // The state of the app when the change is done: as it was when the form opened.
+      body.disabled = endDisabled;
     }
     if (Object.keys(body).length === 0) {
       props.onCancel();
@@ -84,6 +93,8 @@ function EditApp(props: { app: AppView; onDone: () => Promise<void>; onCancel: (
     );
     progress.clear();
     if (ok) await props.onDone();
+    // The server may have turned the app off for the steps: show the row as it is now.
+    else await props.onFailed();
   };
 
   return (
@@ -152,8 +163,15 @@ export function AppRow(props: { app: AppView; onChanged: () => Promise<void> }) 
   const [removing, setRemoving] = useState(false);
   const change = useChange();
   const progress = useProgress();
-  const titleId = useId();
+  const titleId = appTitleId(app.id);
   const membersId = `app-${app.id}-members`;
+  // A change of the redirect addresses stopped part way (F1). The server turned the app off
+  // for its steps, so the row says why it is off and what to do.
+  const [unfinished, setUnfinished] = useState(false);
+  const stepFailed = async () => {
+    setUnfinished(true);
+    await props.onChanged();
+  };
 
   const patch = async (body: Record<string, unknown>, done: string) => {
     const ok = await change.run(async () => {
@@ -218,7 +236,7 @@ export function AppRow(props: { app: AppView; onChanged: () => Promise<void> }) 
   return (
     <li class="app-row stack-sm">
       <article class="stack-sm" aria-labelledby={titleId}>
-        <h3 id={titleId} class="cluster-sm">
+        <h3 id={titleId} class="cluster-sm" tabIndex={-1}>
           <bdi>{app.name}</bdi>
           <span class="badge">
             {app.kind === "registered" ? "Registered" : "Allowed by its address"}
@@ -270,7 +288,10 @@ export function AppRow(props: { app: AppView; onChanged: () => Promise<void> }) 
                 else setAsk("members");
               }}
             />
-            Members may approve it
+            {/* The name of the app is in the label: each row has this switch. */}
+            <span>
+              Members may approve <bdi>{app.name}</bdi>
+            </span>
           </label>
           <p id={`${membersId}-text`} class="hint">
             {MEMBERS_TEXT}
@@ -278,6 +299,11 @@ export function AppRow(props: { app: AppView; onChanged: () => Promise<void> }) 
         </div>
         {change.notes}
         {progress.region}
+        {unfinished && app.disabled ? (
+          <p class="note warn" role="status">
+            {UNFINISHED_TEXT}
+          </p>
+        ) : null}
         {secret ? (
           <SecretNote
             id={`app-${app.id}-secret`}
@@ -335,8 +361,10 @@ export function AppRow(props: { app: AppView; onChanged: () => Promise<void> }) 
           <EditApp
             app={app}
             onCancel={() => setPanel("none")}
+            onFailed={stepFailed}
             onDone={async () => {
               setPanel("none");
+              setUnfinished(false);
               toast(`Saved ${app.name}.`);
               await props.onChanged();
             }}
@@ -346,8 +374,10 @@ export function AppRow(props: { app: AppView; onChanged: () => Promise<void> }) 
           <ReadAgain
             app={app}
             onCancel={() => setPanel("none")}
+            onFailed={stepFailed}
             onDone={async () => {
               setPanel("none");
+              setUnfinished(false);
               toast(`Saved the new copy of ${app.name}.`);
               await props.onChanged();
             }}

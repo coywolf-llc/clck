@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import {
   appNameProblem,
   MAX_REDIRECT_URIS,
@@ -11,7 +11,7 @@ import { CopyButton } from "../../components/copy";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../../components/forms";
 import { SecretNote } from "../../components/secret";
 import type { AppView } from "./AppRow";
-import { useChange } from "./shared";
+import { appTitleId, useChange } from "./shared";
 
 /**
  * "Register an app" (docs/plan-phase-6.md, "Apps", Q154, Q156): a name, the exact redirect
@@ -100,14 +100,22 @@ export function RegisterApp(props: { full: boolean; onMade: () => Promise<void> 
       },
     );
     if (ok && answer) {
-      setMade(answer);
       setName("");
       setUris("");
       setConfidential(true);
       setMembers(false);
+      // The list first, so the row of the new app is on the page when the focus moves.
       await props.onMade();
+      setMade(answer);
     }
   };
+
+  // After "Register the app", the focus leaves the form that was just emptied: to the note of
+  // the new secret (which must be copied now), or with no secret to the heading of the new
+  // app's row. The secret note takes the focus itself (`focusOnShow`).
+  useEffect(() => {
+    if (made && !made.secret) document.getElementById(appTitleId(made.app.id))?.focus();
+  }, [made]);
 
   return (
     <form class="stack" noValidate aria-labelledby="register-title" onSubmit={submit}>
@@ -133,6 +141,7 @@ export function RegisterApp(props: { full: boolean; onMade: () => Promise<void> 
               value={made.secret}
               announce="The client secret is shown below. Copy it now."
               copyLabel="Copy secret"
+              focusOnShow
               onDone={() => setMade(null)}
             >
               <p>

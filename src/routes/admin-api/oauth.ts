@@ -29,9 +29,11 @@ import {
 } from "../../db/oauth-clients";
 import {
   approveGrant,
+  type GrantCursor,
   type GrantListRow,
   grantCountsByClient,
   listDomainGrants,
+  listOwnGrants,
   listUserGrants,
   revokeGrant,
 } from "../../db/oauth-grants";
@@ -347,6 +349,18 @@ function checkedScopes(value: unknown, request: CheckedRequest): OAuthScope[] {
   return scopes;
 }
 
+/** The cursor of the owner's list: `<user ID>.<grant ID>` of the last grant of a page. */
+function grantCursor(value: string | undefined): GrantCursor | null {
+  if (value === undefined || value === "") return null;
+  const m = /^([1-9]\d{0,15})\.([1-9]\d{0,15})$/.exec(value);
+  const userId = Number(m?.[1]);
+  const grantId = Number(m?.[2]);
+  if (!m || !Number.isSafeInteger(userId) || !Number.isSafeInteger(grantId)) {
+    throw new ServiceError(400, "invalid_cursor", "The cursor is not valid.", "cursor");
+  }
+  return { userId, id: grantId };
+}
+
 export function oauthRoutes(app: AdminApp): void {
   for (const path of ["/oauth/apps", "/oauth/apps/*", "/oauth/settings"]) {
     app.use(path, requireSession("owner"));
@@ -357,6 +371,8 @@ export function oauthRoutes(app: AdminApp): void {
   // the query of the request: the approve trusts nothing of the read.
   app.use("/oauth/authorization", requireSession());
   app.use("/oauth/authorization/*", requireSession());
+  // "Connected apps": every user with a session reads the user's own approvals.
+  app.use("/oauth/grants/mine", requireSession());
 
   const checkOptions = (c: { env: AppEnv; req: { url: string } }) => ({
     issuer: issuerOrigin(c.env, new URL(c.req.url)),
@@ -447,28 +463,51 @@ export function oauthRoutes(app: AdminApp): void {
   // /domains/:domainId, so the session and the access to the domain of manageRoutes() run
   // first: a domain without a role gets the same 404 as a domain that does not exist (Q44).
   //
-  // `?mine=1`: the user's own grants on the domain, for every member. Without it: every grant
-  // of the domain with the email address of its user, for the owner only.
+  // `?mine=1`: the user's own grants on the domain, for every member (at most 20). Without it:
+  // the grants of the domain with the email address of each user, for the owner only, 100 in
+  // an answer (Phase 6 review, C6). `next_cursor` is the `cursor` of the next page, or null.
+  // The pages are in the order of the user and then the approval, which the index gives: a
+  // page reads the rows that it returns.
   app.get("/domains/:domainId/oauth/grants", async (c) => {
     const session = c.get("session");
     const domain = c.get("domain");
     const mine = c.req.query("mine");
     let rows: GrantListRow[];
+    let next: GrantCursor | null = null;
     if (mine === "1") {
       rows = await listUserGrants(c.env.DB, domain.id, session.user_id);
     } else if (mine === undefined) {
       if (!isOwner(session)) {
         return jsonError(403, "forbidden", "Only the owner sees the apps of every user.");
       }
-      rows = await listDomainGrants(c.env.DB, domain.id);
+      const page = await listDomainGrants(c.env.DB, domain.id, grantCursor(c.req.query("cursor")));
+      rows = page.rows;
+      next = page.next;
     } else {
       throw new ServiceError(400, "invalid_request", "Send mine=1, or nothing.", "mine");
     }
     const now = Date.now();
     return json({
       grants: rows.map((r) => grantView(r, now)),
+      next_cursor: next ? `${next.userId}.${next.id}` : null,
       // Off: no grant works, and they work again when the owner turns it on.
       oauth: await oauthSwitchOn(c.env.DB),
+    });
+  });
+
+  // "Connected apps" in one request (Phase 6 review, F5): the user's own grants on every domain
+  // that the user can open, each with the hostname of its domain. One read, which names the
+  // user of the session: no request for each domain, so one failed request cannot hide every
+  // approval. A grant of another user is never in it.
+  app.get("/oauth/grants/mine", async (c) => {
+    const now = Date.now();
+    const [rows, oauth] = await Promise.all([
+      listOwnGrants(c.env.DB, c.get("session").user_id),
+      oauthSwitchOn(c.env.DB),
+    ]);
+    return json({
+      grants: rows.map((r) => ({ ...grantView(r, now), hostname: r.hostname })),
+      oauth,
     });
   });
 

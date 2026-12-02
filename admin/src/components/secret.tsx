@@ -21,22 +21,37 @@ export function SecretNote(props: {
   announce: string;
   copyLabel: string;
   onDone: () => void;
+  /**
+   * Moves the focus to the note when it shows, for a note that appears far from the control
+   * that made it. The focus goes to the note (a group with `announce` as its name), never to the
+   * field: a screen reader reads a focused field aloud, value and all. The field is the next
+   * stop of the Tab key.
+   */
+  focusOnShow?: boolean;
   /** The text of the note, above the field. */
   children: ComponentChildren;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (props.focusOnShow && props.value) box.current?.focus();
+  }, [props.value, props.focusOnShow]);
   const [said, setSaid] = useState("");
   // Each new value empties the live region and fills it again a moment later, so a second
   // secret is announced too. The note is moved into view.
   useEffect(() => {
-    const announce = props.value ? props.announce : "";
+    // With the focus on the note, its name says it: the live region would say it two times.
+    const announce = props.value && !props.focusOnShow ? props.announce : "";
     setSaid("");
     const timer = setTimeout(() => setSaid(announce), 50);
     box.current?.scrollIntoView?.({ block: "nearest" });
     return () => clearTimeout(timer);
   }, [props.value, props.announce]);
   return (
-    <div class="note ok stack-sm" ref={box}>
+    <div
+      class="note ok stack-sm"
+      ref={box}
+      {...(props.focusOnShow ? { tabIndex: -1, role: "group", "aria-label": props.announce } : {})}
+    >
       <p role="status" class="visually-hidden">
         {said}
       </p>

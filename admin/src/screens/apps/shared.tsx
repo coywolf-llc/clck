@@ -8,6 +8,17 @@ import { ApiError, apiFetch, errorMessage } from "../../api/client";
  * screen"): the note of an old session, the run of an owner's change, a switch, and dates.
  */
 
+/** The ID of the heading of an app's row in the registry: the focus goes there. */
+export const appTitleId = (appId: number) => `app-${appId}-title`;
+
+/**
+ * The note of an app that a change of its redirect addresses left off (Phase 6 review, F1): the
+ * server turns the app off before it ends the approvals of a removed address, and turns it on
+ * again only when the change is done.
+ */
+export const UNFINISHED_TEXT =
+  "The app is off until the change is done. Save the change again, then turn the app on if it should be on.";
+
 /** `switch` on a checkbox: a switch in Safari, a checkbox in other browsers (Bio.tsx). */
 export const AS_SWITCH = { switch: true } as object;
 

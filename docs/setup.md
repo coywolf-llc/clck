@@ -539,7 +539,7 @@ A rollback changes only the Worker: its code, its secrets, and its variables. Th
 | `clck-schema-0011` or later | Only what later updates added. A version before `clck-schema-0016` has no daily limit for wrong link passwords and no shared lock for the links of a group. A version before `clck-schema-0017` does not check link-in-bio URLs that were saved before you set the Safe Browsing key. A version before `clck-schema-0018` has no Bitly or CSV import and no report views, and its YOURLS import ends an open Bitly or CSV import with its first batch, without a word: finish or stop such an import before you roll back. A version before `clck-schema-0020` has no apps, and does not know which links apps made (see below). | `rollback` |
 | Before `clck-schema-0011`, or no mark | All link rules, see below. | `rollback`, then `turn off link rules` |
 
-A version from before apps (before `clck-schema-0020`) has no approval screen, no `/api/mcp`, and no app tokens: every app gets `401` until the next `npm run deploy`, and the approvals stay. It does not know `app_hold`, so its checks run sends health requests to the links that apps made, also to a link whose destination a model chose. Before such a rollback, list those links with the setup token in `CLOUDFLARE_API_TOKEN` (the command only reads):
+A version from before apps (before `clck-schema-0020`) has no approval screen, no `/api/mcp`, and no app tokens: every app gets `401` until the next `npm run deploy`, and the approvals stay. It does not know `app_hold`, so its checks run sends health requests to the links that apps made, also to a link whose destination a model chose. On such a version, you also cannot remove a user who has an app approval, or a domain that has app approvals: the removal fails until the next `npm run deploy`, and nothing is removed. Before such a rollback, list those links with the setup token in `CLOUDFLARE_API_TOKEN` (the command only reads):
 
 ```sh
 npx wrangler d1 execute DB --remote --command "SELECT d.hostname, l.slug, l.destination FROM links l JOIN domains d ON d.id = l.domain_id WHERE l.app_hold = 1 AND l.deleted_at IS NULL"
@@ -1185,7 +1185,7 @@ Register an app when its own settings take a client ID, for example claude.ai wi
 In the row of the app:
 
 - **Make a new secret** makes a new secret, shown one time. The old one stops at once.
-- **Edit** changes the name and the redirect addresses. A removed address ends the approvals that were made with it. The app is off while they end, and is on again after.
+- **Edit** changes the name and the redirect addresses. A removed address ends the approvals that were made with it. The app is off while they end, and is on again when the change is done. More than 100 such approvals take a few requests, which the admin sends for you. When one of these requests fails, for example because the day's write budget has no room (`429`), the approvals that ended stay ended, the addresses are not changed yet, and the app stays off. The row then shows **Disabled** and "The app is off until the change is done. Save the change again, then turn the app on if it should be on." Select **Save the app** again. If you closed the form, make the change again, and then select **Enable**.
 - **Disable** stops every approval of the app at once, and nobody can approve it. The approvals stay. **Enable** turns it on again.
 - **Remove** asks you to type the name of the app. Every approval of the app ends, then the app is gone.
 
@@ -1202,7 +1202,7 @@ Some apps, for example an AI tool that you add with only the address of the AI t
 
 CLCK reads the document only when you ask, through the one sender of outside requests: 5 seconds and 5 KB at most, and no redirect is followed. It keeps that copy, and never reads the document again by itself. An app that was allowed by its address has no secret, so the approval screen shows the warning for it.
 
-When the app changes its redirect addresses, sign-in fails with "The app sent an address that it did not register". Then select **Read again** in the row of the app. The screen shows the hosts of your copy and the hosts of the document now. Type the host of the document, and select **Save the new copy**.
+When the app changes its redirect addresses, sign-in fails with "The app sent an address that it did not register". Then select **Read again** in the row of the app. The screen shows the hosts of your copy and the hosts of the document now. Type the host of the document, and select **Save the new copy**. When an address is gone from the document, the approvals that were made with it end, as for **Edit**: the app is off while they end, and when a request fails, the row shows **Disabled** until you save the new copy again.
 
 ### Members may approve
 
@@ -1222,11 +1222,11 @@ When you turn it off, the approvals of members stop at once and cannot refresh. 
 In **Apps**:
 
 - **Connected apps** (every user) lists your own approvals on each of your domains: the app, the domain, **API** or **AI tools (MCP)**, the scopes, when you approved it, when it was last used, and when it ends. A note shows when your role now gives less than the approval, when the app is no longer open to members, or when the owner disabled it.
-- **All connected apps** (the owner) lists the approvals of every user on the domain that is chosen in the sidebar, with the email address of each user.
+- **All connected apps** (the owner) lists the approvals of every user on the domain that is chosen in the sidebar, with the email address of each user. It shows 100 at a time, in the order of the users, and **Show more approvals** reads the next 100.
 
 **Revoke** asks first, then ends the approval at once. Its tokens stop working. A revoke needs no new sign-in: it only takes access away. The audit log records who revoked it.
 
-The approvals of an app, a user, a role, or a domain that you remove end with it, counted in the day's write budget. When the budget has no room, the change is refused (`429`), and nothing changes. The approvals of a user or a role end in one request. An app or a domain with more than 100 approvals takes a few requests. The admin sends them for you and shows how many are left. When an approval arrives while a removal runs, nothing is written and the admin sends the request again.
+The approvals of an app, a user, a role, or a domain that you remove end with it, counted in the day's write budget. When the budget has no room, the request is refused (`429`), and that request changes nothing. The approvals of a user or a role end in one request. An app or a domain with more than 100 approvals takes a few requests. The admin sends them for you and shows how many are left. What the earlier requests did stays: the approvals that ended, and an app that was turned off for the removal or for a change of its addresses. When an approval arrives while a removal runs, nothing is written and the admin sends the request again.
 
 ## Connect an app or a hosted AI tool
 
@@ -2228,7 +2228,7 @@ If you update without the check and such a link exists, `npm run deploy` stops a
 
 The new Worker was not sent, and the old Worker goes on with every link. The failed migration changed nothing. Delete the link as above, and run `npm run deploy` again.
 
-The update to apps applies two migrations before the deploy: `0019_reserved_check.sql` (the check above, which leaves nothing behind) and `0020_oauth.sql`. The second one adds three tables (`oauth_clients`, `oauth_grants`, `oauth_usage`) and two columns: `write_usage.oauth_units` (`0` on every row) and `links.app_hold` (NULL on every link). No row of `links` is rewritten. It adds no variable, no secret, and no Cron Trigger, and `npm install` adds one package for the tests only (`oauth4webapi`), none that the Worker or the admin uses. After the update, every switch of [Apps (OAuth)](#apps-oauth) is off, so nothing new answers: `/.well-known/*`, `/api/oauth/*`, and `/api/mcp` return `404` until you turn them on. When you connect a tool for the first time, read [Checks after the update with apps and the AI tools endpoint](#checks-after-the-update-with-apps-and-the-ai-tools-endpoint).
+The update to apps applies three migrations before the deploy: `0019_reserved_check.sql` (the check above, which leaves nothing behind), `0020_oauth.sql`, and `0021_oauth_usage_user.sql` (one index on the new table `oauth_usage`, so that the removal of a user reads only that user's rows). The second one adds three tables (`oauth_clients`, `oauth_grants`, `oauth_usage`) and two columns: `write_usage.oauth_units` (`0` on every row) and `links.app_hold` (NULL on every link). No row of `links` is rewritten. It adds no variable, no secret, and no Cron Trigger, and `npm install` adds one package for the tests only (`oauth4webapi`), none that the Worker or the admin uses. After the update, every switch of [Apps (OAuth)](#apps-oauth) is off, so nothing new answers: `/.well-known/*`, `/api/oauth/*`, and `/api/mcp` return `404` until you turn them on. When you connect a tool for the first time, read [Checks after the update with apps and the AI tools endpoint](#checks-after-the-update-with-apps-and-the-ai-tools-endpoint).
 
 **Each version has a mark.** `npm run deploy` gives each new version of the Worker a tag with the number of its last migration, for example `clck-schema-0018`. `npm run cf -- versions list` shows it. A rollback reads it: see [Roll back](#roll-back).
 
