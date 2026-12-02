@@ -18,6 +18,11 @@
  *   names the `limit` that fits, so `next_cursor` never skips a link. The script adds no sentence of its own around the data. An API error is a
  *   result with `isError: true`, its HTTP status, its code, and its message (cut, escaped).
  *
+ * - A host can narrow the list further with `allow` (the hosted endpoint: the scopes of the
+ *   grant and the role of its user, Phase 6). The script lists the tools of its switches.
+ * - A value of the answer whose type is not the type of the tool's `outputSchema` makes the
+ *   result an error, `bad_answer`, before anything is shaped (Phase 5 review, round B).
+ *
  * No runtime API. The REST client and the call limit are injected (api.ts).
  */
 
@@ -28,8 +33,8 @@ import {
   type ApiRequest,
   type CallLimiter,
 } from "./api.ts";
-import { checkValue, isObject, type JsonSchema } from "./check.ts";
-import { cleanMessage, cutText, escapeJsonText, shapeResult } from "./text.ts";
+import { checkValue, isObject, type JsonSchema, typeProblem } from "./check.ts";
+import { cleanMessage, cutText, escapeJsonText, project, shapeResult } from "./text.ts";
 
 /** What `shapeResult` needs of a tool. */
 type Shape = Pick<ToolDefinition, "outputSchema" | "page">;
@@ -59,9 +64,18 @@ export interface ToolListing {
   annotations: ToolAnnotations;
 }
 
-interface ToolDefinition extends ToolListing {
+/** The REST scope that a tool's request needs (`links:read`, `stats:read`, `links:write`). */
+export type ToolScope = "links:read" | "stats:read" | "links:write";
+
+/** What a tool needs to be listed: its switch and its scope. */
+export interface ToolAccess {
+  name: string;
   /** The switch that the tool needs, or null for a read tool. */
   needs: keyof ToolSwitches | null;
+  scope: ToolScope;
+}
+
+interface ToolDefinition extends ToolListing, ToolAccess {
   /** The request of a call, from arguments that passed the schema. */
   request(args: Record<string, unknown>): ApiRequest;
   /**
@@ -599,6 +613,7 @@ const TOOLS: readonly ToolDefinition[] = [
     outputSchema: linkPage,
     annotations: READ,
     needs: null,
+    scope: "links:read",
     page: "links",
     request(args) {
       const search = typeof args.q === "string" && args.q.trim() !== "";
@@ -624,6 +639,7 @@ const TOOLS: readonly ToolDefinition[] = [
     outputSchema: oneLink,
     annotations: READ,
     needs: null,
+    scope: "links:read",
     request: (args) => ({ method: "GET", path: `/links/${Number(args.id)}` }),
   },
   {
@@ -639,6 +655,7 @@ const TOOLS: readonly ToolDefinition[] = [
     outputSchema: linkReport,
     annotations: READ,
     needs: null,
+    scope: "stats:read",
     request: (args) => ({
       method: "GET",
       path: `/links/${Number(args.id)}/stats`,
@@ -653,6 +670,7 @@ const TOOLS: readonly ToolDefinition[] = [
     outputSchema: domainReport,
     annotations: READ,
     needs: null,
+    scope: "stats:read",
     request: (args) => ({ method: "GET", path: "/stats", query: text(args, ["from", "to"]) }),
   },
   {
@@ -663,6 +681,7 @@ const TOOLS: readonly ToolDefinition[] = [
     outputSchema: templates,
     annotations: READ,
     needs: null,
+    scope: "links:read",
     request: () => ({ method: "GET", path: "/utm-templates" }),
   },
   {
@@ -678,6 +697,7 @@ const TOOLS: readonly ToolDefinition[] = [
       openWorldHint: false,
     },
     needs: "write",
+    scope: "links:write",
     request: (args) => ({ method: "POST", path: "/links", body: { ...args } }),
   },
   {
@@ -693,6 +713,7 @@ const TOOLS: readonly ToolDefinition[] = [
       openWorldHint: false,
     },
     needs: "update",
+    scope: "links:write",
     request: (args) => ({
       method: "PATCH",
       path: `/links/${Number(args.id)}`,
@@ -704,8 +725,21 @@ const TOOLS: readonly ToolDefinition[] = [
 /** The names of every tool, in the order of `tools/list`. */
 export const TOOL_NAMES: readonly string[] = TOOLS.map((t) => t.name);
 
-function enabled(switches: ToolSwitches): ToolDefinition[] {
-  return TOOLS.filter((t) => t.needs === null || switches[t.needs]);
+/** The switch and the scope of a tool, or null for a name that is not a tool. */
+export function toolAccess(name: string): ToolAccess | null {
+  const t = TOOLS.find((x) => x.name === name);
+  return t ? { name: t.name, needs: t.needs, scope: t.scope } : null;
+}
+
+function enabled(
+  switches: ToolSwitches,
+  allow: ((tool: ToolAccess) => boolean) | undefined,
+): ToolDefinition[] {
+  return TOOLS.filter(
+    (t) =>
+      (t.needs === null || switches[t.needs]) &&
+      (allow === undefined || allow({ name: t.name, needs: t.needs, scope: t.scope })),
+  );
 }
 
 function listing(t: ToolDefinition): ToolListing {
@@ -767,6 +801,22 @@ function dataResult(body: unknown, tool: Shape, secrets: readonly string[]): Too
       secrets,
     );
   }
+  // A value of a field with a fixed form must have the type of the output schema. Only the
+  // fields of the schema are read; a wrong type is never passed on, also not cut. The two
+  // fields that only shapeResult sets are dropped from the answer, so they are not checked.
+  const projected = project(body, tool.outputSchema) as Record<string, unknown>;
+  delete projected.truncated;
+  delete projected.truncated_fields;
+  const wrong = typeProblem(tool.outputSchema, projected);
+  if (wrong !== null) {
+    return errorResult(
+      {
+        code: "bad_answer",
+        message: `The answer of the API has a value of the wrong type at ${wrong}.`,
+      },
+      secrets,
+    );
+  }
   const shaped = shapeResult(body, tool.outputSchema, {
     clean: (text) => redact(text, secrets),
     page: tool.page,
@@ -807,6 +857,12 @@ export interface ToolHostOptions {
   api: ApiClient;
   limiter: CallLimiter;
   switches: ToolSwitches;
+  /**
+   * Narrows the tools of the switches further: a tool is listed and can be called only when
+   * this returns true. The hosted endpoint passes the scopes of the grant and the role of its
+   * user (docs/plan-phase-6.md, "Tools"). The script passes none.
+   */
+  allow?: (tool: ToolAccess) => boolean;
   /** Texts that no result may contain, such as the token. */
   secrets: readonly string[];
 }
@@ -822,7 +878,7 @@ export interface ToolHost {
 }
 
 export function createToolHost(options: ToolHostOptions): ToolHost {
-  const tools = enabled(options.switches);
+  const tools = enabled(options.switches, options.allow);
   const byName = new Map(tools.map((t) => [t.name, t]));
   return {
     tools: tools.map(listing),
@@ -839,14 +895,14 @@ export function createToolHost(options: ToolHostOptions): ToolHost {
       signal.throwIfAborted();
       if (!limit.ok) {
         const error: Record<string, unknown> = { code: limit.code, message: limit.message };
-        if (limit.code === "call_limit") error.retry_after_seconds = limit.retryAfterSeconds;
+        if ("retryAfterSeconds" in limit) error.retry_after_seconds = limit.retryAfterSeconds;
         return errorResult(error, options.secrets);
       }
       // 3. The request.
       let answer: ApiAnswer;
       const request = tool.request(args);
       try {
-        answer = await options.api.request(request, signal);
+        answer = await options.api.request(request, signal, { tool: tool.name, args });
       } catch (err) {
         signal.throwIfAborted();
         if (err instanceof ApiFailure) {

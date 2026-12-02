@@ -117,6 +117,55 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("the MCP core in the Worker runtime (Phase 6, Task 9)", () => {
+  it("loads every file of shared/mcp/ and runs a session and the HTTP rules", async () => {
+    const modules = await Promise.all([
+      import("../../shared/mcp/api"),
+      import("../../shared/mcp/check"),
+      import("../../shared/mcp/http"),
+      import("../../shared/mcp/lines"),
+      import("../../shared/mcp/protocol"),
+      import("../../shared/mcp/text"),
+      import("../../shared/mcp/tools"),
+    ]);
+    for (const m of modules) expect(Object.keys(m).length).toBeGreaterThan(0);
+    const [, , http, , protocol] = modules;
+    const session = protocol.createSession({
+      host: createToolHost({
+        api: { request: async () => ({ status: 200, body: {} }) },
+        limiter: open,
+        switches: { write: false, update: false },
+        secrets: [],
+      }),
+    });
+    const list = (await session.receive(
+      { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      { legacyVersion: "2025-11-25" },
+    )) as { result: { tools: unknown[] } };
+    expect(list.result.tools).toHaveLength(5);
+    const name = `=?base64?${btoa("get_link")}?=`;
+    expect(http.decodeHeaderValue(name)).toBe("get_link");
+    const headers = new Headers({
+      "MCP-Protocol-Version": "2026-07-28",
+      "Mcp-Method": "tools/call",
+      "Mcp-Name": name,
+    });
+    const message = {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "get_link",
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+        },
+      },
+    };
+    expect(http.requestForm(message, headers)).toMatchObject({ ok: true, form: "modern" });
+  });
+});
+
 describe("the MCP tools against the Worker", () => {
   it("a token of another domain gets 403 through a read tool and a write tool (section 17)", async () => {
     const tokA = await token(aId, ["links:read", "links:write", "stats:read"]);

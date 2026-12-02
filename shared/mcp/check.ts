@@ -206,3 +206,31 @@ export function checkValue(schema: JsonSchema, value: unknown, path = "arguments
   }
   return null;
 }
+
+/**
+ * The first value of an answer whose type is not the type of its schema, as its place, or null
+ * when every value has its type (Phase 5 review, round B, open question 2). Only `type` is
+ * checked, never an enum, a length, or a format, so a new value of the API still passes. Only
+ * the keys that the schema names are walked (and the items of a list), so the walk is as deep as
+ * the schema. A place is the keys and the item numbers, which come from the schema and the
+ * answer's lists only.
+ */
+export function typeProblem(schema: JsonSchema, value: unknown, path = "result"): string | null {
+  const types = schema.type === undefined ? null : ([] as string[]).concat(schema.type as string);
+  if (types && !types.some((t) => typeMatches(t, value))) return path;
+  if (Array.isArray(value) && isObject(schema.items)) {
+    for (let i = 0; i < value.length; i++) {
+      const problem = typeProblem(schema.items as JsonSchema, value[i], `${path}[${i}]`);
+      if (problem) return problem;
+    }
+  } else if (isObject(value) && isObject(schema.properties)) {
+    const props = schema.properties as Record<string, JsonSchema>;
+    for (const key of Object.keys(props)) {
+      const sub = props[key];
+      if (!sub || !Object.hasOwn(value, key)) continue;
+      const problem = typeProblem(sub, value[key], `${path}.${key}`);
+      if (problem) return problem;
+    }
+  }
+  return null;
+}
