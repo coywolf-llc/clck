@@ -16,7 +16,9 @@ import { api, type Owner, PRIMARY, setupOwner } from "./helpers/request";
  *
  * The seeded domain: 5,000 links, 90 days of totals (1,000 links with clicks each day,
  * five breakdown rows for each), `link_totals` for every link, the daily job done up to
- * yesterday, and 3,000 raw clicks today. Each call is measured with `meta.rows_read`.
+ * yesterday, and 3,000 raw clicks today. The first 11 links are one destination group: a
+ * main link and 10 channel links (docs/plan-phase-3.md, Task 5). Each call is measured with
+ * `meta.rows_read`.
  */
 
 const LINKS = 5_000;
@@ -47,7 +49,13 @@ const BUDGET = {
   listByClicks: 2_500,
   dashboard: 3_500,
   linkAnalytics30: 2_500,
+  /** Link analytics of a link in a group of 11 links, with the group part (Task 5). */
+  linkGroup30: 3_500,
 };
+
+/** The links of the seeded group: the main link and its 10 channel links. */
+const GROUP_SIZE = 11;
+const GROUP_ID = 4_242;
 
 /** The rows that the sorted query alone may read for a page of 50 (51 rows are read). */
 const SORT_QUERY = 2 * 51 + 10;
@@ -121,6 +129,30 @@ async function seed(): Promise<void> {
          FROM seq`,
       )
       .bind(domainId, T, firstLink, CLICKS_TODAY),
+  ]);
+  // The first 11 links are a group: the main link and 10 channel links, with one
+  // destination, as the writers of src/db/groups.ts keep it.
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO destination_groups (id, domain_id, name, destination, created_at, updated_at)
+         VALUES (?2, ?1, 'link1', 'https://example.com/page/1', 1, 1)`,
+      )
+      .bind(domainId, GROUP_ID),
+    db
+      .prepare(
+        `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?2)
+         INSERT INTO channels (domain_id, key, name, source, suffix, created_at)
+         SELECT ?1, 'c' || i, 'Channel ' || i, 's' || i, 'x' || i, 1 FROM seq`,
+      )
+      .bind(domainId, GROUP_SIZE - 1),
+    db
+      .prepare(
+        `UPDATE links SET group_id = ?2, destination = 'https://example.com/page/1',
+           channel = CASE WHEN id = ?3 THEN NULL ELSE 'c' || (id - ?3) END
+         WHERE domain_id = ?1 AND id BETWEEN ?3 AND ?3 + ?4 - 1`,
+      )
+      .bind(domainId, GROUP_ID, firstLink, GROUP_SIZE),
   ]);
   await setRollupDay(domainId, T - 1);
   busyLink = (await db
@@ -242,6 +274,19 @@ describe("rows read by the reports", () => {
     expect(year.rowsRead).toBeLessThan(BUDGET.linkAnalytics30 * 2);
   });
 
+  it("link analytics of a link in a group of 11 links, for 30 days (Task 5)", async () => {
+    for (const link of [firstLink, firstLink + 5]) {
+      const { rowsRead, body } = await measure(`/domains/${domainId}/links/${link}/stats`);
+      const group = (body as { group: { links: { clicks: number }[]; total_clicks: number } })
+        .group;
+      expect(group.links).toHaveLength(GROUP_SIZE);
+      expect(group.total_clicks).toBeGreaterThan(0);
+      expect(rowsRead).toBeLessThan(BUDGET.linkGroup30);
+    }
+    const hours = await measure(`/domains/${domainId}/links/${firstLink}/stats?range=24h`);
+    expect(hours.rowsRead).toBeLessThan(BUDGET.linkGroup30);
+  });
+
   it("the REST stats routes", async () => {
     const { token } = await createApiToken(env.DB, domainId, {
       name: "stats",
@@ -262,5 +307,6 @@ describe("rows read by the reports", () => {
     };
     expect(await rest("/stats")).toBeLessThan(BUDGET.dashboard);
     expect(await rest(`/links/${busyLink}/stats`)).toBeLessThan(BUDGET.linkAnalytics30);
+    expect(await rest(`/links/${firstLink}/stats`)).toBeLessThan(BUDGET.linkGroup30);
   });
 });

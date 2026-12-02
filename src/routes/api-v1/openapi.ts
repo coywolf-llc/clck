@@ -295,11 +295,44 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
     },
   };
+  const group = {
+    type: ["object", "null"],
+    description:
+      "For a link in a group: every link of the group that is not deleted, the main link first, each with its own clicks in the range, and the total of the group. The report of a main link does not add the clicks of its channel links. Null for a link without a group.",
+    properties: {
+      id: { type: "integer", description: "The group ID" },
+      links: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "integer" },
+            slug: { type: "string" },
+            short_url: { type: "string", format: "uri" },
+            channel: { type: ["string", "null"], description: "Null for the main link" },
+            channel_name: {
+              type: ["string", "null"],
+              description: "Null for the main link and for a channel that was deleted",
+            },
+            utm_source: { type: ["string", "null"] },
+            utm_medium: { type: ["string", "null"] },
+            clicks: {
+              ...count,
+              description:
+                "The clicks of this link in the range, as totals.clicks of its own report: without bot clicks (with them for bots=1), and without imported clicks.",
+            },
+          },
+        },
+      },
+      total_clicks: { ...count, description: "The sum of clicks of the links" },
+    },
+  };
   const linkReport = {
     allOf: [{ $ref: "#/components/schemas/Report" }],
     type: "object",
     properties: {
       link_id: { type: "integer" },
+      group,
       breakdowns: {
         type: "object",
         properties: {

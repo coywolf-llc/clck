@@ -595,6 +595,13 @@ The `stats:read` scope lets the plugin read click numbers:
 - `GET /api/v1/links/{id}/stats`: totals, a daily series, the previous period, and breakdowns by referrer host, country, device, browser, and OS for one link.
 - `GET /api/v1/stats`: totals, a daily series, and the previous period for the domain.
 
+For a link in a group, `GET /api/v1/links/{id}/stats` also has `group`, so one call gives the numbers of the whole post:
+
+- `group.links`: each link of the group that is not deleted, the main link first, with `id`, `slug`, `short_url`, `channel`, `channel_name`, `utm_source`, `utm_medium`, and `clicks`, its clicks in the range.
+- `group.total_clicks`: the sum of the clicks of the links.
+
+Each link has its own numbers. The clicks of a main link (in `totals` and in `group.links`) do not include the clicks of its channel links, so a click never counts two times. The numbers are the same for every link of the group, and the same before and after the daily job. `clicks` has no bot clicks, as `totals.clicks` (with `bots=1`, it has them). `group` is `null` for a link without a group.
+
 Both take `from` and `to` (`YYYY-MM-DD`). Days are UTC days. A range has at most 366 days. The default is the last 30 days. `bots=1` adds bot clicks. Totals of past days update each day at 06:17 UTC. `GET /api/v1/openapi.json` describes every field.
 
 ### Old posts: bulk create

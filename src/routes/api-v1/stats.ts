@@ -2,9 +2,10 @@ import type { Hono, MiddlewareHandler } from "hono";
 import { dayOf } from "../../../shared/day";
 import type { Scope } from "../../auth/api-tokens";
 import { findLinkById } from "../../db/links";
+import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
 import { parseBots, parseRange } from "../../reports/range";
-import { domainReportPart, linkReportPart, runParts } from "../../reports/service";
+import { domainReportPart, groupPart, linkReportPart, runParts } from "../../reports/service";
 import type { ApiEnv } from "./index";
 
 /**
@@ -25,10 +26,15 @@ export function statsRoutes(
       { from: c.req.query("from"), to: c.req.query("to") },
       dayOf(Date.now()),
     );
-    const [r] = await runParts(c.env.DB, [
-      linkReportPart(c.env.DB, domain.id, link.id, range, parseBots(c.req.query("bots"))),
+    const bots = parseBots(c.req.query("bots"));
+    // A link in a group also has `group`: each link of the group with its own clicks, and
+    // the total (Q93). The report of a main link does not add the clicks of its channel links.
+    const base = domainBaseUrl(c.env, new URL(c.req.url), domain);
+    const [r, g] = await runParts(c.env.DB, [
+      linkReportPart(c.env.DB, domain.id, link.id, range, bots),
+      groupPart(c.env.DB, domain.id, link, range, bots, base),
     ] as const);
-    return json({ link_id: link.id, ...r });
+    return json({ link_id: link.id, ...r, group: g });
   });
 
   app.get("/stats", requireScope("stats:read"), async (c) => {

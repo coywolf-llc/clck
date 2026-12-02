@@ -7,6 +7,12 @@ import {
   domainDailyRows,
   domainLinkTotals,
   domainRawRows,
+  type GroupClicksRow,
+  type GroupLinkRow,
+  groupDailyRows,
+  groupHourRows,
+  groupLinkRows,
+  groupRawRows,
   type HistoryRow,
   type HourRow,
   jobSettings,
@@ -371,6 +377,93 @@ export function linkHourPart(
         series: current,
         previous: { ...view(prev), totals: sumTotals(before), series: before },
         breakdowns: buildBreakdowns(rowsOf<DimRow>(dims)),
+      };
+    },
+  };
+}
+
+/** A link of a group in the report of a link (Task 5, Q93). */
+export interface GroupLinkNumbers {
+  id: number;
+  slug: string;
+  short_url: string;
+  /** The channel key of a channel link, or null for the main link. */
+  channel: string | null;
+  /** The name of the channel, or null for the main link and for a deleted channel. */
+  channel_name: string | null;
+  utm_source: string | null;
+  utm_medium: string | null;
+  /**
+   * The clicks of this link in the range, as `totals.clicks` of its own report: without bot
+   * clicks (with them for `bots=1`), and without imported clicks.
+   */
+  clicks: number;
+}
+
+/**
+ * The group part of the report of a link in a group: every link of the group that is not
+ * deleted, the main link first, each with its own clicks. The report of a main link does
+ * not add the clicks of its channel links (Q93): the sum is `total_clicks`.
+ */
+export interface GroupNumbers {
+  id: number;
+  links: GroupLinkNumbers[];
+  total_clicks: number;
+}
+
+/**
+ * The group part of the report of a link (`group`), for the days of `range` or for the
+ * hours of `range=24h`. Days up to `rollup_day` come from `daily_link_stats`, later days
+ * from the raw clicks, as in every report, so the numbers are the same before and after a
+ * rollup. Hours come from the raw clicks. Every statement reads the group from the link
+ * row and filters by `domain_id`, so a group of another domain is never read. Null for a
+ * link without a group: then no statement runs.
+ */
+export function groupPart(
+  db: D1Database,
+  domainId: number,
+  link: { id: number; group_id: number | null },
+  range: DayRange | HourRange,
+  bots: boolean,
+  baseUrl: string,
+): Part<GroupNumbers | null> {
+  if (link.group_id === null) return { statements: [], read: () => null };
+  const linkId = link.id;
+  const statements =
+    "start" in range
+      ? [
+          groupLinkRows(db, domainId, linkId),
+          groupHourRows(db, domainId, linkId, range.start, range.end, daysOfHours(range)),
+        ]
+      : [
+          groupLinkRows(db, domainId, linkId),
+          groupDailyRows(db, domainId, linkId, range.from, range.to),
+          groupRawRows(db, domainId, linkId, range.from, range.to),
+        ];
+  return {
+    statements,
+    read: ([links, ...counts]) => {
+      const rows = rowsOf<GroupLinkRow>(links);
+      if (rows.length === 0) return null;
+      const clicks = new Map<number, number>();
+      for (const r of counts.flatMap((c) => rowsOf<GroupClicksRow>(c))) {
+        const n = num(r.clicks) + (bots ? num(r.bots) : 0);
+        clicks.set(r.link_id, (clicks.get(r.link_id) ?? 0) + n);
+      }
+      const out = rows.map((r) => ({
+        id: r.id,
+        slug: r.slug,
+        short_url: `${baseUrl}/${r.slug}`,
+        channel: r.channel,
+        channel_name: r.channel === null ? null : r.channel_name,
+        utm_source: r.utm_source,
+        utm_medium: r.utm_medium,
+        clicks: clicks.get(r.id) ?? 0,
+      }));
+      return {
+        id: num(rows[0]?.group_id),
+        links: out,
+        total_clicks: out.reduce((n, l) => n + l.clicks, 0),
       };
     },
   };

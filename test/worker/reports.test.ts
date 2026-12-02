@@ -4,8 +4,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { DAY_MS, dayOf, dayStart, formatDay } from "../../shared/day";
 import { createApiToken, type Scope } from "../../src/auth/api-tokens";
 import { runDailyJob } from "../../src/cron/index";
+import { findDomainById } from "../../src/db/domains";
+import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
+import { createLinks } from "../../src/links/create-many";
 import {
+  groupErrors,
   orphanRows,
   resetDb,
   seedDomain,
@@ -13,6 +17,7 @@ import {
   setLinkTotals,
   sortClicksErrors,
 } from "./helpers/db";
+import { seedChannels } from "./helpers/groups";
 import { addClicks, hashOf, setRollupDay } from "./helpers/reports";
 import { api, memberSession, type Owner, PRIMARY, setupOwner } from "./helpers/request";
 
@@ -763,5 +768,190 @@ describe("reports", () => {
       [d(T), 1],
     ]);
     expect(dayStart(T) - DAY_MS).toBe(dayStart(T - 1));
+  });
+});
+
+describe("the numbers of a group (Task 5, Q93)", () => {
+  interface GroupLink {
+    id: number;
+    slug: string;
+    short_url: string;
+    channel: string | null;
+    channel_name: string | null;
+    utm_source: string | null;
+    utm_medium: string | null;
+    clicks: number;
+  }
+  interface Group {
+    id: number;
+    links: GroupLink[];
+    total_clicks: number;
+  }
+  type WithGroup = Report & { group: Group | null };
+
+  let main: number;
+  let bs: number;
+  let nl: number;
+  let groupId: number;
+
+  beforeEach(async () => {
+    await resetDb();
+    owner = await setupOwner();
+    primaryId = (await env.DB.prepare("SELECT id FROM domains WHERE is_primary = 1").first<number>(
+      "id",
+    )) as number;
+    otherId = await seedDomain({ hostname: "two.example.net" });
+    a1 = await seedLink(primaryId, "a1", "https://example.com/1");
+    b1 = await seedLink(otherId, "b1", "https://example.com/b");
+    await seedChannels(primaryId, [
+      { key: "bluesky", source: "bluesky", medium: "social", suffix: "bs" },
+      { key: "newsletter", source: "newsletter", medium: "email", suffix: "nl" },
+      { key: "print", source: "print", suffix: "qr" },
+    ]);
+    const domain = (await findDomainById(env.DB, primaryId)) as DomainRow;
+    const made = await createLinks(
+      env.DB,
+      domain,
+      {
+        destination: "https://example.com/post",
+        slug: "post",
+        channels: ["bluesky", "newsletter", "print"],
+      },
+      { userId: null, source: "api" },
+      { config: { d1WriteBudget: 0 } },
+    );
+    [main, bs, nl] = made.links.map((l) => l.link.id) as [number, number, number];
+    groupId = made.links[0]?.link.group_id as number;
+    // The print channel link is deleted: it is not in the group part.
+    const qr = made.links[3]?.link.id as number;
+    await env.DB.prepare("UPDATE links SET deleted_at = ? WHERE id = ?").bind(NOW, qr).run();
+    // The channel row of the newsletter is deleted: the link keeps its key, with no name.
+    await env.DB.prepare("DELETE FROM channels WHERE domain_id = ? AND key = 'newsletter'")
+      .bind(primaryId)
+      .run();
+    const clicks = [];
+    for (const day of [T - 3, T - 2, T - 1, T]) {
+      clicks.push(
+        { domainId: primaryId, linkId: main, day, hash: hashOf(day) },
+        { domainId: primaryId, linkId: main, day, isBot: true },
+        { domainId: primaryId, linkId: bs, day, hash: hashOf(1) },
+        { domainId: primaryId, linkId: bs, day, hash: hashOf(2) },
+        { domainId: primaryId, linkId: qr, day, hash: hashOf(3) },
+        { domainId: primaryId, linkId: a1, day, hash: hashOf(4) },
+      );
+    }
+    clicks.push({ domainId: primaryId, linkId: nl, day: T - 2, hash: hashOf(5) });
+    await addClicks(clicks);
+  });
+
+  const range = `from=${d(T - 13)}&to=${d(T)}`;
+
+  it("gives each link its own clicks and the total, the same before and after a rollup", async () => {
+    const tok = await token(primaryId, ["stats:read"]);
+    const snapshot = async () => ({
+      main: await get<WithGroup>(`/domains/${primaryId}/links/${main}/stats?${range}`),
+      bs: await get<WithGroup>(`/domains/${primaryId}/links/${bs}/stats?${range}`),
+      nl: await get<WithGroup>(`/domains/${primaryId}/links/${nl}/stats?${range}`),
+      bots: await get<WithGroup>(`/domains/${primaryId}/links/${main}/stats?${range}&bots=1`),
+      week: await get<WithGroup>(
+        `/domains/${primaryId}/links/${bs}/stats?from=${d(T - 2)}&to=${d(T - 1)}`,
+      ),
+      hours: await get<WithGroup>(`/domains/${primaryId}/links/${main}/stats?range=24h`),
+      rest: (await (await rest(PRIMARY, `/links/${bs}/stats?${range}`, tok)).json()) as WithGroup,
+    });
+    const before = await snapshot();
+    const group = before.main.group as Group;
+    expect(group.id).toBe(groupId);
+    expect(group.links).toEqual([
+      {
+        id: main,
+        slug: "post",
+        short_url: `${PRIMARY}/post`,
+        channel: null,
+        channel_name: null,
+        utm_source: null,
+        utm_medium: null,
+        clicks: 4,
+      },
+      {
+        id: bs,
+        slug: "post-bs",
+        short_url: `${PRIMARY}/post-bs`,
+        channel: "bluesky",
+        channel_name: "bluesky",
+        utm_source: "bluesky",
+        utm_medium: "social",
+        clicks: 8,
+      },
+      {
+        id: nl,
+        slug: "post-nl",
+        short_url: `${PRIMARY}/post-nl`,
+        channel: "newsletter",
+        channel_name: null,
+        utm_source: "newsletter",
+        utm_medium: "email",
+        clicks: 1,
+      },
+    ]);
+    expect(group.total_clicks).toBe(13);
+    // Each link keeps its own numbers: the main link does not add its channel links (Q93).
+    expect(before.main.totals.clicks).toBe(4);
+    expect(before.bs.totals.clicks).toBe(8);
+    for (const [id, r] of [
+      [main, before.main],
+      [bs, before.bs],
+      [nl, before.nl],
+    ] as const) {
+      expect(group.links.find((l) => l.id === id)?.clicks).toBe(r.totals.clicks);
+    }
+    // Every link of the group shows the same group part.
+    expect(before.bs.group).toEqual(group);
+    expect(before.nl.group).toEqual(group);
+    expect(before.rest.group).toEqual(group);
+    // With bots, as the totals of the report.
+    expect(before.bots.group?.links[0]?.clicks).toBe(8);
+    expect(before.bots.group?.total_clicks).toBe(17);
+    expect(before.bots.totals.clicks).toBe(8);
+    // A shorter range, and the last 24 hours: the clicks of today (seeded at the start of
+    // the day), without the bot click of the main link.
+    expect(before.week.group?.links.map((l) => l.clicks)).toEqual([2, 4, 1]);
+    expect(before.hours.group?.links.map((l) => l.clicks)).toEqual([1, 2, 0]);
+    expect(before.hours.totals.clicks).toBe(1);
+
+    await rollUp();
+    const after = await snapshot();
+    expect(after).toEqual(before);
+    expect(await groupErrors()).toEqual([]);
+  });
+
+  it("has no group part for a link without a group", async () => {
+    const r = await get<WithGroup>(`/domains/${primaryId}/links/${a1}/stats?${range}`);
+    expect(r.group).toBeNull();
+    const hours = await get<WithGroup>(`/domains/${primaryId}/links/${a1}/stats?range=24h`);
+    expect(hours.group).toBeNull();
+    const tok = await token(primaryId, ["stats:read"]);
+    const body = (await (await rest(PRIMARY, `/links/${a1}/stats`, tok)).json()) as WithGroup;
+    expect(body.group).toBeNull();
+  });
+
+  it("never shows a group of domain A on domain B", async () => {
+    // A link of domain B with the group ID of domain A (a row that no writer makes): its
+    // report reads only links of domain B.
+    await env.DB.prepare("UPDATE links SET group_id = ? WHERE id = ?").bind(groupId, b1).run();
+    await addClicks([{ domainId: otherId, linkId: b1, day: T }]);
+    const r = await get<WithGroup>(`/domains/${otherId}/links/${b1}/stats`);
+    expect(r.group?.links.map((l) => l.id)).toEqual([b1]);
+    expect(r.group?.total_clicks).toBe(1);
+    const tokB = await token(otherId, ["stats:read"]);
+    const body = (await (await rest(TWO, `/links/${b1}/stats`, tokB)).json()) as WithGroup;
+    expect(body.group?.links.map((l) => l.id)).toEqual([b1]);
+    // A link of domain A is not found through domain B.
+    expect(
+      (await api(`/domains/${otherId}/links/${main}/stats`, { cookie: owner.cookie })).status,
+    ).toBe(404);
+    expect((await rest(TWO, `/links/${main}/stats`, tokB)).status).toBe(404);
+    const main_ = await get<WithGroup>(`/domains/${primaryId}/links/${main}/stats`);
+    expect(main_.group?.links.map((l) => l.id)).not.toContain(b1);
   });
 });
