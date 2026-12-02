@@ -270,14 +270,24 @@ describe("webhook privacy", () => {
       const all = `${s.url}\n${JSON.stringify(s.headers)}\n${s.body}`.toLowerCase();
       for (const value of forbidden)
         expect(all, `request has ${value}`).not.toContain(value.toLowerCase());
-      // No cookie and no Authorization. The only address is Cloudflare's, in X-Real-IP and
-      // in CF-Connecting-IP.
+      // Only the fixed set of headers: no header of the request that started the send. So
+      // no cookie, no Authorization, and no CF-Connecting-IP. The only address is
+      // Cloudflare's, in X-Real-IP.
+      expect(Object.keys(s.headers).sort()).toEqual([
+        "content-type",
+        "user-agent",
+        "webhook-id",
+        "webhook-signature",
+        "webhook-timestamp",
+        "x-real-ip",
+      ]);
       expect(s.headers).not.toHaveProperty("cookie");
       expect(s.headers).not.toHaveProperty("authorization");
+      expect(s.headers).not.toHaveProperty("cf-connecting-ip");
       for (const [name, value] of Object.entries(s.headers)) {
         const looksLikeIp =
           /\b\d{1,3}(\.\d{1,3}){3}\b/.test(value) || /[0-9a-f]{1,4}::?[0-9a-f]{1,4}:/i.test(value);
-        if (name === "x-real-ip" || name === "cf-connecting-ip") {
+        if (name === "x-real-ip") {
           expect(value).toBe(WORKERS_CLIENT_IP);
         } else expect(looksLikeIp, `${name}: ${value}`).toBe(false);
       }

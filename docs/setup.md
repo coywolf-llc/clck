@@ -764,7 +764,6 @@ POST https://hooks.example.com/clck
 Content-Type: application/json
 User-Agent: CLCK-Webhooks/1
 X-Real-IP: 2a06:98c0:3600::103
-CF-Connecting-IP: 2a06:98c0:3600::103
 webhook-id: msg_4815162342
 webhook-timestamp: 1796112131
 webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
@@ -775,11 +774,14 @@ webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
 - The request follows the [Standard Webhooks](https://www.standardwebhooks.com/) specification, so you can check it with an existing library, for example the `standardwebhooks` package.
 - `webhook-id` is the same for every attempt of one event. Drop a repeat by `webhook-id`. An event can come two times, for example when the app stops after the send and before it saves the result.
 - The body is made again for each attempt, from the links as they are then. So two attempts of one event can have different bodies. `timestamp` is the time of the event and does not change. Compare `webhook-id`, never the bodies.
-- The app sets `X-Real-IP` and `CF-Connecting-IP` to the address of Cloudflare's Workers (`2a06:98c0:3600::103`) on every request, so that no request has the address of a person. The first attempt runs in the request of the person who made the change, and Cloudflare's documentation says this about the client address of such a request:
+- These are all the headers that the app sets. The app builds each request from this fixed set. It never forwards a header of the request that started the send, so no cookie, no `Authorization`, and no address of a person.
+- The app sets `X-Real-IP` to the address of Cloudflare's Workers (`2a06:98c0:3600::103`) on every request. The first attempt runs in the request of the person who made the change, and Cloudflare's documentation says this about the client address of a request that a Worker sends:
+  - For a receiver in the zone of your CLCK domain, Cloudflare takes `CF-Connecting-IP` from `X-Real-IP`. Without the fixed value, that would be the address of the person who made the change. This is why the app sets `X-Real-IP`.
   - For a receiver in another Cloudflare zone, Cloudflare sets `CF-Connecting-IP` to the address of its Workers.
-  - For a receiver in the zone of your CLCK domain, Cloudflare takes `CF-Connecting-IP` from `X-Real-IP`.
-  - For a receiver that is not behind Cloudflare, the Worker controls both headers.
+  - A receiver that is not behind Cloudflare gets the address of a person only when the Worker forwards the headers of the request. The app never forwards them.
   
+  The app does not set `CF-Connecting-IP`. Cloudflare's error 1000 page names a request with that header as one cause of the error, so the header could stop a delivery to a receiver behind Cloudflare.
+
   This is from the documentation only. It is not checked on a deploy yet. Run the [check after a deploy](#check-after-a-deploy), part B, on your install.
 - Cloudflare adds its own headers to a request of a Worker. It always adds `CF-Worker` with the name of the zone of your CLCK domain, and it can add other `CF-` headers. The app cannot remove them. See the [Cloudflare HTTP headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/).
 - The request has no cookie and no `Authorization` header.
@@ -891,11 +893,12 @@ This part shows the headers that a receiver gets. Do it from a browser on your o
 2. In the admin, open **Domains and API**, select **Settings** for a domain, and in **Webhooks for <domain>**, use **Add a webhook** with the URL of the receiver and any event.
 3. Select **Manage**, then **Send test event**. The result must be "Test event delivered".
 4. Read the headers of the request in the receiver:
-   - `CF-Connecting-IP` and `X-Real-IP` must be `2a06:98c0:3600::103`, or missing.
+   - `X-Real-IP` must be `2a06:98c0:3600::103`, or missing.
+   - `CF-Connecting-IP` must be missing, or `2a06:98c0:3600::103`. The app does not set it.
    - `X-Forwarded-For` and `True-Client-IP` must be missing, or hold an address of Cloudflare.
    - No header may hold your public IP address. Search the whole request for it.
 5. Make a link on that domain in the admin (**New link**), so that a `links.created` event is sent from your own request. Read the headers of that request in the receiver in the same way.
-6. If you have a receiver behind Cloudflare in another zone, or in the zone of your CLCK domain, do steps 2 to 5 for it too. The test event must be delivered there as well. If Cloudflare answers with an error page (for example error 1000), report it to the CLCK project: Cloudflare's error 1000 page names a request with a `CF-Connecting-IP` header as one cause, and this was not tried on a deploy.
+6. If you have a receiver behind Cloudflare in another zone, or in the zone of your CLCK domain, do steps 2 to 5 for it too. The test event must be delivered there as well, and `CF-Connecting-IP` must be `2a06:98c0:3600::103` there. If Cloudflare answers with an error page (for example error 1000), report it to the CLCK project. This was not tried on a deploy.
 7. Delete the webhooks of the check: **Manage**, **Delete**, type the host, and **Delete webhook**.
 
 If a header holds your IP address, turn every webhook off and report it to the CLCK project. Until then, only the daily job would send events without a person's request behind them.
@@ -1143,7 +1146,7 @@ Do not commit backup files. They contain your link data.
 - The app keeps the referrer for reports, up to 1,024 characters, in the raw clicks. The daily totals keep the referrer host only: the 20 hosts with the most clicks for each link and day, and `(other)` for the rest. A YOURLS import keeps the referrer host only.
 - The app does not count your own clicks while you are signed in to the admin. This works on the primary domain only. The sign-in cookie belongs to the primary domain, so the browser does not send it to your other domains. Your clicks on short links of other domains are counted.
 - A webhook body has link data and numbers only. It never has an IP address, a user agent, a referrer, a country, or the private note of a link (see [Webhooks](#webhooks)).
-- A webhook request names the address of Cloudflare's Workers as its client, in `X-Real-IP` and `CF-Connecting-IP`. These two fixed values are the only IP address that the app sends anywhere. The app never reads an address to set them. Whether a receiver gets no other address is in the [check after a deploy](#check-after-a-deploy), part B.
+- A webhook request names the address of Cloudflare's Workers as its client, in `X-Real-IP`. This fixed value is the only IP address that the app sends anywhere. The app never reads an address to set it, and it never forwards a header of the request that started the send. Whether a receiver gets no other address is not checked on a deploy yet. Check it on your install with the [check after a deploy](#check-after-a-deploy), part B.
 - Keep `observability.enabled` set to `false`.
 
 ## Plan limits

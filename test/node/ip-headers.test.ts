@@ -4,8 +4,8 @@ import { describe, expect, it } from "vitest";
 
 /**
  * Only src/clicks/input.ts may read CF-Connecting-IP, and no file may name another header
- * that can hold an IP address (docs/plan-phase-2.md, section 1), except the two constant
- * writes of the webhook sender. The test reads the source.
+ * that can hold an IP address (docs/plan-phase-2.md, section 1), except the one constant
+ * write of the webhook sender. The test reads the source.
  */
 
 /** Header names that can hold the visitor's IP address. */
@@ -26,14 +26,16 @@ const READER = join("src", "clicks", "input.ts");
 
 /**
  * The one exception (AGENTS.md): the webhook sender writes the fixed address of Cloudflare's
- * Workers into `X-Real-IP` and `CF-Connecting-IP`, so a receiver never gets the address of
- * the person whose request started the send (src/webhooks/deliver.ts). It may name these two
- * headers only, each one time, only to write the constant, and it may read no header at all.
+ * Workers into `X-Real-IP`, so a receiver in the Worker's own zone never gets the address of
+ * the person whose request started the send (src/webhooks/deliver.ts). It may name this one
+ * header only, one time, only to write the constant, and it may read no header at all. It
+ * must not set `CF-Connecting-IP`: Cloudflare can refuse a request with that header (error
+ * 1000).
  */
 const WEBHOOK_SENDER = join("src", "webhooks", "deliver.ts");
 
-/** The only lines of the webhook sender that may name an IP header. */
-const SENDER_WRITES = ['"X-Real-IP": WORKERS_CLIENT_IP,', '"CF-Connecting-IP": WORKERS_CLIENT_IP,'];
+/** The only line of the webhook sender that may name an IP header. */
+const SENDER_WRITES = ['"X-Real-IP": WORKERS_CLIENT_IP,'];
 
 /** The only line that may give the constant its value: the address of Cloudflare's Workers. */
 const SENDER_CONSTANT = 'export const WORKERS_CLIENT_IP = "2a06:98c0:3600::103";';
@@ -45,23 +47,23 @@ function withoutComments(source: string): string {
 
 /**
  * What is wrong with the source of the webhook sender. Empty when it only writes the constant
- * into the two headers and reads no header.
+ * into `X-Real-IP` and reads no header.
  */
 function senderProblems(source: string): string[] {
   const problems: string[] = [];
   const code = withoutComments(source);
   const lines = code.split("\n").map((l) => l.trim());
 
-  // 1. An IP header is named only in the two constant writes, each one time.
+  // 1. An IP header is named only in the one constant write, one time.
   const naming = lines.filter((l) => ipHeaderNames(l).length > 0);
   if ([...naming].sort().join("\n") !== [...SENDER_WRITES].sort().join("\n")) {
     problems.push(`IP header lines: ${JSON.stringify(naming)}`);
   }
-  if (ipHeaderNames(code).join() !== "cf-connecting-ip,x-real-ip") {
+  if (ipHeaderNames(code).join() !== "x-real-ip") {
     problems.push(`IP header names: ${ipHeaderNames(code).join()}`);
   }
 
-  // 2. The constant is set one time, to the fixed address, and used only in the two writes.
+  // 2. The constant is set one time, to the fixed address, and used only in the one write.
   const constant = lines.filter((l) => l.includes("WORKERS_CLIENT_IP"));
   if ([...constant].sort().join("\n") !== [SENDER_CONSTANT, ...SENDER_WRITES].sort().join("\n")) {
     problems.push(`WORKERS_CLIENT_IP lines: ${JSON.stringify(constant)}`);
@@ -143,11 +145,11 @@ describe("IP headers in the source", () => {
     expect(readerNames).toEqual(["cf-connecting-ip"]);
   });
 
-  it("the webhook sender only writes the fixed address of Cloudflare's Workers into X-Real-IP and CF-Connecting-IP", () => {
+  it("the webhook sender only writes the fixed address of Cloudflare's Workers into X-Real-IP, and never sets CF-Connecting-IP", () => {
     expect(senderProblems(readFileSync(WEBHOOK_SENDER, "utf8"))).toEqual([]);
   });
 
-  it("the guard of the webhook sender refuses a header that is read, a third header, and another value", () => {
+  it("the guard of the webhook sender refuses a header that is read, a second IP header (also CF-Connecting-IP), and another value", () => {
     const source = readFileSync(WEBHOOK_SENDER, "utf8");
     const write = '"X-Real-IP": WORKERS_CLIENT_IP,';
     expect(source).toContain(write);
@@ -160,7 +162,19 @@ describe("IP headers in the source", () => {
         write,
         `${write}\n  "X-Trace": request.headers.get("CF-Connecting-IP") ?? "",`,
       ),
-      "a third IP header": source.replace(
+      "CF-Connecting-IP set again, with the constant": source.replace(
+        write,
+        `${write}\n  "CF-Connecting-IP": WORKERS_CLIENT_IP,`,
+      ),
+      "CF-Connecting-IP set again, in the fetch call": source.replace(
+        "const headers = {",
+        'const headers = {\n        "cf-connecting-ip": "2a06:98c0:3600::103",',
+      ),
+      "CF-Connecting-IP in place of X-Real-IP": source.replace(
+        write,
+        '"CF-Connecting-IP": WORKERS_CLIENT_IP,',
+      ),
+      "a second IP header": source.replace(
         write,
         `${write}\n  "X-Forwarded-For": WORKERS_CLIENT_IP,`,
       ),
@@ -194,8 +208,8 @@ describe("IP headers in the source", () => {
       expect(senderProblems(text), name).not.toEqual([]);
     }
     // A comment may name the headers.
-    expect(senderProblems(`${source}\n// X-Real-IP and CF-Connecting-IP are constants.\n`)).toEqual(
-      [],
-    );
+    expect(
+      senderProblems(`${source}\n// X-Real-IP is a constant. CF-Connecting-IP is not set.\n`),
+    ).toEqual([]);
   });
 });

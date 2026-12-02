@@ -114,15 +114,22 @@ export const DELIVERY_ROWS = 5;
 export const USER_AGENT = "CLCK-Webhooks/1";
 
 /**
- * The address that every webhook request names as its client, in `X-Real-IP` and in
- * `CF-Connecting-IP`: the address of Cloudflare's Workers. Cloudflare gives a request to
- * another Cloudflare zone this client address. For a receiver in the same zone as the Worker,
- * Cloudflare takes the client address that the receiver sees from `X-Real-IP`, which would
- * otherwise be the address of the person whose request started the send. For a receiver that
- * is not behind Cloudflare, the Worker controls both headers. Setting both to this fixed value
- * keeps the address of every person out of every webhook request. This file never reads a
- * header: the value is a constant.
- * Source: https://developers.cloudflare.com/fundamentals/reference/http-headers/
+ * The address that every webhook request names as its client in `X-Real-IP`: the address of
+ * Cloudflare's Workers. What Cloudflare's documentation says about the client address of a
+ * request that a Worker sends ("CF-Connecting-IP in Worker subrequests"):
+ * - A receiver in the same zone as the Worker: `CF-Connecting-IP` reflects `X-Real-IP`, which
+ *   would otherwise be the address of the person whose request started the send. This is why
+ *   the constant is set.
+ * - A receiver in another Cloudflare zone: Cloudflare sets `CF-Connecting-IP` to this address
+ *   itself.
+ * - A receiver that is not behind Cloudflare: the Worker controls the client address headers.
+ *   It gets a person's address only when the Worker forwards the headers of the request that
+ *   started the send, and a webhook request never has a header of that request.
+ * The code never sets `CF-Connecting-IP`: Cloudflare's error 1000 page names a request with
+ * that header as a cause, so it could stop the delivery to a receiver behind Cloudflare.
+ * This file never reads a header: the value is a constant.
+ * Sources: https://developers.cloudflare.com/fundamentals/reference/http-headers/ and
+ * https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1000/
  */
 export const WORKERS_CLIENT_IP = "2a06:98c0:3600::103";
 
@@ -134,7 +141,6 @@ const FIXED_HEADERS = {
   "Content-Type": "application/json",
   "User-Agent": USER_AGENT,
   "X-Real-IP": WORKERS_CLIENT_IP,
-  "CF-Connecting-IP": WORKERS_CLIENT_IP,
 } as const;
 
 /** The clock, the random source, and `fetch` of the webhook code. Tests replace them. */

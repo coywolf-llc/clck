@@ -20,11 +20,13 @@ import {
 } from "../../src/webhooks/deliver";
 import { sendTestEvent } from "../../src/webhooks/service";
 import { sign } from "../../src/webhooks/sign";
+import { visitor } from "../fixtures/visitors";
 import { wrapDb } from "./helpers/clicks";
 import { resetDb, seedDomain } from "./helpers/db";
 import {
   type Answer,
   apiToken,
+  callAndWait,
   deliveryRows,
   makeWebhook,
   receiver,
@@ -45,6 +47,16 @@ const HOST = "https://links.example.com";
 const MINUTE = 60_000;
 const DAY = 86_400_000;
 let a: DomainRow;
+
+/** The names of the headers of every webhook request, in lowercase. Nothing else is sent. */
+const SENT_HEADERS = [
+  "content-type",
+  "user-agent",
+  "webhook-id",
+  "webhook-signature",
+  "webhook-timestamp",
+  "x-real-ip",
+];
 
 async function domainRow(id: number): Promise<DomainRow> {
   return (await findDomainById(env.DB, id)) as DomainRow;
@@ -127,27 +139,18 @@ describe("webhook delivery", () => {
     expect(sent.method).toBe("POST");
     expect(sent.redirect).toBe("manual");
     expect(sent.signal).toBeInstanceOf(AbortSignal);
-    expect(Object.keys(sent.headers).sort()).toEqual(
-      [
-        "cf-connecting-ip",
-        "content-type",
-        "user-agent",
-        "webhook-id",
-        "webhook-signature",
-        "webhook-timestamp",
-        "x-real-ip",
-      ].sort(),
-    );
+    expect(Object.keys(sent.headers).sort()).toEqual(SENT_HEADERS);
     expect(sent.headers["content-type"]).toBe("application/json");
     expect(sent.headers["user-agent"]).toBe(USER_AGENT);
-    // Both client-address headers have the fixed address of Cloudflare's Workers (W1), and
-    // the runtime keeps them on a request.
+    // `X-Real-IP` has the fixed address of Cloudflare's Workers, and the runtime keeps it on
+    // a request. `CF-Connecting-IP` is never set: Cloudflare can refuse a request with it
+    // (error 1000).
     expect(sent.headers["x-real-ip"]).toBe(WORKERS_CLIENT_IP);
-    expect(sent.headers["cf-connecting-ip"]).toBe(WORKERS_CLIENT_IP);
+    expect(sent.headers).not.toHaveProperty("cf-connecting-ip");
     expect(WORKERS_CLIENT_IP).toBe("2a06:98c0:3600::103");
     const built = new Request(sent.url, { method: "POST", headers: sent.headers, body: "{}" });
-    expect(built.headers.get("CF-Connecting-IP")).toBe(WORKERS_CLIENT_IP);
     expect(built.headers.get("X-Real-IP")).toBe(WORKERS_CLIENT_IP);
+    expect(built.headers.has("CF-Connecting-IP")).toBe(false);
     const row = (await deliveryRows())[0];
     expect(sent.headers["webhook-id"]).toBe(`msg_${row?.id}`);
     expect(sent.headers["webhook-timestamp"]).toBe(String(Math.floor(rt.time / 1000)));
@@ -163,6 +166,62 @@ describe("webhook delivery", () => {
     });
     expect(row).toMatchObject({ status: "delivered", attempts: 1, last_code: "200" });
     expect(row?.finished_at).toBe(rt.time);
+  });
+
+  it("builds a webhook request only from the fixed set of headers: no header of the request that started the send is forwarded", async () => {
+    await makeWebhook(a.id);
+    const token = await apiToken(a.id);
+    const fake = receiver();
+    vi.spyOn(webhookRuntime, "fetch").mockImplementation(fake.fetch);
+    // The request that starts the send has every header that can hold an address, its own
+    // user agent and content type, a cookie, a referrer, and headers that no code knows.
+    const incoming: Record<string, string> = {
+      ...visitor(0).headers,
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json; charset=utf-8",
+      "CF-Pseudo-IPv4": "198.51.100.23",
+      "CF-IPCountry": "IS",
+      "CF-Ray": "8f00d1e2a3b4c5d6-KEF",
+      "CF-Visitor": '{"scheme":"https"}',
+      "CF-Worker": "incoming.example",
+      "X-Forwarded-Proto": "https",
+      "X-Cluster-Client-IP": "198.51.100.24",
+      "Fastly-Client-IP": "198.51.100.25",
+      Via: "1.1 incoming-proxy",
+      Origin: "https://incoming.example",
+      "Accept-Language": "is-IS",
+      "X-Incoming-Only": "incoming-only-value",
+      "webhook-id": "msg_incoming",
+      "webhook-timestamp": "1000000001",
+      "webhook-signature": "v1,incoming",
+    };
+    const res = await callAndWait(`${HOST}/api/v1/links`, {
+      method: "POST",
+      headers: incoming,
+      body: JSON.stringify({ destination: "https://example.com/fixed-headers" }),
+    });
+    expect(res.status).toBe(201);
+    expect(fake.sent).toHaveLength(1);
+    const sent = fake.sent[0];
+    if (!sent) throw new Error("not sent");
+    // Exactly the fixed names. So no name of the incoming request is added.
+    expect(Object.keys(sent.headers).sort()).toEqual(SENT_HEADERS);
+    // No value of the incoming request, also under a name that both requests have.
+    const row = (await deliveryRows())[0];
+    expect(sent.headers["content-type"]).toBe("application/json");
+    expect(sent.headers["user-agent"]).toBe(USER_AGENT);
+    expect(sent.headers["x-real-ip"]).toBe(WORKERS_CLIENT_IP);
+    expect(sent.headers["webhook-id"]).toBe(`msg_${row?.id}`);
+    expect(sent.headers["webhook-timestamp"]).not.toBe("1000000001");
+    expect(sent.headers["webhook-signature"]).not.toBe("v1,incoming");
+    const sentValues = Object.values(sent.headers);
+    for (const [name, value] of Object.entries(incoming)) {
+      expect(sentValues, `the value of ${name}`).not.toContain(value);
+      // Also not as a part of a value. (A short value can be in a signature by chance.)
+      if (value.length >= 8) {
+        expect(JSON.stringify(sent.headers), `the value of ${name}`).not.toContain(value);
+      }
+    }
   });
 
   it("never reads the body of the answer", async () => {
