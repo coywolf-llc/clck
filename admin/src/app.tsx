@@ -14,6 +14,7 @@ import { Links } from "./screens/Links";
 import { Login } from "./screens/Login";
 import { NotFound } from "./screens/NotFound";
 import { Setup } from "./screens/Setup";
+import { Templates } from "./screens/Templates";
 import { Users } from "./screens/Users";
 import { AppProvider, loadMe, type Me, useApp } from "./state";
 
@@ -106,6 +107,7 @@ function Screen() {
   if (edit) return <LinkForm id={Number(edit[1])} />;
   const stats = /^\/admin\/links\/(\d+)\/stats$/.exec(path);
   if (stats) return <LinkDetail id={Number(stats[1])} />;
+  if (path === "/admin/templates") return <Templates />;
   if (path === "/admin/domains")
     return (
       <OwnerOnly>

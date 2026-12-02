@@ -126,6 +126,21 @@ describe("navigation", () => {
     expect(screen.queryByRole("heading", { name: "Domains and API" })).toBeNull();
   });
 
+  it("shows UTM templates to every member, viewers included (Q96)", async () => {
+    for (const me of [ME, memberMe({ 1: "editor" }), memberMe({ 1: "viewer" })]) {
+      goTo("/admin/links");
+      mockApi(routes(me));
+      render(<App />);
+      const link = await screen.findByRole("link", { name: "UTM templates" });
+      expect(link.getAttribute("href")).toBe("/admin/templates");
+      // The new screens of Phase 3 that have no screen of their own are not in the menu.
+      for (const name of ["Campaigns", "QR codes", "Integrations"]) {
+        expect(screen.queryByRole("link", { name })).toBeNull();
+      }
+      cleanup();
+    }
+  });
+
   it("has no links to screens that do not exist yet", async () => {
     goTo("/admin/links");
     mockApi(routes());
@@ -135,6 +150,7 @@ describe("navigation", () => {
     expect(hrefs).toEqual([
       "/admin/domains",
       "/admin/links",
+      "/admin/templates",
       "/admin/domains",
       "/admin/users",
       "/admin/import",

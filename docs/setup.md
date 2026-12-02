@@ -500,6 +500,13 @@ Each domain has its own API at `https://<domain>/api/v1`. A token works on one d
 
 Each domain has its own UTM templates and channels. Editors of the domain and the owner change them. Viewers can read them.
 
+In the admin, choose the domain in the sidebar and go to **UTM templates**. The screen has two cards:
+
+- **Channels**: a table with the name, the key, `utm_source / utm_medium`, and the slug ending of each channel. To add one, fill in **Add a channel** and select **Add channel**. The key follows the name until you type a key. When the domain has no channels, select **Add suggested channels** to add the six channels below at once. **Edit** changes the name, `utm_source`, `utm_medium`, and the slug ending. The key cannot change. **Delete** asks first.
+- **Templates**: a table with the name, the UTM values, and the channels of each template. To add one, fill in **Add a template**: a name, the five UTM values, custom parameters, and the channels that the new-link form selects with the template. Then select **Add template**. **Edit** and **Delete** work as for channels.
+
+A viewer sees both tables and no buttons. In **All domains**, the screen asks you to choose a domain.
+
 A **channel** is a place where you share a link, for example Bluesky. It has:
 
 | Field | Rule |
