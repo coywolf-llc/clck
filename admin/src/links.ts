@@ -62,6 +62,12 @@ export interface LinkItem {
   health?: HealthResult;
   /** The stored Safe Browsing result of the destinations of the link (Q116). */
   safety?: SafetyResult;
+  /**
+   * An app made the link or changed its destination, and no person saved it since (Phase 6,
+   * Q182): the checks run sends no health check to it until a person saves it. Only in the
+   * admin's answers of a link.
+   */
+  app_hold?: boolean;
 }
 
 /** The last health check of a link, as the checks run stored it. All null before the first. */

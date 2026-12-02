@@ -26,6 +26,33 @@ export type ResourceKind = "mcp" | "api";
 /** The keys of the owner's switches in `settings` (Q153): `oauth` of the install, the rest of a domain. */
 export type SwitchKey = "oauth" | "mcp" | "mcp_create" | "mcp_update";
 
+/**
+ * The name and the text of each switch, as the Apps screen shows them (docs/plan-phase-6.md,
+ * "The owner's switches"). `src/oauth/settings.ts` has the rest of each switch.
+ */
+export const SWITCH_TEXT: Readonly<Record<SwitchKey, { label: string; text: string }>> = {
+  oauth: {
+    label: "Apps (OAuth)",
+    text: "Apps can ask a user to approve access to one domain. Off: the approval screen, the token endpoints, the metadata, and every app token stop. Grants stay, and work again when it is on.",
+  },
+  mcp: {
+    label: "AI tools endpoint (MCP)",
+    text: "AI tools can read the links and clicks of this domain at /api/mcp, with a token that a user approved.",
+  },
+  mcp_create: {
+    label: "AI tools can make links",
+    text: "AI tools can make links. A link that an AI tool makes is not health-checked until a person saves it, so that a tool cannot make this install send a request to an address of its choice.",
+  },
+  mcp_update: {
+    label: "AI tools can change titles, notes, and tags",
+    text: "AI tools can change the title, the note, and the tags of a link. They cannot change where a link goes, and cannot delete a link.",
+  },
+};
+
+/** The text of an app's "Members may approve it" (Q161, R105). */
+export const MEMBERS_TEXT =
+  "Members may approve this app. Anyone can start a request for an app without a secret or an app that was allowed by its address. With this on, every member of a domain can be asked to approve one.";
+
 /** The path of each resource on its domain. */
 export const RESOURCE_PATHS: Readonly<Record<ResourceKind, string>> = {
   mcp: "/api/mcp",

@@ -85,6 +85,42 @@ export function matchesAdminPaths(pathPrefix: string): boolean {
   return prefix === "/admin" || prefix.startsWith("/admin/");
 }
 
+/**
+ * The paths that connected apps and AI tools call (Phase 6, Q184): the OAuth endpoints and the
+ * issuer metadata on the primary domain, and the MCP endpoint and its resource metadata on
+ * every domain. Clients call them from their own servers, which a block or a challenge stops.
+ */
+export const APP_PATHS = [
+  "/api/mcp",
+  "/.well-known/oauth-protected-resource/api/mcp",
+  "/.well-known/oauth-protected-resource/api/v1",
+] as const;
+export const PRIMARY_APP_PATHS = [
+  "/api/oauth/token",
+  "/api/oauth/revoke",
+  "/.well-known/oauth-authorization-server",
+] as const;
+
+/**
+ * True when a rule for requests whose path starts with `pathPrefix` matches a path of apps on
+ * a domain (`primary`: the primary domain, which has the OAuth endpoints too). An empty prefix
+ * matches every path. The comparison ignores case, to be safe. The method is not compared: a
+ * warning too many is better than one too few.
+ */
+export function matchesAppPaths(pathPrefix: string, primary: boolean): boolean {
+  const prefix = pathPrefix.toLowerCase();
+  const paths: readonly string[] = primary ? [...APP_PATHS, ...PRIMARY_APP_PATHS] : APP_PATHS;
+  return paths.some((p) => p.startsWith(prefix));
+}
+
+/**
+ * The warning before a block or challenge rule on a path of apps is saved while apps (OAuth)
+ * are on (Q184). The rule may be saved after the confirm: a rule that limits these paths to
+ * the addresses of one client is a good rule.
+ */
+export const APP_PATHS_WARNING =
+  "Apps (OAuth) are on, and this rule blocks or challenges a path that connected apps and AI tools call (/api/oauth, /api/mcp, or /.well-known). They call from their own servers, so the rule can stop every connected app on this domain. Save it only if that is what you want, for example to let only the addresses of one client through.";
+
 export const ADMIN_LOCKOUT_MESSAGE =
   "This rule would block or challenge the admin or the sign-in page (/admin, /admin/api, /login) on the primary domain, and could lock you out. Choose a path that does not cover them, or the skip action.";
 

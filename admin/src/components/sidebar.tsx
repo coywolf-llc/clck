@@ -123,6 +123,7 @@ export function Sidebar() {
           {isOwner ? <NavLink href="/admin/users" label="Users" /> : null}
           {isOwner ? <NavLink href="/admin/import" label="Import" /> : null}
           {isOwner ? <NavLink href="/admin/cloudflare" label="Cloudflare" /> : null}
+          <NavLink href="/admin/apps" label="Apps" />
           <NavLink href="/admin/account" label="Account" />
           <li>
             <button type="button" onClick={signOut}>

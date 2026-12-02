@@ -94,6 +94,13 @@ const OWNER_ONLY = new Set([
   "POST /domains/:domainId/webhooks/:webhookId/test",
 ]);
 
+/**
+ * Routes that every member of a domain may use on the member's own rows, viewers too: the
+ * revoke of an app approval ("Connected apps", Phase 6, Task 13). A revoke only takes access
+ * away. `test/worker/oauth-connected.test.ts` tests who may revoke which grant.
+ */
+const OWN_ROWS = new Set(["DELETE /domains/:domainId/oauth/grants/:grantId"]);
+
 /** Every webhook route, reads too, is for the owner only (Q88). */
 const WEBHOOK_ROUTES = [
   "GET /domains/:domainId/webhooks",
@@ -208,6 +215,9 @@ describe("roles for each domain", () => {
       "DELETE /domains/:domainId/bio",
       ...OWNER_ONLY,
       ...WEBHOOK_ROUTES,
+      // "Connected apps" (Phase 6, Task 13): members list and revoke their own approvals.
+      "GET /domains/:domainId/oauth/grants",
+      ...OWN_ROWS,
     ]) {
       expect(keys).toContain(k);
     }
@@ -241,7 +251,9 @@ describe("roles for each domain", () => {
 
   it("gives 403 on every route of a viewer's domain that changes data, and works for the editor", async () => {
     const user = await memberSession("mixed@example.com", { [a]: "editor", [b]: "viewer" });
-    const mutating = domainRoutes().filter((r) => MUTATING.has(r.method));
+    const mutating = domainRoutes().filter(
+      (r) => MUTATING.has(r.method) && !OWN_ROWS.has(`${r.method} ${r.path}`),
+    );
     expect(mutating.length).toBeGreaterThanOrEqual(14);
     const paramsA = await seedTemplateAndChannel(a);
     const paramsB = await seedTemplateAndChannel(b);
@@ -341,6 +353,7 @@ describe("roles for each domain", () => {
       `/domains/${b}/channels`,
       `/domains/${b}/utm-templates`,
       `/domains/${b}/bio`,
+      `/domains/${b}/oauth/grants?mine=1`,
     ]) {
       expect((await api(path, { cookie: viewer.cookie })).status, path).toBe(200);
     }

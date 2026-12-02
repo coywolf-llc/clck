@@ -26,6 +26,9 @@ import { AppProvider, loadMe, type Me, useApp } from "./state";
 const Import = lazyScreen(() => import("./screens/Import").then((m) => m.Import));
 const LinkReport = lazyScreen(() => import("./screens/LinkReport").then((m) => m.LinkReport));
 const DomainReport = lazyScreen(() => import("./screens/DomainReport").then((m) => m.DomainReport));
+// Apps (Phase 6, Task 13): connected apps for every user, and the registry and the switches
+// for the owner.
+const Apps = lazyScreen(() => import("./screens/Apps").then((m) => m.Apps));
 
 export function App() {
   return (
@@ -150,6 +153,8 @@ function Screen() {
         <Import />
       </OwnerOnly>
     );
+  // Every user: "Connected apps". The owner's cards are inside (the server checks again).
+  if (path === "/admin/apps") return <Apps />;
   if (path === "/admin/account") return <Account />;
   if (path === "/admin/cloudflare")
     return (

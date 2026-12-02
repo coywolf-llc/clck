@@ -302,6 +302,105 @@ describe("Cloudflare screen", () => {
   });
 });
 
+describe("rules on the paths of apps (Q184)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    goTo("/admin/cloudflare");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  async function addWafRule(pathPrefix: string, action = "Block") {
+    const buttons = await screen.findAllByRole("button", { name: "Add a rule" });
+    fireEvent.click(buttons[0] as HTMLElement); // custom rules (WAF) come first
+    fireEvent.input(await screen.findByLabelText("Path starts with (optional)"), {
+      target: { value: pathPrefix },
+    });
+    fireEvent.click(screen.getByLabelText(action));
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }));
+    return (await screen.findByRole("heading", { name: "Save this rule on example.com?" })).closest(
+      "dialog",
+    ) as HTMLElement;
+  }
+
+  const saved = { rule: { id: "3".repeat(32), name: "block", description: "CLCK: block" } };
+
+  it("warns and asks before a block rule on /api/mcp while apps are on, then saves it", async () => {
+    const { calls } = mockApi(
+      connectedRoutes({
+        "GET /cloudflare/status": () => ({ body: { ...STATUS, oauth: true } }),
+        [`POST /cloudflare/zones/${ZONE}/rules/waf`]: () => ({ status: 201, body: saved }),
+      }),
+    );
+    render(<App />);
+    const dialog = await addWafRule("/api/mcp");
+    expect(dialog.textContent).toContain("Warning: Apps (OAuth) are on");
+    expect(dialog.textContent).toContain("/api/mcp");
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save the rule anyway" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")?.body).toMatchObject({
+        confirmAppPaths: true,
+        pathPrefix: "/api/mcp",
+        action: "block",
+      }),
+    );
+  });
+
+  it("has no warning while apps are off, or for another path, or for skip", async () => {
+    for (const [oauth, path, action] of [
+      [false, "/api/mcp", "Block"],
+      [true, "/sale", "Block"],
+      [true, "/api/mcp", "Skip the other custom rules"],
+    ] as const) {
+      goTo("/admin/cloudflare");
+      const { calls } = mockApi(
+        connectedRoutes({
+          "GET /cloudflare/status": () => ({ body: { ...STATUS, oauth } }),
+          [`POST /cloudflare/zones/${ZONE}/rules/waf`]: () => ({ status: 201, body: saved }),
+        }),
+      );
+      render(<App />);
+      const dialog = await addWafRule(path, action);
+      expect(dialog.textContent, `${oauth} ${path}`).not.toContain("Apps (OAuth) are on");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save rule" }));
+      await waitFor(() => expect(calls.some((c) => c.method === "POST")).toBe(true));
+      expect(calls.find((c) => c.method === "POST")?.body).not.toHaveProperty("confirmAppPaths");
+      cleanup();
+    }
+  });
+
+  it("asks again when the server says that apps are on", async () => {
+    let first = true;
+    const { calls } = mockApi(
+      connectedRoutes({
+        [`POST /cloudflare/zones/${ZONE}/rules/waf`]: () => {
+          if (first) {
+            first = false;
+            return {
+              status: 409,
+              body: { error: { code: "app_paths_confirm", message: "Apps are on." } },
+            };
+          }
+          return { status: 201, body: saved };
+        },
+      }),
+    );
+    render(<App />);
+    const dialog = await addWafRule("/.well-known/");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save rule" }));
+    const again = await within(dialog).findByRole("button", { name: "Save the rule anyway" });
+    expect(dialog.textContent).toContain("Warning: Apps (OAuth) are on");
+    fireEvent.click(again);
+    await waitFor(() => expect(calls.filter((c) => c.method === "POST")).toHaveLength(2));
+    expect(calls.filter((c) => c.method === "POST")[1]?.body).toMatchObject({
+      confirmAppPaths: true,
+    });
+  });
+});
+
 describe("rule form", () => {
   it("reads a CLCK rule back into the form for editing", () => {
     const zone = {

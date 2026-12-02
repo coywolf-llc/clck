@@ -1,4 +1,4 @@
-import type { SwitchKey } from "../../shared/oauth";
+import { SWITCH_TEXT, type SwitchKey } from "../../shared/oauth";
 
 /**
  * The owner's switches of Phase 6 (docs/plan-phase-6.md, "The owner's switches", Q153). Each is
@@ -24,32 +24,28 @@ export const SWITCHES: Readonly<Record<SwitchKey, SwitchInfo>> = {
   oauth: {
     key: "oauth",
     scope: "install",
-    label: "Apps (OAuth)",
-    text: "Apps can ask a user to approve access to one domain. Off: the approval screen, the token endpoints, the metadata, and every app token stop. Grants stay, and work again when it is on.",
+    ...SWITCH_TEXT.oauth,
     on: "oauth_turned_on",
     off: "oauth_turned_off",
   },
   mcp: {
     key: "mcp",
     scope: "domain",
-    label: "AI tools endpoint (MCP)",
-    text: "AI tools can read the links and clicks of this domain at /api/mcp, with a token that a user approved.",
+    ...SWITCH_TEXT.mcp,
     on: "mcp_turned_on",
     off: "mcp_turned_off",
   },
   mcp_create: {
     key: "mcp_create",
     scope: "domain",
-    label: "AI tools can make links",
-    text: "AI tools can make links. A link that an AI tool makes is not health-checked until a person saves it, so that a tool cannot make this install send a request to an address of its choice.",
+    ...SWITCH_TEXT.mcp_create,
     on: "mcp_create_turned_on",
     off: "mcp_create_turned_off",
   },
   mcp_update: {
     key: "mcp_update",
     scope: "domain",
-    label: "AI tools can change titles, notes, and tags",
-    text: "AI tools can change the title, the note, and the tags of a link. They cannot change where a link goes, and cannot delete a link.",
+    ...SWITCH_TEXT.mcp_update,
     on: "mcp_update_turned_on",
     off: "mcp_update_turned_off",
   },

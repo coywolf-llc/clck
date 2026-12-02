@@ -3,6 +3,8 @@ import type { TokenInspection } from "../../../shared/cloudflare";
 import {
   ADMIN_TOKEN_PERMISSIONS,
   type AdminPermissionId,
+  APP_PATHS_WARNING,
+  matchesAppPaths,
   permissionLabel,
   RULE_KINDS,
   type RuleKind,
@@ -52,6 +54,7 @@ import {
   zoneSettings,
 } from "../../cloudflare/zones";
 import { findDomainByHostname, listDomains } from "../../db/domains";
+import { oauthSwitchOn } from "../../db/oauth-settings";
 import { json, jsonError } from "../../http/errors";
 import { primaryHostname } from "../../http/host";
 import type { AdminApp, AdminEnv } from "./index";
@@ -188,6 +191,26 @@ async function clckZone(
   return { zone, hostnames, zones };
 }
 
+/**
+ * Q184: a block or challenge rule on a path of apps (`matchesAppPaths()`) while apps (OAuth)
+ * are on needs `confirmAppPaths: true`, which the admin sends after its warning. It is not
+ * refused: the owner may want to limit these paths to the addresses of one client. A `409`
+ * without it, before any request to Cloudflare. Returns null when the rule may be saved.
+ */
+async function appPathsGate(
+  c: C,
+  kind: RuleKind | "ratelimit",
+  rule: Rule,
+  body: Record<string, unknown>,
+): Promise<Response | null> {
+  if (kind !== "waf" || rule.action === "skip" || body.confirmAppPaths === true) return null;
+  const hostname = typeof body.hostname === "string" ? body.hostname.trim().toLowerCase() : "";
+  const pathPrefix = typeof body.pathPrefix === "string" ? body.pathPrefix.trim() : "";
+  if (!matchesAppPaths(pathPrefix, hostname === primaryHostname(c.env))) return null;
+  if (!(await oauthSwitchOn(c.env.DB))) return null;
+  return jsonError(409, "app_paths_confirm", APP_PATHS_WARNING);
+}
+
 function confirmText(body: Record<string, unknown>): string {
   return typeof body.confirm === "string" ? body.confirm.trim() : "";
 }
@@ -321,6 +344,8 @@ export function cloudflareRoutes(app: AdminApp): void {
         tokenKind: token.kind,
         account,
         worker,
+        // Apps (OAuth) are on: a block or challenge rule on their paths gets a warning (Q184).
+        oauth: await oauthSwitchOn(c.env.DB),
         primaryZone: zone ? { id: zone.id, name: zone.name } : null,
         workerError,
         writesEnabled: gate.ok,
@@ -535,6 +560,8 @@ export function cloudflareRoutes(app: AdminApp): void {
       const found = await clckZone(c, cf, c.req.param("zoneId"));
       if (found instanceof Response) return found;
       const rule = buildRule(kind, body, found.hostnames, primaryHostname(c.env));
+      const warned = await appPathsGate(c, kind, rule, body);
+      if (warned) return warned;
       const blocked = await writeGate(cf, found.zones);
       if (blocked) return blocked;
       const entry = await getEntrypoint(cf.client, found.zone.id, kind);
@@ -559,6 +586,8 @@ export function cloudflareRoutes(app: AdminApp): void {
         ...buildRule(kind, body, found.hostnames, primaryHostname(c.env)),
         enabled: target.rule.enabled !== false,
       };
+      const warned = await appPathsGate(c, kind, rule, body);
+      if (warned) return warned;
       const blocked = await writeGate(cf, found.zones);
       if (blocked) return blocked;
       await audited(c, "cf_rule_changed", `${found.zone.name}: ${rule.description}`, () =>

@@ -336,22 +336,23 @@ function Approval(props: {
         </strong>{" "}
         {through}.
       </p>
-      {app.kind === "document" ? (
-        <p>
-          The owner allowed this app by its address:{" "}
-          <strong>
-            <bdi>{app.documentHost}</bdi>
-          </strong>
-          . <span class="small muted break">Address: {app.clientId}</span>
+      <div class="stack-sm">
+        {app.kind === "document" ? (
+          <p>
+            The owner allowed this app by its address:{" "}
+            <strong>
+              <bdi>{app.documentHost}</bdi>
+            </strong>
+            .
+          </p>
+        ) : (
+          <p>The owner registered this app.</p>
+        )}
+        <p class="small muted break">
+          {app.kind === "document" ? "Address: " : "App ID: "}
+          <code>{app.clientId}</code>
         </p>
-      ) : (
-        <p>
-          The owner registered this app.{" "}
-          <span class="small muted break">
-            App ID: <code>{app.clientId}</code>
-          </span>
-        </p>
-      )}
+      </div>
       {app.public ? (
         <p class="note warn">
           <strong>Warning: </strong>Anyone can start this request. Approve it only if you started it

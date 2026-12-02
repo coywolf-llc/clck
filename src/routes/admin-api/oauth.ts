@@ -1,5 +1,7 @@
 import {
+  allowedScopes,
   appNameProblem,
+  grantScopes,
   MAX_REDIRECT_URIS,
   OAUTH_SCOPES,
   type OAuthScope,
@@ -25,8 +27,15 @@ import {
   type OAuthClientListRow,
   updateClientStatement,
 } from "../../db/oauth-clients";
-import { approveGrant, grantCountsByClient } from "../../db/oauth-grants";
-import { readSwitches, writeSwitch } from "../../db/oauth-settings";
+import {
+  approveGrant,
+  type GrantListRow,
+  grantCountsByClient,
+  listDomainGrants,
+  listUserGrants,
+  revokeGrant,
+} from "../../db/oauth-grants";
+import { oauthSwitchOn, readSwitches, writeSwitch } from "../../db/oauth-settings";
 import type { OAuthClientRow } from "../../db/types";
 import { installHostsStatement } from "../../db/webhook-deliveries";
 import type { AppEnv } from "../../env";
@@ -55,7 +64,7 @@ import {
 } from "../../oauth/tokens";
 import { installHosts } from "../../webhooks/url";
 import type { AdminApp } from "./index";
-import { jsonBody, noFields, requireFresh, requireSession } from "./index";
+import { isOwner, jsonBody, noFields, requireFresh, requireSession } from "./index";
 
 /**
  * The app registry and the switches (docs/plan-phase-6.md, section 3, "Step 3", Task 4). Owner
@@ -215,6 +224,58 @@ async function viewOf(db: D1Database, appId: number) {
   const row = (await listClients(db)).find((r) => r.id === appId);
   if (!row) throw notFound();
   return appView(row, (await grantCountsByClient(db)).get(appId) ?? 0);
+}
+
+/**
+ * A grant as the Apps screen shows it ("Connected apps"): never a hash, a code, a token, or the
+ * redirect URI. `scopes` are the scopes as approved; `scopesNow` are the scopes that work now:
+ * those that the role of the user allows now (Q164), and none while the app is disabled, or
+ * closed to members for a user who is not the owner (Q161). So the screen can say when a grant
+ * gives less than it shows (R122).
+ */
+function grantView(row: GrantListRow, now: number) {
+  const scopes = grantScopes(row.scopes);
+  const role = row.user_role;
+  const appClosed = role !== "owner" && row.app_members !== 1;
+  const appDisabled = row.app_disabled_at !== null;
+  const byRole = role === null ? [] : allowedScopes(scopes, role);
+  const ended =
+    row.exchanged === 1
+      ? now >= row.expires_at || (row.refresh_expires_at !== null && now >= row.refresh_expires_at)
+      : now >= row.created_at + CODE_TTL_MS;
+  return {
+    id: row.id,
+    domainId: row.domain_id,
+    userId: row.user_id,
+    /** The owner's list only; null in a user's own list. */
+    userEmail: row.user_email,
+    app: {
+      id: row.client_id,
+      name: row.app_name,
+      kind: row.app_kind,
+      members: row.app_members === 1,
+      disabled: appDisabled,
+    },
+    resource: row.resource,
+    scopes,
+    scopesNow: appClosed || appDisabled ? [] : byRole,
+    /** The user's role on the domain now gives less than the grant (or no role at all). */
+    roleLimits: byRole.length < scopes.length,
+    /** The user is not the owner, and the app is not open to members now. */
+    appClosed,
+    /**
+     * `active`; `pending` while the app has not exchanged its code (60 seconds); `ended` after
+     * the end of the grant, of its refresh token, or of a code that was never exchanged. An
+     * ended grant works for nothing, and the daily job deletes it.
+     */
+    state: ended ? "ended" : row.exchanged === 1 ? "active" : "pending",
+    approvedAt: row.created_at,
+    lastUsedAt: row.last_used_at,
+    /** The grant ends then at the latest (90 days after the approval). */
+    endsAt: row.expires_at,
+    /** It ends sooner when the app does not refresh its token before this time. */
+    idleEndsAt: row.refresh_expires_at,
+  };
 }
 
 /** The answer of a request that did not pass `checkAuthorizationRequest()`. */
@@ -380,6 +441,53 @@ export function oauthRoutes(app: AdminApp): void {
       return json({ redirect_to: deniedRedirect(check.request, options.issuer) });
     if (check.kind === "deny") return json({ redirect_to: check.redirectTo });
     return checkAnswer(check);
+  });
+
+  // "Connected apps" (docs/plan-phase-6.md, section 3, Task 13). The paths are under
+  // /domains/:domainId, so the session and the access to the domain of manageRoutes() run
+  // first: a domain without a role gets the same 404 as a domain that does not exist (Q44).
+  //
+  // `?mine=1`: the user's own grants on the domain, for every member. Without it: every grant
+  // of the domain with the email address of its user, for the owner only.
+  app.get("/domains/:domainId/oauth/grants", async (c) => {
+    const session = c.get("session");
+    const domain = c.get("domain");
+    const mine = c.req.query("mine");
+    let rows: GrantListRow[];
+    if (mine === "1") {
+      rows = await listUserGrants(c.env.DB, domain.id, session.user_id);
+    } else if (mine === undefined) {
+      if (!isOwner(session)) {
+        return jsonError(403, "forbidden", "Only the owner sees the apps of every user.");
+      }
+      rows = await listDomainGrants(c.env.DB, domain.id);
+    } else {
+      throw new ServiceError(400, "invalid_request", "Send mine=1, or nothing.", "mine");
+    }
+    const now = Date.now();
+    return json({
+      grants: rows.map((r) => grantView(r, now)),
+      // Off: no grant works, and they work again when the owner turns it on.
+      oauth: await oauthSwitchOn(c.env.DB),
+    });
+  });
+
+  // Revoke one grant: its user, or the owner. No fresh session: a revoke only takes access
+  // away. One batch: the audit row `oauth_grant_revoked` first (with the person who revoked),
+  // then the delete; both statements check, from D1, that the person may. A grant of another
+  // user, of another domain, or that does not exist is the same 404, and nothing is written.
+  app.delete("/domains/:domainId/oauth/grants/:grantId", async (c) => {
+    await noFields(c.req.raw);
+    const grantId = id(c.req.param("grantId"));
+    const done =
+      grantId > 0 &&
+      (await revokeGrant(c.env.DB, c.get("domain").id, grantId, {
+        userId: c.get("session").user_id,
+        ua: c.get("ua"),
+        now: Date.now(),
+      }));
+    if (!done) return jsonError(404, "not_found", "There is no such app approval.");
+    return new Response(null, { status: 204 });
   });
 
   // The registry. Never a secret or its hash.

@@ -1057,6 +1057,45 @@ describe("destination checks: link health and Safe Browsing (Task 10)", () => {
     expect(screen.getByText(/These results are for the saved destination\./)).toBeTruthy();
   });
 
+  it("says that a link of an app is not checked until a person saves it (Q182)", async () => {
+    goTo("/admin/links/10");
+    mockApi(
+      editRoutes(
+        KEY_ME,
+        { ...CHECKED, app_hold: true },
+        {
+          "POST /domains/1/links/10/check": () => ({
+            body: { queued: true, health: true, safety: true },
+          }),
+        },
+      ),
+    );
+    render(<App />);
+    expect(await screen.findByText("Made by an app. Not checked until you save it.")).toBeTruthy();
+    // "Check on the next run" ends the hold.
+    fireEvent.click(screen.getByRole("button", { name: "Check on the next run" }));
+    await waitFor(() =>
+      expect(screen.queryByText("Made by an app. Not checked until you save it.")).toBeNull(),
+    );
+    cleanup();
+    // A link of a person, and LINK_HEALTH off: no note.
+    for (const [me, value] of [
+      [KEY_ME, { ...CHECKED, app_hold: false }],
+      [
+        { ...KEY_ME, linkHealth: false },
+        { ...CHECKED, app_hold: true },
+      ],
+    ] as const) {
+      goTo("/admin/links/10");
+      mockApi(editRoutes(me, value));
+      render(<App />);
+      // The checks of the saved link are on the page.
+      await screen.findByRole("list", { name: "Destination checks" });
+      expect(screen.queryByText(/Made by an app/)).toBeNull();
+      cleanup();
+    }
+  });
+
   it("shows no health badge and no button with LINK_HEALTH off and no key", async () => {
     goTo("/admin/links/10");
     mockApi(editRoutes({ ...ME, linkHealth: false, safeBrowsing: false }, CHECKED));

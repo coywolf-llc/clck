@@ -974,6 +974,106 @@ describe("Cloudflare management in the admin", () => {
     }
   });
 
+  it("asks for a confirm before a block or challenge rule on the paths of apps while apps are on (Q184)", async () => {
+    await seedDomain({ hostname: "go.example.com" });
+    const { calls } = fakeCloudflare(
+      baseRoutes({
+        [`GET /zones/${ZONE}/rulesets/phases/http_request_firewall_custom/entrypoint`]: () =>
+          ok({
+            id: RULESET,
+            rules: [
+              {
+                id: OUR_RULE,
+                description: "CLCK: skip api",
+                expression: '(http.host eq "go.example.com")',
+                action: "skip",
+              },
+            ],
+          }),
+        [`POST /zones/${ZONE}/rulesets/${RULESET}/rules`]: () => ok({ id: RULESET }),
+        [`PATCH /zones/${ZONE}/rulesets/${RULESET}/rules/${OUR_RULE}`]: () => ok({}),
+      }),
+    );
+    const add = (body: Record<string, unknown>) =>
+      cf(`/cloudflare/zones/${ZONE}/rules/waf`, { body });
+    const writes = () => calls.filter((c) => c.method !== "GET").length;
+
+    // Apps off: no warning, as before.
+    expect(
+      (await add({ hostname: "go.example.com", pathPrefix: "/api/", action: "block" })).status,
+    ).toBe(201);
+    const status = (await (await cf("/cloudflare/status")).json()) as { oauth: boolean };
+    expect(status.oauth).toBe(false);
+
+    await env.DB.prepare(
+      "INSERT INTO settings (domain_id, key, value) VALUES (0, 'oauth', 'on')",
+    ).run();
+    expect(((await (await cf("/cloudflare/status")).json()) as { oauth: boolean }).oauth).toBe(
+      true,
+    );
+    const before = writes();
+    const warned: [string, string][] = [
+      ["go.example.com", ""],
+      ["go.example.com", "/"],
+      ["go.example.com", "/api"],
+      ["go.example.com", "/api/mcp"],
+      ["go.example.com", "/API/MCP"],
+      ["go.example.com", "/.well-known/"],
+      ["go.example.com", "/.well-known/oauth-protected-resource/api/v1"],
+      ["links.example.com", "/api/oauth/"],
+      ["links.example.com", "/api/oauth/token"],
+      ["links.example.com", "/.well-known/oauth-authorization-server"],
+    ];
+    for (const action of ["block", "managed_challenge"]) {
+      for (const [hostname, pathPrefix] of warned) {
+        const res = await add({ hostname, pathPrefix, action });
+        const label = `${action} ${hostname}${pathPrefix}`;
+        expect(res.status, label).toBe(409);
+        const body = (await res.json()) as { error: { code: string; message: string } };
+        expect(body.error.code, label).toBe("app_paths_confirm");
+        expect(body.error.message, label).toContain("/api/mcp");
+      }
+    }
+    // An edit is checked in the same way.
+    const edit = await cf(`/cloudflare/zones/${ZONE}/rules/waf/${OUR_RULE}`, {
+      method: "PATCH",
+      body: { hostname: "go.example.com", pathPrefix: "/api/mcp", action: "block" },
+    });
+    expect(edit.status).toBe(409);
+    // Nothing was sent to Cloudflare, and no audit row was written.
+    expect(writes()).toBe(before);
+    expect((await events()).filter((e) => e.type === "cf_rule_added")).toHaveLength(1);
+
+    // Not a path of apps, the token endpoint on a domain that is not the primary one, and
+    // skip: no warning.
+    for (const body of [
+      { hostname: "go.example.com", pathPrefix: "/api/v1/", action: "block" },
+      { hostname: "go.example.com", pathPrefix: "/api/oauth/", action: "block" },
+      { hostname: "go.example.com", pathPrefix: "/sale", action: "block" },
+      { hostname: "go.example.com", pathPrefix: "/api/mcp", action: "skip" },
+    ]) {
+      expect((await add(body)).status, JSON.stringify(body)).toBe(201);
+    }
+    // After the confirm, the rule is saved: the server does not refuse it.
+    const confirmed = await add({
+      hostname: "go.example.com",
+      pathPrefix: "/api/mcp",
+      action: "block",
+      confirmAppPaths: true,
+    });
+    expect(confirmed.status).toBe(201);
+    const saved = await cf(`/cloudflare/zones/${ZONE}/rules/waf/${OUR_RULE}`, {
+      method: "PATCH",
+      body: {
+        hostname: "go.example.com",
+        pathPrefix: "/api/mcp",
+        action: "block",
+        confirmAppPaths: true,
+      },
+    });
+    expect(saved.status).toBe(200);
+  });
+
   it("keeps a rule off when it is edited, and the sign-in rule off when it is updated", async () => {
     const { calls } = fakeCloudflare(
       baseRoutes({

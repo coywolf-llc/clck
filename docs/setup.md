@@ -495,6 +495,8 @@ Every change needs a confirm. These changes also need you to type the name: appl
 
 On the primary domain, a custom rule that blocks or challenges cannot cover `/admin`, `/admin/api`, or `/login`. Such a rule could lock you out of the admin. An empty path covers every path, so it is refused too. A skip rule is allowed.
 
+While **Apps (OAuth)** is on, a custom rule that blocks or challenges and covers a path that apps call gets a warning in its confirm: `/api/oauth/*` on the primary domain, and `/api/mcp` and `/.well-known/*` on every domain. Apps and AI tools call these paths from their own servers, so such a rule can stop every connected app of the domain. The rule is not refused: select **Save the rule anyway** if you mean it, for example to let only the addresses of one client through. See [Apps (OAuth)](#apps-oauth).
+
 When you edit a rule or update the sign-in rate limit, the rule stays on or off as it was.
 
 The audit log records each change before the admin sends it to Cloudflare, with the name of what changed, never a value or a token. If Cloudflare refuses the change, a second row records the failure.
@@ -1099,6 +1101,109 @@ Differences from YOURLS:
 - `limit` of `stats` is at most 100. YOURLS has no top value.
 
 Each `stats` or `db-stats` call reads about two rows for each link of the domain, plus today's clicks. The D1 read limit is 5 million rows each day, for the whole account. At 5,000 links, keep these calls under about 300 each day.
+
+## Apps (OAuth)
+
+An app can get access to the links of one domain when a user approves it. The app sends the user to CLCK's approval screen, the user selects **Approve**, and the app gets a token. Nobody copies a token. CLCK is the sign-in server of its own install: it never asks another service.
+
+An approval is for one domain and one of its two resources:
+
+| Resource | Address | Used by |
+|---|---|---|
+| REST API | `https://<domain>/api/v1` | Apps that use the REST API, as with Bitly's app approval |
+| AI tools endpoint (MCP) | `https://<domain>/api/mcp` | AI tools that connect to a hosted MCP server |
+
+Everything here is off after the update. Nothing new answers until you turn on **Apps (OAuth)**.
+
+### What an approval is
+
+An approval (a grant) is one approval of one app, by one user, for one domain and one resource, with the scopes that the user checked:
+
+- It lasts 90 days, or until it is revoked. Then the user approves the app again.
+- The app gets an access token that works for 60 minutes, and a refresh token that works one time. A refresh token that is used a second time ends the approval, with the audit row `oauth_refresh_reused`.
+- It never gives more than the user's role on the domain allows at the time of each request. When a role goes down, the approval gives less at once. When a role is removed, the user's approvals of that domain end.
+- The approval screen is always shown. It needs a sign-in in the last 15 minutes. **Deny** comes first and is the default button.
+- A user can have 5 approvals of one app for one domain and resource. A sixth ends the oldest one, and the screen says so first. A user can have 20 approvals on one domain. Then the screen says "Revoke an app first."
+
+The approval screen shows the app with its client ID or its address, how you allowed it, the domain, the resource, each scope in plain words, and the host that the browser goes back to. For an app without a secret, it warns: "Anyone can start this request. Approve it only if you started it in this app, in this browser, just now." No other site can show the screen in a frame.
+
+### The switches
+
+In the admin, go to **Apps**. The **Switches** card has these switches. Only the owner sees it.
+
+| Switch | Where | What it turns on |
+|---|---|---|
+| **Apps (OAuth)** | The install | The approval screen, the token endpoints, the metadata, and app tokens on the REST API. Off: every app token stops. Approvals stay, and work again when it is on. |
+| **AI tools endpoint (MCP)** | Each domain | `/api/mcp` and its metadata on that domain, with read tools only |
+| **AI tools can make links** | Each domain | The tool `create_link`. A link that an AI tool makes is not health-checked until a person saves it, so that a tool cannot make this install send a request to an address of its choice. |
+| **AI tools can change titles, notes, and tags** | Each domain | The tool `update_link`. It cannot change where a link goes, and no tool deletes a link. |
+
+Each change needs a sign-in in the last 15 minutes, and the audit log records it. A switch asks first before it goes on. When a switch is on, the card shows the address to paste into a client, with a copy button: the AI tools endpoint (`https://<domain>/api/mcp`) and the REST API (`https://<domain>/api/v1`) of each domain.
+
+To turn on apps:
+
+1. In the admin, go to **Apps**.
+2. In **Switches**, select **Apps (OAuth)**.
+3. Read the text, and select **Turn on**.
+4. For each domain that AI tools may use, select **AI tools endpoint (MCP)**, and then **Turn on**.
+
+### Register an app
+
+Register an app when its own settings take a client ID, for example claude.ai with **Use your own OAuth client**, or an app that uses the REST API.
+
+1. In **Apps**, go to the **Apps** card, and find **Register an app**.
+2. In **Name**, type the name that the approval screen shows.
+3. In **Redirect addresses**, type each address that the app sends users back to, one on each line, exactly as the app sends it. Use an `https` address. An app on the user's computer can use `http://localhost`, `http://127.0.0.1`, or `http://[::1]`: only for these, the port is not compared. For claude.ai, the address is `https://claude.ai/api/mcp/auth_callback`.
+4. In **Kind**, keep **Confidential** for an app that keeps a secret on its own server. Choose **Public** only for an app that cannot keep a secret.
+5. Keep **Members may approve it** off, unless members must use the app (see below).
+6. Select **Register the app**. This needs a sign-in in the last 15 minutes.
+7. Copy the client ID, and for a confidential app the secret. Paste them into the app. You cannot see the secret again.
+
+In the row of the app:
+
+- **Make a new secret** makes a new secret, shown one time. The old one stops at once.
+- **Edit** changes the name and the redirect addresses. A removed address ends the approvals that were made with it. The app is off while they end, and is on again after.
+- **Disable** stops every approval of the app at once, and nobody can approve it. The approvals stay. **Enable** turns it on again.
+- **Remove** asks you to type the name of the app. Every approval of the app ends, then the app is gone.
+
+An install can have 50 apps.
+
+### Allow an app by its address
+
+Some apps, for example an AI tool that you add with only the address of the AI tools endpoint, name the address of their client document (a Client ID Metadata Document) in their own docs. You can allow such an app by that address. Take the address from the app's own docs only. Never allow an address that a request, a message, or a page sent you.
+
+1. In **Apps**, go to **Allow an app by its address**.
+2. In **Address of the app's document**, paste the address, and select **Read the document**. The address must be `https`, with a path, and with no port and no query. This needs a sign-in in the last 15 minutes.
+3. Check the name, the host of the document, and the hosts that codes go to.
+4. Type the host of the document, and select **Allow the app**. The button is off until the host matches.
+
+CLCK reads the document only when you ask, through the one sender of outside requests: 5 seconds and 5 KB at most, and no redirect is followed. It keeps that copy, and never reads the document again by itself. An app that was allowed by its address has no secret, so the approval screen shows the warning for it.
+
+When the app changes its redirect addresses, sign-in fails with "The app sent an address that it did not register". Then select **Read again** in the row of the app. The screen shows the hosts of your copy and the hosts of the document now. Type the host of the document, and select **Save the new copy**.
+
+### Members may approve
+
+**Members may approve it** is off for every new app. While it is off, only you (the owner) can approve the app and use it.
+
+With it on, every member of a domain can approve the app for that domain, with no more than the member's role:
+
+- A viewer can give **Read links and UTM templates** and **Read click numbers**.
+- An editor can also give **Make, change, and delete links** (on the AI tools endpoint: **Make links, and change titles, notes, and tags**).
+
+Anyone can start a request for an app without a secret, or for an app that was allowed by its address. Someone can start the request in their own account of that app, and send the link to a member. If the member approves, that account gets the access. So turn this on only for an app that your members must use, and tell them to approve only a request that they started themselves.
+
+When you turn it off, the approvals of members stop at once and cannot refresh. Your own approvals go on. The approvals stay in the lists until they are revoked or end.
+
+### See and revoke approvals
+
+In **Apps**:
+
+- **Connected apps** (every user) lists your own approvals on each of your domains: the app, the domain, **API** or **AI tools (MCP)**, the scopes, when you approved it, when it was last used, and when it ends. A note shows when your role now gives less than the approval, when the app is no longer open to members, or when the owner disabled it.
+- **All connected apps** (the owner) lists the approvals of every user on the domain that is chosen in the sidebar, with the email address of each user.
+
+**Revoke** asks first, then ends the approval at once. Its tokens stop working. A revoke needs no new sign-in: it only takes access away. The audit log records who revoked it.
+
+The approvals of an app, a user, a role, or a domain that you remove end in steps, counted in the day's write budget. When the budget has no room, the change is refused (`429`), and nothing changes. A removal with more than 100 approvals takes a few requests. The admin sends them for you and shows how many are left.
 
 ## Connect an AI tool (MCP)
 

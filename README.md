@@ -23,6 +23,7 @@ You install it in your own Cloudflare account. Your links and click data stay in
 - Imports from YOURLS, Bitly, and CSV files, plus a YOURLS-compatible API (`/yourls-api.php`).
 - PDF reports of a link or a domain, made by your browser's **Save as PDF**.
 - An MCP server for AI tools on your computer, such as Claude Code and Claude Desktop. Read-only by default.
+- Apps (OAuth): an app or an AI tool gets access to one domain after a user approves it on CLCK's own approval screen, with no token to paste. The owner registers or allows each app, and each user sees and revokes their approvals in **Apps**. Off until the owner turns it on.
 
 ## Status
 

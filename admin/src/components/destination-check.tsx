@@ -129,9 +129,18 @@ export function refusalText(message: string): string {
   return message.replace(/\s*Advisory provided by Google\.?$/, "");
 }
 
+/** The note of a link that an app made or moved (Q182), until a person saves it. */
+export const APP_HOLD_TEXT = "Made by an app. Not checked until you save it.";
+
 export interface DestinationCheckProps {
   /** The link that exists, or null for a new link. */
-  link: { id: number; health?: HealthResult; safety?: SafetyResult } | null;
+  link: {
+    id: number;
+    health?: HealthResult;
+    safety?: SafetyResult;
+    /** An app made the link or changed its destination (Q182). */
+    app_hold?: boolean;
+  } | null;
   domainId: number;
   on: ChecksOn;
   /** An editor can queue the link. */
@@ -149,6 +158,8 @@ export function DestinationCheck(props: DestinationCheckProps) {
   const { link, on } = props;
   const [queued, setQueued] = useState<string>("");
   const [busy, setBusy] = useState(false);
+  // "Check on the next run" ends the hold of an app's link (the server clears it).
+  const [released, setReleased] = useState(false);
   if (!on.health && !on.safety) return null;
 
   if (!link) {
@@ -193,6 +204,7 @@ export function DestinationCheck(props: DestinationCheckProps) {
     try {
       await apiFetch(`/domains/${props.domainId}/links/${link.id}/check`, { method: "POST" });
       setQueued(`Queued for the next run (${CHECKS_RUN_TIME}).`);
+      setReleased(true);
     } catch (error) {
       setQueued(`Not queued. ${errorMessage(error)}`);
     } finally {
@@ -208,6 +220,12 @@ export function DestinationCheck(props: DestinationCheckProps) {
         ))}
       </ul>
       {times.length > 0 ? <p class="small muted">{times.join(" ")}</p> : null}
+      {on.health && link.app_hold && !released ? (
+        <p class="small">
+          <strong>{APP_HOLD_TEXT}</strong> Link health sends no request to a destination that an app
+          chose until a person saves the link or clicks "Check on the next run".
+        </p>
+      ) : null}
       {props.changed ? (
         <p class="small muted">
           These results are for the saved destination. A new destination is checked after you save.

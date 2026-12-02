@@ -4,8 +4,10 @@ import {
   ACCOUNT_TOKENS_READ_LABEL,
   ADMIN_LOCKOUT_MESSAGE,
   ADMIN_TOKEN_PERMISSIONS,
+  APP_PATHS_WARNING,
   HTTP_METHODS,
   matchesAdminPaths,
+  matchesAppPaths,
   pathPrefixProblem,
   type RuleKind,
   SECURITY_LEVELS,
@@ -13,7 +15,7 @@ import {
   varCommand,
   WAF_ACTIONS,
 } from "../../../shared/cloudflare";
-import { apiFetch, errorMessage } from "../api/client";
+import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { CopyButton } from "../components/copy";
 import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { ErrorSummary, Field, type Problem } from "../components/forms";
@@ -29,6 +31,8 @@ export interface CfStatus {
   account?: { id: string; name: string | null } | null;
   worker?: string;
   primaryZone?: { id: string; name: string } | null;
+  /** Apps (OAuth) are on: a block or challenge rule on their paths gets a warning (Q184). */
+  oauth?: boolean;
   /** A problem with vars.WORKER_NAME, or null. */
   workerError?: string | null;
   writesEnabled?: boolean;
@@ -472,8 +476,20 @@ function ZoneCards(props: { writable: boolean; status: CfStatus }) {
       {zone ? (
         <>
           <ZoneSecurity key={`s${zone.id}`} zone={zone} writable={props.writable} />
-          <Rules key={`w${zone.id}`} zone={zone} kind="waf" writable={props.writable} />
-          <Rules key={`c${zone.id}`} zone={zone} kind="cache" writable={props.writable} />
+          <Rules
+            key={`w${zone.id}`}
+            zone={zone}
+            kind="waf"
+            writable={props.writable}
+            appsOn={props.status.oauth === true}
+          />
+          <Rules
+            key={`c${zone.id}`}
+            zone={zone}
+            kind="cache"
+            writable={props.writable}
+            appsOn={props.status.oauth === true}
+          />
           <Purge key={`p${zone.id}`} zone={zone} writable={props.writable} />
         </>
       ) : null}
@@ -739,7 +755,7 @@ interface RuleFormValues {
   browserTtl: string;
 }
 
-function Rules(props: { zone: CfZone; kind: RuleKind; writable: boolean }) {
+function Rules(props: { zone: CfZone; kind: RuleKind; writable: boolean; appsOn: boolean }) {
   const { toast } = useApp();
   const [rules, setRules] = useState<RuleInfo[] | null>(null);
   const [problems, setProblems] = useState<Problem[]>([]);
@@ -837,6 +853,7 @@ function Rules(props: { zone: CfZone; kind: RuleKind; writable: boolean }) {
         <RuleForm
           kind={props.kind}
           zone={props.zone}
+          appsOn={props.appsOn}
           rule={editing === "new" ? null : editing}
           onCancel={() => setEditing(null)}
           onSaved={async (name) => {
@@ -892,6 +909,8 @@ export function formValues(rule: RuleInfo | null, zone: CfZone): RuleFormValues 
 function RuleForm(props: {
   kind: RuleKind;
   zone: CfZone;
+  /** Apps (OAuth) are on (Q184). */
+  appsOn: boolean;
   rule: RuleInfo | null;
   onCancel: () => void;
   onSaved: (name: string) => Promise<void>;
@@ -900,6 +919,8 @@ function RuleForm(props: {
   const [v, setV] = useState<RuleFormValues>(() => formValues(props.rule, props.zone));
   const [problems, setProblems] = useState<Problem[]>([]);
   const [confirm, setConfirm] = useState(false);
+  // The server asked for the confirm of Q184 (apps were turned on after the screen loaded).
+  const [serverWarned, setServerWarned] = useState(false);
   const set = (key: keyof RuleFormValues) => (e: Event) =>
     setV((old) => ({ ...old, [key]: (e.currentTarget as HTMLInputElement).value }));
   const id = (name: string) => `rule-${props.kind}-${name}`;
@@ -932,9 +953,18 @@ function RuleForm(props: {
     return out.length === 0;
   };
 
+  // Q184: a block or challenge on a path of apps while apps are on gets a warning in the
+  // confirm, and the confirm is sent with the rule. The server checks it again.
+  const appWarning =
+    props.kind === "waf" &&
+    v.action !== "skip" &&
+    (props.appsOn || serverWarned) &&
+    matchesAppPaths(v.pathPrefix.trim(), v.hostname === me.primaryDomain);
+
   const save = async () => {
     setConfirm(false);
     const body = {
+      ...(appWarning ? { confirmAppPaths: true } : {}),
       name: v.name.trim(),
       hostname: v.hostname,
       pathPrefix: v.pathPrefix.trim(),
@@ -950,6 +980,11 @@ function RuleForm(props: {
       );
       await props.onSaved(res.rule.name);
     } catch (err) {
+      if (err instanceof ApiError && err.code === "app_paths_confirm") {
+        setServerWarned(true);
+        setConfirm(true);
+        return;
+      }
       setProblems([{ field: null, message: errorMessage(err) }]);
     }
   };
@@ -1127,10 +1162,17 @@ function RuleForm(props: {
       <ConfirmDialog
         open={confirm}
         title={`Save this rule on ${props.zone.name}?`}
-        confirmLabel="Save rule"
+        confirmLabel={appWarning ? "Save the rule anyway" : "Save rule"}
+        danger={appWarning}
         onConfirm={() => void save()}
         onClose={() => setConfirm(false)}
       >
+        {appWarning ? (
+          <p class="note warn">
+            <strong>Warning: </strong>
+            {APP_PATHS_WARNING}
+          </p>
+        ) : null}
         <p>Cloudflare uses the rule at once for {v.hostname}.</p>
       </ConfirmDialog>
     </form>

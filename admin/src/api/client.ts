@@ -40,10 +40,17 @@ export const STEPS_MAX = 50;
  * in one request. Returns the last answer. After `STEPS_MAX` requests it stops with an error,
  * and the same action goes on from where it stopped.
  */
-export async function apiSteps<T>(path: string, options: RequestOptions): Promise<T> {
+export async function apiSteps<T>(
+  path: string,
+  options: RequestOptions,
+  /** Called after each `202` with the grants that are left, so a screen can show the progress. */
+  onStep?: (grantsLeft: number) => void,
+): Promise<T> {
   for (let step = 0; step < STEPS_MAX; step++) {
     const answer = await apiFetch<T>(path, options);
-    if ((answer as { done?: unknown } | undefined)?.done !== false) return answer;
+    const step202 = answer as { done?: unknown; grantsLeft?: unknown } | undefined;
+    if (step202?.done !== false) return answer;
+    if (onStep && typeof step202.grantsLeft === "number") onStep(step202.grantsLeft);
   }
   throw new ApiError(
     409,

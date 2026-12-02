@@ -1344,3 +1344,34 @@ Deviations from the plan's Task 11 (each keeps the plan's intent):
 - **The parity test is in the Worker test pool** (`test/worker/mcp-tools.test.ts`, "the script and the endpoint give the same result"), not in `test/node/mcp-parity.test.ts`. The script's REST client needs Node.js, and the test Worker is reachable only inside the pool. The script's side runs the core's tools with a REST client that sends each request to the Worker as `createRestClient()` builds it (its URL, query, and body are tested in `test/node/mcp.test.ts`). Every read tool, an unknown link, a bad range, a bad cursor, refused arguments, and both writes (up to their IDs, slugs, and times) give the same result. Task 15 runs the official client over HTTP. `test/node/mcp-parity.test.ts` keeps the core's parity tests of Task 9.
 - **The limit, budget, and row tests of the tools** are in `test/worker/mcp-tools.test.ts`, not in `oauth-limits.test.ts`, `budget.test.ts`, and `read-budget.test.ts`: they need the MCP request helpers of that file.
 - **Section 17, "Re-posting the same `external_key` returns the same link"**: `create_link` has no `external_key` (Phase 5 review S4, "Inputs from the Phase 5 review", item 4). The test shows that `create_link` refuses the key and that the REST API, with an OAuth token, returns the same link for the same key.
+
+### Task 12
+
+`admin/src/screens/Authorize.tsx`, routed in `admin/src/app.tsx` for the exact path `/admin/oauth/authorize` outside the sidebar frame (as `/admin/invite`). The page is the admin shell, so it has `ADMIN_CSP` (`frame-ancestors 'none'`, `script-src 'self'`), `X-Frame-Options: DENY`, and `Cross-Origin-Opener-Policy: same-origin` with no new server code (`test/worker/routing.test.ts` checks them on this path). Choices that the plan left open (each the most secure one):
+
+- **The client ID is on the screen.** `screenView()` (src/oauth/request.ts) also returns `app.clientId` for an app that passed rows 3 and 4: the `clck_app_…` ID of a registered app, or the address of a document app, as text (never a link). A refused app's answer still has no client ID.
+- **Rows 5 to 8** show the server's text and one button, "Go back to the app", with the host it goes to. The screen never redirects by itself. Rows 9 to 11 the same, with "Nothing was approved." Rows 1 to 4 show the text and only "Close" (`window.close()`, with "Close this window." for a tab that a script did not open). An error with a `redirect_to` that is not `https` or `http` is never followed.
+- **"Deny" is the form's submit button** and comes first; "Approve" is `type="button"`. So Enter in the form denies. Both have the same class and size. A role that can give none of the asked scopes gets only "Deny". The query of the request is read one time from `location.search` and sent as it is.
+- **"Sign in again to approve"** signs out first (as the other screens' "Sign in again"), then goes to `/login?next=<this URL>`. A `reauth_required` answer of the approve replaces "Approve" the same way.
+- **`safeNext()`** (admin/src/screens/Login.tsx): `authorizeNext()` takes exactly `/admin/oauth/authorize` with a query of at most 4,096 visible ASCII characters (no space, no control character, no `#`). A `next` that starts with the path and does not pass shows "The request of the app is too long or not valid. Go back to the app and try again." with no form, no button, and no passkey request. An admin path with a `.` or `..` segment (also `%2e`) now falls back to the links list too (it was allowed before, though it stayed on the same origin).
+- `ApiError` (admin/src/api/client.ts) has `redirectTo`, from `redirect_to` of an error answer.
+
+### Task 13
+
+The "Connected apps" routes are in `src/routes/admin-api/oauth.ts`, under `/domains/:domainId`, so the session and the domain access of `manageRoutes()` run first (a domain without a role is the same `404` as a domain that does not exist):
+
+| Route | Who | Answer |
+|---|---|---|
+| `GET /domains/:domainId/oauth/grants?mine=1` | Every member | `{ grants: [GrantView], oauth }`, the user's own grants on the domain |
+| `GET /domains/:domainId/oauth/grants` | Owner (`403` for others) | The same, every grant of the domain, with `userEmail` |
+| `DELETE /domains/:domainId/oauth/grants/:grantId` | The user of the grant, or the owner | `204`, or `404` (another user's grant, another domain, none). No fresh session. `noFields()`. |
+
+`GrantView` is `{ id, domainId, userId, userEmail, app: { id, name, kind, members, disabled }, resource, scopes, scopesNow, roleLimits, appClosed, state, approvedAt, lastUsedAt, endsAt, idleEndsAt }`: never a hash, a code, a token, or the redirect URI. `scopesNow` is what works now (the role of now, `members`, and a disabled app); `state` is `active`, `pending` (the code was not exchanged yet), or `ended` (the grant, its refresh token, or its code ended; the daily job deletes it). `listUserGrants()` and `listDomainGrants()` now also return `user_role` (one more join by key on `users` and `user_domains`). `revokeGrant()` was used as it was: its batch writes the audit row first.
+
+Choices that the plan left open (each the most secure one):
+
+- **Q184 on the server.** A `CLCK:` custom rule (`POST` and `PATCH`) that blocks or challenges a path of apps while `oauth` is on gets `409 app_paths_confirm` with the warning, before any request to Cloudflare, unless the body has `confirmAppPaths: true`. The paths are `/api/mcp` and the two resource metadata paths on every domain, and also `/api/oauth/token`, `/api/oauth/revoke`, and the issuer metadata on the primary domain (`matchesAppPaths()` in `shared/cloudflare.ts`, compared without case, any method). `GET /cloudflare/status` has `oauth`. The admin shows the warning in the confirm of the rule ("Save the rule anyway") and sends the flag; a `409` from the server opens the confirm with the warning.
+- **A switch that opens more asks first** (`oauth`, `mcp`, `mcp_create`, `mcp_update`, and an app's `members`), with its text; off goes at once. Disable and Enable of an app and a new secret ask too. The switch texts and the `members` text are in `shared/oauth.ts` (`SWITCH_TEXT`, `MEMBERS_TEXT`), and `src/oauth/settings.ts` uses them.
+- **The Apps screen is a lazy chunk** (`lazyScreen`, as Import and the report views). The admin entry grew by 9.2 KB raw (309.6 to 318.8 KB) with Tasks 12 and 13; the Apps chunk is 28.1 KB raw (8.9 KB gzip), loaded only on `/admin/apps`.
+- **`app_hold` in the admin**: `DestinationCheck` shows "Made by an app. Not checked until you save it." for a link with `app_hold` while link health is on (the link form; the link analytics answer has no `app_hold`), and hides it after "Check on the next run".
+- `apiSteps()` takes `onStep(grantsLeft)`: the removal of an app, a redirect address change, and "Read again" show "Ending app approvals: N left." in a status region.

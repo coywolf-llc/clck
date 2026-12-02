@@ -1,4 +1,4 @@
-import type { SwitchKey } from "../../shared/oauth";
+import type { GrantRole, SwitchKey } from "../../shared/oauth";
 import type { AuthEventType } from "../auth/events";
 import { all, first, type Param } from "./query";
 import type {
@@ -640,12 +640,24 @@ export interface GrantListRow {
   /** 1 when the code was exchanged. */
   exchanged: 0 | 1;
   last_used_at: number | null;
+  /**
+   * The role of the user on the domain now: `owner`, a member's role, or null with no role. A
+   * grant counts only the scopes that this role allows (Q164), so the Apps screen says when it
+   * gives less than the grant.
+   */
+  user_role: GrantRole | null;
 }
 
 const LIST_COLUMNS = `g.id, g.domain_id, g.user_id, g.client_id, c.name AS app_name,
   c.kind AS app_kind, c.members AS app_members, c.disabled_at AS app_disabled_at, g.resource,
   g.scopes, g.created_at, g.expires_at, g.refresh_expires_at,
-  (g.code_used_at IS NOT NULL) AS exchanged, g.last_used_at`;
+  (g.code_used_at IS NOT NULL) AS exchanged, g.last_used_at,
+  CASE WHEN u.role = 'owner' THEN 'owner' ELSE ud.role END AS user_role`;
+
+/** The user of a grant and the user's role on the grant's domain (one row of each, by key). */
+const LIST_JOINS = `JOIN oauth_clients c ON c.id = g.client_id
+  JOIN users u ON u.id = g.user_id
+  LEFT JOIN user_domains ud ON ud.user_id = g.user_id AND ud.domain_id = g.domain_id`;
 
 /** The grants of one user on one domain, newest first. At most `GRANTS_PER_USER_DOMAIN`. */
 export function listUserGrants(
@@ -656,7 +668,7 @@ export function listUserGrants(
   return all<GrantListRow>(
     db,
     `SELECT ${LIST_COLUMNS}, NULL AS user_email
-     FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
+     FROM oauth_grants g ${LIST_JOINS}
      WHERE g.domain_id = ?1 AND g.user_id = ?2
      ORDER BY g.created_at DESC, g.id DESC`,
     domainId,
@@ -672,8 +684,7 @@ export function listDomainGrants(db: D1Database, domainId: number): Promise<Gran
   return all<GrantListRow>(
     db,
     `SELECT ${LIST_COLUMNS}, u.email AS user_email
-     FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
-       JOIN users u ON u.id = g.user_id
+     FROM oauth_grants g ${LIST_JOINS}
      WHERE g.domain_id = ?1
      ORDER BY g.created_at DESC, g.id DESC`,
     domainId,
