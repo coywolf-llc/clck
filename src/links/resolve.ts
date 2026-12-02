@@ -1,4 +1,4 @@
-import { finalUrl } from "../../shared/build-url";
+import { finalUrl, restProblem } from "../../shared/build-url";
 import { UNCHECKED_AFTER_MS } from "../../shared/safe-browsing";
 import {
   matchRule,
@@ -91,8 +91,11 @@ export interface ResolveInput {
   safeBrowsing: boolean;
 }
 
-/** The parts of a `POST` (the password form) that the rules read. */
-export type ResolvePostInput = Pick<ResolveInput, "now" | "rest" | "search" | "limits" | "usage">;
+/**
+ * The parts of a `POST` (the password form) that the rules read. No query: the answer of a
+ * `POST` never depends on the final URL (`resolvePost()`).
+ */
+export type ResolvePostInput = Pick<ResolveInput, "now" | "rest" | "limits" | "usage">;
 
 /**
  * A page that shows the destination before a visitor goes on. Each records a click, as the
@@ -132,6 +135,12 @@ export type Outcome =
       kind: "redirect";
       location: string;
       status: StatusCode;
+      /**
+       * True when a browser must not keep the redirect (Phase 4 review, D4): the link has a rule
+       * that a kept redirect would skip (`uncacheable()`). The response then has
+       * `Cache-Control: no-store` for every status.
+       */
+      noStore: boolean;
       /** The link has a click limit: the click write counts it, with the weight 2 (Q110). */
       limited: boolean;
       /**
@@ -229,7 +238,32 @@ function finish(
   if (link.preview === 1 || input.tilde) {
     return { kind: "preview", location, limited, variant, threat: null };
   }
-  return { kind: "redirect", location, status: link.status_code, limited, variant };
+  const noStore = uncacheable(link);
+  return { kind: "redirect", location, status: link.status_code, noStore, limited, variant };
+}
+
+/**
+ * True when a browser must not keep a redirect of the link (Phase 4 review, D4). A browser keeps
+ * a 301 or 308 with `private, max-age=90` for 90 seconds and then follows it without a request
+ * to CLCK, so it would skip a rule that the lookup checks: an expiry, a click limit, a password
+ * (a grant ends, and a new password ends every grant), targeting (a country or a device can
+ * change, and so can the rules), and a Safe Browsing state other than `ok` or none (a pending
+ * link gets the "not checked yet" page after 24 hours, and can become flagged). Such a link gets
+ * `Cache-Control: no-store`. Other links keep `private, max-age=90` on 301 and 308.
+ */
+export function uncacheable(
+  link: Pick<
+    ResolveLink,
+    "expires_at" | "max_clicks" | "password_hash" | "targeting" | "safety_status"
+  >,
+): boolean {
+  return (
+    link.expires_at !== null ||
+    link.max_clicks !== null ||
+    link.password_hash !== null ||
+    link.targeting !== null ||
+    (link.safety_status !== null && link.safety_status !== "ok")
+  );
 }
 
 /**
@@ -278,7 +312,8 @@ function safetyPage(
  *    valid and the "not checked recently" page after that, and a link that is `pending` for
  *    more than 24 hours the "not checked yet" page (Q116). Else `preview` is on,
  *    or the slug segment ended with `~`: the preview page with the final URL (Q106). Else the
- *    redirect with the link's status code.
+ *    redirect with the link's status code, which no browser may keep when the link has a rule
+ *    that a kept redirect would skip (`uncacheable()`, review D4).
  */
 export function resolve(link: ResolveLink, input: ResolveInput): Resolution {
   const gone = unavailable(link, input);
@@ -310,19 +345,23 @@ export function resolve(link: ResolveLink, input: ResolveInput): Resolution {
 /**
  * A `POST` on a link: the answer of the password form (docs/plan-phase-4.md, "Link password").
  * A link that does not redirect for any request (deleted, expired, at its limit, or stopped)
- * and a rest of the path that the `GET` would refuse get the not-found behavior, so no
- * password is checked for a link that would not redirect. A link without a password gets
- * `405`, as every `POST` on a link did before Phase 4. Else the check.
+ * gets the not-found behavior, so no password is checked for a link that would not redirect.
+ * A link without a password gets `405`, as every `POST` on a link did before Phase 4. With path
+ * passthrough on, a rest that `restProblem()` refuses gets the not-found behavior too: that
+ * rule reads the request only. Else the check.
  *
- * The rest is checked with the link's own destination: the `POST` chooses no targeting rule
- * or variant. Its "Continue" link goes back to the short URL, and the `GET` that follows
- * chooses the destination (step 4 of `resolve()`), so the visitor gets the destination of
- * the rule or the variant there, or on the preview page.
+ * The answer never depends on the destination (Phase 4 review, S4): the final URL is not built
+ * before the password is checked, so a visitor without the password cannot learn its length or
+ * the names in its query from the status of a `POST`. The `GET` after "Continue" builds it and
+ * gives the not-found behavior to a final URL of more than 8,192 characters. That `GET` also
+ * chooses the destination of a targeting rule or a variant (step 4 of `resolve()`).
  */
 export function resolvePost(link: ResolveLink, input: ResolvePostInput): PostResolution {
   const gone = unavailable(link, input);
   if (gone !== null) return notFound(gone);
   if (link.password_hash === null) return { kind: "no_password" };
-  if (locationOf(link, input) === null) return notFound("path");
+  if (link.path_passthrough === 1 && input.rest !== "" && restProblem(input.rest) !== null) {
+    return notFound("path");
+  }
   return { kind: "check" };
 }

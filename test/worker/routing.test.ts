@@ -41,6 +41,7 @@ describe("routing", () => {
       "/admin/x?y=1",
       "/admin/api/me",
       "/admin/templates",
+      "/admin/bio",
       // The report views (Phase 5, Task 8 and Task 9).
       "/admin/links/1/report",
       "/admin/links/1/report?from=2026-11-01&to=2026-11-30",
@@ -62,6 +63,7 @@ describe("routing", () => {
         "/admin/links/new",
         "/admin/import",
         "/admin/templates",
+        "/admin/bio",
         "/admin/links/1/report",
         "/admin/report",
       ]) {

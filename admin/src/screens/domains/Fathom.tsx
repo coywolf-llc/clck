@@ -4,6 +4,7 @@ import { fathomEventProblem, isFathomSiteId } from "../../../../shared/fathom";
 import { ApiError, apiFetch, clearReportCache, errorMessage } from "../../api/client";
 import { ConfirmDialog } from "../../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../../components/forms";
+import { focusSoon } from "../../focus";
 import { dateTime, FATHOM_CODE_TEXT, longDate } from "../../reports";
 import type { DomainInfo } from "../../state";
 import { Command } from "../Cloudflare";
@@ -38,6 +39,11 @@ interface Site {
 
 /** The value of the select for "Type it": not a site ID or an event name (they have no `:`). */
 const TYPED = ":typed";
+
+/** The button that opens the form. The focus goes back to it when the form closes. */
+const OPEN_ID = "fathom-open";
+
+const SITE_ID_PROBLEM = "A Fathom site ID has 1 to 32 letters and digits only, for example CDBUGS.";
 
 type ListState<T> =
   | { kind: "idle" }
@@ -127,7 +133,7 @@ export function FathomSettings(props: {
     let sError: string | null = null;
     let eError: string | null = null;
     if (site !== "" && !isFathomSiteId(site)) {
-      sError = "A Fathom site ID has 1 to 32 letters and digits only, for example CDBUGS.";
+      sError = SITE_ID_PROBLEM;
       out.push({ field: "fathom-site", message: sError });
     }
     if (name !== "") {
@@ -141,7 +147,14 @@ export function FathomSettings(props: {
     return { site: site === "" ? null : site, event: name === "" ? null : name };
   };
 
+  /**
+   * The form is gone after a save or a cancel, and its button with it: the focus goes to the
+   * button that opens the form, or to the heading of the card (WCAG 2.4.3).
+   */
+  const backToCard = () => focusSoon(OPEN_ID, "fathom-title");
+
   const save = async () => {
+    if (busy) return;
     const values = check();
     if (!values) return;
     setBusy(true);
@@ -159,6 +172,7 @@ export function FathomSettings(props: {
           ? `Saved the Fathom site of ${d.hostname}. The checks run reads it at 06:47 UTC.`
           : `Removed the Fathom site of ${d.hostname}.`,
       );
+      backToCard();
     } catch (error) {
       setConfirm(false);
       const code = error instanceof ApiError ? error.code : null;
@@ -178,6 +192,8 @@ export function FathomSettings(props: {
 
   const submit = (e: Event) => {
     e.preventDefault();
+    // The button stays focusable while a save runs (`aria-disabled`), so the guard is here.
+    if (busy) return;
     const values = check();
     if (!values) return;
     // A new site, or none: the stored numbers of the old site are deleted. Ask first.
@@ -196,7 +212,9 @@ export function FathomSettings(props: {
 
   return (
     <section class="card stack" aria-labelledby="fathom-title">
-      <h2 id="fathom-title">Fathom for {d.hostname}</h2>
+      <h2 id="fathom-title" tabIndex={-1}>
+        Fathom for {d.hostname}
+      </h2>
       <p class="muted">
         Each day at 06:47 UTC, CLCK reads the visits and conversions of your links' campaigns from
         Fathom and shows them next to your clicks. CLCK only reads from Fathom. It never sends click
@@ -360,8 +378,18 @@ export function FathomSettings(props: {
               <button
                 type="button"
                 class="button small"
-                disabled={!isFathomSiteId(siteId.trim()) || events.kind === "loading"}
-                onClick={() => void loadEvents(siteId.trim())}
+                aria-disabled={events.kind === "loading" ? "true" : undefined}
+                onClick={() => {
+                  // The button is never `disabled`: it stays in the Tab order, and a press
+                  // without a valid site ID says what is missing at the field.
+                  if (events.kind === "loading") return;
+                  if (!isFathomSiteId(siteId.trim())) {
+                    setSiteError(SITE_ID_PROBLEM);
+                    return;
+                  }
+                  setSiteError(null);
+                  void loadEvents(siteId.trim());
+                }}
               >
                 Read the events of this site
               </button>
@@ -382,17 +410,24 @@ export function FathomSettings(props: {
             reads the last 31 days again.
           </p>
           <div class="cluster">
-            <button type="submit" class="button primary" disabled={busy}>
+            <button type="submit" class="button primary" aria-disabled={busy ? "true" : undefined}>
               Save Fathom site
             </button>
-            <button type="button" class="button" onClick={() => setEditing(false)}>
+            <button
+              type="button"
+              class="button"
+              onClick={() => {
+                setEditing(false);
+                backToCard();
+              }}
+            >
               Cancel
             </button>
           </div>
         </form>
       ) : (
         <div>
-          <button type="button" class="button" onClick={open}>
+          <button id={OPEN_ID} type="button" class="button" onClick={open}>
             {info.siteId ? "Change Fathom site" : "Connect a Fathom site"}
           </button>
         </div>

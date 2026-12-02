@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, normalize } from "node:path";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -21,14 +21,36 @@ function code(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 }
 
+/** A source text without its string literals in quotes (an import path can end with `fetch`). */
+function withoutStrings(source: string): string {
+  return source.replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, '""');
+}
+
 /**
- * A call of the global `fetch(`: not a method such as `runtime.fetch(`, and not the signature
- * of a method named `fetch` in an interface (`fetch(url: string, …)`).
+ * Every reference to the global `fetch` in a source text (Phase 4 review, F2 and S5): a call, a
+ * value (`const f = fetch`, `fetch.bind(…)`), and the same through the global object
+ * (`globalThis.fetch`, `self.fetch`, `window.fetch`, `globalThis["fetch"]`, or any other use of
+ * `globalThis`, which could hide one). Not a reference: a method of another object
+ * (`runtime.fetch(`), a property key (`fetch: (url, init) => …`), and the signature of a method
+ * named `fetch` in an interface (`fetch(url: string, …)`).
  */
-const FETCH_CALL = /(^|[^\w.$])fetch\s*\((?!\s*\w+\??\s*:)/gm;
+function fetchReferences(source: string): string[] {
+  const text = withoutStrings(code(source));
+  const found: string[] = [];
+  // The bare name: not a property of something, not a key, and not a typed signature.
+  const bare = /(^|[^\w.$])fetch\b(?!\s*\??\s*:)(?!\s*\(\s*(\w+\??\s*:|\)\s*:))/gm;
+  for (const m of text.matchAll(bare)) found.push(text.slice(m.index, m.index + 40).trim());
+  // The global object: every use of `globalThis`, and `fetch` as a property of `self` or `window`.
+  const viaGlobal = /\bglobalThis\b|\b(self|window)\s*(\?\.|\.)\s*fetch\b/g;
+  for (const m of text.matchAll(viaGlobal)) found.push(text.slice(m.index, m.index + 40).trim());
+  // A computed property of the global object, in the code with its strings: `self["fetch"]`.
+  const computed = /\b(globalThis|self|window)\s*(\?\.)?\s*\[/g;
+  for (const m of code(source).matchAll(computed)) found.push(m[0]);
+  return found;
+}
 
 function callsFetch(source: string): boolean {
-  return new RegExp(FETCH_CALL.source, "m").test(code(source));
+  return fetchReferences(source).length > 0;
 }
 
 /** The folders of Phase 4 whose requests to other hosts go through src/outbound/fetch.ts. */
@@ -36,25 +58,127 @@ const PHASE_4_DIRS = ["health", "safety", "fathom", "bio", "cron", "outbound"].m
   join("src", d),
 );
 
+/** The only files of src/ that name the global `fetch`: one sender each, one time each. */
+const SENDERS = [
+  join("src", "cloudflare", "client.ts"),
+  join("src", "outbound", "fetch.ts"),
+  join("src", "webhooks", "deliver.ts"),
+];
+
+/**
+ * The files that a source file imports or re-exports, as paths (Phase 4 review, S5). An import
+ * of types only (`import type …`, `export type … from`) loads no code and is left out; an
+ * import that has a value among its names counts. Only relative paths: packages are not files
+ * of this repository.
+ */
+function importsOf(file: string, source: string, exists: (path: string) => boolean): string[] {
+  const text = code(source);
+  const out: string[] = [];
+  const patterns = [
+    /\b(import|export)\s+(type\s+)?(?:[\w*${}\s,]+?\s+from\s+)?["']([^"']+)["']/g,
+    /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
+  ];
+  for (const [i, pattern] of patterns.entries()) {
+    for (const m of text.matchAll(pattern)) {
+      if (i === 0 && m[2]) continue;
+      const spec = (i === 0 ? m[3] : m[1]) as string;
+      if (!spec.startsWith(".")) continue;
+      const base = normalize(join(dirname(file), spec));
+      const hit = [base, `${base}.ts`, join(base, "index.ts")].find(
+        (p) => p.endsWith(".ts") && exists(p),
+      );
+      if (hit) out.push(hit);
+    }
+  }
+  return out;
+}
+
+/** Every file that the entries load, through any number of imports and re-exports. */
+function reachable(
+  entries: string[],
+  read: (path: string) => string | null,
+): Map<string, string | null> {
+  /** Each file that was reached, with the file that imports it (null for an entry). */
+  const from = new Map<string, string | null>();
+  const queue = [...entries];
+  for (const e of entries) from.set(e, null);
+  while (queue.length > 0) {
+    const file = queue.shift() as string;
+    const source = read(file);
+    if (source === null) continue;
+    for (const next of importsOf(file, source, (p) => read(p) !== null)) {
+      if (!from.has(next)) {
+        from.set(next, file);
+        queue.push(next);
+      }
+    }
+  }
+  return from;
+}
+
+/** The chain of imports from an entry to a file, for the message of a failed test. */
+function chain(from: Map<string, string | null>, file: string): string[] {
+  const out = [file];
+  for (let at = from.get(file); at; at = from.get(at)) out.unshift(at);
+  return out;
+}
+
+const readSource = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : null);
+const HEALTH_CHECK = join("src", "health", "check.ts");
+
 describe("requests to other hosts in the source", () => {
-  it("finds a call of fetch(, and not a method of that name", () => {
+  it("finds a reference to the global fetch, and not a method of that name", () => {
     expect(callsFetch("const r = await fetch(url, init);")).toBe(true);
     expect(callsFetch("return fetch (url);")).toBe(true);
-    expect(callsFetch("x = globalThis.fetch(url)")).toBe(false);
     expect(callsFetch("await runtime.fetch(url, init);")).toBe(false);
     expect(callsFetch("// fetch(url) in a comment")).toBe(false);
     expect(callsFetch("/* fetch(url) */ const a = 1;")).toBe(false);
     expect(callsFetch("prefetch(url)")).toBe(false);
     expect(callsFetch("  fetch(url: string, init: RequestInit): Promise<Response>;")).toBe(false);
+    expect(callsFetch("const x = { fetch: (url, init) => base.fetch(url, init) };")).toBe(false);
+    expect(callsFetch('import { sendOutbound } from "../outbound/fetch";')).toBe(false);
+    expect(callsFetch("return apiV1.fetch(request, env, ctx);")).toBe(false);
   });
 
-  it("only src/outbound/fetch.ts calls fetch( in src/health/, src/safety/, src/fathom/, src/bio/, src/cron/, and src/outbound/", () => {
-    const callers = PHASE_4_DIRS.flatMap(files).filter((f) => callsFetch(readFileSync(f, "utf8")));
-    expect(callers).toEqual([join("src", "outbound", "fetch.ts")]);
-    // The one call is the default runtime, which the tests replace.
+  it("finds the global fetch behind the global object, as a value, and under another name (review F2, S5)", () => {
+    // Each of these was not found before the fix.
+    for (const hidden of [
+      "x = globalThis.fetch(url)",
+      "x = await self.fetch(url);",
+      "x = await window.fetch(url);",
+      "x = globalThis?.fetch(url)",
+      'x = globalThis["fetch"](url)',
+      "x = self['fetch'](url)",
+      "const send = fetch;\nawait send(url);",
+      "const send = fetch.bind(null);",
+      "const { fetch: send } = globalThis;",
+      "const g = globalThis;",
+      "run(url, fetch);",
+      "const senders = [fetch];",
+      "const o = { fetch };\no.fetch(url);",
+    ]) {
+      expect(callsFetch(hidden), hidden).toBe(true);
+    }
+  });
+
+  it("only the three senders name the global fetch in all of src/, one time each (review S5)", () => {
+    const all = files("src");
+    expect(all.length).toBeGreaterThan(100);
+    const callers = all.filter((f) => callsFetch(readFileSync(f, "utf8"))).sort();
+    expect(callers).toEqual(SENDERS);
+    for (const file of SENDERS) {
+      expect(fetchReferences(readFileSync(file, "utf8")), file).toHaveLength(1);
+    }
+    // The one of Phase 4 is the default runtime, which the tests replace.
     const source = code(readFileSync(join("src", "outbound", "fetch.ts"), "utf8"));
-    expect(source.match(FETCH_CALL)).toHaveLength(1);
     expect(source).toContain("fetch: (url, init) => fetch(url, init),");
+    // In the folders of Phase 4, `.fetch` is only the `fetch` of a runtime that was passed in.
+    for (const file of PHASE_4_DIRS.flatMap(files)) {
+      const text = withoutStrings(code(readFileSync(file, "utf8")));
+      for (const m of text.matchAll(/([\w$\])]+)\s*(\?\.|\.)\s*fetch\b/g)) {
+        expect(["runtime", "base"], `${file}: ${m[0]}`).toContain(m[1]);
+      }
+    }
   });
 
   it("the outbound sender sends GET only, with redirect manual and a time limit", () => {
@@ -69,27 +193,77 @@ describe("requests to other hosts in the source", () => {
     expect(source).not.toMatch(/console\./);
   });
 
-  it("only files in src/cron/ import src/health/check.ts: no request to a destination runs in a user's request", () => {
-    const importers: string[] = [];
-    for (const file of [...files("src"), ...files("shared")]) {
-      if (file === join("src", "health", "check.ts")) continue;
-      const source = readFileSync(file, "utf8");
-      // Any import or re-export of the file, a type import too, with or without `.ts`.
-      if (
-        /from\s+["'][^"']*health\/check(\.ts)?["']|import\(\s*["'][^"']*health\/check/.test(source)
-      ) {
-        importers.push(file);
-      }
-      // A file in src/health/ that names it as "./check".
-      if (
-        file.startsWith(join("src", "health")) &&
-        /from\s+["']\.\/check(\.ts)?["']/.test(source)
-      ) {
-        importers.push(file);
-      }
+  it("reads imports, re-exports, and dynamic imports, and leaves out imports of types only", () => {
+    const virtual: Record<string, string> = {
+      "src/a.ts": `import { b } from "./b";\nimport type { T } from "./types";\nimport "./side";`,
+      "src/b.ts": `export * from "./dir";\nexport { type X, y } from "./mixed.ts";`,
+      "src/dir/index.ts": `const later = () => import("../lazy");`,
+      "src/lazy.ts": `import { type Only } from "./types";\n// import "./comment";`,
+      "src/mixed.ts": "export const y = 1;",
+      "src/side.ts": "",
+      "src/types.ts": `import "./never";`,
+      "src/never.ts": "",
+      "src/comment.ts": "",
+    };
+    const read = (p: string) => virtual[p.split("\\").join("/")] ?? null;
+    const reached = [...reachable(["src/a.ts"], read).keys()].map((p) => p.split("\\").join("/"));
+    // `types.ts` is reached through `lazy.ts`, which imports a value list with a type in it.
+    expect(reached.sort()).toEqual([
+      "src/a.ts",
+      "src/b.ts",
+      "src/dir/index.ts",
+      "src/lazy.ts",
+      "src/mixed.ts",
+      "src/never.ts",
+      "src/side.ts",
+      "src/types.ts",
+    ]);
+  });
+
+  it("no code of a request reaches src/health/check.ts, through any import or re-export (review S5)", () => {
+    // Every route, and the handler of all requests.
+    const entries = [join("src", "app.ts"), ...files(join("src", "routes"))];
+    expect(entries.length).toBeGreaterThan(5);
+    const reached = reachable(entries, readSource);
+    expect(reached.size).toBeGreaterThan(50);
+    const hit = reached.has(HEALTH_CHECK) ? chain(reached, HEALTH_CHECK) : [];
+    expect(hit).toEqual([]);
+    // Nor the step that calls it, nor the run of the steps.
+    for (const file of [join("src", "cron", "health.ts"), join("src", "cron", "checks.ts")]) {
+      expect(reached.has(file) ? chain(reached, file) : [], file).toEqual([]);
     }
-    expect(importers.length).toBeGreaterThan(0);
-    expect(importers.every((f) => f.startsWith(`${join("src", "cron")}/`))).toBe(true);
+    // The walk does find it from the Worker's entry, which has the scheduled handler.
+    const fromWorker = reachable([join("src", "index.ts")], readSource);
+    expect(chain(fromWorker, HEALTH_CHECK)).toEqual([
+      join("src", "index.ts"),
+      join("src", "cron", "index.ts"),
+      join("src", "cron", "checks.ts"),
+      join("src", "cron", "health.ts"),
+      HEALTH_CHECK,
+    ]);
+  });
+
+  it("finds src/health/check.ts behind a re-export in src/cron/ (review S5)", () => {
+    // The case of the review: a route imports a file of src/cron/ that loads the check.
+    const real = readSource;
+    const mutated = (path: string) =>
+      path === join("src", "routes", "admin-api", "reports.ts")
+        ? `${real(path)}\nexport { runChecks } from "../../cron/checks";\n`
+        : real(path);
+    const reached = reachable([join("src", "app.ts")], mutated);
+    expect(chain(reached, HEALTH_CHECK).slice(-3)).toEqual([
+      join("src", "cron", "checks.ts"),
+      join("src", "cron", "health.ts"),
+      HEALTH_CHECK,
+    ]);
+  });
+
+  it("only src/cron/health.ts imports src/health/check.ts", () => {
+    const importers = [...files("src"), ...files("shared")].filter(
+      (file) =>
+        file !== HEALTH_CHECK &&
+        importsOf(file, readFileSync(file, "utf8"), existsSync).includes(HEALTH_CHECK),
+    );
     expect(importers).toEqual([join("src", "cron", "health.ts")]);
   });
 

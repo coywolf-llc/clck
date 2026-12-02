@@ -18,6 +18,7 @@ import {
   type ResolveLink,
   resolve,
   resolvePost,
+  uncacheable,
 } from "../../src/links/resolve";
 import { PATH_DESTINATION, PATH_REST_CASES } from "../fixtures/path-rest";
 
@@ -88,6 +89,7 @@ describe("resolve: expiry and the click limit (Q125)", () => {
       kind: "redirect",
       location: `${PATH_DESTINATION}?x=1&utm_source=news`,
       status: 302,
+      noStore: false,
       limited: false,
       variant: null,
     });
@@ -201,6 +203,8 @@ describe("resolve: a link with a password (Q103)", () => {
       kind: "redirect",
       location: PATH_DESTINATION,
       status: 301,
+      // A browser must not keep the redirect of a link with a password (review D4).
+      noStore: true,
       limited: false,
       variant: null,
     });
@@ -371,9 +375,34 @@ describe("resolve: the Safe Browsing pages (Q116)", () => {
   });
 });
 
+describe("uncacheable: no browser keeps the redirect of a link with rules (review D4)", () => {
+  it("is true for an expiry, a click limit, a password, targeting, and a Safe Browsing state other than ok", () => {
+    const rules = checkTargeting({
+      split: [
+        { id: "a", weight: 1, destination: null },
+        { id: "b", weight: 1, destination: null },
+      ],
+    });
+    for (const [name, extra, expected] of [
+      ["no rule", {}, false],
+      ["path passthrough", { path_passthrough: 1 }, false],
+      ["a preview off", { preview: 0 }, false],
+      ["Safe Browsing: no match", { safety_status: "ok" }, false],
+      ["an expiry", { expires_at: NOW + 60_000 }, true],
+      ["a click limit", { max_clicks: 5 }, true],
+      ["a password", { password_hash: "pbkdf2-sha256$x" }, true],
+      ["targeting", { targeting: rules.ok ? rules.json : null }, true],
+      ["Safe Browsing: pending", { safety_status: "pending" }, true],
+      ["Safe Browsing: flagged", { safety_status: "flagged" }, true],
+    ] as const) {
+      expect(uncacheable(link(extra as Partial<ResolveLink>)), name).toBe(expected);
+    }
+  });
+});
+
 describe("resolvePost: the password form", () => {
   const post = (l: ResolveLink, extra: Partial<ResolveInput> = {}) =>
-    resolvePost(l, { now: NOW, rest: "", search: "", limits: FREE, usage: null, ...extra });
+    resolvePost(l, { now: NOW, rest: "", limits: FREE, usage: null, ...extra });
   const locked = link({ password_hash: "pbkdf2-sha256$x" });
 
   it("checks a link with a password", () => {
@@ -400,6 +429,25 @@ describe("resolvePost: the password form", () => {
     expect(post(link({ ...locked, path_passthrough: 1 }), { rest: "a%2fb" })).toMatchObject({
       reason: "path",
     });
+  });
+
+  it("tells nothing of the destination before the check: no length and no query names (review S4)", () => {
+    // The final URL of these requests is longer than 8,192 characters, or not: the POST answer
+    // is the same. Only the GET after "Continue" builds the final URL.
+    const withUtm = link({ ...locked, utm: normalizeUtm({ campaign: "spring" }) });
+    for (const search of [
+      `?z=${"b".repeat(FINAL_URL_MAX)}`,
+      `?utm_campaign=${"a".repeat(FINAL_URL_MAX)}`,
+      "?x=1",
+    ]) {
+      expect(post(withUtm, { search }), search.slice(0, 20)).toEqual({ kind: "check" });
+    }
+    const passthrough = link({ ...locked, path_passthrough: 1 });
+    expect(post(passthrough, { rest: "a".repeat(FINAL_URL_MAX) })).toEqual({ kind: "check" });
+    // A rest that restProblem() refuses is still refused: it says nothing of the destination.
+    expect(post(passthrough, { rest: "..;/admin" })).toMatchObject({ reason: "path" });
+    // With path passthrough off, the rest is ignored.
+    expect(post(locked, { rest: "a%2fb" })).toEqual({ kind: "check" });
   });
 });
 
@@ -534,6 +582,7 @@ describe("resolve: targeting and the A/B split (Q108, Q109)", () => {
       kind: "redirect",
       location: "https://example.com/de/a?x=1&utm_source=news",
       status: 301,
+      noStore: true,
       limited: false,
       variant: "r:de",
     });
@@ -561,6 +610,7 @@ describe("resolve: targeting and the A/B split (Q108, Q109)", () => {
       kind: "redirect",
       location: PATH_DESTINATION,
       status: 301,
+      noStore: true,
       limited: false,
       variant: "s:a",
     });

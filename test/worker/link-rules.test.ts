@@ -1,6 +1,8 @@
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { finalUrl } from "../../shared/build-url";
+import { normalizeUtm } from "../../shared/utm";
 import { createApiToken } from "../../src/auth/api-tokens";
 import { verifyPassword } from "../../src/auth/password";
 import { findDomainById } from "../../src/db/domains";
@@ -8,6 +10,7 @@ import type { DomainRow, LinkRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
 import {
   API_ROWS,
+  addChannels,
   createBulk,
   createLinks,
   type GroupRandom,
@@ -942,5 +945,181 @@ describe("the service without a hash function", () => {
         { userId: null, source: "api" },
       ),
     ).rejects.toSatisfy((e: unknown) => e instanceof ServiceError && e.code === "invalid_password");
+  });
+});
+
+describe("the final URL of a link at save (review D3)", () => {
+  /** Text whose encoded form is 9 times longer: `中` is `%E4%B8%AD`. */
+  const cjk = (n: number) => "中".repeat(n);
+  const noBudget: ManyOptions = { config: { d1WriteBudget: 0 } };
+  const api = { userId: null, source: "api" } as const;
+
+  async function refused(res: Response, field: string): Promise<void> {
+    const e = await error(res);
+    expect(e).toMatchObject({ status: 400, code: "final_url_too_long", field });
+  }
+
+  it("refuses a link whose own final URL is longer than 8,192 characters, also with CJK UTM values", async () => {
+    const big = cjk(200);
+    const utm = { source: big, medium: big, campaign: big, term: big, content: big };
+    // The premise: the link would never redirect.
+    expect(finalUrl("https://example.com/x", "pass", normalizeUtm(utm), "", "")).toBeNull();
+    await refused(await post({ destination: "https://example.com/x", slug: "big", utm }), "utm");
+    expect(await linkCount(a.id)).toBe(0);
+    // The admin API and the YOURLS API use the same service.
+    await refused(
+      await post({ destination: "https://example.com/x", utm, channels: [] }, "/links"),
+      "utm",
+    );
+    // Values that fit are taken, and the link redirects.
+    const fits = cjk(150);
+    const ok = { source: fits, medium: fits, campaign: fits, term: fits, content: fits };
+    const [link] = await made(
+      await post({ destination: "https://example.com/x", slug: "ok", utm: ok }),
+    );
+    const res = await exports.default.fetch(`${A}/ok`, { redirect: "manual" });
+    expect(res.status).toBe(301);
+    expect(link?.slug).toBe("ok");
+  });
+
+  it("refuses a link when the final URL of a targeting rule or a variant is too long", async () => {
+    const value = cjk(150);
+    const utm = { source: value, medium: value, campaign: value, term: value, content: value };
+    const long = `https://example.com/${"p".repeat(1_980)}`;
+    expect(finalUrl("https://example.com/x", "pass", normalizeUtm(utm), "", "")).not.toBeNull();
+    expect(finalUrl(long, "pass", normalizeUtm(utm), "", "")).toBeNull();
+    await refused(
+      await post({
+        destination: "https://example.com/x",
+        utm,
+        targeting: { rules: [{ id: "r1", countries: ["DE"], destination: long }] },
+      }),
+      "targeting.rules.0.destination",
+    );
+    await refused(
+      await post({
+        destination: "https://example.com/x",
+        utm,
+        targeting: {
+          split: [
+            { id: "a", weight: 1, destination: null },
+            { id: "b", weight: 1, destination: long },
+          ],
+        },
+      }),
+      "targeting.split.1.destination",
+    );
+    expect(await linkCount(a.id)).toBe(0);
+  });
+
+  it("refuses a change of the UTM values, the destination, or the targeting that makes it too long, and changes nothing", async () => {
+    const value = cjk(150);
+    const utm = { source: value, medium: value, campaign: value, term: value, content: value };
+    const [link] = await made(await post({ destination: "https://example.com/x", slug: "c", utm }));
+    const id = (link as View).id;
+    const before = await row(id);
+    const more = { source: cjk(200), campaign: cjk(200), term: cjk(200), content: cjk(200) };
+    expect(
+      finalUrl("https://example.com/x", "pass", normalizeUtm({ ...utm, ...more }), "", ""),
+    ).toBeNull();
+    await refused(await patch(id, { utm: more }), "utm");
+    await refused(
+      await patch(id, { destination: `https://example.com/${"p".repeat(1_980)}` }),
+      "utm",
+    );
+    await refused(
+      await patch(id, {
+        targeting: {
+          rules: [
+            {
+              id: "r1",
+              countries: ["DE"],
+              destination: `https://example.com/${"q".repeat(1_980)}`,
+            },
+          ],
+        },
+      }),
+      "targeting.rules.0.destination",
+    );
+    expect(await row(id)).toEqual(before);
+  });
+
+  it("checks every channel link: on create, on Add channel, and when the group's destination changes", async () => {
+    // The channel's utm_source is long: the main link fits, its channel link does not.
+    await seedChannels(a.id, [
+      { key: "short", source: "s", suffix: "s" },
+      { key: "long", source: cjk(200), suffix: "l" },
+    ]);
+    const value = cjk(180);
+    const utm = { source: "x", medium: value, campaign: value, term: value, content: value };
+    const dest = "https://example.com/x";
+    expect(finalUrl(dest, "pass", normalizeUtm(utm), "", "")).not.toBeNull();
+    expect(finalUrl(dest, "pass", normalizeUtm({ ...utm, source: cjk(200) }), "", "")).toBeNull();
+    await expect(
+      createLinks(
+        env.DB,
+        a,
+        { destination: dest, slug: "g", utm, channels: ["long"] },
+        api,
+        noBudget,
+      ),
+    ).rejects.toSatisfy(
+      (e: unknown) =>
+        e instanceof ServiceError && e.code === "final_url_too_long" && e.field === "channels",
+    );
+    expect(await linkCount(a.id)).toBe(0);
+    // Add channel on a main link that exists.
+    const made2 = await createLinks(
+      env.DB,
+      a,
+      { destination: dest, slug: "g", utm, channels: ["short"] },
+      api,
+      noBudget,
+    );
+    const mainId = (made2.links[0] as { link: LinkRow }).link.id;
+    await expect(
+      addChannels(env.DB, a, mainId, { channels: ["long"] }, api, noBudget),
+    ).rejects.toSatisfy(
+      (e: unknown) => e instanceof ServiceError && e.code === "final_url_too_long",
+    );
+    expect(await linkCount(a.id)).toBe(2);
+    // The channel link "g-s" fits with the destination of today. A longer destination of the
+    // group makes the main link's address too long only through the channel link: refused.
+    const channel = (made2.links[1] as { link: LinkRow }).link.id;
+    await env.DB.prepare("UPDATE links SET utm_source = ? WHERE id = ?")
+      .bind(cjk(150), channel)
+      .run();
+    const longer = `https://example.com/${"p".repeat(900)}`;
+    expect(finalUrl(longer, "pass", normalizeUtm(utm), "", "")).not.toBeNull();
+    expect(finalUrl(longer, "pass", normalizeUtm({ ...utm, source: cjk(150) }), "", "")).toBeNull();
+    const before = await row(mainId);
+    await refused(await patch(mainId, { destination: longer }), "destination");
+    expect(await row(mainId)).toEqual(before);
+    expect((await row(channel)).destination).toBe(dest);
+  });
+
+  it("refuses a bulk item whose final URL is too long, and writes nothing", async () => {
+    const big = cjk(200);
+    const res = await post(
+      {
+        links: [
+          { destination: "https://example.com/1", slug: "one" },
+          {
+            destination: "https://example.com/2",
+            slug: "two",
+            utm: { source: big, medium: big, campaign: big, term: big, content: big },
+          },
+        ],
+      },
+      "/links/bulk",
+    );
+    const body = (await res.json()) as {
+      error: { code: string; items: { index: number; code: string; field: string }[] };
+    };
+    expect(res.status).toBe(400);
+    expect(body.error.items).toEqual([
+      expect.objectContaining({ index: 1, code: "final_url_too_long", field: "utm" }),
+    ]);
+    expect(await linkCount(a.id)).toBe(0);
   });
 });

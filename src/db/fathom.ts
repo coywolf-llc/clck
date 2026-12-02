@@ -90,6 +90,12 @@ export interface FathomWrite {
   rowsJson: string;
   /** The new `fathom_state` (JSON). */
   stateJson: string;
+  /**
+   * The site and the event that the numbers were read for. The write changes nothing when the
+   * domain has another site or event by then (Phase 4 review, K4).
+   */
+  siteId: string | null;
+  event: string | null;
   /** Today (UTC), for the gate. */
   today: number;
   /** The rows that the run may still write. `Infinity` without a budget. */
@@ -97,8 +103,20 @@ export interface FathomWrite {
 }
 
 /**
+ * True (SQL) while the domain `?1` still has the site `?{site}` and the event `?{event}`. The
+ * owner can change them while a run reads from Fathom: numbers of the old site must never land
+ * after the change deleted them, and the state of the old site must not come back (K4).
+ */
+function sameSiteSql(site: number, event: number): string {
+  return `EXISTS (SELECT 1 FROM domains fd0 WHERE fd0.id = ?1
+            AND fd0.fathom_site_id IS ?${site} AND fd0.fathom_event IS ?${event})`;
+}
+
+/**
  * The batch of one domain: the gate, the delete of the days that were read, the insert, and
- * the state. The gate fails the batch (it tries to write `clicks_stopped = 2`, which the CHECK
+ * the state. The delete, the insert, and the state change nothing when the domain has another
+ * site or event than the one that was read (`sameSiteSql()`): the state statement then has 0
+ * changes. The gate fails the batch (it tries to write `clicks_stopped = 2`, which the CHECK
  * of that column refuses) when the rows of the batch are more than `rowsLeft`, so nothing is
  * written then. The caller classifies a failure with `fathomCountStatement()`.
  */
@@ -120,23 +138,29 @@ export function fathomWriteStatements(db: D1Database, w: FathomWrite): D1Prepare
     ),
     stmt(
       db,
-      "DELETE FROM fathom_daily WHERE domain_id = ?1 AND day BETWEEN ?2 AND ?3",
+      `DELETE FROM fathom_daily WHERE domain_id = ?1 AND day BETWEEN ?2 AND ?3
+         AND ${sameSiteSql(4, 5)}`,
       w.domainId,
       w.from,
       w.to,
+      w.siteId,
+      w.event,
     ),
     stmt(
       db,
       `INSERT INTO fathom_daily (domain_id, day, campaign, source, visits, conversions)
        SELECT ?1, f.day, f.campaign, f.source, SUM(f.visits), SUM(f.conversions)
        FROM (${ROWS_SQL}) f
+       WHERE ${sameSiteSql(5, 6)}
        GROUP BY f.day, f.campaign, f.source`,
       w.domainId,
       w.from,
       w.to,
       w.rowsJson,
+      w.siteId,
+      w.event,
     ),
-    fathomStateStatement(db, w.domainId, w.stateJson),
+    fathomStateStatement(db, w.domainId, w.stateJson, w),
   ];
 }
 
@@ -156,18 +180,25 @@ export function fathomCountStatement(
   );
 }
 
-/** Sets the `fathom_state` of a domain (JSON with only days, a time, and a fixed code). */
+/**
+ * Sets the `fathom_state` of a domain (JSON with only days, a time, and a fixed code), while
+ * the domain still has the site and the event of `read` (K4). 0 changes when it does not.
+ */
 export function fathomStateStatement(
   db: D1Database,
   domainId: number,
   stateJson: string,
+  read: Pick<FathomWrite, "siteId" | "event">,
 ): D1PreparedStatement {
   return stmt(
     db,
-    `INSERT INTO settings (domain_id, key, value) VALUES (?1, 'fathom_state', ?2)
+    `INSERT INTO settings (domain_id, key, value)
+     SELECT ?1, 'fathom_state', ?2 WHERE ${sameSiteSql(3, 4)}
      ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value`,
     domainId,
     stateJson,
+    read.siteId,
+    read.event,
   );
 }
 

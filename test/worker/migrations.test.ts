@@ -701,14 +701,19 @@ const NEW_COLUMNS: Record<string, Record<string, Value>> = {
     safety_threat: null,
     // 0015_safety_valid_until.sql
     safety_valid_until: null,
-    // 0016_import_kind.sql: no old link was made by a CSV or Bitly import (Q130).
+    // 0016_password_caps.sql
+    password_day: null,
+    password_day_tries: 0,
+    // 0018_import_kind.sql: no old link was made by a CSV or Bitly import (Q130).
     import_kind: null,
   },
   clicks: { variant: null },
   // 0013_fathom.sql
   domains: { fathom_event: null },
   // 0008 and 0010: older tables, the same check.
-  write_usage: { api_rows: 0 },
+  write_usage: { api_rows: 0, attempt_rows: 0 },
+  // 0017_bio_url_checks.sql
+  bio_items: { safety_checked_at: null },
   webhooks: { active_since: null },
 };
 

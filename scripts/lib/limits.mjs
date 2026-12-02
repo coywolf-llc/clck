@@ -2,7 +2,7 @@
 // STORAGE_GUARD_MB): the values of each Workers plan, what the Worker makes of them, and
 // the warnings of `npm run deploy` and `npm run cf -- vars set`.
 //
-// The rules are in src/budget.ts and src/config.ts. This file repeats four numbers,
+// The rules are in src/budget.ts and src/config.ts. This file repeats five numbers,
 // because the commands run as plain JavaScript. A test compares them with the Worker's
 // (test/node/config.test.ts).
 
@@ -11,6 +11,12 @@ export const ADMIN_RESERVE_ROWS = 5000;
 
 /** Rows that one recorded click can cost over its life (src/budget.ts, `ROWS_PER_CLICK`). */
 export const ROWS_PER_CLICK = 11;
+
+/**
+ * The share of visitor password checks: 1 row in this many of the budget after the reserve
+ * (src/budget.ts, `ATTEMPT_SHARE_DIVISOR`). The click limit of a day leaves it free.
+ */
+export const ATTEMPT_SHARE_DIVISOR = 40;
 
 /**
  * The daily limits for each Workers plan (docs/setup.md, "Plan limits"). On the Free plan,
@@ -70,7 +76,8 @@ export function clickLimit(vars) {
   const budget = limitValue(vars, "D1_WRITE_BUDGET");
   const maxClicks = limitValue(vars, "MAX_CLICKS_PER_DAY");
   if (budget === 0) return { budget, maxClicks, limit: maxClicks, off: false };
-  const fit = Math.max(0, Math.floor((budget - ADMIN_RESERVE_ROWS) / ROWS_PER_CLICK));
+  const share = Math.max(0, Math.floor((budget - ADMIN_RESERVE_ROWS) / ATTEMPT_SHARE_DIVISOR));
+  const fit = Math.max(0, Math.floor((budget - ADMIN_RESERVE_ROWS - share) / ROWS_PER_CLICK));
   const limit = maxClicks === 0 ? fit : Math.min(maxClicks, fit);
   return { budget, maxClicks, limit, off: fit < 1 };
 }
@@ -88,7 +95,7 @@ export function limitWarnings(vars) {
   if (maxClicks === 0 || maxClicks > limit) {
     const asked = maxClicks === 0 ? "0 (no limit)" : String(maxClicks);
     return [
-      `vars.D1_WRITE_BUDGET (${budget}) pays for ${limit} clicks a day: one click needs up to ${ROWS_PER_CLICK} rows (the click, its rollup, and its delete), after ${ADMIN_RESERVE_ROWS} rows for the admin and the APIs. vars.MAX_CLICKS_PER_DAY is ${asked}, so the Worker records at most ${limit} clicks a day. To record more, raise D1_WRITE_BUDGET to ${ADMIN_RESERVE_ROWS} + ${ROWS_PER_CLICK} for each click.`,
+      `vars.D1_WRITE_BUDGET (${budget}) pays for ${limit} clicks a day: one click needs up to ${ROWS_PER_CLICK} rows (the click, its rollup, and its delete), after ${ADMIN_RESERVE_ROWS} rows for the admin and the APIs and 1/${ATTEMPT_SHARE_DIVISOR} of the rest for link password checks. vars.MAX_CLICKS_PER_DAY is ${asked}, so the Worker records at most ${limit} clicks a day. To record more, raise D1_WRITE_BUDGET to ${ADMIN_RESERVE_ROWS} + about ${((ROWS_PER_CLICK * ATTEMPT_SHARE_DIVISOR) / (ATTEMPT_SHARE_DIVISOR - 1)).toFixed(1)} rows for each click.`,
     ];
   }
   return [];

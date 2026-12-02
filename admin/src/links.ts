@@ -97,12 +97,15 @@ export type InactiveReason = "expired" | "limit_reached";
 
 /**
  * The lock of a link password (Q103), in the admin answers of one link and of its report:
- * `locked_until` while the password form is locked, and `fails`, the wrong passwords in a
- * row. Null for a link without a password.
+ * `locked_until` while the password form is locked, `fails`, the wrong passwords in a row, and
+ * `daily_limit`, true while the form is locked until 00:00 UTC after `LINK_PASSWORD_DAY_MAX`
+ * checks of the UTC day that did not end with the right password. A link of a group shows the lock of its group: the links
+ * with one password share it. Null for a link without a password.
  */
 export interface PasswordLock {
   locked_until: string | null;
   fails: number;
+  daily_limit: boolean;
 }
 
 /** One note about the rules of a link, for the links list and link analytics. */
@@ -269,12 +272,29 @@ export function pendingTooLong(safety: SafetyResult | undefined, now = Date.now(
 }
 
 /**
+ * True for a flagged link whose flag Google's answer no longer covers at `now`: the time of
+ * `valid_until` has passed, or the flag has none. Google allows its warning, its threat type,
+ * and its advisory line only while the answer is valid. After that the admin says only that the
+ * link was flagged at the last check and that a new check is due (follow-up 1 of the Phase 4
+ * review), as the redirect shows the neutral "not checked recently" page.
+ */
+export function flagStale(safety: SafetyResult | undefined, now = Date.now()): boolean {
+  if (safety?.status !== "flagged") return false;
+  const until = safety.valid_until ? Date.parse(safety.valid_until) : Number.NaN;
+  return !(until > now);
+}
+
+/**
  * The badge of the Safe Browsing result. By Google's rules it never says that a destination is
  * safe: "Safe Browsing: no match", "Safe Browsing: may be unsafe (suspected malware)",
- * "Safe Browsing: not checked yet".
+ * "Safe Browsing: not checked yet". A flag that Google's answer no longer covers has no threat
+ * type: "Safe Browsing: flagged at the last check, a new check is due".
  */
 export function safetyBadge(safety: SafetyResult | undefined, now = Date.now()): CheckBadge {
   if (safety?.status === "ok") return { text: "Safe Browsing: no match", tone: "ok" };
+  if (flagStale(safety, now)) {
+    return { text: "Safe Browsing: flagged at the last check, a new check is due", tone: "warn" };
+  }
   if (safety?.status === "flagged") {
     const words = safety.threat ? THREAT_TEXT[safety.threat] : "harmful";
     return { text: `Safe Browsing: may be unsafe (suspected ${words})`, tone: "danger" };
@@ -298,8 +318,9 @@ export function checksOn(me: Pick<Me, "linkHealth" | "safeBrowsing">): ChecksOn 
 
 /**
  * The notes of a row for its destination checks (Main.dc.html): "Destination returns 404" for a
- * broken destination, "Flagged by Safe Browsing" for a flagged one, and "Not checked by Safe
- * Browsing" for a link that waits for more than 24 hours. Words, never a color alone.
+ * broken destination, "Flagged by Safe Browsing" for a flagged one ("Flagged at the last check"
+ * once Google's answer is no longer valid), and "Not checked by Safe Browsing" for a link that
+ * waits for more than 24 hours. Words, never a color alone.
  */
 export function checkNotes(
   link: Pick<LinkItem, "health" | "safety">,
@@ -317,7 +338,9 @@ export function checkNotes(
       tone: "warn",
     });
   }
-  if (link.safety?.status === "flagged") {
+  if (flagStale(link.safety, now)) {
+    notes.push({ text: "Flagged at the last check", tone: "warn" });
+  } else if (link.safety?.status === "flagged") {
     notes.push({ text: "Flagged by Safe Browsing", tone: "danger" });
   } else if (on.safety && pendingTooLong(link.safety, now)) {
     notes.push({ text: "Not checked by Safe Browsing", tone: "warn" });

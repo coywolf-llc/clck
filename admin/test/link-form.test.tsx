@@ -759,7 +759,9 @@ describe("redirect rules of a link that exists (Task 6)", () => {
     calls.find((c) => c.method === "PATCH")?.body as Record<string, unknown> | undefined;
 
   it("shows a link with a date and a limit, and sends no rule that did not change", async () => {
-    const { calls } = mockApi(editRoutes(LIMITED, { locked_until: null, fails: 2 }));
+    const { calls } = mockApi(
+      editRoutes(LIMITED, { locked_until: null, fails: 2, daily_limit: false }),
+    );
     render(<App />);
     const both = (await screen.findByLabelText(
       "On a date or after a number of clicks",
@@ -799,7 +801,9 @@ describe("redirect rules of a link that exists (Task 6)", () => {
   });
 
   it("removes rules with null, and changes the limit and the password", async () => {
-    const { calls } = mockApi(editRoutes(LIMITED, { locked_until: null, fails: 0 }));
+    const { calls } = mockApi(
+      editRoutes(LIMITED, { locked_until: null, fails: 0, daily_limit: false }),
+    );
     render(<App />);
     fireEvent.click(await screen.findByLabelText("After a number of clicks"));
     fireEvent.input(screen.getByLabelText("Click limit"), { target: { value: "200" } });
@@ -836,10 +840,13 @@ describe("redirect rules of a link that exists (Task 6)", () => {
     const { calls } = mockApi(
       editRoutes(
         LIMITED,
-        { locked_until: until, fails: 5 },
+        { locked_until: until, fails: 5, daily_limit: false },
         {
           "POST /domains/1/links/10/unlock": () => ({
-            body: { link: LIMITED, password_lock: { locked_until: null, fails: 0 } },
+            body: {
+              link: LIMITED,
+              password_lock: { locked_until: null, fails: 0, daily_limit: false },
+            },
           }),
         },
       ),
@@ -857,6 +864,26 @@ describe("redirect rules of a link that exists (Task 6)", () => {
     expect(post?.body).toEqual({});
     // Unlock is its own request: the link is not saved.
     expect(patched(calls)).toBeUndefined();
+  });
+
+  it("says when the password form is locked for the rest of the day (review S1)", async () => {
+    mockApi(
+      editRoutes(LIMITED, {
+        locked_until: "2026-12-03T00:00:00.000Z",
+        fails: 2,
+        daily_limit: true,
+      }),
+    );
+    render(<App />);
+    expect(await screen.findByText(/The password form is locked/)).toBeTruthy();
+    expect(
+      // The day of the count is the UTC day, as the end of the lock: never "today".
+      screen.getByText(
+        /until Dec 3, 00:00 UTC, after 100 tries since 00:00 UTC that were not the right/,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/wrong passwords in a row/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Unlock now" })).toBeTruthy();
   });
 
   it("says that an expired link expired, and keeps its expiry when it is not changed", async () => {
@@ -961,10 +988,20 @@ describe("destination checks: link health and Safe Browsing (Task 10)", () => {
       text: "Safe Browsing: no match",
       tone: "ok",
     });
-    expect(sb({ status: "flagged", threat: "SOCIAL_ENGINEERING" })).toEqual({
+    const later = new Date(now + HOUR).toISOString();
+    expect(sb({ status: "flagged", threat: "SOCIAL_ENGINEERING", valid_until: later })).toEqual({
       text: "Safe Browsing: may be unsafe (suspected phishing (social engineering))",
       tone: "danger",
     });
+    // Google's answer is no longer valid, or the flag has no validity: no threat type.
+    for (const validUntil of [new Date(now).toISOString(), null, undefined, "nonsense"]) {
+      expect(
+        sb({ status: "flagged", threat: "SOCIAL_ENGINEERING", valid_until: validUntil }),
+      ).toEqual({
+        text: "Safe Browsing: flagged at the last check, a new check is due",
+        tone: "warn",
+      });
+    }
     const young = new Date(now - 23 * HOUR).toISOString();
     const old = new Date(now - 25 * HOUR).toISOString();
     expect(sb({ status: "pending", checked_at: young }).text).toBe(
@@ -1046,7 +1083,12 @@ describe("destination checks: link health and Safe Browsing (Task 10)", () => {
     mockApi(
       editRoutes(KEY_ME, {
         ...CHECKED,
-        safety: { status: "flagged", threat: "MALWARE", checked_at: AT },
+        safety: {
+          status: "flagged",
+          threat: "MALWARE",
+          checked_at: AT,
+          valid_until: "2099-01-01T00:00:00.000Z",
+        },
       }),
     );
     render(<App />);

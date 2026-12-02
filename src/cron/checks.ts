@@ -102,16 +102,6 @@ export interface ChecksResult {
   shares: { health: number; safety: number } | null;
 }
 
-/**
- * True when a step of the checks run is on: link health (`LINK_HEALTH` is not `off`), Safe
- * Browsing (a key is set), or Fathom (a token is set). The admin warns the owner when such an
- * install has no `checks_status`: the second Cron Trigger may be missing.
- */
-export function checksOn(env: AppEnv): boolean {
-  const set = (v: unknown) => typeof v === "string" && v.trim() !== "";
-  return readConfig(env).linkHealth || safetyKey(env) !== null || set(env.FATHOM_API_TOKEN);
-}
-
 /** Runs a step. A D1 error is `d1_error`, a run without calls `calls`. Never throws. */
 async function step(run: () => Promise<CheckCode>): Promise<CheckCode> {
   try {

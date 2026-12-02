@@ -70,6 +70,8 @@ type DestinationFilter = "" | "broken" | "flagged";
 interface FilterCounts {
   broken: number;
   flagged: number;
+  /** The flagged links whose flag Google's answer still covers. */
+  flaggedValid: number;
 }
 
 /** "4 channel links". */
@@ -96,7 +98,7 @@ export function Links() {
   const [channelsMode, setChannelsMode] = useState<ChannelsMode>("fold");
   const [state, setState] = useState<StateFilter>("");
   const [dest, setDest] = useState<DestinationFilter>("");
-  const [counts, setCounts] = useState<FilterCounts>({ broken: 0, flagged: 0 });
+  const [counts, setCounts] = useState<FilterCounts>({ broken: 0, flagged: 0, flaggedValid: 0 });
   // Goes up when a link is made here, so the list reads again.
   const [version, setVersion] = useState(0);
   const [items, setItems] = useState<LinkItem[]>([]);
@@ -147,11 +149,16 @@ export function Links() {
             nextCursor: string | null;
             broken?: number;
             flagged?: number;
+            flagged_valid?: number;
           }>(pathFor());
           if (!current()) return;
           setItems(res.links);
           setNext(res.nextCursor);
-          setCounts({ broken: res.broken ?? 0, flagged: res.flagged ?? 0 });
+          setCounts({
+            broken: res.broken ?? 0,
+            flagged: res.flagged ?? 0,
+            flaggedValid: res.flagged_valid ?? 0,
+          });
           setFailed(null);
         } catch (error) {
           if (current()) setFailed(errorMessage(error));
@@ -398,6 +405,7 @@ export function Links() {
       {!all && counts.flagged > 0 ? (
         <FlaggedLinksNote
           count={counts.flagged}
+          valid={counts.flaggedValid}
           keySet={on.safety}
           shown={dest === "flagged"}
           onShow={() => {
@@ -765,16 +773,44 @@ function RuleNotes(props: { link: LinkItem; on: ChecksOn | null }) {
 }
 
 /**
- * The red warning of the links list for flagged links (Q116), for every member of the domain,
- * with Google's line. It never says that a destination is unsafe without "may".
+ * The warning of the links list for flagged links (Q116), for every member of the domain.
+ *
+ * - `valid` of them have a flag that Google's answer still covers: the red warning, with
+ *   Google's line. It never says that a destination is unsafe without "may".
+ * - The others were flagged at their last check, and Google's answer is no longer valid: only
+ *   that, and that a new check is due, with no word of Google's advisory (follow-up 1 of the
+ *   Phase 4 review).
  */
 function FlaggedLinksNote(props: {
   count: number;
+  valid: number;
   keySet: boolean;
   shown: boolean;
   onShow: () => void;
 }) {
-  const n = props.count;
+  const n = Math.min(props.valid, props.count);
+  const stale = props.count - n;
+  const show = props.shown ? null : (
+    <p>
+      <button type="button" class="button small" onClick={props.onShow}>
+        Show flagged links
+      </button>
+    </p>
+  );
+  const staleText = (first: boolean) =>
+    `${formatNumber(stale)} ${first ? "" : "more "}${stale === 1 ? "link was" : "links were"} flagged at the last check. A new check is due${
+      props.keySet
+        ? `: the next checks run (${CHECKS_RUN_TIME}) checks ${stale === 1 ? "it" : "them"} again. Until then, visitors see a page that says that the link was not checked recently.`
+        : ". No Safe Browsing key is set now, so visitors are redirected as before."
+    }`;
+  if (n === 0) {
+    return (
+      <div class="note warn stack-sm">
+        <p>{staleText(true)}</p>
+        {show}
+      </div>
+    );
+  }
   return (
     <div class="note danger stack-sm">
       <p>
@@ -787,13 +823,8 @@ function FlaggedLinksNote(props: {
           ? "Visitors see a warning page before the destination, or, when Google's answer is older than Google allows, a page that only says that the link was not checked recently."
           : "No Safe Browsing key is set now, so visitors are redirected as before."}
       </p>
-      {props.shown ? null : (
-        <p>
-          <button type="button" class="button small" onClick={props.onShow}>
-            Show flagged links
-          </button>
-        </p>
-      )}
+      {stale > 0 ? <p>{staleText(false)}</p> : null}
+      {show}
       <GoogleAdvisory threat={null} />
     </div>
   );
@@ -997,6 +1028,8 @@ const CHECK_CODE_TEXT: Partial<Record<CheckCode, string>> = {
   auth: "the service refused the key or the token",
   error: "the service failed or did not answer",
   d1_error: "the database refused a query",
+  share: "the run had no room left for work that waits",
+  too_large: "a link has too many destinations to check",
 };
 
 /** The codes of a Fathom step that left domains behind (`fathom_failed`), in words. */
@@ -1014,7 +1047,7 @@ const FATHOM_STEP_TEXT: Partial<Record<CheckCode, string>> = {
  * - `never_ran`: no run yet while a step is on (the second Cron Trigger may be missing),
  * - `no_end`: the last run did not end (Cloudflare ended it),
  * - `late`: the last run started more than 36 hours ago,
- * - `step_failed`: a step ended with `auth`, `error`, or `d1_error`,
+ * - `step_failed`: a step ended with `auth`, `error`, `d1_error`, `share`, or `too_large`,
  * - and links that wait for Safe Browsing for more than 24 hours (they get a page).
  */
 export function checksProblems(usage: UsageNotes): string[] {

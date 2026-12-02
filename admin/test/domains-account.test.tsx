@@ -278,6 +278,56 @@ describe("Domains and API: Fathom site (Task 12, Q121)", () => {
     );
   });
 
+  it("moves the focus back to the card after a save and after Cancel, and keeps its buttons in the Tab order (review F4)", async () => {
+    let release: () => void = () => {};
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...ME, fathom: true } }),
+      "GET /domains": () => domains(),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /fathom/sites": () => ({ body: { sites: [], more: false } }),
+      "GET /fathom/sites/CDBUGS/events": () => ({ body: { events: [], more: false } }),
+      "PATCH /domains/1": async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return { body: { domain: {} } };
+      },
+    });
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Fathom for links.example.com" });
+    const opener = () => within(card).getByRole("button", { name: "Connect a Fathom site" });
+    // Cancel: the form and its buttons are gone, and the focus is on the button that opens it.
+    fireEvent.click(opener());
+    fireEvent.click(within(card).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(document.activeElement).toBe(opener()));
+    // No button of the form is `disabled`: a press without a valid site ID says why.
+    fireEvent.click(opener());
+    const read = within(card).getByRole("button", { name: "Read the events of this site" });
+    expect(read.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(read);
+    expect(await within(card).findByText(/A Fathom site ID has 1 to 32 letters/)).toBeTruthy();
+    expect(calls.some((c) => c.path.includes("/events"))).toBe(false);
+    fireEvent.input(within(card).getByLabelText("Fathom site ID"), { target: { value: "CDBUGS" } });
+    fireEvent.click(read);
+    await waitFor(() =>
+      expect(calls.filter((c) => c.path === "/fathom/sites/CDBUGS/events")).toHaveLength(1),
+    );
+    // Save: while it runs, the button is off for assistive technology but still focusable, and
+    // a second press sends nothing.
+    const saveButton = within(card).getByRole("button", { name: "Save Fathom site" });
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(saveButton.getAttribute("aria-disabled")).toBe("true"));
+    expect(saveButton.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(saveButton);
+    release();
+    await waitFor(() => expect(within(card).queryByRole("button", { name: "Cancel" })).toBeNull());
+    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+    await waitFor(() => {
+      const active = document.activeElement as HTMLElement | null;
+      expect(active?.id === "fathom-open" || active?.id === "fathom-title").toBe(true);
+    });
+  });
+
   it("picks the site and the event from the lists of the Fathom API", async () => {
     const { calls } = mockApi({
       "GET /me": () => ({ body: { ...ME, fathom: true } }),

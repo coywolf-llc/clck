@@ -12,6 +12,8 @@ FROM write_usage u WHERE u.day = ?4), 0)
 - CASE WHEN ?9 > 0
 THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
 ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
 - CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
 THEN json_extract(c.value, '$.ended_at') END
 FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
@@ -45,6 +47,8 @@ FROM write_usage u WHERE u.day = ?4), 0)
 - CASE WHEN ?9 > 0
 THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
 ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
 - CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
 THEN json_extract(c.value, '$.ended_at') END
 FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
@@ -72,6 +76,8 @@ FROM write_usage u WHERE u.day = ?4), 0)
 - CASE WHEN ?9 > 0
 THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
 ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
 - CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
 THEN json_extract(c.value, '$.ended_at') END
 FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
@@ -101,6 +107,8 @@ FROM write_usage u WHERE u.day = ?4), 0)
 - CASE WHEN ?9 > 0
 THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
 ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
 - CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
 THEN json_extract(c.value, '$.ended_at') END
 FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
@@ -130,6 +138,8 @@ FROM write_usage u WHERE u.day = ?4), 0)
 - CASE WHEN ?9 > 0
 THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
 ELSE 0 END
+- MAX(0, (?7 - ?8) / 40
+- COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
 - CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
 THEN json_extract(c.value, '$.ended_at') END
 FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
@@ -325,7 +335,7 @@ INSERT INTO daily_link_stats (domain_id, link_id, day, imported, imported_bots)
 SELECT ?1, l.id, CAST(json_extract(j.value, '$.day') AS INTEGER),
 CAST(json_extract(j.value, '$.imported') AS INTEGER),
 CAST(json_extract(j.value, '$.imported_bots') AS INTEGER)
-FROM json_each(?2) j JOIN links l ON l.domain_id = ?1
+FROM json_each(?2) j CROSS JOIN links l ON l.domain_id = ?1
 AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
 AND l.source = 'yourls-import' AND l.deleted_at IS NULL
 WHERE true
@@ -340,7 +350,7 @@ INSERT INTO daily_dim_stats (domain_id, link_id, day, dim, value, imported)
 SELECT ?1, l.id, CAST(json_extract(j.value, '$.day') AS INTEGER),
 json_extract(j.value, '$.dim'), json_extract(j.value, '$.value'),
 CAST(json_extract(j.value, '$.imported') AS INTEGER)
-FROM json_each(?2) j JOIN links l ON l.domain_id = ?1
+FROM json_each(?2) j CROSS JOIN links l ON l.domain_id = ?1
 AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
 AND l.source = 'yourls-import' AND l.deleted_at IS NULL
 WHERE true
@@ -350,7 +360,7 @@ params: [7,"[]"]
 
 ## totalsPlanStatement
 SELECT
-(SELECT COUNT(*) FROM json_each(?2) j JOIN links l ON l.domain_id = ?1
+(SELECT COUNT(*) FROM json_each(?2) j CROSS JOIN links l ON l.domain_id = ?1
 AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
 AND l.source = 'yourls-import' AND l.deleted_at IS NULL
 LEFT JOIN daily_link_stats s ON s.domain_id = ?1 AND s.link_id = l.id
@@ -359,7 +369,7 @@ WHERE s.link_id IS NULL
 OR s.imported <> CAST(json_extract(j.value, '$.imported') AS INTEGER)
 OR s.imported_bots <> CAST(json_extract(j.value, '$.imported_bots') AS INTEGER))
 AS days,
-(SELECT COUNT(*) FROM json_each(?3) j JOIN links l ON l.domain_id = ?1
+(SELECT COUNT(*) FROM json_each(?3) j CROSS JOIN links l ON l.domain_id = ?1
 AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
 AND l.source = 'yourls-import' AND l.deleted_at IS NULL
 LEFT JOIN daily_dim_stats s ON s.domain_id = ?1 AND s.link_id = l.id
@@ -588,7 +598,7 @@ SELECT id, hostname, case_sensitive FROM domains WHERE hostname = ?1
 params: ["h"]
 
 ## usageReadStatement
-SELECT click_rows, import_rows, cron_rows, api_rows FROM write_usage WHERE day = ?1
+SELECT click_rows, import_rows, cron_rows, api_rows, attempt_rows FROM write_usage WHERE day = ?1
 params: [20000]
 
 ## existingLinksStatement

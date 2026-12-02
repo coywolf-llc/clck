@@ -438,7 +438,7 @@ describe("link analytics: link rules (Task 6)", () => {
       clicks: 2,
     },
   ];
-  const LOCK = { locked_until: "2026-12-01T12:10:00.000Z", fails: 5 };
+  const LOCK = { locked_until: "2026-12-01T12:10:00.000Z", fails: 5, daily_limit: false };
 
   function ruleRoutes(me: unknown, link: unknown, extra: Record<string, unknown> = {}) {
     const report = (base: Record<string, unknown>) => ({
@@ -455,7 +455,7 @@ describe("link analytics: link rules (Task 6)", () => {
       }),
       "GET /domains/1/links/7/stats?range=24h": () => ({ body: report(hourReport()) }),
       "POST /domains/1/links/7/unlock": () => ({
-        body: { link, password_lock: { locked_until: null, fails: 0 } },
+        body: { link, password_lock: { locked_until: null, fails: 0, daily_limit: false } },
       }),
     };
   }
@@ -833,7 +833,13 @@ describe("link analytics: destination checks (Task 10)", () => {
   const CHECKED = {
     ...LINK,
     health: { status: "broken", code: 404, hops: 1, reason: null, checked_at: AT },
-    safety: { status: "flagged", threat: "UNWANTED_SOFTWARE", checked_at: AT },
+    safety: {
+      status: "flagged",
+      threat: "UNWANTED_SOFTWARE",
+      checked_at: AT,
+      // Google's answer is still valid: the advisory may be shown.
+      valid_until: "2099-01-01T00:00:00.000Z",
+    },
   };
   const withLink = (me: unknown, link: unknown, extra = {}) => ({
     "GET /me": () => ({ body: me }),
@@ -885,6 +891,33 @@ describe("link analytics: destination checks (Task 10)", () => {
     const status = card.querySelector('[role="status"]') as HTMLElement;
     await waitFor(() => expect(status.textContent).toBe("Queued for the next run (06:47 UTC)."));
     expect(calls.filter((c) => c.path === "/domains/1/links/7/check")).toHaveLength(1);
+  });
+
+  it("shows only the date of the last check once Google's answer is no longer valid, with no word of Google (follow-up 1)", async () => {
+    for (const validUntil of ["2026-12-01T07:00:00.000Z", null]) {
+      mockApi(
+        withLink(KEY_ME, {
+          ...CHECKED,
+          safety: { ...CHECKED.safety, valid_until: validUntil },
+        }),
+      );
+      render(<App />);
+      const card = await screen.findByRole("region", { name: "Destination checks" });
+      expect([...card.querySelectorAll("li")].map((li) => li.textContent)).toContain(
+        "Safe Browsing: flagged at the last check, a new check is due",
+      );
+      const note = screen.getByText("Flagged at the last check on Dec 1, 06:47 UTC.");
+      expect(note.closest(".note")?.className).toBe("note warn stack-sm");
+      expect(note.closest(".note")?.textContent).toContain(
+        "A new check is due. The next checks run (06:47 UTC) checks the link again.",
+      );
+      // Nothing of Google's advisory: no threat type, no "may be unsafe", no line, no link.
+      expect(screen.queryByText("This link may be unsafe.")).toBeNull();
+      expect(screen.queryByRole("link", { name: "Advisory provided by Google" })).toBeNull();
+      expect(screen.queryByRole("link", { name: /Learn more about/ })).toBeNull();
+      expect(document.body.textContent).not.toMatch(/unwanted software|suspected|may be unsafe/i);
+      cleanup();
+    }
   });
 
   it("shows a viewer the results and the warning, without the button", async () => {

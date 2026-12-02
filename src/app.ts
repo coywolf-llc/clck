@@ -189,7 +189,14 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
   const day = dayOf(now);
   const config = readConfig(env);
   const limits = clickLimits(config);
-  const found = await lookupRedirect(env.DB, hostname, slug, day, clicksCanStop(limits));
+  const found = await lookupRedirect(
+    env.DB,
+    hostname,
+    slug,
+    day,
+    clicksCanStop(limits),
+    config.uniqueVisitors,
+  );
   if (found.kind === "unknown_host") return plainNotFound();
   // 8. No link: the not-found behavior of the domain.
   if (found.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
@@ -227,6 +234,7 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
           await splitBucket(env, request, {
             linkId: link.id,
             day,
+            salt: found.salt,
             uniqueVisitors: config.uniqueVisitors,
             random: () => clicks.randomBucket(),
           }),
@@ -264,7 +272,9 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
         .catch(() => {}),
     );
   }
-  if (result.kind === "redirect") return redirectResponse(result.location, result.status);
+  if (result.kind === "redirect") {
+    return redirectResponse(result.location, result.status, result.noStore);
+  }
   if (result.kind === "unsafe") return unsafePage(result.location, result.threat);
   if (result.kind === "unchecked") return uncheckedPage(result.location);
   if (result.kind === "stale") return notRecentPage(result.location);
@@ -290,13 +300,7 @@ async function linkPost(info: RequestInfo, segment: string, rest: string): Promi
   const found = await lookupRedirect(env.DB, hostname, slug, dayOf(now), clicksCanStop(limits));
   if (found.kind === "unknown_host") return plainNotFound();
   if (found.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
-  const post = resolvePost(found.link, {
-    now,
-    rest,
-    search: url.search,
-    limits,
-    usage: found.usage,
-  });
+  const post = resolvePost(found.link, { now, rest, limits, usage: found.usage });
   if (post.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
   if (post.kind === "no_password") return methodNotAllowed("GET, HEAD");
   const path: LinkPath = { slug, tilde, rest, search: url.search };

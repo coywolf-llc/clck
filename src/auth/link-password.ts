@@ -1,28 +1,32 @@
 import { DAY_MS, dayOf } from "../../shared/day";
 import { PASSWORD_MAX } from "../../shared/link-rules";
-import { ADMIN_RESERVE_ROWS } from "../budget";
+import { ADMIN_RESERVE_ROWS, attemptRowsPerDay } from "../budget";
 import { readConfig } from "../config";
 import {
+  PASSWORD_DAY_MAX,
   PASSWORD_LOCK_MS,
   PASSWORD_WINDOW_MS,
   type PasswordLockState,
   type PasswordReservation,
+  passwordCorrectStatement,
   passwordReservationStatements,
-  passwordResetStatement,
   passwordWrongStatement,
 } from "../db/links";
-import { apiBudgetGate } from "../db/write-usage";
+import { attemptBudgetGate } from "../db/write-usage";
 import type { AppEnv } from "../env";
 import { b64url, fromB64url, hmac, linkGrantKey, timingSafeEqual } from "./crypto";
 import { verifyPassword } from "./password";
 import { cookieHeader, readCookie } from "./sessions";
 
 /**
- * Link passwords on the redirect path (docs/plan-phase-4.md, "Link password", Q102 to Q105).
+ * Link passwords on the redirect path (docs/plan-phase-4.md, "Link password", Q102 to Q105,
+ * and the Phase 4 review: S1, S2, D2).
  *
- * - The check of a `POST`: a reservation first, behind the write budget, then
- *   `verifyPassword()`, then one write for a wrong password (or a reset after wrong ones).
- *   No IP address is read: the lock belongs to the link (src/db/links.ts).
+ * - The check of a `POST`: a reservation first, behind the write budget and the share of
+ *   password checks of the day, then `verifyPassword()`, then one write for the result: a
+ *   wrong password, or the place that a correct password gives back. No IP address is read:
+ *   the lock belongs to the password of the link, on its lock row (src/db/links.ts), so every
+ *   link of a group with one password shares it.
  * - The grants of correct passwords: one `__Host-clck_links` cookie with at most 20 grants,
  *   each an HMAC for one link, for 24 hours. No database row. The check of a grant on a `GET`
  *   is one HMAC in memory, compared with `timingSafeEqual()`.
@@ -47,8 +51,10 @@ const SEPARATOR = "|";
 const GRANT_PATTERN = /^([1-9][0-9]{0,15})\.([1-9][0-9]{0,11})\.([A-Za-z0-9_-]{43})$/;
 
 /**
- * The rows that one password attempt counts in `api_rows` (Q103): the reservation, its usage
- * row, and the result. Counted before the check, so a check that Cloudflare ends is paid for.
+ * The rows that one password attempt counts in `api_rows` and `attempt_rows` (Q103): the
+ * reservation, its usage row, and the result (a wrong password, or the place that a correct one
+ * gives back). Counted before the check, so a check that Cloudflare ends is paid for. Only the
+ * lock row is written, so a link of a group costs the same.
  */
 export const ATTEMPT_ROWS = 3;
 
@@ -165,10 +171,19 @@ function secondsUntil(at: number, now: number): number {
   return Math.max(1, Math.ceil((at - now) / 1000));
 }
 
-/** `Retry-After` of a refused reservation: the end of the lock, or the end of the window. */
+/**
+ * `Retry-After` of a refused reservation: the latest of the end of the lock, the next 00:00 UTC
+ * when the checks of the day are used up, and else the end of the window.
+ */
 function refusedRetryAfter(state: PasswordLockState | undefined, now: number): number {
+  const day = dayOf(now);
+  let until = 0;
   const lockedUntil = state?.password_locked_until ?? null;
-  if (lockedUntil !== null && lockedUntil > now) return secondsUntil(lockedUntil, now);
+  if (lockedUntil !== null && lockedUntil > now) until = lockedUntil;
+  if (state?.password_day === day && state.password_day_tries >= PASSWORD_DAY_MAX) {
+    until = Math.max(until, (day + 1) * DAY_MS);
+  }
+  if (until > 0) return secondsUntil(until, now);
   const start = state?.password_pending_at ?? null;
   if (start !== null && start > now - PASSWORD_WINDOW_MS) {
     return secondsUntil(start + PASSWORD_WINDOW_MS, now);
@@ -177,28 +192,19 @@ function refusedRetryAfter(state: PasswordLockState | undefined, now: number): n
 }
 
 /**
- * The budget of a password attempt. An attempt is a write that any visitor can start, like a
- * click, so it stops where clicks stop: at `D1_WRITE_BUDGET` minus the reserve of the admin
- * (`ADMIN_RESERVE_ROWS`). A crowd at the form never uses the rows that the owner needs to
- * change a link. `0` means no limit. A budget at or under the reserve refuses every attempt.
- */
-export function attemptBudget(d1WriteBudget: number): number {
-  if (d1WriteBudget === 0) return 0;
-  return Math.max(1, d1WriteBudget - ADMIN_RESERVE_ROWS);
-}
-
-/**
  * Checks a link password (Q103), in this order:
  *
- * 1. One batch: the budget gate for `ATTEMPT_ROWS` (the batch fails, and nothing is written,
- *    when the rows do not fit), the usage row and the reservation (both only when the link
- *    may get one), and the lock state. A refused reservation writes nothing and checks
- *    nothing.
+ * 1. One batch: the gate for `ATTEMPT_ROWS` (the batch fails, and nothing is written, when the
+ *    rows do not fit in the share of password checks of the day, `attemptRowsPerDay()`, or
+ *    under `D1_WRITE_BUDGET` minus the reserve of the admin, where clicks stop), the usage row
+ *    and the reservation on the lock row (both only when it may get one), and the lock state.
+ *    A refused reservation writes nothing and checks nothing.
  * 2. `verifyPassword()`, against the hash that the reservation returned. A request that
  *    Cloudflare ends here leaves its reservation, which stops counting after 60 seconds. It is
- *    never a wrong password.
+ *    never a wrong password, but it counts toward the 100 checks of the day.
  * 3. Wrong: one write, `password_fails + 1` (the fifth in a row locks for 15 minutes).
- *    Correct: one write only when the reservation returned wrong checks before it.
+ *    Correct: one write, the count of wrong checks goes back to 0 and the check gives its place
+ *    in the window and in the day back (review D2).
  *
  * `password` is never stored, logged, or put in an error. Errors of `verify` are not caught:
  * the request ends as one that Cloudflare ends.
@@ -216,12 +222,16 @@ export async function checkLinkPassword(
   if (password.length === 0 || password.length > PASSWORD_MAX) return { kind: "wrong" };
   const db = env.DB;
   const day = dayOf(now);
-  const budget = attemptBudget(readConfig(env).d1WriteBudget);
-  const count = { rows: ATTEMPT_ROWS, copies: [], domainId };
+  const config = readConfig(env);
+  const limits = {
+    budget: config.d1WriteBudget,
+    reserve: ADMIN_RESERVE_ROWS,
+    share: attemptRowsPerDay(config),
+  };
   let results: D1Result[];
   try {
     results = await db.batch([
-      apiBudgetGate(db, day, { kind: "full", budget }, count),
+      attemptBudgetGate(db, day, limits, ATTEMPT_ROWS),
       ...passwordReservationStatements(db, domainId, linkId, day, now, ATTEMPT_ROWS),
     ]);
   } catch (e) {
@@ -240,9 +250,7 @@ export async function checkLinkPassword(
     await passwordWrongStatement(db, domainId, linkId, hash, now + PASSWORD_LOCK_MS).run();
     return { kind: "wrong" };
   }
-  if (reserved.password_fails > 0) {
-    await passwordResetStatement(db, domainId, linkId, hash).run();
-  }
+  await passwordCorrectStatement(db, domainId, linkId, hash, now, day).run();
   return {
     kind: "correct",
     setCookie: await grantCookie(env, request, domainId, linkId, hash, now),

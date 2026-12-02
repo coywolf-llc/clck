@@ -46,12 +46,25 @@ interface RedirectRow {
    * row yet.
    */
   usage: string | null;
+  /**
+   * Today's salt as hex, for the A/B bucket (src/clicks/split.ts, Phase 4 review S6). Read only
+   * for a link with targeting, and only with `UNIQUE_VISITORS=on`. Null otherwise, and while the
+   * day has no salt yet.
+   */
+  split_salt: string | null;
 }
 
 export type RedirectLookup =
   | { kind: "unknown_host" }
   | { kind: "not_found"; domain: DomainRow }
-  | { kind: "link"; domain: DomainRow; link: ResolveLink; usage: DayUsage | null };
+  | {
+      kind: "link";
+      domain: DomainRow;
+      link: ResolveLink;
+      usage: DayUsage | null;
+      /** Today's salt as hex, for the A/B bucket, or null (`RedirectRow.split_salt`). */
+      salt: string | null;
+    };
 
 /** The usage JSON of the lookup, or null. A value that cannot be read counts as no row. */
 function parseUsage(json: string | null): DayUsage | null {
@@ -77,6 +90,13 @@ function parseUsage(json: string | null): DayUsage | null {
  * 2 rows read for a link without a limit (also with 16 KB of targeting), 3 for a limited link,
  * and 1 for a slug that is not a link. `readUsageRow` is false when clicks cannot stop (the
  * Workers Paid plan values): then no link reads the row. `day` is the UTC day of the request.
+ *
+ * Phase 4 review (S6): for a link with targeting, the same query also reads today's salt, in a
+ * second sub-select inside `CASE`, for the A/B bucket of a visitor. Only with `readSalt`
+ * (`UNIQUE_VISITORS=on`, the only case in which the bucket reads the address). Measured on the
+ * local D1: 3 rows read for a link with targeting (D1 counts the search for a salt as 1 row also
+ * when the day has no salt yet), 2 with `UNIQUE_VISITORS=off`, and 4
+ * for a limited link with targeting. Other links read no more rows than before.
  */
 export async function lookupRedirect(
   db: D1Database,
@@ -84,6 +104,7 @@ export async function lookupRedirect(
   slug: string,
   day: number,
   readUsageRow: boolean,
+  readSalt = false,
 ): Promise<RedirectLookup> {
   const row = await first<RedirectRow>(
     db,
@@ -102,7 +123,10 @@ export async function lookupRedirect(
                             u.click_rows + u.import_rows + u.cron_rows + u.api_rows,
                             u.clicks_stopped)
           FROM write_usage u WHERE u.day = ?3)
-       END AS usage
+       END AS usage,
+       CASE WHEN l.targeting IS NOT NULL AND ?5 = 1 THEN
+         (SELECT hex(s.salt) FROM salts s WHERE s.day = ?3)
+       END AS split_salt
      FROM domains d
      LEFT JOIN links l
        ON l.domain_id = d.id
@@ -112,6 +136,7 @@ export async function lookupRedirect(
     hostname,
     day,
     readUsageRow ? 1 : 0,
+    readSalt ? 1 : 0,
   );
   if (!row) return { kind: "unknown_host" };
   const domain: DomainRow = {
@@ -155,16 +180,22 @@ export async function lookupRedirect(
       utm_extra: row.utm_extra,
     }),
   };
-  return { kind: "link", domain, link, usage: parseUsage(row.usage) };
+  const salt = typeof row.split_salt === "string" && row.split_salt !== "" ? row.split_salt : null;
+  return { kind: "link", domain, link, usage: parseUsage(row.usage), salt };
 }
 
 /**
  * The redirect response. 301 and 308 get `Cache-Control: private, max-age=90`, so that
- * browsers do not keep the redirect for long and clicks are still counted. No
- * Referrer-Policy header (spec section 8).
+ * browsers do not keep the redirect for long and clicks are still counted. With `noStore` (a
+ * link with a rule that a kept redirect would skip, `uncacheable()` in src/links/resolve.ts,
+ * Phase 4 review D4), every status gets `Cache-Control: no-store`. No Referrer-Policy header
+ * (spec section 8).
  */
-export function redirectResponse(location: string, status: StatusCode): Response {
+export function redirectResponse(location: string, status: StatusCode, noStore = false): Response {
   const headers = new Headers({ Location: location });
-  if (status === 301 || status === 308) headers.set("Cache-Control", "private, max-age=90");
+  if (noStore) headers.set("Cache-Control", "no-store");
+  else if (status === 301 || status === 308) {
+    headers.set("Cache-Control", "private, max-age=90");
+  }
   return new Response(null, { status, headers });
 }

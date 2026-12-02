@@ -29,7 +29,7 @@ New files are marked (new). All other files in the list change.
 
 ```
 migrations/
-  0016_import_kind.sql            (new) links.import_kind (Q130). One `ALTER TABLE`, no rebuild.
+  0018_import_kind.sql            (new) links.import_kind (Q130). One `ALTER TABLE`, no rebuild.
 
 shared/
   csv.ts                          No change. The dry-run reports of the new importers use it.
@@ -121,7 +121,7 @@ One new migration file. It adds one column. No table is rebuilt, and no index is
 
 Checked first:
 
-- The last migration of Phase 4 is `0015_safety_valid_until.sql` (added in Phase 4 Task 15, after this plan was first written at `851a62b`). So the new file is `0016` (renumbered by the lead on 2026-12-02).
+- The last migration of Phase 4 is `0017_bio_url_checks.sql`: Phase 4 Task 15 added `0015_safety_valid_until.sql` after this plan was first written at `851a62b`, and the Phase 4 review added `0016_password_caps.sql` and `0017_bio_url_checks.sql`. So the new file is `0018`. It was renumbered by the lead on 2026-12-02 after Phase 4 added `0016` and `0017`.
 - `links.source` has a `CHECK` list since `0001`: `admin`, `api`, `emdash`, `yourls-import`, `csv-import`. A new value (`bitly-import`) needs a rebuild of `links`. `links` has children with `ON DELETE CASCADE` (`link_tags`, `destination_history`) and a child with a foreign key and no action (`bio_items` of Phase 4), so the rebuild must empty and fill every child in one migration (Q68 of Phase 2, R70 of Phase 4). The plan avoids it: a Bitly link gets the source `csv-import`, and the new column says which importer made it (Q130).
 - `ALTER TABLE … ADD COLUMN` with NULL as the default writes no row of the table (measured in Phase 4: 1 row written, the schema row, at 5,200 links).
 - `import_runs.kind` has no `CHECK` list (`0006`: "The code checks the values, so the list can grow without a table rebuild"). It takes `bitly` and `csv`.
@@ -130,7 +130,7 @@ Checked first:
 - `link_tags` (`0001`) holds the tags of an imported link. A tag costs 3 written rows (measured, section 6).
 - `api_tokens.scopes` is text with no `CHECK` list. Phase 5 adds no scope (Q143).
 
-### `migrations/0016_import_kind.sql`
+### `migrations/0018_import_kind.sql`
 
 ```sql
 -- CLCK Phase 5: the importer that made a link (Q130).
@@ -146,7 +146,7 @@ ALTER TABLE links ADD COLUMN import_kind TEXT;
 - `settings` gets no new key. A link-only run does not read or write `import_fingerprint`. It does read `yourls_next_id` and `yourls_convert` (Q54), so a slug that YOURLS gave out and that is not a link stays refused.
 - `auth_events` gets two types, with the hostname of the domain as `target`: `import_stopped` and `import_offsets_reset`.
 - A link-only start never writes `yourls_next_id` or `yourls_convert`: the route passes `nextId: null` to `startRun()`, whatever the body has. A test checks both settings before and after.
-- The migration test applies `0016` on top of rows of every earlier table, and checks that every row is still there, that `import_kind` is NULL on old rows, and that `PRAGMA foreign_key_check` returns no row.
+- The migration test applies `0018` on top of rows of every earlier table, and checks that every row is still there, that `import_kind` is NULL on old rows, and that `PRAGMA foreign_key_check` returns no row.
 - `DOMAIN_TABLES` does not change.
 - Limits that the code checks: a CSV file of at most 64 MB in the admin, 200,000 data rows, 64 columns, 65,536 characters in a cell, 20 tags for a link, and 40 characters in a tag (the two tag limits are the limits of every link, `shared/schemas.ts`).
 - The link in an admin response and in the REST API gets the read-only field `import_kind` (`openapi.ts`). No filter is added.
@@ -420,7 +420,7 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
 
 ### Task 1: Schema and the importer core for more than one kind
 
-- **Files:** `migrations/0016_import_kind.sql`, `shared/importers/types.ts`, `sql.ts`, `link-row.ts`, `map.ts`, `plan.ts`, `yourls/index.ts`, `yourls/map.ts`, `yourls/collisions.ts`, `src/importers/write.ts`, `src/db/import-runs.ts`, `src/db/links.ts`, `src/db/types.ts`, `src/links/service.ts` (`import_kind` in the view), `src/routes/api-v1/openapi.ts`, `test/worker/helpers/db.ts`, `test/worker/migrations.test.ts`, `test/worker/schema.test.ts`, `test/node/import-plan.test.ts`, `test/node/importer-yourls.test.ts`, `test/node/db-scope.test.ts`, `test/worker/import-api.test.ts`, `test/worker/import-links-runs.test.ts`.
+- **Files:** `migrations/0018_import_kind.sql`, `shared/importers/types.ts`, `sql.ts`, `link-row.ts`, `map.ts`, `plan.ts`, `yourls/index.ts`, `yourls/map.ts`, `yourls/collisions.ts`, `src/importers/write.ts`, `src/db/import-runs.ts`, `src/db/links.ts`, `src/db/types.ts`, `src/links/service.ts` (`import_kind` in the view), `src/routes/api-v1/openapi.ts`, `test/worker/helpers/db.ts`, `test/worker/migrations.test.ts`, `test/worker/schema.test.ts`, `test/node/import-plan.test.ts`, `test/node/importer-yourls.test.ts`, `test/node/db-scope.test.ts`, `test/worker/import-api.test.ts`, `test/worker/import-links-runs.test.ts`.
 - **Does:**
   - Reads the merged Phase 4 code and the Phase 4 report, and lists what changed since `851a62b`.
   - The migration of section 2.
@@ -527,7 +527,7 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
   - The built report views in Chrome, and in Firefox and Safari where they can be run: "Save as PDF", then the commands of "The PDF spike" in section 6 for each file (the structure tree, `TH`, `/Alt`, and no picture). `docs/setup.md` names only the browsers that passed, and the report lists the others as not verified.
   - Keyboard-only pass, contrast check (4.5:1), and phone-width check of the import steps and of the toolbar of a report view.
   - The lead measures the admin bundle before and after (target: under 15 KB more of JavaScript, raw, and the worker file under 80 KB), and a dry run of a CSV file with 200,000 rows in the browser (target: under 5 seconds).
-  - Reads `npm run deploy` step by step for an install that has Phase 4 in production: one migration (`0016`, one `ALTER TABLE`, no row of `links` written), no new var, no new secret, no new trigger. A link that the Phase 4 Worker makes in those seconds has NULL in `import_kind`.
+  - Reads `npm run deploy` step by step for an install that has Phase 4 in production: one migration (`0018`, one `ALTER TABLE`, no row of `links` written), no new var, no new secret, no new trigger. A link that the Phase 4 Worker makes in those seconds has NULL in `import_kind`.
   - Writes the owner checks of "Not verified" into `docs/setup.md`, with exact commands, and lists them in the report as not done.
   - Writes the Phase 5 report: what was built, what was not, test results, and the open points.
 - **Docs:** All four files, so that they match the built app.
@@ -536,7 +536,7 @@ Each task ends in one commit. `npm run typecheck`, `npm run lint`, and `npm test
 
 | Test in spec section 17 | Phase 5 | Task |
 |---|---|---|
-| No migration makes a column with `ip` in its name | The Phase 1 test reads `0016` | 1 |
+| No migration makes a column with `ip` in its name | The Phase 1 test reads `0018` | 1 |
 | A click record has no IP value in any column | No click is written. New: a link-only run writes no row of the click tables. | 1 |
 | Reserved paths are refused as slugs, in any case | In the CSV and the Bitly dry run, in the links route for both kinds, and in the CLI | 3, 4, 5, 7 |
 | A token for one domain gets `403` on another domain | Through the MCP script, for a read tool and a write tool | 11 |
@@ -592,6 +592,7 @@ On the local D1 (Wrangler 4.170.0, `getPlatformProxy()` in a scratch folder, all
 | The same statement again | 0 rows written, 300 read |
 | One new link row (without `link_totals`) | 3 rows written. With `link_totals` it is 5, as `ROWS.newLink` says. |
 | The state of 100 slugs (`linkStateStatement`) at 5,000 links | 200 rows read |
+| Rows read by each statement of a links batch of 100 links, the same at 100 and at 5,000 links (`test/worker/import-reads.test.ts`, after the merge of Phase 4 with the read fix of `1f915c9`) | YOURLS: the plan 853, the link statements 250 to 401, the rest under 5. CSV with tags and tombstones: the plan 1,683, the tags statement 1,130, the link statements 250 to 402, the rest under 5. A YOURLS totals batch of 400 rows: at most 800. |
 | A prototype of the strict CSV reader, 200,000 rows, 28.7 MB of text | 267 ms for the parse. The whole plan of a dry run adds the link rules of each row (not measured: Task 12). |
 | The admin build of today (`dist/admin`, may be older than the tip) | `index.js` 306 KB raw, `index.css` 27 KB, the import worker 54 KB |
 | Rows of a batch of 100 new links with 3 tags each | 1,402 (from the numbers above) |
@@ -795,7 +796,7 @@ Every question has a recommendation. "Blocks" names the first task that cannot s
 
 | # | Question | Options | Recommendation | Blocks |
 |---|---|---|---|---|
-| Q130 | **How a Bitly link is told from a CSV link.** The `CHECK` list of `links.source` has `csv-import` and no Bitly value. A new value needs a rebuild of `links`, with every child table emptied and filled in one migration. | A. `csv-import` for both, and nothing else. The kind is only in `import_runs.kind`. No migration. A CSV run and a Bitly run then match each other's links. B. A new source value `bitly-import`, with the rebuild: about 12 written rows for each link at the deploy, and the risk of Q68. C. `csv-import` for both, and a new column `links.import_kind` (`csv` or `bitly`; one `ALTER TABLE`, no `CHECK`, no rebuild). A link-only run matches only links of its own kind, and a reset of click counts works for one kind. | **Lead's choice: C.** The first plan had A. One migration, `0016_import_kind.sql`. | Task 1 |
+| Q130 | **How a Bitly link is told from a CSV link.** The `CHECK` list of `links.source` has `csv-import` and no Bitly value. A new value needs a rebuild of `links`, with every child table emptied and filled in one migration. | A. `csv-import` for both, and nothing else. The kind is only in `import_runs.kind`. No migration. A CSV run and a Bitly run then match each other's links. B. A new source value `bitly-import`, with the rebuild: about 12 written rows for each link at the deploy, and the risk of Q68. C. `csv-import` for both, and a new column `links.import_kind` (`csv` or `bitly`; one `ALTER TABLE`, no `CHECK`, no rebuild). A link-only run matches only links of its own kind, and a reset of click counts works for one kind. | **Lead's choice: C.** The first plan had A. One migration, `0018_import_kind.sql`. | Task 1 |
 | Q131 | **An import on a domain that has, or is running, another import.** Today a domain holds one import, and a run with another fingerprint needs "Remove imported clicks" first. For `clck.io` that would delete the YOURLS click history before a CSV import. Today the first links batch of a run also stops every other open run, without a word, and only the admin start route looks for an open run. | A. A link-only run does not use the holder: it writes no daily totals, so it cannot mix numbers. One open run that writes for a domain, for every kind, checked in the gate SQL of every write batch: a batch is refused while a run with another fingerprint is open. A run is never stopped by another run of another fingerprint. "Stop this import" in the admin and `npm run import:stop` (fresh session or typed domain name, audit row first) end an open run. The table in section 3 has every case. B. Keep the Phase 2 rule for every kind: one import for a domain, and `clear` before another. C. As A, but a run stops other open runs with its first batch, as today. | A. B loses data that cannot be made again. C lets a small CSV import end a YOURLS import that is paused in the middle of a large click log, and the other way round. A changes one YOURLS behavior (a second YOURLS file no longer stops the first one), on purpose. | Task 1 |
 | Q132 | **Click counts of a Bitly or CSV file, and how to undo them.** They are one number for each link, with no days. | (1) Where they go: A. `imported_click_offset`, as the rest of a YOURLS counter: in "Clicks, all time" and in the sort, not in any chart. B. Not imported. C. One made-up day total on the day of the import. (2) The setting: D. Three values. `import`: the number of the file, and an empty or bad cell keeps what the link has. `keep`: a new link gets 0, and a matched link does not change. `reset`: every link of the file of the run's own kind goes to 0, with the typed hostname, the `import_offsets_reset` row first, and its rows in the budget. E. On or off only. (3) "Remove imported clicks" (`clear`): F. Stays the YOURLS numbers only, and is refused for a link-only run. G. Also sets the offsets of `csv-import` links to 0. | **Lead's choice: A, D, and F.** The first plan had E, with no way to undo. C would put a false day into the reports. G would make a YOURLS re-import (which needs `clear`) delete Bitly counts. | Task 1 |
 | Q133 | **The generic CSV format.** The spec gives five column names. | (1) A. `slug` and `destination` are needed. `title`, `tags`, `created_at`, `clicks`, and `note` are optional. Unknown columns are listed and not read. B. Exactly the five columns of the spec, in that order. (2) An empty slug: C. The row is skipped and listed. D. A random slug is made. (3) Tags: E. Split at `,` and `;`. F. At `;` only. (4) Dates: G. ISO 8601, with a time zone setting for values with no offset. H. Also Unix times and local forms such as `28.11.2026`. (5) No date, or one that cannot be read: I. Null. A new link gets the start time of its run (fixed in the run row), and a matched link keeps its date. J. The time of the dry run. (6) An empty or bad `clicks` cell: K. Null (keep), counted and listed. L. 0. | A, C, E, G, I, K. D and J break "all are idempotent": a second run would make every link again, or move every date. L would set a real count to 0 because of a typing error. H guesses. | Task 3 |

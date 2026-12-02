@@ -9,6 +9,7 @@ import { MAIN_CRON } from "../../shared/crons.mjs";
 import { DAY_MS, dayStart } from "../../shared/day";
 import {
   ADMIN_RESERVE_ROWS,
+  attemptRowsPerDay,
   JOB_SENDS_PER_WEBHOOK,
   JOB_WEBHOOK_SENDS,
   JOB_WEBHOOK_SENDS_FREE,
@@ -1740,11 +1741,16 @@ describe("daily job: webhooks", () => {
     ]);
 
     // Room for 3 sends (a round has 4 on the Free plan values) after the room for today's
-    // clicks and the few rows of the job's status: what fits is sent.
+    // clicks and the few rows of the job's status: what fits is sent. The password checks of
+    // the day used their share (review S1), so the job keeps no room for them.
     const budget = 20_000;
     const clickRoom = Math.floor((budget - ADMIN_RESERVE_ROWS) / 11);
-    await env.DB.prepare("UPDATE write_usage SET cron_rows = ?, click_rows = ? WHERE day = ?")
-      .bind(budget - ADMIN_RESERVE_ROWS - clickRoom - 22, clickRoom, T)
+    const tries = attemptRowsPerDay({ d1WriteBudget: budget });
+    await env.DB.prepare(
+      `UPDATE write_usage SET cron_rows = ?, click_rows = ?, api_rows = ?, attempt_rows = ?
+       WHERE day = ?`,
+    )
+      .bind(budget - ADMIN_RESERVE_ROWS - clickRoom - 22 - tries, clickRoom, tries, tries, T)
       .run();
     await runJob(T, { D1_WRITE_BUDGET: String(budget), MAX_CLICKS_PER_DAY: "0" });
     expect(fake.sent).toHaveLength(3);
@@ -1753,7 +1759,10 @@ describe("daily job: webhooks", () => {
     expect(status?.webhooks_due).toBe(60 - fake.sent.length);
     const usage = await writeUsage(T);
     expect(
-      (usage?.cron_rows ?? 0) + (usage?.click_rows ?? 0) + ADMIN_RESERVE_ROWS,
+      (usage?.cron_rows ?? 0) +
+        (usage?.click_rows ?? 0) +
+        (usage?.api_rows ?? 0) +
+        ADMIN_RESERVE_ROWS,
     ).toBeLessThanOrEqual(budget);
   });
 

@@ -60,6 +60,22 @@ describe("shared/link-rules.ts", () => {
     expect(checkDestination("https://example.com")).toBe("https://example.com/");
   });
 
+  it("refuses a destination with a user name or a password (review K2)", () => {
+    for (const destination of [
+      "https://user@example.com/",
+      "https://user:pass@example.com/",
+      "https://:pass@example.com/",
+      "https://a%2F@malware.example/landing",
+      "https://bank.example@evil.example/",
+    ]) {
+      expect(() => checkDestination(destination)).toThrow(/user name or a password/);
+    }
+    // An @ in the path or the query is no user name.
+    expect(checkDestination("https://example.com/@user?mail=a@b.example")).toBe(
+      "https://example.com/@user?mail=a@b.example",
+    );
+  });
+
   it("is the one source of the lengths in the request schemas", () => {
     expect(SCHEMA_TITLE_MAX).toBe(TITLE_MAX);
     expect(DESTINATION_MAX).toBe(2048);

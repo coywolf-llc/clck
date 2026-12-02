@@ -267,17 +267,62 @@ function trimUrl(url: string): string {
   return url.slice(start, end).replace(/[\t\r\n]/g, "");
 }
 
+/** A URL with a scheme whose authority (up to the first `/`, `?`, `#`, or `\`) has no `@` or `:`. */
+const PLAIN_AUTHORITY = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#\\@:]*(?:[/?#\\]|$)/;
+
+/**
+ * The URL without its user name, password, and port, as text, before anything is unescaped
+ * (Phase 4 review, K2). An escaped `/` or `?` in the user name (`https://a%2F@host/`) must
+ * never become the end of the host: after the unescape step the text would read
+ * `https://a/@host/`, and the hashes would be those of the host `a`.
+ *
+ * - A URL that the URL parser reads (every stored destination is one) is built again from its
+ *   parsed parts: scheme, host, path, and query. The parser has no escape in a host name.
+ * - Any other text (no scheme, or a host that the parser refuses) loses the same parts by its
+ *   text: the authority ends at the first `/`, `?`, or `#`, or `\`, and the user name and
+ *   password end at its last `@`.
+ */
+function withoutUserAndPort(text: string): string {
+  // Nothing to drop: the authority has no `@` and no `:`. Most stored destinations are so, and
+  // the checks run has little CPU time, so they skip the parser.
+  if (PLAIN_AUTHORITY.test(text)) return text;
+  if (/^https?:\/\/[^/?#\\]/i.test(text)) {
+    try {
+      const url = new URL(text);
+      // The path starts at the first `/` after the authority: a user name has no raw `/`.
+      const path = url.href.indexOf("/", url.protocol.length + 2);
+      if (url.hostname !== "" && path > 0) {
+        return `${url.protocol}//${url.hostname}${url.href.slice(path)}`;
+      }
+    } catch {
+      // Not a URL for the parser: the text rules below.
+    }
+  }
+  const m = /^((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/|)([^/?#\\]*)/.exec(text);
+  if (!m) return text;
+  let authority = (m[2] as string).slice((m[2] as string).lastIndexOf("@") + 1);
+  if (authority.startsWith("[")) {
+    const end = authority.indexOf("]");
+    if (end > 0) authority = authority.slice(0, end + 1);
+  } else {
+    authority = authority.replace(/:\d*$/, "");
+  }
+  return `${m[1]}${authority}${text.slice(m[0].length)}`;
+}
+
 /**
  * The canonical form of a URL, by Google's rules: the URL trimmed, tab, CR, and LF removed, the
  * fragment removed, percent-unescaped until no escape is left, then cut into host, path, and
  * query, with the host and path rules, and each part percent-escaped (bytes <= 32, >= 127,
  * `#`, and `%`, in uppercase hex). A URL without a scheme is `http`. The user name, the
- * password, and the port are dropped. Null when the URL has no host.
+ * password, and the port are dropped first, before the unescape step (`withoutUserAndPort()`).
+ * Null when the URL has no host.
  */
 export function canonicalize(url: string): CanonicalUrl | null {
   let text = asciiHost(trimUrl(url));
   const hash = text.indexOf("#");
   if (hash >= 0) text = text.slice(0, hash);
+  text = withoutUserAndPort(text);
   const raw = bytesToText(unescapeAll(new TextEncoder().encode(text)));
   const schemed = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(raw);
   const scheme = schemed ? (schemed[1] as string).toLowerCase() : "http";

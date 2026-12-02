@@ -166,7 +166,7 @@ describe("domain scope of SQL statements", () => {
     ).not.toBeNull();
     expect(scopeProblems("INSERT INTO link_totals (domain_id, link_id) VALUES (?, ?)")).toBeNull();
     expect(scopeProblems("UPDATE links SET title = ? WHERE id = ? AND domain_id = ?")).toBeNull();
-    // `+domain_id` (no index on the column, Phase 5) is a filter too.
+    // `+domain_id` (the column without its index, for a lookup by ID) is a filter too.
     expect(
       scopeProblems("UPDATE links SET title = ? WHERE +domain_id = ?1 AND id IN (1)"),
     ).toBeNull();

@@ -245,7 +245,8 @@ function databaseOf(config) {
 
 /**
  * True when the database has the schema that the import commands write: `write_usage.api_rows`
- * (migration 0008) and `links.import_kind` (migration 0016). SQLite keeps the columns of a
+ * (migration 0008), `write_usage.attempt_rows` (migration 0016, read by the budget of every
+ * batch), and `links.import_kind` (migration 0018). SQLite keeps the columns of a
  * table, also the added ones, in the table's SQL text. A database of an older CLCK would fail
  * later with a raw SQL error ("no such column"), so the command stops before its first
  * statement.
@@ -259,7 +260,11 @@ async function schemaIsCurrent(db) {
       .all()
   ).results;
   const sql = (name) => String(rows.find((r) => r.name === name)?.sql ?? "");
-  return /\bapi_rows\b/.test(sql("write_usage")) && /\bimport_kind\b/.test(sql("links"));
+  return (
+    /\bapi_rows\b/.test(sql("write_usage")) &&
+    /\battempt_rows\b/.test(sql("write_usage")) &&
+    /\bimport_kind\b/.test(sql("links"))
+  );
 }
 
 /** The local D1 database of `wrangler dev`, with wrangler's own local runtime. */
@@ -715,7 +720,7 @@ export function printBudget(io, limits, budget, maxRows, rows, at, source) {
   if (runMax > 0) io.print(`This import writes at most ${n(runMax)} rows a day.`);
   if (Number.isFinite(left)) {
     io.print(
-      `The import can write about ${n(left)} rows today (after the reserve for the admin, the clicks that can still come today, and the daily job).`,
+      `The import can write about ${n(left)} rows today (after the reserve for the admin, the clicks and the link password checks that can still come today, and the daily job).`,
     );
     if (left < rows) {
       io.print(

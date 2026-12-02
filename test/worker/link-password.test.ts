@@ -9,7 +9,7 @@ import {
   type MockInstance,
   vi,
 } from "vitest";
-import { dayOf } from "../../shared/day";
+import { DAY_MS, dayOf } from "../../shared/day";
 import { handleRequest } from "../../src/app";
 import {
   ATTEMPT_ROWS,
@@ -19,10 +19,17 @@ import {
   linkPasswordRuntime,
 } from "../../src/auth/link-password";
 import { hashPassword } from "../../src/auth/password";
+import { attemptRowsPerDay } from "../../src/budget";
+import { readConfig } from "../../src/config";
+import { findDomainById } from "../../src/db/domains";
+import { PASSWORD_DAY_MAX } from "../../src/db/links";
+import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
 import { FORM_CSP, PAGE_CSP } from "../../src/http/security-headers";
+import { createLinks } from "../../src/links/create-many";
 import { CHROME_UA, fixedSource, isolate, openLink, storedClicks } from "./helpers/clicks";
 import { orphanRows, resetDb, seedDomain, seedLink } from "./helpers/db";
+import { seedChannels } from "./helpers/groups";
 import { readMeter } from "./helpers/reports";
 import { api, memberSession, setupOwner } from "./helpers/request";
 
@@ -314,6 +321,29 @@ describe("the POST of the form: requests that are refused before the check", () 
     const missing = await post("/locked", { body: "other=1" });
     expect(missing.status).toBe(401);
   });
+
+  it("tells nothing of the destination: the length and the query names give the same answer (review S4)", async () => {
+    // A link whose destination has a query name and a UTM value. A POST without a body never
+    // reaches the check, so its status must not depend on the final URL.
+    const other = await seedLink(
+      domainId,
+      "probe",
+      "https://docs.example.com/d/abcdefghijklmnop/edit?invite=xyz",
+      { password_hash: HASH, utm_campaign: "spring" },
+    );
+    const big = "a".repeat(8_150);
+    const statuses = new Set<number>();
+    for (const key of ["invite", "token", "utm_campaign", "utm_source"]) {
+      const res = await post(`/probe?${key}=${big}`, { headers: { "Content-Type": null } });
+      statuses.add(res.status);
+    }
+    for (const n of [1, 100, 8_000, 8_150, 8_192]) {
+      const res = await post(`/probe?z=${"b".repeat(n)}`, { headers: { "Content-Type": null } });
+      statuses.add(res.status);
+    }
+    expect([...statuses]).toEqual([415]);
+    expect(await lockOf(other)).toMatchObject({ password_pending: 0 });
+  });
 });
 
 describe("the POST of the form: the check and the lock (Q103)", () => {
@@ -381,21 +411,20 @@ describe("the POST of the form: the check and the lock (Q103)", () => {
     expect(await lockOf(id)).toMatchObject({ password_fails: 0, password_locked_until: null });
   });
 
-  it("a correct password after no wrong one writes only the reservation and its usage row", async () => {
+  it("a correct password writes the reservation, its usage row, and gives its place back (review D2)", async () => {
     const id = await seedLink(domainId, "locked", DEST, { password_hash: HASH });
     const meter = readMeter();
     const res = await post("/locked", { password: PASSWORD, env: { DB: meter.db } });
     expect(res.status).toBe(200);
-    expect(meter.rowsWritten).toBe(2);
+    // The reservation, its usage row, and the place given back: the 3 counted rows.
+    expect(meter.rowsWritten).toBe(ATTEMPT_ROWS);
     expect(await apiRows()).toBe(ATTEMPT_ROWS);
     expect(await lockOf(id)).toEqual({
       password_fails: 0,
       password_locked_until: null,
-      password_pending: 1,
+      password_pending: 0,
       password_pending_at: NOW,
     });
-    // No statement wrote password_fails.
-    expect(meter.log.filter((l) => l.sql.includes("SET password_fails = 0"))).toEqual([]);
   });
 
   it("a correct password after two wrong ones sets password_fails to 0", async () => {
@@ -411,10 +440,10 @@ describe("the POST of the form: the check and the lock (Q103)", () => {
 
   it("each attempt adds 3 to api_rows and writes no more than 3 rows", async () => {
     await seedLink(domainId, "locked", DEST, { password_hash: HASH });
-    // A correct password after no wrong one writes 2, a wrong one 3, and a correct one after a
-    // wrong one 3 (the reset of the count).
+    // A correct password after no wrong one writes 3 (its place back, review D2), a wrong one
+    // 3, and a correct one after a wrong one 3 (the reset of the count with the place back).
     for (const [password, at, rows] of [
-      [PASSWORD, NOW, 2],
+      [PASSWORD, NOW, 3],
       [WRONG, NOW, 3],
       [PASSWORD, NOW + MINUTE, 3],
     ] as const) {
@@ -444,19 +473,24 @@ describe("the POST of the form: the check and the lock (Q103)", () => {
       password_pending: 4,
       password_pending_at: NOW,
     });
-    // A fifth request gets a check. A sixth in the same minute does not.
+    // A fifth request gets a check. A correct password gives its place back (review D2), so the
+    // four killed checks still count, and one more killed check fills the minute.
     const verify = vi.spyOn(linkPasswordRuntime, "verify");
     expect((await post("/locked", { password: PASSWORD })).status).toBe(200);
     expect(verify).toHaveBeenCalledTimes(1);
+    expect((await lockOf(id))?.password_pending).toBe(4);
+    verify.mockRejectedValueOnce(new Error("Worker exceeded CPU time limit."));
+    await expect(post("/locked", { password: PASSWORD })).rejects.toThrow(/CPU/);
+    expect(verify).toHaveBeenCalledTimes(2);
     const sixth = await post("/locked", { password: PASSWORD, at: NOW + 1_000 });
     expect(sixth.status).toBe(429);
     expect(sixth.headers.get("Retry-After")).toBe("59");
     const same = await post("/locked", { password: PASSWORD });
     expect(same.headers.get("Retry-After")).toBe("60");
-    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledTimes(2);
     // After 61 seconds, the reservations no longer count, and a correct password works.
     expect((await post("/locked", { password: PASSWORD, at: NOW + 61_000 })).status).toBe(200);
-    expect(verify).toHaveBeenCalledTimes(2);
+    expect(verify).toHaveBeenCalledTimes(3);
     expect(await lockOf(id)).toMatchObject({ password_fails: 0, password_locked_until: null });
   });
 
@@ -635,8 +669,9 @@ describe("the answer to a correct password (Q105)", () => {
     const res = await open("/locked", { cookie });
     expect(res.status).toBe(301);
     expect(res.headers.get("Location")).toBe(DEST);
-    // Spec section 17: 301 and 308 keep Cache-Control, also for a link with a password.
-    expect(res.headers.get("Cache-Control")).toBe("private, max-age=90");
+    // A browser must not keep the redirect of a link with a password: the grant ends, and the
+    // password can change (review D4).
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
     expect(res.headers.get("Referrer-Policy")).toBeNull();
     const clicks = await storedClicks();
     expect(clicks).toHaveLength(1);
@@ -816,6 +851,7 @@ describe("Unlock now (admin API)", () => {
     expect(shown.password_lock).toEqual({
       locked_until: new Date(until).toISOString(),
       fails: 5,
+      daily_limit: false,
     });
     expect(JSON.stringify(shown)).not.toContain("pbkdf2");
 
@@ -825,6 +861,7 @@ describe("Unlock now (admin API)", () => {
     expect(report.password_lock).toEqual({
       locked_until: new Date(until).toISOString(),
       fails: 5,
+      daily_limit: false,
     });
     expect(JSON.stringify(report)).not.toContain("pbkdf2");
     const hours = await api(`/domains/${primary}/links/${id}/stats?range=24h`, {
@@ -861,7 +898,7 @@ describe("Unlock now (admin API)", () => {
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { password_lock: unknown; link: { has_password: boolean } };
-    expect(body.password_lock).toEqual({ locked_until: null, fails: 0 });
+    expect(body.password_lock).toEqual({ locked_until: null, fails: 0, daily_limit: false });
     expect(body.link.has_password).toBe(true);
     expect(JSON.stringify(body)).not.toContain("pbkdf2");
     expect(await lockOf(id)).toEqual({
@@ -920,5 +957,237 @@ describe("the Free plan values in /me (the note of the link form)", () => {
       ).json()) as Record<string, unknown>;
       expect(paid.freePlanValues).toBe(false);
     }
+  });
+});
+
+describe("one lock for a group, the place of a correct password, and the caps of a day (review S1, S2, D2)", () => {
+  const CHANNELS = ["bluesky", "mastodon", "threads", "linkedin"];
+  const midnight = (dayOf(NOW) + 1) * DAY_MS;
+
+  /** A main link with a password and 4 channel links on `domain`. Returns the slugs and IDs. */
+  async function group(domain: number, slug = "post"): Promise<{ slug: string; id: number }[]> {
+    await seedChannels(
+      domain,
+      CHANNELS.map((key, i) => ({ key, source: key, suffix: `c${i}` })),
+    );
+    const made = await createLinks(
+      env.DB,
+      (await findDomainById(env.DB, domain)) as DomainRow,
+      { destination: DEST, slug, password: PASSWORD, channels: CHANNELS },
+      { userId: null, source: "api" },
+      { config: readConfig(env as AppEnv), hash: async () => HASH },
+    );
+    return made.links.map((l) => ({ slug: l.link.slug, id: l.link.id }));
+  }
+
+  it("a correct password gives its place back: seven visitors in one minute all get in (D2)", async () => {
+    await seedLink(domainId, "locked", DEST, { password_hash: HASH });
+    const statuses: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      statuses.push((await post("/locked", { password: PASSWORD, at: NOW + i * 1_000 })).status);
+    }
+    expect(statuses).toEqual([200, 200, 200, 200, 200, 200, 200]);
+  });
+
+  it("the links of a group share one lock: 4 channels give 5 guesses per lock cycle, not 25 (S2)", async () => {
+    const links = await group(domainId);
+    expect(links).toHaveLength(5);
+    const verify = vi.spyOn(linkPasswordRuntime, "verify").mockResolvedValue(false);
+    const statuses: number[] = [];
+    for (let m = 0; m < 3; m++) {
+      for (const { slug } of links) {
+        for (let i = 0; i < 6; i++) {
+          statuses.push(
+            (await post(`/${slug}`, { password: WRONG, at: NOW + m * MINUTE + i })).status,
+          );
+        }
+      }
+    }
+    expect(verify).toHaveBeenCalledTimes(5);
+    expect(statuses.filter((s) => s === 401)).toHaveLength(5);
+    // Every link of the group is locked, until 15 minutes after the fifth wrong password.
+    for (const { slug } of links) {
+      const res = await post(`/${slug}`, { password: PASSWORD, at: NOW + 3 * MINUTE });
+      expect(res.status, slug).toBe(429);
+    }
+    verify.mockRestore();
+    // After the lock, a correct password on a channel link works, and opens the whole group.
+    const open15 = await post(`/${links[2]?.slug}`, { password: PASSWORD, at: NOW + 20 * MINUTE });
+    expect(open15.status).toBe(200);
+  });
+
+  it("shows the lock of the group on each link, and Unlock now on a channel link opens the group (S2)", async () => {
+    const owner = await setupOwner();
+    const primary = (await env.DB.prepare(
+      "SELECT id FROM domains WHERE is_primary = 1",
+    ).first<number>("id")) as number;
+    const links = await group(primary);
+    const host = "https://links.example.com";
+    vi.spyOn(linkPasswordRuntime, "verify").mockResolvedValue(false);
+    // The admin reads the lock with the real clock, so the posts use it too.
+    const start = Date.now();
+    for (let i = 0; i < 5; i++) {
+      const at = start + i * (MINUTE + 1_000);
+      const slug = links[i % links.length]?.slug;
+      expect((await post(`/${slug}`, { password: WRONG, at, host })).status).toBe(401);
+    }
+    vi.restoreAllMocks();
+    const channel = links[3] as { slug: string; id: number };
+    const read = async (id: number) =>
+      (
+        (await (await api(`/domains/${primary}/links/${id}`, { cookie: owner.cookie })).json()) as {
+          password_lock: { locked_until: string | null; fails: number; daily_limit: boolean };
+        }
+      ).password_lock;
+    // Every link of the group shows the lock: it ends 15 minutes after the fifth wrong password.
+    for (const { id } of links) {
+      expect(await read(id)).toEqual({
+        locked_until: new Date(start + 4 * (MINUTE + 1_000) + 15 * MINUTE).toISOString(),
+        fails: 5,
+        daily_limit: false,
+      });
+    }
+    const unlocked = await api(`/domains/${primary}/links/${channel.id}/unlock`, {
+      cookie: owner.cookie,
+      body: {},
+    });
+    expect(unlocked.status).toBe(200);
+    expect(((await unlocked.json()) as { password_lock: unknown }).password_lock).toEqual({
+      locked_until: null,
+      fails: 0,
+      daily_limit: false,
+    });
+    // The lock row (the main link) is clear, so every link of the group takes a check again.
+    expect(await lockOf(links[0]?.id as number)).toEqual({
+      password_fails: 0,
+      password_locked_until: null,
+      password_pending: 0,
+      password_pending_at: null,
+    });
+    const at = start + 6 * MINUTE;
+    expect((await post(`/${links[1]?.slug}`, { password: PASSWORD, at, host })).status).toBe(200);
+  });
+
+  it("keeps the lock on the oldest live link of the group with the same hash (S2)", async () => {
+    const links = await group(domainId);
+    const [main, first] = links as { slug: string; id: number }[];
+    vi.spyOn(linkPasswordRuntime, "verify").mockResolvedValue(false);
+    await post(`/${first?.slug}`, { password: WRONG });
+    // The count is on the main link. The channel link's own counters stay at 0.
+    expect((await lockOf(main?.id as number))?.password_fails).toBe(1);
+    expect((await lockOf(first?.id as number))?.password_fails).toBe(0);
+    // A channel link with its own password has its own lock.
+    const own = await hashPassword(env as AppEnv, "another long password");
+    await env.DB.prepare("UPDATE links SET password_hash = ? WHERE id = ?")
+      .bind(own, first?.id)
+      .run();
+    await post(`/${first?.slug}`, { password: WRONG, at: NOW + 1_000 });
+    expect((await lockOf(first?.id as number))?.password_fails).toBe(1);
+    expect((await lockOf(main?.id as number))?.password_fails).toBe(1);
+  });
+
+  it("a check of a group link reads the group by its index and writes the counted rows (S2)", async () => {
+    const links = await group(domainId);
+    await seedLink(domainId, "single", DEST, { password_hash: HASH });
+    vi.spyOn(linkPasswordRuntime, "verify").mockResolvedValue(false);
+    const measure = async (path: string) => {
+      const meter = readMeter();
+      expect((await post(path, { password: WRONG, env: { DB: meter.db } })).status).toBe(401);
+      return { read: meter.rowsRead, written: meter.rowsWritten };
+    };
+    const single = await measure("/single");
+    const channel = await measure(`/${links[4]?.slug}`);
+    expect(single.written).toBe(ATTEMPT_ROWS);
+    expect(channel.written).toBe(ATTEMPT_ROWS);
+    console.log(`rows read for a password check: single ${single.read}, channel ${channel.read}`);
+    expect(single.read).toBeLessThanOrEqual(20);
+    expect(channel.read).toBeLessThanOrEqual(40);
+  });
+
+  it("allows 100 checks of a link a day that are not a correct password, then 429 until 00:00 UTC (S1)", async () => {
+    const id = await seedLink(domainId, "locked", DEST, { password_hash: HASH });
+    const early = Date.UTC(2026, 11, 2, 0, 5, 0);
+    vi.spyOn(linkPasswordRuntime, "verify").mockRejectedValue(new Error("Worker exceeded CPU"));
+    let reserved = 0;
+    let last: Response | null = null;
+    for (let m = 0; m < 30; m++) {
+      for (let i = 0; i < 6; i++) {
+        try {
+          last = await post("/locked", { password: WRONG, at: early + m * MINUTE + i });
+          expect(last.status).toBe(429);
+        } catch {
+          reserved += 1;
+        }
+      }
+    }
+    expect(reserved).toBe(PASSWORD_DAY_MAX);
+    // Past the cap, the answer waits for the next 00:00 UTC.
+    const at = early + 29 * MINUTE + 5;
+    expect(last?.headers.get("Retry-After")).toBe(String(Math.ceil((midnight - at) / 1000)));
+    expect(await lockOf(id)).toMatchObject({ password_fails: 0, password_locked_until: null });
+    // The next day, the link gets checks again.
+    vi.restoreAllMocks();
+    expect((await post("/locked", { password: PASSWORD, at: midnight + MINUTE })).status).toBe(200);
+  });
+
+  it("a correct password does not use the 100 checks of the day (S1)", async () => {
+    const id = await seedLink(domainId, "locked", DEST, { password_hash: HASH });
+    await env.DB.prepare("UPDATE links SET password_day = ?, password_day_tries = ? WHERE id = ?")
+      .bind(dayOf(NOW), PASSWORD_DAY_MAX - 1, id)
+      .run();
+    for (let i = 0; i < 3; i++) {
+      expect((await post("/locked", { password: PASSWORD, at: NOW + i * MINUTE })).status).toBe(
+        200,
+      );
+    }
+    expect((await post("/locked", { password: WRONG, at: NOW + 4 * MINUTE })).status).toBe(401);
+    const capped = await post("/locked", { password: PASSWORD, at: NOW + 5 * MINUTE });
+    expect(capped.status).toBe(429);
+    expect(capped.headers.get("Retry-After")).toBe(
+      String(Math.ceil((midnight - NOW - 5 * MINUTE) / 1000)),
+    );
+  });
+
+  it("attempts stop at their own share of the day, so they never take the rows of clicks (S1)", async () => {
+    await seedLink(domainId, "locked", DEST, { password_hash: HASH });
+    await seedLink(domainId, "plain", "https://example.com/plain");
+    const share = attemptRowsPerDay(readConfig(env as AppEnv));
+    expect(share).toBe(2_125);
+    const setTried = (rows: number) =>
+      env.DB.prepare(
+        `INSERT INTO write_usage (day, api_rows, attempt_rows) VALUES (?1, ?2, ?2)
+         ON CONFLICT (day) DO UPDATE SET api_rows = excluded.api_rows,
+           attempt_rows = excluded.attempt_rows`,
+      )
+        .bind(dayOf(NOW), rows)
+        .run();
+    const verify = vi.spyOn(linkPasswordRuntime, "verify");
+    await setTried(share - ATTEMPT_ROWS + 1);
+    const meter = readMeter();
+    const refused = await post("/locked", { password: PASSWORD, env: { DB: meter.db } });
+    expect(refused.status).toBe(429);
+    expect(await refused.text()).toContain("Password checks are paused for today.");
+    expect(meter.rowsWritten).toBe(0);
+    expect(verify).not.toHaveBeenCalled();
+    // The last attempt that fits the share.
+    await setTried(share - ATTEMPT_ROWS);
+    expect((await post("/locked", { password: PASSWORD })).status).toBe(200);
+    const usage = await env.DB.prepare("SELECT api_rows, attempt_rows FROM write_usage").first();
+    expect(usage).toEqual({ api_rows: share, attempt_rows: share });
+    // Clicks are not stopped by the attempts of the day.
+    const click = await openLink(`${HOST}/plain`, {
+      headers: PERSON,
+      recorder: isolate(fixedSource({ now: NOW, sample: "always" })),
+    });
+    expect(click.status).toBe(301);
+    expect(await storedClicks()).toHaveLength(1);
+    // With the Paid plan values, attempts have no share.
+    await setTried(10_000_000);
+    const paid = await post("/locked", {
+      password: PASSWORD,
+      at: NOW + MINUTE,
+      env: { D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0" },
+    });
+    expect(paid.status).toBe(200);
   });
 });

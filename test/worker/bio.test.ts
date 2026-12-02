@@ -894,6 +894,126 @@ describe("Safe Browsing on a save", () => {
     expect(calls).toHaveLength(4);
   });
 
+  const checkTimes = async (domainId: number) =>
+    (
+      await env.DB.prepare(
+        "SELECT url, safety_checked_at AS at FROM bio_items WHERE domain_id = ? ORDER BY position",
+      )
+        .bind(domainId)
+        .all<{ url: string | null; at: number | null }>()
+    ).results;
+
+  it("checks the URLs that were stored before a key was set, with the first save after it (review K5)", async () => {
+    vi.spyOn(outboundRuntime, "fetch").mockImplementation(noRequests().fetch);
+    const A = "https://a.example/";
+    const linkId = await seedLink(twoId, "n1", "https://example.com/n1");
+    const items = [
+      { label: "A", url: A },
+      { label: "Bad", url: EVIL },
+      { label: "Link", link_id: linkId },
+    ];
+    // No key: the page is saved, and no item has a check time.
+    expect((await save(twoId, { title: "Two", items })).status).toBe(200);
+    expect((await checkTimes(twoId)).map((r) => r.at)).toEqual([null, null, null]);
+    // The key is set. The same page: before the fix, no URL was "new", so nothing was checked
+    // and the listed URL stayed on the page.
+    const fake = fakeServices((call) => reply(call));
+    vi.spyOn(outboundRuntime, "fetch").mockImplementation(fake.runtime.fetch);
+    const bad = await save(twoId, { title: "Two", items }, { env: withKey });
+    expect(bad.status).toBe(422);
+    expect(((await bad.json()) as { error: { field: string } }).error.field).toBe("items.1.url");
+    expect(fake.calls).toHaveLength(1);
+    expect(prefixesOf((fake.calls[0] as OutboundCall).url).length).toBeGreaterThanOrEqual(2);
+    // Without the listed URL, the save lands, and the URL has its check time.
+    const good = await save(twoId, { title: "Two", items: [items[0], items[2]] }, { env: withKey });
+    expect(good.status).toBe(200);
+    expect(fake.calls).toHaveLength(2);
+    const times = await checkTimes(twoId);
+    expect(typeof times[0]?.at).toBe("number");
+    expect(times[1]?.at).toBeNull();
+    // It is not checked again, with a key or after a save without one.
+    expect((await save(twoId, { title: "T", items: [items[0]] }, { env: withKey })).status).toBe(
+      200,
+    );
+    expect((await save(twoId, { title: "T2", items: [items[0]] })).status).toBe(200);
+    expect((await checkTimes(twoId))[0]?.at).toBe(times[0]?.at);
+    expect((await save(twoId, { title: "T3", items: [items[0]] }, { env: withKey })).status).toBe(
+      200,
+    );
+    expect(fake.calls).toHaveLength(2);
+  });
+
+  it("saves a page with no new URL when the check of its stored URLs fails, and checks them later (review K5)", async () => {
+    vi.spyOn(outboundRuntime, "fetch").mockImplementation(noRequests().fetch);
+    const items = [{ label: "A", url: "https://a.example/" }];
+    expect((await save(twoId, { title: "Two", items })).status).toBe(200);
+    const fake = fakeServices((call) => reply(call));
+    vi.spyOn(outboundRuntime, "fetch").mockImplementation(fake.runtime.fetch);
+    reply = () => "timeout";
+    const res = await save(twoId, { title: "New title", items }, { env: withKey });
+    expect(res.status).toBe(200);
+    expect((await checkTimes(twoId))[0]?.at).toBeNull();
+    reply = (call) => google(call);
+    expect((await save(twoId, { title: "New title", items }, { env: withKey })).status).toBe(200);
+    expect(typeof (await checkTimes(twoId))[0]?.at).toBe("number");
+  });
+
+  it("checks at most 20 URLs in a save with the Free plan values, and says to save in steps (follow-up 2)", async () => {
+    const urls = (from: number, n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        label: `Item ${from + i}`,
+        url: `https://u${from + i}.example/`,
+      }));
+    const many = await save(twoId, { title: "Two", items: urls(0, 21) }, { env: withKey });
+    expect(many.status).toBe(400);
+    expect(await many.json()).toEqual({
+      error: {
+        code: "too_many_urls",
+        message:
+          "This save has 21 new or changed URLs. One save can check at most 20 URLs with Google Safe Browsing. Add or change at most 20 URLs, save the page, and then add the others.",
+      },
+    });
+    expect(calls).toEqual([]);
+    expect(await bioRows()).toBe(0);
+    // In steps: 20, then the other one. The same URL twice counts one time.
+    const first = await save(
+      twoId,
+      { title: "Two", items: [...urls(0, 20), ...urls(0, 5)] },
+      { env: withKey },
+    );
+    expect(first.status).toBe(200);
+    expect(prefixesOf((calls[0] as OutboundCall).url)).toHaveLength(20);
+    expect((await save(twoId, { title: "Two", items: urls(0, 21) }, { env: withKey })).status).toBe(
+      200,
+    );
+    expect(prefixesOf((calls[1] as OutboundCall).url)).toHaveLength(1);
+    // With the Paid plan values there is no limit.
+    const paid = await save(
+      primaryId,
+      { title: "One", items: urls(100, 30) },
+      { env: { ...withKey, D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0" } as Partial<AppEnv> },
+    );
+    expect(paid.status).toBe(200);
+    expect(prefixesOf((calls[2] as OutboundCall).url)).toHaveLength(30);
+  });
+
+  it("checks stored URLs without a check 20 at a time, the others with the next save (follow-up 2)", async () => {
+    vi.spyOn(outboundRuntime, "fetch").mockImplementation(noRequests().fetch);
+    const items = Array.from({ length: 30 }, (_, i) => ({
+      label: `Item ${i}`,
+      url: `https://s${i}.example/`,
+    }));
+    expect((await save(twoId, { title: "Two", items })).status).toBe(200);
+    const fake = fakeServices((call) => reply(call));
+    vi.spyOn(outboundRuntime, "fetch").mockImplementation(fake.runtime.fetch);
+    expect((await save(twoId, { title: "Two", items }, { env: withKey })).status).toBe(200);
+    expect(prefixesOf((fake.calls[0] as OutboundCall).url)).toHaveLength(20);
+    expect((await checkTimes(twoId)).filter((r) => r.at !== null)).toHaveLength(20);
+    expect((await save(twoId, { title: "Two", items }, { env: withKey })).status).toBe(200);
+    expect(prefixesOf((fake.calls[1] as OutboundCall).url)).toHaveLength(10);
+    expect((await checkTimes(twoId)).filter((r) => r.at !== null)).toHaveLength(30);
+  });
+
   it("refuses the save when the check fails, so no URL goes on the page unchecked", async () => {
     for (const answer of ["timeout", "network", new Response("no", { status: 500 })] as const) {
       reply = () => answer;

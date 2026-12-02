@@ -1,4 +1,6 @@
 import * as v from "valibot";
+import { FINAL_URL_MAX, finalUrl } from "../../shared/build-url";
+import { DAY_MS, dayOf } from "../../shared/day";
 import {
   HEALTH_FILTERS,
   HEALTH_REASONS,
@@ -38,9 +40,11 @@ import { checkTargeting, parseTargeting, type Targeting } from "../../shared/tar
 import { applyTemplate } from "../../shared/templates";
 import { UTM_FIELDS, type Utm, UtmError, type UtmInput } from "../../shared/utm";
 import { hashPassword } from "../auth/password";
+import { groupLinks } from "../db/groups";
 import { yourlsReservation } from "../db/import-runs";
 import {
   type ChannelListMode,
+  changeHitsFlag,
   type DeletedLink,
   findLinkByExternalKey,
   findLinkById,
@@ -53,7 +57,10 @@ import {
   listLinks,
   listLinksByClicks,
   type NewLink,
+  PASSWORD_DAY_MAX,
   type PasswordAudit,
+  type PasswordLockRow,
+  passwordLockOf,
   SAFETY_FILTERS,
   type SafetyFilter,
   type SafetyWrite,
@@ -377,23 +384,58 @@ function importKindOf(value: string | null | undefined): LinkImportKind | null {
   return value === "csv" || value === "bitly" ? value : null;
 }
 
+/** The lock of a link password in the admin answers (`passwordLockView()`). */
+export interface PasswordLockView {
+  /** The end of the lock while the form is locked, else null. */
+  locked_until: string | null;
+  /** The wrong passwords in a row. */
+  fails: number;
+  /**
+   * True while the form is locked until 00:00 UTC because the checks of the day that did not
+   * end with the right password reached `PASSWORD_DAY_MAX` (Phase 4 review, S1).
+   */
+  daily_limit: boolean;
+}
+
 /**
  * The lock of a link password for the admin (docs/plan-phase-4.md, Q103): `locked_until`
- * while the form of the link is locked, and `fails`, the wrong passwords in a row. Null for a
- * link without a password. Only in the admin answers: the REST API and webhooks have
- * `has_password` only, and no answer has the password or its hash.
+ * while the form of the link is locked, `fails`, the wrong passwords in a row, and
+ * `daily_limit`. `row` is the lock row of the link (`passwordLockOf()` in src/db/links.ts), so
+ * a link of a group shows the lock of the group. Null for a link without a password. Only in
+ * the admin answers: the REST API and webhooks have `has_password` only, and no answer has the
+ * password or its hash.
  */
 export function passwordLockView(
-  row: Pick<LinkRow, "password_hash" | "password_fails" | "password_locked_until">,
+  row: PasswordLockRow,
   now: number = Date.now(),
-): { locked_until: string | null; fails: number } | null {
+): PasswordLockView | null {
   if (row.password_hash === null) return null;
+  const day = dayOf(now);
+  const daily = row.password_day === day && row.password_day_tries >= PASSWORD_DAY_MAX;
   const until = row.password_locked_until;
-  if (until !== null && until > now) {
-    return { locked_until: new Date(until).toISOString(), fails: row.password_fails };
+  const locked = until !== null && until > now;
+  if (locked || daily) {
+    const end = Math.max(locked ? (until as number) : 0, daily ? (day + 1) * DAY_MS : 0);
+    // A lock that has ended starts the count of wrong passwords again at the next check.
+    const fails = until === null || locked ? row.password_fails : 0;
+    return { locked_until: new Date(end).toISOString(), fails, daily_limit: daily };
   }
-  // A lock that has ended starts the count again at the next check.
-  return { locked_until: null, fails: until === null ? row.password_fails : 0 };
+  return { locked_until: null, fails: until === null ? row.password_fails : 0, daily_limit: false };
+}
+
+/**
+ * The lock of a link for the admin answers: read from its lock row, so a channel link shows the
+ * lock of its group (Phase 4 review, S2). One small read, only for a link with a password.
+ */
+export async function passwordLockFor(
+  db: D1Database,
+  domainId: number,
+  link: Pick<LinkRow, "id" | "password_hash">,
+  now: number = Date.now(),
+): Promise<PasswordLockView | null> {
+  if (link.password_hash === null) return null;
+  const row = await passwordLockOf(db, domainId, link.id);
+  return row ? passwordLockView(row, now) : null;
 }
 
 /** A rule error of shared/link-rules.ts as a 400 answer. */
@@ -410,6 +452,57 @@ export function checkDestination(destination: string): string {
     return checkDestinationRule(destination);
   } catch (e) {
     throw ruleError(e);
+  }
+}
+
+/**
+ * The 503 answer for a change of a flagged link whose Safe Browsing check failed (Phase 4
+ * review, S3), as the bio save does: nothing is written, so the flag stays until Google answers.
+ */
+export function safetyUnavailable(): ServiceError {
+  return new ServiceError(
+    503,
+    "safety_unavailable",
+    "Google Safe Browsing did not answer, so the new destinations were not checked. Safe Browsing flagged this link before, so nothing was saved. Try again in a minute.",
+    undefined,
+    { "Retry-After": "60" },
+  );
+}
+
+/** The 400 answer for a link whose final URL would be too long (Phase 4 review, D3). */
+export function finalUrlTooLong(field: string, channel: string | null = null): ServiceError {
+  const what = channel === null ? "This link" : `The ${channel} channel link`;
+  return new ServiceError(
+    400,
+    "final_url_too_long",
+    `${what} would send an address of more than ${FINAL_URL_MAX.toLocaleString("en-US")} characters with its UTM values, so it would never redirect. Use shorter UTM values or a shorter destination.`,
+    field,
+  );
+}
+
+/**
+ * Throws 400 (`final_url_too_long`) when a destination of a link, with the link's UTM values,
+ * makes a final URL of more than `FINAL_URL_MAX` characters (Phase 4 review, D3). The redirect
+ * gives such a link the not-found behavior on every request, so a create or a change that makes
+ * one is refused. Each destination is checked: the link's own, and the one of each targeting
+ * rule and A/B variant (`linkTargets()`). A value that is not ASCII is 3 to 12 characters long
+ * when encoded, so 5 UTM values of 200 characters can pass the limit. The check has no query of
+ * a request and no rest of a path: the redirect checks those when they come.
+ *
+ * `field` names the field of the answer: the UTM values for the link's own destination (it is at
+ * most 2,048 characters, so its UTM values make the address long), or the field of a rule or a
+ * variant. `override` names another field for every destination (a channel link, or a group).
+ */
+export function checkFinalUrls(
+  destination: string,
+  utm: Utm,
+  targeting: string | null,
+  override: { field: string; channel: string | null } | null = null,
+): void {
+  for (const target of linkTargets(destination, targeting)) {
+    if (finalUrl(target.url, "drop", utm, "", "") !== null) continue;
+    if (override) throw finalUrlTooLong(override.field, override.channel);
+    throw finalUrlTooLong(target.field === "destination" ? "utm" : target.field);
   }
 }
 
@@ -742,6 +835,13 @@ export async function createParsedLink(
     }
   }
 
+  // The final URL of each destination (review D3), with the UTM values that the link will
+  // have. `{slug}` of a template is filled with the slug that is asked for, or with a random
+  // slug: every random slug has the same length, and a slug needs no encoding.
+  const probeSlug =
+    wanted !== null ? normalizeSlug(wanted, domain.case_sensitive === 1) : randomSlug();
+  checkFinalUrls(destination, applyUtm(template, input.utm, probeSlug), rules.targeting ?? null);
+
   // Safe Browsing (Q115), after every other check: a match refuses the link (422), a failed
   // check makes it `pending`. The URL never leaves the Worker, only hash prefixes.
   const checked = await checkBeforeWrite(
@@ -922,7 +1022,10 @@ export async function changeLink(
   const changes: LinkChanges = {};
   // The admin form sends the destination with every save. The destination that the link
   // has is no change: no history row, no group statement, and no `destination` in the event.
-  if (patch.destination !== undefined) {
+  // A destination that was stored before a rule was added (a user name before the host, Phase
+  // 4 review, K2) is not checked again while it stays as it is: the link keeps working, and
+  // its other values can change.
+  if (patch.destination !== undefined && patch.destination !== before.destination) {
     const destination = checkDestination(patch.destination);
     if (destination !== before.destination) changes.destination = destination;
   }
@@ -930,9 +1033,8 @@ export async function changeLink(
   if (patch.note !== undefined) changes.note = patch.note || null;
   if (patch.status_code !== undefined) changes.status_code = patch.status_code;
   if (patch.query_mode !== undefined) changes.query_mode = patch.query_mode;
-  if (patch.utm !== undefined) {
-    Object.assign(changes, utmColumns(mergeUtm(utmOf(before), patch.utm)));
-  }
+  const utmAfter = patch.utm !== undefined ? mergeUtm(utmOf(before), patch.utm) : utmOf(before);
+  if (patch.utm !== undefined) Object.assign(changes, utmColumns(utmAfter));
   // The expiry that the link has is no change, also when it has passed: the admin form
   // sends it with every save.
   const sameExpiry =
@@ -961,6 +1063,28 @@ export async function changeLink(
   const beforeTags =
     tags === undefined ? [] : ((await tagsForLinks(db, domain.id, [id])).get(id) ?? []);
 
+  // The final URL of each destination of the link as it will be (review D3). A destination
+  // change of a group moves every link of the group (Q77), so each of them is checked with its
+  // own UTM values: a channel link has its own utm_source.
+  if (
+    changes.destination !== undefined ||
+    patch.utm !== undefined ||
+    changes.targeting !== undefined
+  ) {
+    const destination = changes.destination ?? before.destination;
+    const targeting = changes.targeting !== undefined ? changes.targeting : before.targeting;
+    checkFinalUrls(destination, utmAfter, targeting);
+    if (changes.destination !== undefined && before.group_id !== null) {
+      for (const other of await groupLinks(db, domain.id, before.group_id)) {
+        if (other.id === before.id || other.deleted_at !== null) continue;
+        checkFinalUrls(destination, utmOf(other), null, {
+          field: "destination",
+          channel: other.channel,
+        });
+      }
+    }
+  }
+
   // Safe Browsing (Q115): a change of the destination or of the targeting checks every
   // destination of the link as it will be. A match refuses the change (422). Without a key the
   // result is cleared: it was made for other destinations.
@@ -968,12 +1092,18 @@ export async function changeLink(
     const destination = changes.destination ?? before.destination;
     const targeting = changes.targeting !== undefined ? changes.targeting : before.targeting;
     const checked = await checkBeforeWrite(safety, linkTargets(destination, targeting), now);
+    // Review S3: a failed check never ends a flag. A flagged link that the change would make
+    // `pending` (or a flagged link of its group, for a destination change) is refused, and the
+    // batch checks it again (`keepFlags`), for a flag that the checks run set meanwhile.
+    const failed = safety.key !== null && checked.safety_status === "pending";
+    if (failed && before.safety_status === "flagged") throw safetyUnavailable();
     const write: SafetyWrite = {
       status: checked.safety_status,
       other: safety.key === null ? null : "pending",
       checkedAt: checked.safety_checked_at,
       destination,
       targeting,
+      keepFlags: failed,
     };
     changes.safety = write;
   }
@@ -989,18 +1119,34 @@ export async function changeLink(
     audit = passwordAudit("link_password_removed", actor, domain);
   }
 
-  const { link, outbox } = await updateLinkWithEvent(
-    db,
-    domain.id,
-    { id: before.id },
-    changes,
-    tags,
-    actor.userId,
-    actor.source,
-    now,
-    { id: newEventId(), others: changedFields(before, changes, beforeTags, tags) },
-    audit,
-  );
+  let updated: Awaited<ReturnType<typeof updateLinkWithEvent>>;
+  try {
+    updated = await updateLinkWithEvent(
+      db,
+      domain.id,
+      { id: before.id },
+      changes,
+      tags,
+      actor.userId,
+      actor.source,
+      now,
+      { id: newEventId(), others: changedFields(before, changes, beforeTags, tags) },
+      audit,
+    );
+  } catch (e) {
+    // The gate of a failed check (review S3) refused the batch: a link became flagged.
+    const group = changes.destination !== undefined;
+    if (
+      changes.safety?.keepFlags &&
+      e instanceof Error &&
+      /constraint failed/i.test(e.message) &&
+      (await changeHitsFlag(db, domain.id, before.id, group))
+    ) {
+      throw safetyUnavailable();
+    }
+    throw e;
+  }
+  const { link, outbox } = updated;
   if (!link) throw new ServiceError(404, "not_found", "There is no such link on this domain.");
   const finalTags = tags ?? (await tagsForLinks(db, domain.id, [id])).get(id) ?? [];
   return { link, tags: finalTags, outbox };

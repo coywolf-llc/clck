@@ -80,6 +80,13 @@ export const CLEARING = "clearing";
  */
 export const CRON_ROWS_PER_CLICK = 10;
 
+/**
+ * The share of visitor password checks: 1 row in this many of the budget after the reserve
+ * (src/budget.ts, `ATTEMPT_SHARE_DIVISOR`, Phase 4 review S1). An import keeps the part of the
+ * share that today's checks have not used. A test checks that the two numbers are the same.
+ */
+export const ATTEMPT_SHARE_DIVISOR = 40;
+
 /** Written rows, measured on the local D1 (docs/plan-phase-2.md, Q52, and Phase 5, Task 1). */
 export const ROWS = {
   /** The link row, its two index rows, its `link_totals` row and that row's index row. */
@@ -231,8 +238,10 @@ const RUN_MAX = `(SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INT
 /**
  * The rows that an import may still write today (docs/plan-phase-2.md, "Write budget"):
  * `D1_WRITE_BUDGET` minus the reserve, minus the rows used today, minus the clicks that can
- * still come today (`MAX_CLICKS_PER_DAY - click_rows`), and minus `CRON_ROWS_PER_CLICK` (10)
- * rows for each click of yesterday when the daily job has not run today. With
+ * still come today (`MAX_CLICKS_PER_DAY - click_rows`), minus the part of the share of
+ * visitor password checks that today's checks have not used (`ATTEMPT_SHARE_DIVISOR`, Phase 4
+ * review S1), and minus `CRON_ROWS_PER_CLICK` (10) rows for each click of yesterday when the
+ * daily job has not run today. With
  * `D1_WRITE_BUDGET = 0` there is no budget. The run's own limit (Q64, `maxRowsPerDay` in its
  * settings; 0 or none: no limit) counts the import rows of the day. Can be below 0.
  *
@@ -247,6 +256,8 @@ const ALLOWED = `MIN(
       - CASE WHEN ?9 > 0
           THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
           ELSE 0 END
+      - MAX(0, (?7 - ?8) / ${ATTEMPT_SHARE_DIVISOR}
+               - COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
       - CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
                                    THEN json_extract(c.value, '$.ended_at') END
                             FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
@@ -606,12 +617,14 @@ export function linkStateStatement(domainId: number, slugsJson: string): SqlStat
  * YOURLS). Each statement names the others it has.
  *
  * Reads: a batch reads its own links, never every link of the domain. Every join of the
- * batch JSON with the links is a CROSS JOIN with the JSON on the left (`BATCH_LINKS`), so
- * the JSON is the outer loop and each link is one lookup by `(domain_id, slug)`. With a plain `JOIN`, SQLite walks
- * every link of the domain by `links_domain_created` and reads the JSON for each one (Phase 2
- * read about 500,000 rows for one statement at 5,000 links). A count of the tags of one link
+ * batch JSON (?2) with the links is a CROSS JOIN with the JSON on the left (`BATCH_LINKS`).
+ * So the JSON is the outer loop, and each link is one lookup by `(domain_id, slug)`. With a
+ * plain `JOIN`, SQLite walks every link of the domain and reads the JSON for each one: one
+ * statement read about 500,000 rows at 5,000 links. The tags statement does the same with its
+ * entries (?5), and the totals statements with `TOTALS_LINK`. A count of the tags of one link
  * names `+y.domain_id`, so it is a lookup by `(link_id, tag)` and not every tag of the domain.
- * test/worker/import-links-runs.test.ts measures the rows read at 5,000 links.
+ * test/worker/import-reads.test.ts measures the rows read at 100 and at 5,000 links, for a
+ * YOURLS batch and for a link-only batch with tags.
  */
 
 /** The batch links `j` with the link `l` of the same slug, if there is one. */
@@ -696,11 +709,9 @@ export function linkPlanStatement(
         (SELECT COUNT(*) FROM json_each(?2) j
           WHERE ${TOMBSTONE_ITEM} AND NOT EXISTS (SELECT 1 FROM links l
             WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_tombstones,
-        (SELECT COUNT(*) FROM json_each(?2) j
-          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+        (SELECT COUNT(*) FROM ${BATCH_LINKS}
           WHERE ${MATCHED} AND ${OFFSET_CHANGES}) AS changed_links,
-        (SELECT COUNT(*) FROM json_each(?2) j
-          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+        (SELECT COUNT(*) FROM ${BATCH_LINKS}
           WHERE ${MATCHED} AND ${CREATED_CHANGES}) AS created_links,
         (SELECT COUNT(*) FROM import_runs r
           WHERE r.domain_id = ?1 AND r.id <> ?5 AND r.status IN ('running', 'paused')
@@ -715,12 +726,10 @@ export function linkPlanStatement(
               WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_tags,
         (SELECT json_group_array(json_object('slug', l.slug, 'destination', l.destination,
             'tags', ${MISSING_TAGS}))
-          FROM json_each(?2) j
-          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+          FROM ${BATCH_LINKS}
           WHERE ${ADD_TAGS} AND ${MATCHED} AND ${TAGS_FIT}
             AND json_array_length(${MISSING_TAGS}) > 0) AS matched_tags,
-        (SELECT json_group_array(l.slug) FROM json_each(?2) j
-          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+        (SELECT json_group_array(l.slug) FROM ${BATCH_LINKS}
           WHERE ${ADD_TAGS} AND ${MATCHED} AND NOT (${TAGS_FIT})) AS tags_over`,
     params: [domainId, linksJson, target.source, target.importKind, runId],
   };
@@ -806,6 +815,7 @@ function bySlugJson(links: readonly LinkRowJson[]): string {
   const out: Record<string, { offset: number | null; created_at: number | null }> = {};
   for (const l of links) {
     if (!PATH_SAFE_SLUG.test(l.slug)) throw new RangeError("A slug of the batch is not valid.");
+    // A slug such as `__proto__` is a key like any other.
     Object.defineProperty(out, l.slug, {
       value: { offset: l.offset, created_at: l.created_at },
       enumerable: true,
@@ -970,8 +980,11 @@ export function linkStatus(
 // ---------------------------------------------------------------------------------------
 // Totals
 
-/** The link of a total row (`j`): a `yourls-import` link of this domain that is not deleted. */
-const TOTALS_LINK = `JOIN links l ON l.domain_id = ?1
+/**
+ * The link of a total row (`j`): a `yourls-import` link of this domain that is not deleted.
+ * A `CROSS JOIN` after the batch JSON, so each row is one lookup by ID (see `BATCH_LINKS`).
+ */
+const TOTALS_LINK = `CROSS JOIN links l ON l.domain_id = ?1
       AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
       AND l.source = 'yourls-import' AND l.deleted_at IS NULL`;
 
@@ -1496,7 +1509,7 @@ export function domainByHostnameStatement(hostname: string): SqlStatement {
 /** Today's `write_usage` numbers. Not a domain table: the budget is for the whole install. */
 export function usageReadStatement(today: number): SqlStatement {
   return {
-    sql: "SELECT click_rows, import_rows, cron_rows, api_rows FROM write_usage WHERE day = ?1",
+    sql: "SELECT click_rows, import_rows, cron_rows, api_rows, attempt_rows FROM write_usage WHERE day = ?1",
     params: [today],
   };
 }

@@ -155,16 +155,21 @@ export async function bioLinkIds(
 
 /**
  * The URLs of the URL items that a domain's page has now (at most `BIO_ITEMS_MAX` rows, read
- * with the index `bio_items_domain`). A save checks only the URLs that are not among them with
- * Safe Browsing: the others were checked by the save that stored them.
+ * with the index `bio_items_domain`), each with the time of its Safe Browsing check, or null
+ * when it was stored without a check (no key was set then). A save checks the URLs that are
+ * not among them, and those without a time (Phase 4 review, K5).
  */
-export async function bioStoredUrls(db: D1Database, domainId: number): Promise<Set<string>> {
-  const rows = await all<{ url: string }>(
+export async function bioStoredUrls(
+  db: D1Database,
+  domainId: number,
+): Promise<Map<string, number | null>> {
+  const rows = await all<{ url: string; checked_at: number | null }>(
     db,
-    "SELECT url FROM bio_items WHERE domain_id = ? AND url IS NOT NULL",
+    `SELECT url, MAX(safety_checked_at) AS checked_at FROM bio_items
+     WHERE domain_id = ? AND url IS NOT NULL GROUP BY url`,
     domainId,
   );
-  return new Set(rows.map((r) => r.url));
+  return new Map(rows.map((r) => [r.url, r.checked_at]));
 }
 
 /**
@@ -205,7 +210,8 @@ export interface BioActor {
  * 3. The page row.
  * 4. The delete of every item of the page.
  * 5. One insert of all new items, from a JSON list. A short-link item takes its link from
- *    `links` of this domain that is not deleted, so a link of another domain makes no row.
+ *    `links` of this domain that is not deleted, so a link of another domain makes no row. A
+ *    URL item gets the time of its Safe Browsing check from `checkedAt` (by URL), or NULL.
  * 6. A gate: the page must have exactly as many items as the save has. An item whose link
  *    made no row fails the batch, so nothing is written.
  */
@@ -215,10 +221,16 @@ export function bioSaveStatements(
   page: BioPage,
   actor: BioActor,
   day: number,
+  checkedAt: ReadonlyMap<string, number> = new Map(),
 ): D1PreparedStatement[] {
   const published = page.published ? 1 : 0;
   const items = JSON.stringify(
-    page.items.map((i) => ({ label: i.label, link_id: i.link_id, url: i.url })),
+    page.items.map((i) => ({
+      label: i.label,
+      link_id: i.link_id,
+      url: i.url,
+      checked_at: i.url === null ? null : (checkedAt.get(i.url) ?? null),
+    })),
   );
   return [
     gate(
@@ -263,9 +275,9 @@ export function bioSaveStatements(
     stmt(db, "DELETE FROM bio_items WHERE domain_id = ?", domainId),
     stmt(
       db,
-      `INSERT INTO bio_items (domain_id, position, label, link_id, url)
+      `INSERT INTO bio_items (domain_id, position, label, link_id, url, safety_checked_at)
        SELECT ?1, CAST(j.key AS INTEGER), json_extract(j.value, '$.label'), l.id,
-         json_extract(j.value, '$.url')
+         json_extract(j.value, '$.url'), json_extract(j.value, '$.checked_at')
        FROM json_each(?2) j
        LEFT JOIN links l ON +l.domain_id = ?1
          AND l.id = json_extract(j.value, '$.link_id')

@@ -5,6 +5,7 @@ import {
   ADMIN_RESERVE_ROWS,
   CHECKS_FATHOM_BYTES_FREE,
   CHECKS_FATHOM_CALLS_FREE,
+  CHECKS_FATHOM_OLD_BYTES_FREE,
   FATHOM_DAYS_BACK,
   FATHOM_KEEP_DAYS,
 } from "../../src/budget";
@@ -535,6 +536,8 @@ describe("what is stored (Q120, Q129)", () => {
         [Y - 6, "spring", "", 9, 9],
       ]),
       stateJson: JSON.stringify({ day: Y, from: Y - 1, code: "ok", at: AT }),
+      siteId: SITE,
+      event: "signup",
       today: T,
       rowsLeft: Number.POSITIVE_INFINITY,
     };
@@ -723,7 +726,8 @@ describe("the bytes of the answers (CPU time)", () => {
     // The first answer fits the share (96 KB), the second does not: it was cut off at what was
     // left of the share, and nothing more was asked.
     expect(CHECKS_FATHOM_BYTES_FREE).toBe(96 * 1024);
-    expect(aggregations(calls)).toHaveLength(2);
+    const yesterdays = aggregations(calls).filter((c) => daysOf(c).from === Y);
+    expect(yesterdays).toHaveLength(2);
     expect(result.steps.fathom).toBe("ok");
     expect(await stateOf(first)).toMatchObject({ day: Y, code: "capped" });
     expect(await stateOf(second)).toBeNull();
@@ -740,6 +744,234 @@ describe("the bytes of the answers (CPU time)", () => {
     const { result } = await run();
     expect(result.steps.fathom).toBe("error");
     expect((await stateOf(id))?.code).toBe("large");
+    expect(await stored(id)).toEqual([]);
+  });
+});
+
+describe("the older days read what fits (review K3)", () => {
+  /** Rows of `bytes` bytes or a little more for each day from `first` to `last`. */
+  function dayRows(first: number, last: number, bytes: number): FakeRow[] {
+    const rows: FakeRow[] = [];
+    // One row is about 100 bytes of JSON with these texts.
+    const perDay = Math.ceil(bytes / 100);
+    for (let day = first; day <= last; day++) {
+      for (let i = 0; i < perDay; i++) {
+        rows.push({ day, campaign: "spring", source: `s${i}`.padEnd(20, "x"), n: 1 });
+      }
+    }
+    return rows;
+  }
+
+  let id: number;
+  beforeEach(async () => {
+    id = await fathomDomain(HOST, SITE, null, 1);
+    await seedLink(id, "a", "https://example.com/a", { utm_campaign: "spring" });
+  });
+
+  it("halves the days of an answer that is too long, stores what fits, and keeps the number of days", async () => {
+    // Yesterday is stored. Each older day is about 3 KB, so 30 days are about 90 KB: more than
+    // the 32 KB of the older days. Before the fix, the step asked for 30 days in every run,
+    // got nothing, and said `ok`.
+    await setState(id, { day: Y, from: Y, code: "ok", at: AT });
+    reply = fathomApi({ visits: { [SITE]: dayRows(T - 31, Y - 1, 3_000) } });
+    expect(CHECKS_FATHOM_OLD_BYTES_FREE).toBe(32 * 1024);
+    const first = await run();
+    const spansOf = (calls: OutboundCall[]) =>
+      aggregations(calls).map((c) => daysOf(c).to - daysOf(c).from + 1);
+    // 30 days and 15 days are too long: two such answers end the step for this run, and the
+    // state keeps the next number of days.
+    expect(spansOf(first.calls)).toEqual([30, 15]);
+    expect(first.result.steps.fathom_old).toBe("ok");
+    expect(await stateOf(id)).toMatchObject({ day: Y, from: Y, code: "ok", span: 7 });
+    // The next run starts with 7 days, which fit. Each read ends the day before the stored
+    // range.
+    const { result, calls } = await run();
+    expect(spansOf(calls)[0]).toBe(7);
+    expect(daysOf(aggregations(calls)[0] as OutboundCall)).toEqual({ from: Y - 7, to: Y - 1 });
+    expect(result.steps.fathom_old).toBe("ok");
+    const state = await stateOf(id);
+    expect(state).toMatchObject({ day: Y, code: "ok", span: 7 });
+    expect(state?.from).toBeLessThanOrEqual(Y - 7);
+    expect(new Set((await stored(id)).map((r) => r.day)).has(Y - 7)).toBe(true);
+    expect(result.counts.fathom_days).toBeGreaterThanOrEqual(7);
+    // The next runs start with 7 days, and reach the oldest day.
+    for (let i = 0; i < 6 && (await stateOf(id))?.from !== T - 31; i++) {
+      const next = await run();
+      expect(next.result.steps.fathom_old).toBe("ok");
+      const first = aggregations(next.calls)[0] as OutboundCall;
+      expect(daysOf(first).to - daysOf(first).from + 1).toBeLessThanOrEqual(7);
+    }
+    expect(await stateOf(id)).toMatchObject({ day: Y, from: T - 31, code: "ok" });
+    const days = new Set((await stored(id)).map((r) => r.day));
+    for (let day = T - 31; day < Y; day++) expect(days.has(day)).toBe(true);
+  });
+
+  it("has its own bytes: a long answer of yesterday does not stop the older days", async () => {
+    // Yesterday's answer is about 76 KB of the 96 KB share. The older days are small.
+    await setState(id, { day: Y - 1, from: Y - 1, code: "ok", at: AT });
+    const older = dayRows(T - 31, Y - 2, 300);
+    reply = (call) => {
+      const { from } = daysOf(call);
+      if (from === Y) {
+        const rows: FakeRow[] = [];
+        for (let i = 0; i < 1000; i++) {
+          rows.push({ day: Y, campaign: `c${i}`.padEnd(12, "x"), source: `s${i}`, n: 1 });
+        }
+        return answer(rows, "visits");
+      }
+      return fathomApi({ visits: { [SITE]: older } })(call);
+    };
+    const { result } = await run();
+    expect(result.steps).toMatchObject({ fathom: "ok", fathom_old: "ok" });
+    expect(await stateOf(id)).toMatchObject({ day: Y, from: T - 31 });
+  });
+
+  it("stores the code large when one day does not fit, and says error", async () => {
+    await setState(id, { day: Y, from: Y, code: "ok", at: AT });
+    // Each older day is about 40 KB: more than an answer of the older days may have.
+    reply = fathomApi({ visits: { [SITE]: dayRows(T - 31, Y - 1, 40_000) } });
+    // Two answers that are too long in each run with the Free plan values: 30 and 15 days,
+    // then 7 and 3, then the one day.
+    const spans: number[][] = [];
+    let result = (await run()).result;
+    for (let i = 0; i < 3; i++) {
+      const again = await run();
+      spans.push(aggregations(again.calls).map((c) => daysOf(c).to - daysOf(c).from + 1));
+      result = again.result;
+      if (i === 0) {
+        // Before a one-day answer failed, the step says `ok`: it goes on in the next run.
+        expect(result.steps.fathom_old).toBe("ok");
+        expect(await stateOf(id)).toMatchObject({ from: Y, code: "ok", span: 1 });
+      }
+      if (result.steps.fathom_old === "error") break;
+    }
+    expect(spans).toEqual([[7, 3], [1]]);
+    expect(result.steps.fathom_old).toBe("error");
+    expect(await stateOf(id)).toMatchObject({ day: Y, from: Y, code: "large", span: 1 });
+    expect((await stored(id)).filter((r) => r.day < Y)).toEqual([]);
+    // The next run asks for the one day only.
+    const next = await run();
+    expect(aggregations(next.calls).map((c) => daysOf(c))).toEqual([{ from: Y - 1, to: Y - 1 }]);
+  });
+
+  it("keeps the number of days when the run has no call left for the smaller read", async () => {
+    await setState(id, { day: Y, from: Y, code: "ok", at: AT });
+    reply = fathomApi({ visits: { [SITE]: dayRows(T - 31, Y - 1, 3_000) } });
+    const { result, calls } = await run({ limits: { fathomCalls: 2, fathomShorter: 10 } });
+    expect(aggregations(calls)).toHaveLength(2);
+    expect(result.steps.fathom_old).toBe("ok");
+    expect(await stateOf(id)).toMatchObject({ day: Y, from: Y, code: "ok", span: 7 });
+    const next = await run({ limits: { fathomCalls: 1 } });
+    expect(aggregations(next.calls).map((c) => daysOf(c))).toEqual([{ from: Y - 7, to: Y - 1 }]);
+    expect(await stateOf(id)).toMatchObject({ from: Y - 7, span: 7 });
+  });
+
+  it("says share when the answers of yesterday left the older days no room in the run", async () => {
+    await setState(id, { day: Y - 1, from: Y - 1, code: "ok", at: AT });
+    await env.DB.prepare("UPDATE domains SET fathom_event = 'signup' WHERE id = ?").bind(id).run();
+    // The run may read 2 × 4,000 bytes in all. Yesterday's two answers are about 3,600 bytes
+    // each, so about 800 bytes are left. One older day is about 1,400 bytes: it fits the
+    // bytes of the older days (2,000), but not what is left of the run.
+    const yesterday = dayRows(Y, Y, 3_800);
+    reply = fathomApi({
+      visits: { [SITE]: [...yesterday, ...dayRows(T - 31, Y - 2, 1_500)] },
+      conversions: { [SITE]: yesterday },
+    });
+    const { result } = await run({
+      limits: { fathomBytes: 4_000, fathomOldBytes: 2_000, fathomCalls: 20 },
+    });
+    expect(result.steps.fathom).toBe("ok");
+    expect(result.steps.fathom_old).toBe("share");
+    expect(await stateOf(id)).toMatchObject({ day: Y, from: Y - 1 });
+  });
+});
+
+describe("a write of the pull and a change at the same moment (review K4, K6)", () => {
+  let id: number;
+  beforeEach(async () => {
+    id = await fathomDomain(HOST, SITE, null, 1);
+    await seedLink(id, "a", "https://example.com/a", { utm_campaign: "spring" });
+  });
+  const rows = [{ day: Y, campaign: "spring", source: null, n: 5 }];
+
+  it("stores nothing when the owner gave the domain another site while Fathom answered", async () => {
+    const api = fathomApi({ visits: { [SITE]: rows } });
+    reply = async (call) => {
+      // The owner's change lands before the answer: the new site, and no stored numbers.
+      await env.DB.prepare("UPDATE domains SET fathom_site_id = 'NEWSITE' WHERE id = ?")
+        .bind(id)
+        .run();
+      return api(call);
+    };
+    const { result } = await run();
+    expect(result.steps.fathom).toBe("ok");
+    expect(await stored(id)).toEqual([]);
+    expect(await stateOf(id)).toBeNull();
+    expect(result.counts.fathom_days).toBe(0);
+  });
+
+  it("stores nothing for another event, and never writes a failure state of the old site", async () => {
+    reply = async () => {
+      await env.DB.prepare("UPDATE domains SET fathom_event = 'signup' WHERE id = ?")
+        .bind(id)
+        .run();
+      return new Response("no", { status: 404 });
+    };
+    const { result } = await run();
+    expect(result.steps.fathom).toBe("error");
+    expect(await stateOf(id)).toBeNull();
+    // The statements themselves: a write for the site that the domain no longer has.
+    const write = {
+      domainId: id,
+      from: Y,
+      to: Y,
+      rowsJson: JSON.stringify([[Y, "spring", "", 3, 1]]),
+      stateJson: JSON.stringify({ day: Y, from: Y, code: "ok", at: AT }),
+      siteId: SITE,
+      event: null,
+      today: T,
+      rowsLeft: Number.POSITIVE_INFINITY,
+    };
+    await env.DB.prepare(
+      `INSERT INTO fathom_daily (domain_id, day, campaign, source, visits, conversions)
+       VALUES (?, ?, 'spring', '', 9, 9)`,
+    )
+      .bind(id, Y)
+      .run();
+    const results = await env.DB.batch(fathomWriteStatements(env.DB, write));
+    expect(results.map((r) => r.meta.changes)).toEqual([0, 0, 0, 0]);
+    expect(await stored(id)).toMatchObject([{ visits: 9 }]);
+    // With the event that the domain has now, the same write lands.
+    await env.DB.batch(fathomWriteStatements(env.DB, { ...write, event: "signup" }));
+    expect(await stored(id)).toMatchObject([{ visits: 3 }]);
+    expect((await stateOf(id))?.code).toBe("ok");
+  });
+
+  it("never leaves the state budget after a D1 error of the write", async () => {
+    reply = fathomApi({ visits: { [SITE]: rows } });
+    const fake = fakeServices((c, i) => reply(c, i));
+    let failed = 0;
+    const db = wrapDb(env.DB, {
+      beforeBatch: (sql) => {
+        if (sql.some((text) => text.includes("INSERT INTO fathom_daily"))) {
+          failed += 1;
+          throw new Error("D1_ERROR: made up");
+        }
+      },
+    });
+    const result = await runChecks(
+      {
+        ...env,
+        ...WITH_TOKEN,
+        DB: db,
+        LINK_HEALTH: "off",
+        SAFE_BROWSING_API_KEY: "",
+      } as AppEnv,
+      { clock: () => AT, outbound: fake.runtime },
+    );
+    expect(failed).toBe(1);
+    expect(result.steps.fathom).toBe("d1_error");
+    expect(await stateOf(id)).toBeNull();
     expect(await stored(id)).toEqual([]);
   });
 });

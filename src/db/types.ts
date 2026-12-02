@@ -133,6 +133,13 @@ export interface LinkRow {
   /** Password checks that started in the 60 seconds after `password_pending_at`. */
   password_pending: number;
   password_pending_at: number | null;
+  /**
+   * The UTC day of `password_day_tries`, or NULL (migration 0016, Phase 4 review). The lock row
+   * of a group holds the counters of every link with the same password (src/db/links.ts).
+   */
+  password_day: number | null;
+  /** Password checks of `password_day` that did not end with the right password. */
+  password_day_tries: number;
   /** The last HTTP status of a health check, or NULL. */
   health_code: number | null;
   /** The redirects that the last health check followed, or NULL. */
@@ -152,7 +159,7 @@ export interface LinkRow {
    */
   safety_valid_until: number | null;
   /*
-   * Phase 5 (migrations/0016_import_kind.sql).
+   * Phase 5 (migrations/0018_import_kind.sql).
    */
   /**
    * The link-only import that made the link: `csv` or `bitly` (its `source` is `csv-import`).

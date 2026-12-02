@@ -34,7 +34,14 @@ export class LinkRuleError extends Error {
 
 /**
  * The destination as it is stored: an absolute `http` or `https` URL with a host, at most
- * 2,048 characters. Throws LinkRuleError (`invalid_destination`) for anything else.
+ * 2,048 characters, with no user name and no password (`https://user:pass@host/`). Throws
+ * LinkRuleError (`invalid_destination`) for anything else.
+ *
+ * A user name in a destination hides its real host from a person who reads it
+ * (`https://bank.example@evil.example/`), browsers warn about it or drop it, and the link
+ * health check refuses it (shared/check-url.ts). So no link, targeting rule, A/B variant, bio
+ * item, or imported link gets one (Phase 4 review, K2). A link that was stored before this rule
+ * keeps its destination and still redirects.
  */
 export function checkDestination(destination: string): string {
   if (destination.length > DESTINATION_MAX) {
@@ -63,6 +70,13 @@ export function checkDestination(destination: string): string {
   }
   if (!url.hostname) {
     throw new LinkRuleError("invalid_destination", "The destination has no host.", "destination");
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new LinkRuleError(
+      "invalid_destination",
+      "The destination cannot have a user name or a password before the host (the part that ends with @).",
+      "destination",
+    );
   }
   return url.href;
 }
@@ -266,6 +280,13 @@ export function checkMaxClicks(value: number | null | undefined): number | null 
  * password (Q102) have the same rules, and the admin forms check them with this file too.
  */
 export const PASSWORD_MIN = 12;
+
+/**
+ * The checks of one link password in a UTC day that may end without the right password. Then
+ * the password form refuses checks until 00:00 UTC (`PASSWORD_DAY_MAX` in src/db/links.ts has
+ * the reasons). It is here so that the admin names the same number as the Worker uses.
+ */
+export const LINK_PASSWORD_DAY_MAX = 100;
 export const PASSWORD_MAX = 256;
 
 /** Why a password cannot be used, or null. */

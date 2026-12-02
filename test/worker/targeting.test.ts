@@ -3,6 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { dayOf } from "../../shared/day";
 import { checkTargeting, pickVariant, SPLIT_BUCKETS } from "../../shared/targeting";
 import { handleRequest } from "../../src/app";
+import { splitKey } from "../../src/auth/crypto";
 import { grantCookie } from "../../src/auth/link-password";
 import { hashPassword } from "../../src/auth/password";
 import { CLICK_USAGE_SAMPLE, RULE_CLICK_WEIGHT } from "../../src/budget";
@@ -15,6 +16,7 @@ import {
   isolate,
   openLink,
   storedClicks,
+  storedSalts,
   writeUsage,
 } from "./helpers/clicks";
 import { orphanRows, resetDb, seedDomain, seedLink } from "./helpers/db";
@@ -80,6 +82,14 @@ function open(path: string, o: OpenOptions = {}): Promise<Response> {
 
 /** A visitor with an address, for UNIQUE_VISITORS=on. */
 const visitor = (ip: string, ua = CHROME_UA) => ({ "User-Agent": ua, "CF-Connecting-IP": ip });
+
+/** A salt of a day, as the lookup reads it (`hex(salt)`, review S6). */
+const SALT = "A1".repeat(32);
+
+/** Stores a salt for `day`, as the first click of that day does. */
+function seedSalt(day: number, hex = SALT) {
+  return env.DB.prepare("INSERT INTO salts (day, salt) VALUES (?, unhex(?))").bind(day, hex).run();
+}
 
 beforeEach(async () => {
   await resetDb();
@@ -150,6 +160,44 @@ describe("targeting rules (Q108)", () => {
 describe("the A/B split (Q109)", () => {
   beforeEach(async () => {
     await seedLink(domainId, "ab", DEST, { targeting: SPLIT });
+    // Today's salt, as the first click of the day makes it (review S6).
+    await seedSalt(D);
+  });
+
+  it("without today's salt, the bucket is random and no address is read for it (review S6)", async () => {
+    await env.DB.prepare("DELETE FROM salts").run();
+    const spy = vi.spyOn(splitRuntime, "readVisitor");
+    for (const [bucket, location] of [
+      [0, DEST],
+      [SPLIT_BUCKETS - 1, "https://example.com/b"],
+    ] as const) {
+      await env.DB.prepare("DELETE FROM salts").run();
+      const source = fixedSource({ now: NOW, bucket });
+      const res = await open("/ab", { headers: visitor("198.51.100.9"), source });
+      expect(res.headers.get("Location")).toBe(location);
+      expect(source.buckets).toBe(1);
+    }
+    expect(spy).not.toHaveBeenCalled();
+    // The click of a person made today's salt: the next request uses the visitor's bucket.
+    expect(await storedSalts()).toHaveLength(1);
+    const source = fixedSource({ now: NOW });
+    await open("/ab", { headers: visitor("198.51.100.9"), source });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(source.buckets).toBe(0);
+  });
+
+  it("the bucket of a visitor comes from today's salt (review S6)", async () => {
+    const key = await splitKey(env as AppEnv);
+    const ip = "198.51.100.77";
+    const expected = await visitorBucket(
+      key,
+      D,
+      SALT,
+      { ip, userAgent: CHROME_UA },
+      await linkIdOf("ab"),
+    );
+    const res = await open("/ab", { headers: visitor(ip) });
+    expect(res.headers.get("Location")).toBe(expected < 5_000 ? DEST : "https://example.com/b");
   });
 
   it("with UNIQUE_VISITORS on, a visitor keeps one variant on every request of a UTC day", async () => {
@@ -259,21 +307,27 @@ describe("the A/B split (Q109)", () => {
     expect(split?.visitor_hash).toMatch(/^[0-9a-f]{16}$/);
   });
 
-  it("needs one query, and reads 2 rows, for a split link with 16 KB of targeting", async () => {
+  it("needs one query, and reads 3 rows (with today's salt), for a split link with 16 KB of targeting", async () => {
     await seedLink(domainId, "big", DEST, { targeting: bigSplit() });
-    const meter = readMeter();
-    const ctx = createExecutionContext();
-    const res = await handleRequest(
-      new Request(`${HOST}/big`, { headers: visitor("198.51.100.9") }),
-      { ...env, DB: meter.db } as AppEnv,
-      ctx,
-      { now: () => NOW, randomBucket: () => 0, record: async () => {} },
-    );
-    await waitOnExecutionContext(ctx);
-    expect(res.status).toBe(301);
-    expect(meter.log).toHaveLength(1);
-    expect(meter.log[0]?.sql).toMatch(/^SELECT d\.id AS d_id/);
-    expect(meter.rowsRead).toBe(2);
+    const rows = async (vars: Record<string, string> = {}) => {
+      const meter = readMeter();
+      const ctx = createExecutionContext();
+      const res = await handleRequest(
+        new Request(`${HOST}/big`, { headers: visitor("198.51.100.9") }),
+        { ...env, ...vars, DB: meter.db } as AppEnv,
+        ctx,
+        { now: () => NOW, randomBucket: () => 0, record: async () => {} },
+      );
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(301);
+      expect(meter.log).toHaveLength(1);
+      expect(meter.log[0]?.sql).toMatch(/^SELECT d\.id AS d_id/);
+      return meter.rowsRead;
+    };
+    // The domain, the link, and the salt of the day (review S6), in the one lookup.
+    expect(await rows()).toBe(3);
+    // With UNIQUE_VISITORS=off, the salt is not read.
+    expect(await rows({ UNIQUE_VISITORS: "off" })).toBe(2);
   });
 });
 
@@ -305,7 +359,7 @@ describe("the bucket (src/clicks/split.ts)", () => {
       const sum = weights.reduce((a, b) => a + b, 0);
       const counts = new Map<string, number>();
       for (let i = 0; i < 10_000; i++) {
-        const bucket = await visitorBucket(key, D, made(i), 42);
+        const bucket = await visitorBucket(key, D, SALT, made(i), 42);
         expect(bucket).toBeGreaterThanOrEqual(0);
         expect(bucket).toBeLessThan(SPLIT_BUCKETS);
         const id = pickVariant(split, bucket)?.id as string;
@@ -325,12 +379,29 @@ describe("the bucket (src/clicks/split.ts)", () => {
     ];
     let same = 0;
     for (let i = 0; i < 1_000; i++) {
-      const today = await visitorBucket(key, D, made(i), 42);
-      expect(await visitorBucket(key, D, made(i), 42)).toBe(today);
-      const tomorrow = await visitorBucket(key, D + 1, made(i), 42);
+      const today = await visitorBucket(key, D, SALT, made(i), 42);
+      expect(await visitorBucket(key, D, SALT, made(i), 42)).toBe(today);
+      const tomorrow = await visitorBucket(key, D + 1, SALT, made(i), 42);
       if (pickVariant(split, today)?.id === pickVariant(split, tomorrow)?.id) same += 1;
     }
     // About half agree, as two draws of a coin: the variants of two days cannot join them.
+    expect(same).toBeGreaterThan(430);
+    expect(same).toBeLessThan(570);
+  });
+
+  it("a new salt is a new draw: the variants of two salts cannot join a visitor (review S6)", async () => {
+    const split = [
+      { id: "a", weight: 1, destination: null },
+      { id: "b", weight: 1, destination: null },
+    ];
+    let same = 0;
+    for (let i = 0; i < 1_000; i++) {
+      const one = await visitorBucket(key, D, SALT, made(i), 42);
+      const other = await visitorBucket(key, D, "B2".repeat(32), made(i), 42);
+      if (pickVariant(split, one)?.id === pickVariant(split, other)?.id) same += 1;
+    }
+    // About half agree, as two draws of a coin: without the salt of that day, which is deleted
+    // the next day, a stored variant says nothing about an address.
     expect(same).toBeGreaterThan(430);
     expect(same).toBeLessThan(570);
   });
@@ -339,16 +410,16 @@ describe("the bucket (src/clicks/split.ts)", () => {
     const differs = async (f: (i: number) => Promise<number>) => {
       let n = 0;
       for (let i = 0; i < 200; i++) {
-        if ((await visitorBucket(key, D, made(i), 42)) !== (await f(i))) n += 1;
+        if ((await visitorBucket(key, D, SALT, made(i), 42)) !== (await f(i))) n += 1;
       }
       return n;
     };
-    expect(await differs((i) => visitorBucket(key, D, made(i), 43))).toBeGreaterThan(190);
+    expect(await differs((i) => visitorBucket(key, D, SALT, made(i), 43))).toBeGreaterThan(190);
     expect(
-      await differs((i) => visitorBucket(key, D, { ...made(i), ip: `${made(i).ip}0` }, 42)),
+      await differs((i) => visitorBucket(key, D, SALT, { ...made(i), ip: `${made(i).ip}0` }, 42)),
     ).toBeGreaterThan(190);
     expect(
-      await differs((i) => visitorBucket(key, D, { ...made(i), userAgent: "x" }, 42)),
+      await differs((i) => visitorBucket(key, D, SALT, { ...made(i), userAgent: "x" }, 42)),
     ).toBeGreaterThan(190);
   });
 
@@ -360,7 +431,7 @@ describe("the bucket (src/clicks/split.ts)", () => {
 
   it("splitBucket() uses a key from ENCRYPTION_KEY, and a random bucket without it", async () => {
     const request = new Request(`${HOST}/ab`, { headers: visitor("198.51.100.9") });
-    const input = { linkId: 42, day: D, uniqueVisitors: true, random: () => 1234 };
+    const input = { linkId: 42, day: D, salt: SALT, uniqueVisitors: true, random: () => 1234 };
     const a = await splitBucket(env as AppEnv, request, input);
     expect(await splitBucket(env as AppEnv, request, input)).toBe(a);
     // A new ENCRYPTION_KEY gives every visitor a new bucket: over 50 visitors, most change.
@@ -379,6 +450,10 @@ describe("the bucket (src/clicks/split.ts)", () => {
     // No key: the random bucket, and no error.
     const noKey = { ...env, ENCRYPTION_KEY: "" } as AppEnv;
     expect(await splitBucket(noKey, request, input)).toBe(1234);
+    // No salt of today yet (review S6): the random bucket, and no address is read.
+    const spy = vi.spyOn(splitRuntime, "readVisitor");
+    expect(await splitBucket(env as AppEnv, request, { ...input, salt: null })).toBe(1234);
+    expect(spy).not.toHaveBeenCalled();
   });
 });
 
@@ -484,6 +559,13 @@ describe("targeting with the other link rules", () => {
     expect(await storedClicks()).toEqual([]);
   });
 });
+
+/** The ID of a link of the test domain, by slug. */
+async function linkIdOf(slug: string): Promise<number> {
+  return (await env.DB.prepare("SELECT id FROM links WHERE domain_id = ? AND slug = ?")
+    .bind(domainId, slug)
+    .first<number>("id")) as number;
+}
 
 /** Deletes the clicks and the usage rows, so a loop counts only its own click. */
 async function resetClicks(): Promise<void> {

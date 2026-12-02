@@ -11,6 +11,7 @@ import {
   CHECKS_RUN_TIME,
   type CheckBadge,
   type ChecksOn,
+  flagStale,
   type HealthResult,
   healthBadge,
   pendingTooLong,
@@ -62,6 +63,7 @@ export function GoogleAdvisory(props: { threat: ThreatType | null }) {
  */
 export function FlaggedWarning(props: { safety: SafetyResult | undefined; keySet: boolean }) {
   if (props.safety?.status !== "flagged") return null;
+  if (flagStale(props.safety)) return <StaleFlagNote safety={props.safety} keySet={props.keySet} />;
   const threat = threatName(props.safety.threat);
   return (
     <div class="note danger stack-sm">
@@ -77,6 +79,29 @@ export function FlaggedWarning(props: { safety: SafetyResult | undefined; keySet
         {CHECKS_RUN_TIME}) checks the link again. Safe Browsing can be wrong.
       </p>
       <GoogleAdvisory threat={threat} />
+    </div>
+  );
+}
+
+/**
+ * The note of a flagged link once Google's answer is no longer valid (follow-up 1 of the Phase 4
+ * review): the date of the last check, and that a new check is due. Google allows its warning
+ * only while its answer is valid, so this note has no threat type, no "may be unsafe", and no
+ * line or link of Google. It is not red: it states no risk.
+ */
+function StaleFlagNote(props: { safety: SafetyResult; keySet: boolean }) {
+  const at = props.safety.checked_at;
+  return (
+    <div class="note warn stack-sm">
+      <p>
+        <strong>
+          {at ? `Flagged at the last check on ${dateTime(at)}.` : "Flagged at the last check."}
+        </strong>{" "}
+        A new check is due.{" "}
+        {props.keySet
+          ? `The next checks run (${CHECKS_RUN_TIME}) checks the link again. Until then, visitors see a page that says that the link was not checked recently, and can continue.`
+          : "No Safe Browsing key is set now, so the link is not checked again, and visitors are redirected as before."}
+      </p>
     </div>
   );
 }

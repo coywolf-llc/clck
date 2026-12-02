@@ -119,6 +119,31 @@ describe("the canonical form (Google's test vectors)", () => {
     );
   });
 
+  it("never takes an escaped / or ? of the user name as the end of the host (review K2)", () => {
+    // Before the fix, the unescape step came first, and the host of both was `a`.
+    expect(canonicalUrlText("https://a%2F@malware.example/landing")).toBe(
+      "https://malware.example/landing",
+    );
+    expect(canonicalUrlText("https://a%3F@malware.example/landing")).toBe(
+      "https://malware.example/landing",
+    );
+    expect(canonicalUrlText("https://a%2Fb:c%3Fd%23@malware.example:8443/landing?q=1")).toBe(
+      "https://malware.example/landing?q=1",
+    );
+    expect(urlExpressions("https://a%2F@malware.example/landing")).toEqual(
+      urlExpressions("https://malware.example/landing"),
+    );
+    // A text that the URL parser refuses, and one without a scheme, lose the same parts.
+    expect(canonicalUrlText("http://a%2F@bad host.example/x")).toBe("http://bad%20host.example/x");
+    expect(canonicalUrlText("a%2F@malware.example:81/landing")).toBe(
+      "http://malware.example/landing",
+    );
+    // An escaped @ in the path is no user name.
+    expect(canonicalUrlText("https://good.example/a%40malware.example/")).toBe(
+      "https://good.example/a@malware.example/",
+    );
+  });
+
   it("turns an internationalized host into Punycode", () => {
     expect(canonicalUrlText("https://bücher.example/x")).toBe("https://xn--bcher-kva.example/x");
   });
