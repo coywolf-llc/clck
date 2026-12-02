@@ -88,9 +88,21 @@ export function cutText(text: string, max: number): string {
   return text.slice(0, end);
 }
 
-/** Sets an own field, also for the key `__proto__`. */
+/**
+ * Sets an own field, also for the key `__proto__` and the other names of `Object.prototype`.
+ * Every other key is a plain assignment, which keeps the object fast to build and to stringify.
+ */
 function put(out: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+  if (Object.hasOwn(Object.prototype, key)) {
+    Object.defineProperty(out, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    out[key] = value;
+  }
 }
 
 /** The fields of the schema only: keys that the schema names, in objects and in arrays. */
@@ -130,40 +142,57 @@ class Cuts {
     const text = place.length > PLACE_MAX ? `${place.slice(0, PLACE_MAX)}...` : place;
     if (this.places.length < FIELDS_LISTED && !this.places.includes(text)) this.places.push(text);
   }
+  /** A cut at the place of a walk: its keys and item numbers, from the outside in. */
+  addAt(walk: readonly (string | number)[]): void {
+    let path = "";
+    for (const part of walk) {
+      path = typeof part === "number" ? `${path}[${part}]` : child(path, shownKey(part));
+    }
+    this.add(path);
+  }
 }
 
 /**
  * Every string cut at `TEXT_FIELD_MAX`, every key at `KEY_MAX`, and both without the secrets.
  * A value deeper than `DEPTH_MAX` becomes null. Each cut is added to `cuts` with its place.
+ * `walk` holds the keys and item numbers of the way to the value; the text of a place is made
+ * only for a cut, so a walk of a result with no cut makes no text.
  */
 function cutStrings(
   value: unknown,
   clean: (text: string) => string,
   cuts: Cuts,
-  path: string,
+  walk: (string | number)[],
   depth: number,
 ): unknown {
   if (typeof value === "string") {
     const text = clean(value);
     const out = cutText(text, TEXT_FIELD_MAX);
-    if (out.length < text.length) cuts.add(path);
+    if (out.length < text.length) cuts.addAt(walk);
     return out;
   }
   if (!Array.isArray(value) && !isObject(value)) return value;
   if (depth >= DEPTH_MAX) {
-    cuts.add(path);
+    cuts.addAt(walk);
     return null;
   }
   if (Array.isArray(value)) {
-    return value.map((v, i) => cutStrings(v, clean, cuts, `${path}[${i}]`, depth + 1));
+    const out: unknown[] = [];
+    for (let i = 0; i < value.length; i++) {
+      walk.push(i);
+      out.push(cutStrings(value[i], clean, cuts, walk, depth + 1));
+      walk.pop();
+    }
+    return out;
   }
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value)) {
+  for (const k of Object.keys(value)) {
     const whole = clean(k);
     const key = cutText(whole, KEY_MAX);
-    const place = child(path, shownKey(key));
-    if (key.length < whole.length) cuts.add(place);
-    put(out, key, cutStrings(v, clean, cuts, place, depth + 1));
+    walk.push(key);
+    if (key.length < whole.length) cuts.addAt(walk);
+    put(out, key, cutStrings(value[k], clean, cuts, walk, depth + 1));
+    walk.pop();
   }
   return out;
 }
@@ -273,58 +302,99 @@ const MARK_BYTES = 64 + FIELDS_LISTED * (PLACE_MAX + 8);
  * `truncated: true` and `truncated_fields` when something was cut.
  *
  * The cut to 256 KB drops items from the end of the largest list, then of the next largest,
- * for at most `FIT_PASSES` lists. The bytes of every list and of each of its items are counted
- * one time, in one walk, and the size of the result is kept current while items are dropped:
- * the work is linear in the size of the answer, plus one look at each list for each pass.
+ * for at most `FIT_PASSES` lists. It runs only for a result whose JSON does not fit. The bytes
+ * of every list and of each of its items are then counted one time, in one walk, and the size
+ * of the result is kept current while items are dropped: the work is linear in the size of the
+ * answer, plus one look at each list for each pass.
  */
 export function shapeResult(
   answer: unknown,
   schema: JsonSchema,
   options: ShapeOptions,
 ): Shaped | TooLarge {
-  const projected = project(answer, schema);
+  return shapeProjected(project(answer, schema), options);
+}
+
+/**
+ * `shapeResult` for an answer that `project` already gave, so a caller that checks the types
+ * of the projected answer first (the tool host) walks the schema one time only.
+ *
+ * The result is stringified and escaped one time, and the size checks use that one text. The
+ * message of the result reuses it (`preEncoded`, `encodeMessage` of lines.ts): neither the
+ * structured content nor its text block is stringified or escaped again.
+ */
+export function shapeProjected(projected: unknown, options: ShapeOptions): Shaped | TooLarge {
   if (!isObject(projected)) return { ok: false };
   // Only this function sets these two fields.
   delete projected.truncated;
   delete projected.truncated_fields;
   const cuts = new Cuts();
-  const shaped = cutStrings(projected, options.clean, cuts, "", 0) as Record<string, unknown>;
-  const recs: Rec[] = [];
-  let size = measure(shaped, recs, "");
+  const shaped = cutStrings(projected, options.clean, cuts, [], 0) as Record<string, unknown>;
   const max = RESULT_MAX_BYTES - MARK_BYTES;
-  if (size > max && options.page !== undefined) {
-    const page = recs.find((r) => r.array === shaped[options.page as string]);
-    if (!page) return { ok: false };
-    let used = size - page.size + 2;
-    let fits = 0;
-    for (const n of page.items) {
-      used += n + (fits > 0 ? 1 : 0);
-      if (used > max) break;
-      fits++;
+  // Nearly every result fits: its one JSON text is the size check, and nothing is measured.
+  let json = escapeJsonText(JSON.stringify(shaped));
+  let bytes = byteLength(json);
+  if (bytes > max) {
+    const recs: Rec[] = [];
+    let size = measure(shaped, recs, "");
+    if (options.page !== undefined) {
+      const page = recs.find((r) => r.array === shaped[options.page as string]);
+      if (!page) return { ok: false };
+      let used = size - page.size + 2;
+      let fits = 0;
+      for (const n of page.items) {
+        used += n + (fits > 0 ? 1 : 0);
+        if (used > max) break;
+        fits++;
+      }
+      return { ok: false, fits };
     }
-    return { ok: false, fits };
+    let live = recs;
+    for (let pass = 0; size > max; pass++) {
+      if (pass >= FIT_PASSES) return { ok: false };
+      live = live.filter((r) => r.array.length > 0);
+      let largest: Rec | null = null;
+      for (const r of live) if (!largest || r.size > largest.size) largest = r;
+      if (!largest) return { ok: false };
+      while (largest.array.length > 0 && size > max) size -= dropLast(largest);
+      cuts.add(largest.path);
+    }
   }
-  let live = recs;
-  for (let pass = 0; size > max; pass++) {
-    if (pass >= FIT_PASSES) return { ok: false };
-    live = live.filter((r) => r.array.length > 0);
-    let largest: Rec | null = null;
-    for (const r of live) if (!largest || r.size > largest.size) largest = r;
-    if (!largest) return { ok: false };
-    while (largest.array.length > 0 && size > max) size -= dropLast(largest);
-    cuts.add(largest.path);
+  if (cuts.any || bytes > max) {
+    if (cuts.any) {
+      shaped.truncated = true;
+      shaped.truncated_fields = cuts.places;
+    }
+    json = escapeJsonText(JSON.stringify(shaped));
+    bytes = byteLength(json);
   }
-  if (cuts.any) {
-    shaped.truncated = true;
-    shaped.truncated_fields = cuts.places;
-  }
-  const json = escapeJsonText(JSON.stringify(shaped));
-  // The line has the JSON two times: as it is, and as a JSON string in the text block.
-  const line = byteLength(json) + byteLength(JSON.stringify(json));
-  if (byteLength(json) > RESULT_MAX_BYTES || line > LINE_MAX_BYTES - LINE_ENVELOPE_BYTES) {
+  if (bytes > RESULT_MAX_BYTES) return { ok: false };
+  // The line has the JSON two times: as it is, and as a JSON string in the text block. `json`
+  // has no control character and no lone surrogate (each is an escape in it), so its string
+  // form only adds the two quotes and a backslash before each quote and backslash: one ASCII
+  // byte for each character that it adds.
+  const text = JSON.stringify(json);
+  if (bytes + bytes + (text.length - json.length) > LINE_MAX_BYTES - LINE_ENVELOPE_BYTES) {
     return { ok: false };
   }
+  encoded.set(shaped, { json, text });
   return { ok: true, value: shaped, json };
+}
+
+/** The two texts of a shaped result in a message: its JSON, and that JSON as a JSON string. */
+export interface PreEncoded {
+  /** The escaped JSON of the structured content, as `Shaped.json`. */
+  json: string;
+  /** `json` as a JSON string: the value of the text block on the wire. */
+  text: string;
+}
+
+/** The texts of each shaped result, by its value. Kept only as long as the value. */
+const encoded = new WeakMap<object, PreEncoded>();
+
+/** The texts that `shapeProjected` made for a value it returned, or undefined. */
+export function preEncoded(value: unknown): PreEncoded | undefined {
+  return typeof value === "object" && value !== null ? encoded.get(value) : undefined;
 }
 
 /** A message of an error (of the API or of the script): without secrets, at most 500 characters. */

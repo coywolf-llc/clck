@@ -216,20 +216,47 @@ export function checkValue(schema: JsonSchema, value: unknown, path = "arguments
  * answer's lists only.
  */
 export function typeProblem(schema: JsonSchema, value: unknown, path = "result"): string | null {
-  const types = schema.type === undefined ? null : ([] as string[]).concat(schema.type as string);
-  if (types && !types.some((t) => typeMatches(t, value))) return path;
+  const place = wrongPlace(schema, value);
+  if (place === null) return null;
+  // The place is built only for a value that is wrong: the walk of an answer makes no text.
+  let out = path;
+  for (let i = place.length - 1; i >= 0; i--) {
+    const part = place[i];
+    out += typeof part === "number" ? `[${part}]` : `.${part}`;
+  }
+  return out;
+}
+
+/** True when a value has one of the types of its schema, or the schema names no type. */
+function hasType(schema: JsonSchema, value: unknown): boolean {
+  const type = schema.type;
+  if (type === undefined) return true;
+  if (typeof type === "string") return typeMatches(type, value);
+  return (type as string[]).some((t) => typeMatches(t, value));
+}
+
+/** The place of the first value of the wrong type, from the inside out, or null. */
+function wrongPlace(schema: JsonSchema, value: unknown): (string | number)[] | null {
+  if (!hasType(schema, value)) return [];
   if (Array.isArray(value) && isObject(schema.items)) {
+    const items = schema.items as JsonSchema;
     for (let i = 0; i < value.length; i++) {
-      const problem = typeProblem(schema.items as JsonSchema, value[i], `${path}[${i}]`);
-      if (problem) return problem;
+      const place = wrongPlace(items, value[i]);
+      if (place) {
+        place.push(i);
+        return place;
+      }
     }
   } else if (isObject(value) && isObject(schema.properties)) {
     const props = schema.properties as Record<string, JsonSchema>;
     for (const key of Object.keys(props)) {
       const sub = props[key];
       if (!sub || !Object.hasOwn(value, key)) continue;
-      const problem = typeProblem(sub, value[key], `${path}.${key}`);
-      if (problem) return problem;
+      const place = wrongPlace(sub, value[key]);
+      if (place) {
+        place.push(key);
+        return place;
+      }
     }
   }
   return null;

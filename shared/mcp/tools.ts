@@ -34,7 +34,7 @@ import {
   type CallLimiter,
 } from "./api.ts";
 import { checkValue, isObject, type JsonSchema, typeProblem } from "./check.ts";
-import { cleanMessage, cutText, escapeJsonText, project, shapeResult } from "./text.ts";
+import { cleanMessage, cutText, escapeJsonText, project, shapeProjected } from "./text.ts";
 
 /** What `shapeResult` needs of a tool. */
 type Shape = Pick<ToolDefinition, "outputSchema" | "page">;
@@ -756,7 +756,7 @@ function listing(t: ToolDefinition): ToolListing {
 /** Every text of a result without the secrets (the token): each one becomes `[redacted]`. */
 export function redact(text: string, secrets: readonly string[]): string {
   let out = text;
-  for (const s of secrets) if (s) out = out.split(s).join("[redacted]");
+  for (const s of secrets) if (s && out.includes(s)) out = out.split(s).join("[redacted]");
   return out;
 }
 
@@ -817,7 +817,8 @@ function dataResult(body: unknown, tool: Shape, secrets: readonly string[]): Too
       secrets,
     );
   }
-  const shaped = shapeResult(body, tool.outputSchema, {
+  // The answer is projected one time: the type check above and the shape use the same value.
+  const shaped = shapeProjected(projected, {
     clean: (text) => redact(text, secrets),
     page: tool.page,
   });

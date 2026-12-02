@@ -1224,6 +1224,68 @@ describe("the tools", () => {
     });
   });
 
+  it("puts the one JSON text of a shaped result into its line, with the same values as a plain encoding", async () => {
+    // Every kind of character that the escape changes, quotes, backslashes, and the token.
+    const title = `A "quote" \\ back‮slash​  ${TOKEN} end`;
+    const host = createToolHost({
+      api: {
+        request: async () => ({
+          status: 200,
+          body: {
+            links: Array.from({ length: 50 }, (_, i) =>
+              apiLink(i + 1, { title, tags: [`t\u0007${i}`] }),
+            ),
+            next_cursor: null,
+          },
+        }),
+      },
+      limiter: { take: async () => ({ ok: true }) },
+      switches: { write: false, update: false },
+      secrets: [TOKEN],
+    });
+    const r = await host.call("list_links", { limit: 50 }, new AbortController().signal);
+    expect(r.isError).toBeUndefined();
+    for (const message of [
+      { jsonrpc: "2.0", id: "x‮", result: { resultType: "complete", ...r, _meta: { a: 1 } } },
+      { jsonrpc: "2.0", id: 7, result: { ...r } },
+    ]) {
+      const line = encodeMessage(message, [TOKEN]);
+      // The plain form: the whole message stringified, without the token, and escaped.
+      const plain = escapeJsonText(JSON.stringify(message).split(TOKEN).join("[redacted]"));
+      expect(JSON.parse(line)).toEqual(JSON.parse(plain));
+      expect(Buffer.byteLength(line)).toBe(Buffer.byteLength(plain));
+      expect(hasHidden(line)).toBe(false);
+      expect(line).not.toContain(TOKEN);
+      // The text block is the structured content, escaped one time.
+      const parsed = JSON.parse(line) as { result: Record<string, unknown> };
+      const content = parsed.result.content as { text: string }[];
+      expect(JSON.parse(content[0]?.text ?? "")).toEqual(parsed.result.structuredContent);
+    }
+    // A secret that only the transport knows is taken out of the line too.
+    const other = "secret-of-the-transport";
+    const withOther = await createToolHost({
+      api: {
+        request: async () => ({
+          status: 200,
+          body: { links: [apiLink(1, { title: other })], next_cursor: null },
+        }),
+      },
+      limiter: { take: async () => ({ ok: true }) },
+      switches: { write: false, update: false },
+      secrets: [],
+    }).call("list_links", {}, new AbortController().signal);
+    const line = encodeMessage({ jsonrpc: "2.0", id: 1, result: { ...withOther } }, [other]);
+    expect(line).not.toContain(other);
+    expect(line).toContain("[redacted]");
+    // A result whose text block was changed is encoded as a plain message.
+    const changed = { ...r, content: [{ type: "text" as const, text: "changed" }] };
+    const plainLine = encodeMessage({ jsonrpc: "2.0", id: 1, result: changed }, [TOKEN]);
+    expect(
+      (JSON.parse(plainLine) as { result: { content: { text: string }[] } }).result.content[0]
+        ?.text,
+    ).toBe("changed");
+  });
+
   const clean = (text: string) => text;
 
   it("cuts a hostile answer of thousands of small lists in linear time, and gives up after its passes (S1)", () => {

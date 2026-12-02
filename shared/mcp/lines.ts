@@ -6,8 +6,9 @@
  * No runtime API: chunks are bytes, so the same reader works on any byte stream.
  */
 
+import { isObject } from "./check.ts";
 import { type Message, parseErrorMessage, parseMessage } from "./protocol.ts";
-import { escapeJsonText } from "./text.ts";
+import { escapeJsonText, preEncoded } from "./text.ts";
 import { redact } from "./tools.ts";
 
 /** The longest line that is read, in bytes, without its newline. */
@@ -104,5 +105,37 @@ export function createLineReader(
  * (Q146). The newline is added by the transport.
  */
 export function encodeMessage(message: Message, secrets: readonly string[] = []): string {
+  const spliced = toolResultLine(message, secrets);
+  if (spliced !== null) return redact(spliced, secrets);
   return escapeJsonText(redact(JSON.stringify(message), secrets));
+}
+
+/**
+ * The line of a tool result whose structured content `shapeProjected` made, or null for any
+ * other message. The result's JSON and its text block are the texts that the shape made one
+ * time (escaped, without the secrets of the tool host, and measured): they are put in as they
+ * are. Only the rest of the message (the ID, `resultType`, `_meta`) is stringified and escaped
+ * here. `encodeMessage` takes the secrets out of the whole line again after.
+ *
+ * The text block holds no character that the escape changes: `json` has none, and its string
+ * form only adds quotes and backslashes. The fields of `result` keep their values; only their
+ * order differs (`content` and `structuredContent` come last).
+ */
+function toolResultLine(message: Message, secrets: readonly string[]): string | null {
+  const result = message.result;
+  if (!isObject(result)) return null;
+  const pre = preEncoded(result.structuredContent);
+  if (!pre) return null;
+  const content = result.content;
+  if (!Array.isArray(content) || content.length !== 1) return null;
+  const block = content[0];
+  if (!isObject(block) || Object.keys(block).length !== 2) return null;
+  if (block.type !== "text" || block.text !== pre.json) return null;
+  const { result: _result, ...envelope } = message;
+  const { content: _content, structuredContent: _structured, ...rest } = result;
+  const head = escapeJsonText(redact(JSON.stringify(envelope), secrets));
+  const others = escapeJsonText(redact(JSON.stringify(rest), secrets));
+  const fields = `"content":[{"type":"text","text":${pre.text}}],"structuredContent":${pre.json}`;
+  const body = others === "{}" ? `{${fields}}` : `${others.slice(0, -1)},${fields}}`;
+  return head === "{}" ? `{"result":${body}}` : `${head.slice(0, -1)},"result":${body}}`;
 }
