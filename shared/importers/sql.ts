@@ -19,7 +19,11 @@ import { dayStart } from "../day.ts";
  *   transaction. The count is exact or a little high, never low.
  * - Links: `INSERT … ON CONFLICT (domain_id, slug) DO NOTHING`. A link that exists, has the
  *   source `yourls-import`, and has the same destination is `matched`: only its
- *   `imported_click_offset` changes, and its `sort_clicks` moves by the same amount (Q52).
+ *   `imported_click_offset` and its `created_at` (the date in YOURLS) are set again, and its
+ *   `sort_clicks` moves by the change of the offset (Q52).
+ * - One import at a time: a links batch stops every other open run of the domain. Starting a
+ *   run stops nothing, so an open run stays open until another run really writes (or until
+ *   the first `clear` step, which the owner confirms).
  * - Totals go only to links of the domain with the source `yourls-import`, and only into the
  *   `imported` columns, with set semantics: a batch sent two times changes no number. The
  *   daily rollup never writes these columns, and the import never writes `clicks`,
@@ -64,6 +68,8 @@ export const ROWS = {
   newLink: 5,
   /** The offset of a matched link, and its `sort_clicks` with the index row. */
   changedOffset: 3,
+  /** The `created_at` of a matched link, and the index row of the links by date. */
+  changedCreated: 2,
   /** `write_usage` and the run row, for each call. */
   call: 2,
   /** A `settings` row (the table has an index on its primary key). */
@@ -300,17 +306,16 @@ export interface NewRun {
 }
 
 /**
- * Starts a run: every other open run of the domain stops (one import at a time), the run
- * row, and the YOURLS keyword numbers of the domain (Q54). The run row is the result of the
- * second statement.
+ * Starts a run: the run row, and the YOURLS keyword numbers of the domain (Q54). The run row
+ * is the result of the first statement.
+ *
+ * It does not stop another open run. A run with another fingerprint may need a `clear` that
+ * the owner has not confirmed yet, and until then the open run must stay as it is, so the
+ * owner can still go on with it. The first `clear` step stops the other runs, and so does
+ * the first links batch of a run (`stopOtherRunsStatement`).
  */
 export function startRunStatements(run: NewRun): SqlStatement[] {
   const out: SqlStatement[] = [
-    {
-      sql: `UPDATE import_runs SET status = 'stopped', updated_at = ?2
-        WHERE domain_id = ?1 AND status IN ('running', 'paused')`,
-      params: [run.domainId, run.now],
-    },
     {
       sql: `INSERT INTO import_runs (domain_id, kind, source, status, fingerprint, settings,
           report, links_total, totals_total, created_by, created_at, updated_at)
@@ -389,8 +394,32 @@ export function linkStateStatement(domainId: number, slugsJson: string): SqlStat
   };
 }
 
-/** The links of a batch that the batch makes, and the matched links whose offset changes. */
-export function linkPlanStatement(domainId: number, linksJson: string): SqlStatement {
+/** A link of the batch (`j`) that is `matched` with the link `l`. */
+const MATCHED = `l.source = 'yourls-import' AND l.deleted_at IS NULL
+      AND l.destination = json_extract(j.value, '$.destination')`;
+const OFFSET_CHANGES = `l.imported_click_offset <> CAST(json_extract(j.value, '$.offset') AS INTEGER)`;
+const CREATED_CHANGES = `l.created_at <> CAST(json_extract(j.value, '$.created_at') AS INTEGER)`;
+
+/** What a links batch changes: the numbers for `linkBatchRows`. */
+export interface LinkPlan {
+  /** Links that the batch makes. */
+  new_links: number;
+  /** Matched links whose offset changes. */
+  changed_links: number;
+  /** Matched links whose `created_at` changes. */
+  created_links: number;
+  /** Matched links with both changes (their link row is written one time). */
+  both_links: number;
+  /** Other open runs of the domain, which the batch stops. */
+  other_runs: number;
+}
+
+/** The links of a batch that the batch makes or changes, and the runs that it stops. */
+export function linkPlanStatement(
+  domainId: number,
+  runId: number,
+  linksJson: string,
+): SqlStatement {
   return {
     sql: `SELECT
         (SELECT COUNT(*) FROM json_each(?2) j
@@ -398,29 +427,55 @@ export function linkPlanStatement(domainId: number, linksJson: string): SqlState
             WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_links,
         (SELECT COUNT(*) FROM json_each(?2) j
           JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-          WHERE l.source = 'yourls-import' AND l.deleted_at IS NULL
-            AND l.destination = json_extract(j.value, '$.destination')
-            AND l.imported_click_offset <> CAST(json_extract(j.value, '$.offset') AS INTEGER))
-          AS changed_links`,
-    params: [domainId, linksJson],
+          WHERE ${MATCHED} AND ${OFFSET_CHANGES}) AS changed_links,
+        (SELECT COUNT(*) FROM json_each(?2) j
+          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+          WHERE ${MATCHED} AND ${CREATED_CHANGES}) AS created_links,
+        (SELECT COUNT(*) FROM json_each(?2) j
+          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+          WHERE ${MATCHED} AND ${OFFSET_CHANGES} AND ${CREATED_CHANGES}) AS both_links,
+        (SELECT COUNT(*) FROM import_runs r
+          WHERE r.domain_id = ?1 AND r.id <> ?3 AND r.status IN ('running', 'paused'))
+          AS other_runs`,
+    params: [domainId, linksJson, runId],
   };
 }
 
 /** The rows that a links batch writes, from `linkPlanStatement` and the domain's import. */
-export function linkBatchRows(plan: { new_links: number; changed_links: number }, holder: boolean) {
+export function linkBatchRows(plan: LinkPlan, holder: boolean) {
   return (
     ROWS.newLink * plan.new_links +
     ROWS.changedOffset * plan.changed_links +
+    ROWS.changedCreated * plan.created_links -
+    plan.both_links +
+    plan.other_runs +
     ROWS.call +
     (holder ? 0 : ROWS.setting)
   );
 }
 
 /**
+ * Stops every other open run of the domain: one import at a time. It is part of a links
+ * batch, after the gate. The gate has checked that the domain holds no other import, so no
+ * other run could write any more: its numbers are not in the domain, or it has the same
+ * fingerprint and this run goes on in its place.
+ */
+export function stopOtherRunsStatement(domainId: number, runId: number, now: number): SqlStatement {
+  return {
+    sql: `UPDATE import_runs SET status = 'stopped', updated_at = ?3
+      WHERE domain_id = ?1 AND id <> ?2 AND status IN ('running', 'paused')`,
+    params: [domainId, runId, now],
+  };
+}
+
+/**
  * The data statements of a links batch, in order: `sort_clicks` of the matched links moves
- * by the change of the offset (before the offset changes), the offset, the new links, and
- * the `link_totals` row of each new link (`sort_clicks` = the offset). An existing link
- * that is not matched does not change.
+ * by the change of the offset (before the offset changes), the offset and `created_at` of
+ * the matched links, the new links, and the `link_totals` row of each new link
+ * (`sort_clicks` = the offset). An existing link that is not matched does not change.
+ *
+ * `created_at` of a matched link is the date of the link in YOURLS, as this dry run read it.
+ * So a second import with the right MySQL time zone corrects the dates of the links.
  */
 export function linkWriteStatements(
   domainId: number,
@@ -428,9 +483,6 @@ export function linkWriteStatements(
   createdBy: number | null,
   now: number,
 ): SqlStatement[] {
-  const matched = `l.source = 'yourls-import' AND l.deleted_at IS NULL
-      AND l.destination = json_extract(j.value, '$.destination')
-      AND l.imported_click_offset <> CAST(json_extract(j.value, '$.offset') AS INTEGER)`;
   return [
     {
       sql: `UPDATE link_totals SET sort_clicks = sort_clicks + (
@@ -441,19 +493,22 @@ export function linkWriteStatements(
         WHERE domain_id = ?1 AND link_id IN (
           SELECT l.id FROM json_each(?2) j
           JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-          WHERE ${matched})`,
+          WHERE ${MATCHED} AND ${OFFSET_CHANGES})`,
       params: [domainId, linksJson],
     },
     {
       sql: `UPDATE links SET imported_click_offset = (
           SELECT CAST(json_extract(j.value, '$.offset') AS INTEGER) FROM json_each(?2) j
+          WHERE json_extract(j.value, '$.slug') = links.slug),
+          created_at = (
+          SELECT CAST(json_extract(j.value, '$.created_at') AS INTEGER) FROM json_each(?2) j
           WHERE json_extract(j.value, '$.slug') = links.slug)
         WHERE domain_id = ?1
           AND slug IN (SELECT json_extract(j.value, '$.slug') FROM json_each(?2) j)
           AND id IN (
             SELECT l.id FROM json_each(?2) j
             JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-            WHERE ${matched})`,
+            WHERE ${MATCHED} AND (${OFFSET_CHANGES} OR ${CREATED_CHANGES}))`,
       params: [domainId, linksJson],
     },
     {
@@ -507,6 +562,11 @@ export function linkStatus(
 // ---------------------------------------------------------------------------------------
 // Totals
 
+/** The link of a total row (`j`): a `yourls-import` link of this domain that is not deleted. */
+const TOTALS_LINK = `JOIN links l ON l.domain_id = ?1
+      AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
+      AND l.source = 'yourls-import' AND l.deleted_at IS NULL`;
+
 /**
  * The data statements of a totals batch: the `imported` columns of `daily_link_stats` and
  * `daily_dim_stats`, with set semantics. A row whose link is not a `yourls-import` link of
@@ -517,9 +577,7 @@ export function totalsWriteStatements(
   daysJson: string,
   dimsJson: string,
 ): SqlStatement[] {
-  const link = `JOIN links l ON l.domain_id = ?1
-      AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
-      AND l.source = 'yourls-import' AND l.deleted_at IS NULL`;
+  const link = TOTALS_LINK;
   return [
     {
       sql: `INSERT INTO daily_link_stats (domain_id, link_id, day, imported, imported_bots)
@@ -548,9 +606,42 @@ export function totalsWriteStatements(
   ];
 }
 
-/** The rows that a totals batch writes at most. */
-export function totalsBatchRows(rows: number, holder: boolean): number {
-  return rows + ROWS.call + (holder ? 0 : ROWS.setting);
+/**
+ * The rows of a totals batch that the batch changes: a row that is not stored yet, or that
+ * is stored with other numbers. A row that is stored as it is changes nothing (the write
+ * statements skip it), so it is not counted against the budget. So a batch that is sent
+ * again, and the same file imported again, cost only the rows of each call.
+ *
+ * ?2 is the day rows and ?3 the breakdown rows, as in `totalsWriteStatements`.
+ */
+export function totalsPlanStatement(
+  domainId: number,
+  daysJson: string,
+  dimsJson: string,
+): SqlStatement {
+  return {
+    sql: `SELECT
+        (SELECT COUNT(*) FROM json_each(?2) j ${TOTALS_LINK}
+          LEFT JOIN daily_link_stats s ON s.domain_id = ?1 AND s.link_id = l.id
+            AND s.day = CAST(json_extract(j.value, '$.day') AS INTEGER)
+          WHERE s.link_id IS NULL
+            OR s.imported <> CAST(json_extract(j.value, '$.imported') AS INTEGER)
+            OR s.imported_bots <> CAST(json_extract(j.value, '$.imported_bots') AS INTEGER))
+          AS days,
+        (SELECT COUNT(*) FROM json_each(?3) j ${TOTALS_LINK}
+          LEFT JOIN daily_dim_stats s ON s.domain_id = ?1 AND s.link_id = l.id
+            AND s.day = CAST(json_extract(j.value, '$.day') AS INTEGER)
+            AND s.dim = json_extract(j.value, '$.dim')
+            AND s.value = json_extract(j.value, '$.value')
+          WHERE s.link_id IS NULL
+            OR s.imported <> CAST(json_extract(j.value, '$.imported') AS INTEGER)) AS dims`,
+    params: [domainId, daysJson, dimsJson],
+  };
+}
+
+/** The rows that a totals batch writes, from `totalsPlanStatement` and the domain's import. */
+export function totalsBatchRows(plan: { days: number; dims: number }, holder: boolean): number {
+  return plan.days + plan.dims + ROWS.call + (holder ? 0 : ROWS.setting);
 }
 
 // ---------------------------------------------------------------------------------------

@@ -91,8 +91,13 @@ export interface LinkBatch {
 /** Totals by link ID. Only for links that are `created` or `matched`. */
 export interface TotalsBatch {
   index: number;
-  /** The position of the first row of the batch among all total rows that are sent. */
+  /**
+   * The position of the first row of the batch among the total rows of all links of the
+   * dump. The rows of a link that got no ID are counted, and they are not in the batch.
+   */
   start: number;
+  /** The position after the last row of the batch. The run's `totals_done` after the batch. */
+  end: number;
   days: DayTotal[];
   dims: DimTotal[];
 }
@@ -108,8 +113,8 @@ export interface ImportOptions {
   /** Totals batches that a run already wrote (resume). They are not sent again. */
   skipTotalsBatches?: number;
   /**
-   * Total rows that a run already wrote (resume, the run's `totals_done`). A batch that ends
-   * at or before this row is not sent again.
+   * Total rows that a run is past (resume, the run's `totals_done`). A batch that ends at or
+   * before this position is not sent again.
    */
   skipTotalsRows?: number;
 }

@@ -1,4 +1,5 @@
 import { dayOf, dayStart } from "../../shared/day.ts";
+import { totalsBatchProblem } from "../../shared/importers/batches.ts";
 import {
   CLEAR_ROWS_PER_STEP,
   CLEAR_TABLES,
@@ -20,6 +21,7 @@ import {
   gateProblem,
   gateStatement,
   holderStatement,
+  type LinkPlan,
   type LinkRowJson,
   type LinkStateRow,
   linkBatchRows,
@@ -37,7 +39,9 @@ import {
   type SqlParam,
   type SqlStatement,
   startRunStatements,
+  stopOtherRunsStatement,
   totalsBatchRows,
+  totalsPlanStatement,
   totalsWriteStatements,
   usageStatement,
 } from "../../shared/importers/sql.ts";
@@ -152,7 +156,7 @@ export async function pauseRun(ctx: StepContext): Promise<void> {
 /** Starts a run. Returns the new run row. */
 export async function startRun(db: D1Database, run: NewRun): Promise<ImportRunRow> {
   const results = await db.batch<ImportRunRow>(startRunStatements(run).map((s) => prep(db, s)));
-  const row = results[1]?.results[0];
+  const row = results[0]?.results[0];
   if (!row) throw new Error("The import run was not saved.");
   return row;
 }
@@ -174,10 +178,10 @@ export async function writeLinkBatch(
   const slugsJson = JSON.stringify(links.map((l) => l.slug));
   const [stateResult, planResult] = await ctx.db.batch([
     prep(ctx.db, runStateStatement(scopeOf(ctx))),
-    prep(ctx.db, linkPlanStatement(ctx.domainId, linksJson)),
+    prep(ctx.db, linkPlanStatement(ctx.domainId, ctx.runId, linksJson)),
   ]);
   const state = stateResult?.results[0] as RunStateRow | undefined;
-  const plan = planResult?.results[0] as { new_links: number; changed_links: number } | undefined;
+  const plan = planResult?.results[0] as LinkPlan | undefined;
   if (!state || !plan) throw new Error("The import state was not read.");
   const rows = linkBatchRows(plan, state.holder !== null);
   check(ctx, state, rows, "write");
@@ -192,6 +196,7 @@ export async function writeLinkBatch(
     linkStateStatement(ctx.domainId, slugsJson),
     ...linkWriteStatements(ctx.domainId, linksJson, createdBy, ctx.now),
     holderStatement(ctx.domainId, ctx.runId),
+    stopOtherRunsStatement(ctx.domainId, ctx.runId, ctx.now),
     linkStateStatement(ctx.domainId, slugsJson),
   ];
   const results = await guardedBatch(ctx, rows, "write", statements);
@@ -205,15 +210,31 @@ export async function writeLinkBatch(
 // ---------------------------------------------------------------------------------------
 // Totals
 
-/** Writes one batch of total rows, by link ID. `totalsEnd` is the position after the batch. */
+/** A totals batch that the write step does not take: a day out of range, or a row two times. */
+export class TotalsBatchError extends RangeError {}
+
+/**
+ * Writes one batch of total rows, by link ID. `totalsEnd` is the position after the batch.
+ * Only the rows that change are counted against the budget (`totalsPlanStatement`).
+ */
 export async function writeTotalsBatch(
   ctx: StepContext,
   days: DayTotal[],
   dims: DimTotal[],
   totalsEnd: number,
 ): Promise<void> {
-  const state = await readRunState(ctx);
-  const rows = totalsBatchRows(days.length + dims.length, state.holder !== null);
+  const problem = totalsBatchProblem(days, dims, dayOf(ctx.now) + 1);
+  if (problem) throw new TotalsBatchError(`${problem} Nothing of this batch was written.`);
+  const daysJson = JSON.stringify(days);
+  const dimsJson = JSON.stringify(dims);
+  const [stateResult, planResult] = await ctx.db.batch([
+    prep(ctx.db, runStateStatement(scopeOf(ctx))),
+    prep(ctx.db, totalsPlanStatement(ctx.domainId, daysJson, dimsJson)),
+  ]);
+  const state = stateResult?.results[0] as RunStateRow | undefined;
+  const plan = planResult?.results[0] as { days: number; dims: number } | undefined;
+  if (!state || !plan) throw new Error("The import state was not read.");
+  const rows = totalsBatchRows(plan, state.holder !== null);
   check(ctx, state, rows, "write");
   await guardedBatch(ctx, rows, "write", [
     progressStatement(ctx.domainId, ctx.runId, {
@@ -222,7 +243,7 @@ export async function writeTotalsBatch(
       totalsEnd,
       status: "running",
     }),
-    ...totalsWriteStatements(ctx.domainId, JSON.stringify(days), JSON.stringify(dims)),
+    ...totalsWriteStatements(ctx.domainId, daysJson, dimsJson),
     holderStatement(ctx.domainId, ctx.runId),
   ]);
 }
@@ -292,7 +313,8 @@ export async function finishStep(
   const state = stateResult?.results[0] as RunStateRow | undefined;
   const plan = planResult?.results[0] as { rows: number } | undefined;
   if (!state || !plan) throw new Error("The import state was not read.");
-  const rows = plan.rows + ROWS.event + ROWS.call + (state.holder !== null ? 0 : ROWS.setting);
+  // The run row is written two times in this batch: its counters, and `done`.
+  const rows = plan.rows + ROWS.event + ROWS.call + 1 + (state.holder !== null ? 0 : ROWS.setting);
   check(ctx, state, rows, "write");
   await guardedBatch(ctx, rows, "write", [
     progressStatement(ctx.domainId, ctx.runId, { rows, now: ctx.now }),

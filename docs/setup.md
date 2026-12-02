@@ -549,6 +549,8 @@ mysqldump --single-transaction --no-tablespaces --default-character-set=utf8mb4 
   -u USER -p DATABASE yourls_url yourls_log yourls_options > yourls.sql
 ```
 
+Dump one database only, and keep the whole file. The dry run refuses a file that is cut off, and a file with the YOURLS tables of two databases.
+
 Then find the time zone of the YOURLS database:
 
 ```sh
@@ -575,7 +577,7 @@ Read the report:
 
 - **Needs a decision**: slugs that are reserved paths (for example `admin`), and slugs with characters that CLCK does not allow. Choose **Skip these** or **Rename with a -1 suffix**. On a domain that is not case-sensitive, two keywords that are the same in lowercase (for example `Abc` and `abc`) need a choice too: choose the keyword that keeps the slug. To import both, make the domain case-sensitive in **Domains and API** before it has links.
 - Destinations that are not `http` or `https` are skipped. A slug that is already a CLCK link keeps the CLCK link, and it gets no imported clicks.
-- **Dates and times**: check that the times in UTC are right. A wrong MySQL time zone moves the date of every link.
+- **Dates and times**: check that the times in UTC are right. A wrong MySQL time zone moves the date of every link. The report counts the times that cannot be read, and the times before 1970 or later than tomorrow. A link with such a date gets the date of its first click, or today. A click with such a time is not in the daily totals. It stays in the click count of its link.
 - **Active YOURLS plugins**: what CLCK does instead of each plugin.
 
 After you change a choice or a setting, select **Run the dry run again**. **Download dry-run report (CSV)** saves the report with one line for each link.
@@ -589,9 +591,11 @@ Select **Import**. The admin asks you to sign in again when your sign-in is olde
 - Slugs that YOURLS gave out before (below `next_id`) and that are no longer links are never given to a new link.
 - The import writes inside the write budget of the day (see [Plan limits](#plan-limits)). On the Free plan, a large import takes more than one day. When the limit of the day is reached, the screen says so. After 00:00 UTC, open **Import**, choose the same file with the same settings, run the dry run, and select **Resume the import**.
 
-The import is safe to run again. Links are matched on the domain and the slug, and the numbers are set, not added. A second import of the same file changes nothing.
+The import is safe to run again. Links are matched on the domain and the slug, and the numbers are set, not added. A second import of the same file changes nothing, and it uses almost none of the write budget.
 
-An import of another file, or of the same file with other settings, first removes the imported clicks of the earlier import. You type the domain name to confirm.
+If the dates of the links are wrong after an import, the MySQL time zone was wrong. Import the same file again with the right MySQL time zone. The import sets the dates of the imported links again. It does not remove the imported clicks.
+
+An import of another file, or of the same file with other settings (the table prefix, `YOURLS_URL_CONVERT`, the PHP time zone, the breakdowns, or a choice of the report), first removes the imported clicks of the earlier import. You type the domain name to confirm. If you cancel, nothing changes, and an import that is not finished can still go on.
 
 ### 4. Verify and cut over
 

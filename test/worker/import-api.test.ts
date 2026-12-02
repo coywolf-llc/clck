@@ -159,7 +159,7 @@ class Client {
       settings: { ...s, maxRowsPerDay },
       report: dry.report,
       linksTotal: dry.report.counts.create + dry.report.counts.rename + dry.report.counts.match,
-      totalsTotal: dry.report.counts.dayRows + dry.report.counts.dimRows,
+      totalsTotal: dry.totalsTotal,
     });
   }
 
@@ -176,6 +176,7 @@ class Client {
       writeTotals: async (batch: TotalsBatch): Promise<void> => {
         const res = await this.call("POST", `/runs/${runId}/totals`, {
           start: batch.start,
+          end: batch.end,
           days: batch.days,
           dims: batch.dims,
         });
@@ -781,9 +782,28 @@ describe("YOURLS import through the admin API", () => {
     const again = await client.start(dry, fp, s);
     expect(again.status).toBe(200);
     expect(await again.json()).toMatchObject({ resumed: true, run: { id: run.id } });
-    // A run with another file stops the open run: one import at a time.
+    // A run with another file does not stop the open run when it starts. The run that
+    // writes first stops the other: one import at a time.
     const other = await client.call("POST", "/runs", minimalStart("e".repeat(64)));
     expect(other.status).toBe(201);
+    const otherRun = ((await other.json()) as { run: RunView }).run;
+    expect(await one("SELECT status FROM import_runs WHERE id = ?", run.id)).toEqual({
+      status: "running",
+    });
+    const wrote = await client.call("POST", `/runs/${otherRun.id}/links`, {
+      start: 0,
+      links: [
+        {
+          slug: "first",
+          destination: "https://example.com/first",
+          title: null,
+          utm: null,
+          created_at: Date.UTC(2026, 0, 1),
+          imported_click_offset: 0,
+        },
+      ],
+    });
+    expect(wrote.status).toBe(200);
     expect(await one("SELECT status FROM import_runs WHERE id = ?", run.id)).toEqual({
       status: "stopped",
     });
@@ -805,6 +825,245 @@ describe("YOURLS import through the admin API", () => {
     expect(
       (await rows("SELECT target FROM auth_events WHERE type = 'import_started'")).length,
     ).toBe(2);
+  });
+
+  it("keeps a paused import when another import starts and its removal is not confirmed", async () => {
+    const client = new Client(owner.cookie, primaryId);
+    const s = settings();
+    // Import A stops after its links: the domain holds it, and it is open.
+    const a = await client.dryRun(BASIC, s);
+    const startedA = (await (await client.start(a.dry, a.fp, s)).json()) as { run: RunView };
+    const stopAtTotals: ImportWriter = {
+      writeLinks: client.writer(startedA.run.id).writeLinks,
+      writeTotals: async () => {
+        throw new Error("stop");
+      },
+    };
+    await expect(writeImport(a.dry, stopAtTotals)).rejects.toThrow("stop");
+    const before = await snapshot(primaryId);
+
+    // Import B (other settings) starts. It needs a removal first. The owner cancels.
+    const other = settings({ phpTimeZone: "America/Chicago" });
+    const b = await client.dryRun(BASIC, other);
+    const startedB = await client.start(b.dry, b.fp, other);
+    expect(startedB.status).toBe(201);
+    const bodyB = (await startedB.json()) as { run: RunView; needsClear: boolean };
+    expect(bodyB.needsClear).toBe(true);
+    const statuses = () =>
+      rows<{ id: number; status: string }>("SELECT id, status FROM import_runs ORDER BY id");
+    expect(await statuses()).toEqual([
+      { id: startedA.run.id, status: "running" },
+      { id: bodyB.run.id, status: "running" },
+    ]);
+    expect(await snapshot(primaryId)).toBe(before);
+
+    // The same file as A again: run A goes on, with no removal and no second charge.
+    const again = await client.start(a.dry, a.fp, s);
+    expect(again.status).toBe(200);
+    const resumed = (await again.json()) as { run: RunView; needsClear: boolean; resumed: boolean };
+    expect(resumed).toMatchObject({
+      resumed: true,
+      needsClear: false,
+      run: { id: startedA.run.id },
+    });
+    await writeImport(a.dry, client.writer(resumed.run.id), {
+      skipTotalsRows: resumed.run.totalsDone,
+    });
+    expect((await client.finish(resumed.run.id)).status).toBe(200);
+    // Run A wrote, so run B is stopped.
+    expect(await statuses()).toEqual([
+      { id: startedA.run.id, status: "done" },
+      { id: bodyB.run.id, status: "stopped" },
+    ]);
+    expect((await sums(primaryId)).days).toBe(a.dry.report.counts.logRowsImported);
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
+  it("charges only the rows that change when the same file is imported again", async () => {
+    const meter = writeMeter(env.DB);
+    const client = new Client(owner.cookie, primaryId, { DB: meter.db });
+    const first = await client.importAll(BASIC, settings());
+    const totalRows = first.dry.report.counts.dayRows + first.dry.report.counts.dimRows;
+    expect(totalRows).toBeGreaterThan(10);
+    const rowsOf = async (id: number) =>
+      (await one<{ rows_written: number }>("SELECT rows_written FROM import_runs WHERE id = ?", id))
+        .rows_written;
+    expect(await rowsOf(first.run.id)).toBeGreaterThan(totalRows);
+    const written = meter.written;
+    const batches = meter.batches;
+    const second = await client.importAll(BASIC, settings());
+    const counted = await rowsOf(second.run.id);
+    // No total row changes, so none is charged: only the rows of each call and the event.
+    expect(counted).toBeLessThan(totalRows);
+    expect(counted).toBeGreaterThanOrEqual(meter.written - written);
+    expect(counted - (meter.written - written)).toBeLessThanOrEqual(2 * (meter.batches - batches));
+  });
+
+  it("goes on after a pause with every click total, also when a link was deleted meanwhile", async () => {
+    // 3 links with 400 days each: 1,200 day rows and 2,400 breakdown rows, in 4 batches.
+    const url: string[] = [];
+    const log: string[] = [];
+    let id = 1;
+    for (const k of ["aaa", "bbb", "ccc"]) {
+      url.push(`('${k}','https://${k}.example/','${k}','2020-01-01 00:00:00','192.0.2.1',400)`);
+      for (let d = 0; d < 400; d++) {
+        const day = new Date(Date.UTC(2020, 0, 1 + d)).toISOString().slice(0, 10);
+        log.push(
+          `(${id++},'${day} 10:00:00','${k}','https://ref.example/','Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36','192.0.2.2','US')`,
+        );
+      }
+    }
+    const dump =
+      "CREATE TABLE `yourls_url` (`keyword` varchar(100),`url` text,`title` text,`timestamp` timestamp,`ip` varchar(41),`clicks` int);\n" +
+      "CREATE TABLE `yourls_log` (`click_id` int,`click_time` datetime,`shorturl` varchar(100),`referrer` varchar(200),`user_agent` varchar(255),`ip_address` varchar(41),`country_code` char(2));\n" +
+      `INSERT INTO \`yourls_url\` VALUES ${url.join(",")};\nINSERT INTO \`yourls_log\` VALUES ${log.join(",")};\n`;
+    const client = new Client(owner.cookie, primaryId);
+    const s = settings();
+    const first = await client.dryRun(dump, s);
+    expect(first.dry.report.blockers).toEqual([]);
+    const run = ((await (await client.start(first.dry, first.fp, s)).json()) as { run: RunView })
+      .run;
+    // The run stops after 2 batches of totals.
+    let left = 2;
+    const real = client.writer(run.id);
+    await expect(
+      writeImport(first.dry, {
+        writeLinks: real.writeLinks,
+        writeTotals: async (batch) => {
+          if (left-- <= 0) throw new Error("stop");
+          await real.writeTotals(batch);
+        },
+      }),
+    ).rejects.toThrow("stop");
+    // The owner deletes the first link during the pause.
+    await env.DB.prepare("UPDATE links SET deleted_at = ?1 WHERE domain_id = ?2 AND slug = 'aaa'")
+      .bind(Date.now(), primaryId)
+      .run();
+
+    const second = await client.dryRun(dump, s);
+    expect(second.fp).toBe(first.fp);
+    const again = (await (await client.start(second.dry, second.fp, s)).json()) as {
+      run: RunView;
+      resumed: boolean;
+    };
+    expect(again).toMatchObject({ resumed: true, run: { id: run.id, totalsDone: 2000 } });
+    const summary = await writeImport(second.dry, client.writer(run.id), {
+      skipTotalsRows: again.run.totalsDone,
+    });
+    // The second dry run knows that the slug is taken: the link is kept and not sent.
+    expect(second.dry.report.counts).toMatchObject({ match: 2, keep: 1 });
+    expect(summary.links).toMatchObject({ matched: 2, kept: 0 });
+    expect((await client.finish(run.id)).status).toBe(200);
+    const stored = await rows<{ slug: string; days: number; clicks: number }>(
+      `SELECT l.slug, COUNT(*) AS days, SUM(s.imported) AS clicks FROM daily_link_stats s
+       JOIN links l ON l.domain_id = s.domain_id AND l.id = s.link_id
+       WHERE s.domain_id = ?1 AND l.slug IN ('bbb', 'ccc') GROUP BY l.slug ORDER BY l.slug`,
+      primaryId,
+    );
+    expect(stored).toEqual([
+      { slug: "bbb", days: 400, clicks: 400 },
+      { slug: "ccc", days: 400, clicks: 400 },
+    ]);
+    expect(
+      await one("SELECT status, totals_done, totals_total FROM import_runs WHERE id = ?", run.id),
+    ).toEqual({ status: "done", totals_done: 3600, totals_total: 3600 });
+    expect(await sortClicksErrors()).toEqual([]);
+    expect(await orphanRows()).toEqual([]);
+  });
+
+  it("imports a dump with a link date in the future and click times out of range", async () => {
+    const dump =
+      "CREATE TABLE `yourls_url` (`keyword` varchar(100),`url` text,`title` text,`timestamp` timestamp,`ip` varchar(41),`clicks` int);\n" +
+      "CREATE TABLE `yourls_log` (`click_id` int,`click_time` datetime,`shorturl` varchar(100),`referrer` varchar(200),`user_agent` varchar(255),`ip_address` varchar(41),`country_code` char(2));\n" +
+      "INSERT INTO `yourls_url` VALUES ('aaa','https://a.example/','A','2931-01-01 00:00:00','192.0.2.1',7),('bbb','https://b.example/','B','2020-01-01 00:00:00','192.0.2.2',3);\n" +
+      "INSERT INTO `yourls_log` VALUES (1,'2931-05-05 10:00:00','bbb','direct','Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/537.36','192.0.2.3','US'),(2,'1969-05-05 10:00:00','bbb','direct','Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/537.36','192.0.2.3','US'),(3,'2021-05-05 10:00:00','bbb','direct','Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/537.36','192.0.2.3','US');\n";
+    const client = new Client(owner.cookie, primaryId);
+    const before = Date.now();
+    const { dry, run } = await client.importAll(dump, settings());
+    // The dry run says what it did with these times, before anything is written.
+    expect(dry.report.time.invalid).toEqual({ timestamp: 1, clickTime: 2 });
+    expect(await one("SELECT status FROM import_runs WHERE id = ?", run.id)).toEqual({
+      status: "done",
+    });
+    const links = await rows<{ slug: string; created_at: number; imported_click_offset: number }>(
+      "SELECT slug, created_at, imported_click_offset FROM links WHERE domain_id = ? ORDER BY slug",
+      primaryId,
+    );
+    expect(links.map((l) => [l.slug, l.imported_click_offset])).toEqual([
+      ["aaa", 7],
+      ["bbb", 2],
+    ]);
+    expect(links[0]?.created_at).toBeGreaterThanOrEqual(before);
+    expect(links[0]?.created_at).toBeLessThanOrEqual(Date.now());
+    expect(
+      await rows("SELECT day, imported FROM daily_link_stats WHERE domain_id = ?", primaryId),
+    ).toEqual([{ day: dayOf(Date.UTC(2021, 4, 5)), imported: 1 }]);
+    // The write step itself takes no day out of range, and no row two times.
+    const linkId = (await one<{ id: number }>("SELECT id FROM links WHERE slug = 'bbb'")).id;
+    const row = (day: number) => ({ link: linkId, day, imported: 1, imported_bots: 0 });
+    for (const days of [[row(-1)], [row(dayOf(Date.now()) + 2)], [row(5), row(5)]]) {
+      const res = await client.call("POST", `/runs/${run.id}/totals`, { start: 0, days, dims: [] });
+      expect(res.status).toBe(400);
+    }
+  });
+
+  it("sets the link dates again when the same file is imported with another MySQL time zone", async () => {
+    const meter = writeMeter(env.DB);
+    const client = new Client(owner.cookie, primaryId, { DB: meter.db });
+    const first = await client.importAll(BASIC, settings({ mysqlTimeZone: "UTC" }));
+    const totals = async () =>
+      JSON.stringify(
+        await rows(
+          "SELECT link_id, day, imported, imported_bots FROM daily_link_stats WHERE domain_id = ? ORDER BY 1, 2",
+          primaryId,
+        ),
+      );
+    const before = await totals();
+    const dates = async () =>
+      new Map(
+        (
+          await rows<{ slug: string; created_at: number }>(
+            "SELECT slug, created_at FROM links WHERE domain_id = ?",
+            primaryId,
+          )
+        ).map((l) => [l.slug, l.created_at]),
+      );
+    const old = await dates();
+    const written = meter.written;
+    const batches = meter.batches;
+
+    const chicago = settings({ mysqlTimeZone: "America/Chicago" });
+    const { dry, fp } = await client.dryRun(BASIC, chicago);
+    expect(fp).toBe(first.fp);
+    const started = await client.start(dry, fp, chicago);
+    expect(started.status).toBe(201);
+    const { run, needsClear } = (await started.json()) as { run: RunView; needsClear: boolean };
+    // The same import: no removal of the imported clicks.
+    expect(needsClear).toBe(false);
+    const summary = await writeImport(dry, client.writer(run.id));
+    expect((await client.finish(run.id)).status).toBe(200);
+    expect(summary.links.created).toBe(0);
+    expect(summary.links.matched).toBe(first.summary.links.created);
+    const now = await dates();
+    let moved = 0;
+    for (const link of dry.links) {
+      if (link.slug === null || link.action !== "match") continue;
+      expect(now.get(link.slug), link.slug).toBe(link.createdAt);
+      if (old.get(link.slug) !== link.createdAt) moved += 1;
+    }
+    expect(moved).toBeGreaterThan(0);
+    expect(await totals()).toBe(before);
+    expect(await sortClicksErrors()).toEqual([]);
+    // The changed rows are counted: exact or a little high.
+    const counted = (
+      await one<{ rows_written: number }>(
+        "SELECT rows_written FROM import_runs WHERE id = ?",
+        run.id,
+      )
+    ).rows_written;
+    expect(counted).toBeGreaterThanOrEqual(meter.written - written);
+    expect(counted - (meter.written - written)).toBeLessThanOrEqual(2 * (meter.batches - batches));
+    expect(meter.written - written).toBeGreaterThanOrEqual(2 * moved);
   });
 
   it("sends no IP address and no user agent of the dump in any request", async () => {

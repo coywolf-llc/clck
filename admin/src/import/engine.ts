@@ -37,7 +37,7 @@ export interface DryRunDone {
   fingerprint: string;
   /** Every group, not only the first 200 of the report. */
   collisions: CollisionGroup[];
-  /** Links that the import sends (create, rename, match), and their total rows. */
+  /** Links that the import sends (create, rename, match), and the total rows of the dump. */
   linksTotal: number;
   totalsTotal: number;
   fileName: string;
@@ -70,7 +70,7 @@ export interface WriteFailure {
 
 export type WriteRequest =
   | { kind: "links"; start: number; links: ImportLink[] }
-  | { kind: "totals"; start: number; days: DayTotal[]; dims: DimTotal[] };
+  | { kind: "totals"; start: number; end: number; days: DayTotal[]; dims: DimTotal[] };
 
 export type FromWorker =
   | { type: "progress"; read: number; total: number }
@@ -180,7 +180,7 @@ export function createEngine(post: (message: FromWorker) => void) {
               fingerprint,
               collisions: collisionGroups(result, message.caseSensitive),
               linksTotal: c.create + c.rename + c.match,
-              totalsTotal: c.dayRows + c.dimRows,
+              totalsTotal: result.totalsTotal,
               fileName: message.fileName,
               fileSize: file.size,
             },
@@ -207,6 +207,7 @@ export function createEngine(post: (message: FromWorker) => void) {
                 await write({
                   kind: "totals",
                   start: batch.start,
+                  end: batch.end,
                   days: batch.days,
                   dims: batch.dims,
                 });

@@ -100,3 +100,30 @@ export function* totalsBatches(
   }
   if (rows > 0) yield batch;
 }
+
+/**
+ * A problem with the rows of a totals batch, or null. The write step (src/importers/write.ts)
+ * checks every batch with it, in the admin and on the command line:
+ * - A day is a whole number from 0 (1970-01-01) to `maxDay` (tomorrow, in UTC).
+ * - No row is in the batch two times. The rows that a batch changes are counted before it
+ *   runs, and two rows with the same key would be counted wrong.
+ */
+export function totalsBatchProblem(
+  days: readonly DayTotal[],
+  dims: readonly DimTotal[],
+  maxDay: number,
+): string | null {
+  const keys = new Set<string>();
+  for (const row of [...days, ...dims]) {
+    if (!Number.isSafeInteger(row.day) || row.day < 0 || row.day > maxDay) {
+      return "A click total has a day before 1970 or after tomorrow.";
+    }
+    const key =
+      "dim" in row
+        ? JSON.stringify([row.link, row.day, row.dim, row.value])
+        : JSON.stringify([row.link, row.day]);
+    if (keys.has(key)) return "A click total is in the batch two times.";
+    keys.add(key);
+  }
+  return null;
+}

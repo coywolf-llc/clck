@@ -146,7 +146,12 @@ export function yourlsTableSpecs(prefix: string): Record<string, TableSpec> {
   };
 }
 
-/** The settings that change the numbers of an import, for its fingerprint. */
+/**
+ * The settings that change the click totals of an import, for its fingerprint. The MySQL
+ * time zone is not one of them: it only sets the dates of the links, and a matched link gets
+ * its date again. So a second run with the right MySQL time zone is the same import, and it
+ * does not need the imported clicks removed first.
+ */
 export function fingerprintSettings(settings: YourlsSettings, context: ImportContext): unknown {
   return {
     importer: "yourls",
@@ -154,7 +159,6 @@ export function fingerprintSettings(settings: YourlsSettings, context: ImportCon
     prefix: settings.prefix,
     convert: settings.convert,
     phpTimeZone: settings.phpTimeZone,
-    mysqlTimeZone: settings.mysqlTimeZone,
     dims: settings.dims,
     choices: settings.choices ?? {},
     caseSensitive: context.caseSensitive,
@@ -167,6 +171,12 @@ export interface YourlsDryRun {
   links: PlannedLink[];
   /** The click totals. Read by `writeImport()`. */
   totals: ClickAggregator;
+  /**
+   * The total rows of every link of the dump, also of a link that is skipped or kept: the
+   * positions that `writeImport()` counts, and the `totals_total` of a run. It depends only
+   * on the dump and the settings of the fingerprint, not on the links of the domain.
+   */
+  totalsTotal: number;
 }
 
 interface UrlEntry {
@@ -182,6 +192,7 @@ interface UrlEntry {
 }
 
 const SAMPLES = 5;
+const DAY_MS = 86_400_000;
 
 function text(row: Record<string, SqlValue>, key: string): string | null {
   const v = row[key];
@@ -226,6 +237,12 @@ export async function dryRun(
   let logRows = 0;
   let logBadTime = 0;
   let logAtClockChange = 0;
+  /**
+   * A time that CLCK can store: from 1970 to one day after the run. The write step takes no
+   * other time, in the admin and on the command line. A time outside it (a broken clock, a
+   * wrong value in the dump) is read as a time that cannot be read, and the report counts it.
+   */
+  const inRange = (ms: number) => ms >= 0 && ms <= context.now + DAY_MS;
 
   // A hostile dump can have a problem on every line: keep the first ones, count the rest.
   let problemCount = 0;
@@ -254,7 +271,9 @@ export async function dryRun(
     // values are in the zone of the server, as YOURLS wrote them.
     const dumpZone = dumpZoneText === null ? null : TimeZone.parse(dumpZoneText);
     if (dumpZone) dumpZoneOfUrl ??= dumpZoneText;
-    const time = readUrlTimestamp(timestampDump, dumpZone, mysql, phpZone);
+    const asRead = readUrlTimestamp(timestampDump, dumpZone, mysql, phpZone);
+    const time =
+      typeof asRead === "object" && asRead !== null && !inRange(asRead.ms) ? null : asRead;
     entries.push({
       keyword,
       destination,
@@ -266,7 +285,7 @@ export async function dryRun(
       counter: parseCounter(text(row, "clicks")),
     });
     if (samples.url.length < SAMPLES) {
-      const read = typeof time === "object" && time !== null ? time : null;
+      const read = typeof asRead === "object" && asRead !== null ? asRead : null;
       samples.url.push({
         keyword,
         dump: timestampDump,
@@ -279,15 +298,18 @@ export async function dryRun(
   const onLog = (row: Record<string, SqlValue>) => {
     logRows += 1;
     const keyword = text(row, "shorturl") ?? "";
-    const time = readClickTime(text(row, "click_time"), phpZone);
+    const asRead = readClickTime(text(row, "click_time"), phpZone);
     if (samples.log.length < SAMPLES) {
       samples.log.push({
         keyword,
         dump: text(row, "click_time"),
-        read: time?.asRead ?? null,
-        utc: time ? new Date(time.ms).toISOString() : null,
+        read: asRead?.asRead ?? null,
+        utc: asRead ? new Date(asRead.ms).toISOString() : null,
       });
     }
+    // A click with a time out of range is not a click total. The counter of its link still
+    // has it, so it stays in the starting number of the link.
+    const time = asRead && inRange(asRead.ms) ? asRead : null;
     if (!time) {
       logBadTime += 1;
       return;
@@ -357,7 +379,12 @@ export async function dryRun(
     blockers: [...blockers],
     rowsPerDay: limits.rowsPerDay ?? DEFAULT_ROWS_PER_DAY,
   });
-  return { report, links: plan.links, totals: aggregator };
+  let totalsTotal = 0;
+  for (const link of plan.links) {
+    const totals = aggregator.totals(link.keyword, 0);
+    totalsTotal += totals.days.length + totals.dims.length;
+  }
+  return { report, links: plan.links, totals: aggregator, totalsTotal };
 }
 
 interface CollisionGroup {
@@ -744,6 +771,13 @@ function importLink(link: PlannedLink): ImportLink {
  * dry run with a blocker. A batch that the run already wrote is skipped with
  * `skipTotalsBatches` or `skipTotalsRows` (links are sent again: the writer finds them as
  * `matched`).
+ *
+ * The position of a total row (`start` and `end` of a batch, and `skipTotalsRows`) counts the
+ * rows of every link of the dump, in the order of the dump: also of a link that is skipped
+ * or kept, and of a link that the writer does not report as `created` or `matched`. So the
+ * position of a row is the same in every run of the same dump and settings, whatever happened
+ * to a link of the domain between two runs. The rows of a link without an ID are counted and
+ * not sent.
  */
 export async function writeImport(
   dry: YourlsDryRun,
@@ -782,19 +816,25 @@ export async function writeImport(
 
   const skip = options.skipTotalsBatches ?? 0;
   const skipRows = options.skipTotalsRows ?? 0;
+  // 0 is never the ID of a link: the rows of a link without an ID.
+  const NO_LINK = 0;
   const linkTotals = function* () {
-    for (const link of planned) {
-      const id = ids.get(link.slug as string);
-      if (id !== undefined) yield dry.totals.totals(link.keyword, id);
+    for (const link of dry.links) {
+      const id = imported(link) ? ids.get(link.slug as string) : undefined;
+      yield dry.totals.totals(link.keyword, id ?? NO_LINK);
     }
   };
   for (const batch of totalsBatches(linkTotals())) {
     const index = summary.totalsBatches;
     const start = summary.totalsRows;
+    const end = start + batch.days.length + batch.dims.length;
     summary.totalsBatches += 1;
-    summary.totalsRows += batch.days.length + batch.dims.length;
-    if (index < skip || summary.totalsRows <= skipRows) continue;
-    await writer.writeTotals({ index, start, days: batch.days, dims: batch.dims });
+    summary.totalsRows = end;
+    if (index < skip || end <= skipRows) continue;
+    const days = batch.days.filter((d) => d.link !== NO_LINK);
+    const dims = batch.dims.filter((d) => d.link !== NO_LINK);
+    if (days.length + dims.length === 0) continue;
+    await writer.writeTotals({ index, start, end, days, dims });
     summary.totalsBatchesSent += 1;
   }
   return summary;

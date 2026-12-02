@@ -486,7 +486,8 @@ export function printReport(io, report) {
     p(`  Rows of links that are skipped or kept: ${n(c.logRowsNotImported)}`);
   if (c.logRowsOrphan > 0)
     p(`  Rows for keywords that are not in the url table: ${n(c.logRowsOrphan)}`);
-  if (c.logRowsBadTime > 0) p(`  Rows with a time that cannot be read: ${n(c.logRowsBadTime)}`);
+  if (c.logRowsBadTime > 0)
+    p(`  Rows with a time that cannot be read or is out of range: ${n(c.logRowsBadTime)}`);
   p(
     `Days with clicks: ${n(r.span.days)}${r.span.first ? `, from ${r.span.first} to ${r.span.last}` : ""}. Click total rows: ${n(c.dayRows)} for days and ${n(c.dimRows)} for breakdowns.`,
   );
@@ -518,7 +519,7 @@ export function printReport(io, report) {
   }
   if (t.invalid.timestamp + t.invalid.clickTime > 0) {
     p(
-      `  Times that cannot be read: ${n(t.invalid.timestamp)} link dates, ${n(t.invalid.clickTime)} click times.`,
+      `  Times that cannot be read, or that are before 1970 or later than tomorrow: ${n(t.invalid.timestamp)} link dates, ${n(t.invalid.clickTime)} click times. Such a link gets the date of its first click, or today. Such a click is not in the daily totals. It stays in the click count of its link.`,
     );
   }
 
@@ -874,7 +875,7 @@ export async function runImport(argv, deps) {
         settingsJson: JSON.stringify(runSettings(settings, o.maxRows)),
         reportJson: JSON.stringify(runReport(report)),
         linksTotal: c.create + c.rename + c.match,
-        totalsTotal: c.dayRows + c.dimRows,
+        totalsTotal: dry.totalsTotal,
         createdBy: null,
         now: now(),
         nextId: report.sequential.nextId,
@@ -916,7 +917,7 @@ export async function runImport(argv, deps) {
     let linkBatches = 0;
     let totalsBatches = 0;
     const linksTotal = c.create + c.rename + c.match;
-    const totalsTotal = c.dayRows + c.dimRows;
+    const totalsTotal = dry.totalsTotal;
     const writer = {
       async writeLinks(batch) {
         const results = await writeCheckedLinks(
@@ -936,7 +937,7 @@ export async function runImport(argv, deps) {
         return results;
       },
       async writeTotals(batch) {
-        const end = batch.start + batch.days.length + batch.dims.length;
+        const end = batch.end;
         await writeTotalsBatch(step(), batch.days, batch.dims, end);
         totalsBatches += 1;
         if (totalsBatches % PROGRESS_EVERY === 0 || end >= totalsTotal) {

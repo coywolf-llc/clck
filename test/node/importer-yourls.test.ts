@@ -791,12 +791,65 @@ describe("YOURLS importer: time zones (Q67)", () => {
     expect(dry.report.time.invalid.timestamp).toBe(2);
   });
 
-  it("is part of the fingerprint", () => {
-    const a = JSON.stringify(fingerprintSettings(settings({ mysqlTimeZone: "UTC" }), context()));
-    const b = JSON.stringify(
-      fingerprintSettings(settings({ mysqlTimeZone: "America/Chicago" }), context()),
-    );
-    expect(a).not.toBe(b);
+  it("is part of the fingerprint when it changes a click total: the PHP zone, not the MySQL zone", () => {
+    const of = (extra: Partial<YourlsSettings>) =>
+      JSON.stringify(fingerprintSettings(settings(extra), context()));
+    // The PHP time zone moves clicks to other days: another import.
+    expect(of({ phpTimeZone: "UTC" })).not.toBe(of({ phpTimeZone: "America/Chicago" }));
+    // The MySQL time zone only sets the dates of the links. The same import, so a second
+    // run with the right zone needs no removal of the imported clicks.
+    expect(of({ mysqlTimeZone: "UTC" })).toBe(of({ mysqlTimeZone: "America/Chicago" }));
+    expect(of({ mysqlTimeZone: "UTC" })).toBe(of({ mysqlTimeZone: null }));
+  });
+
+  it("reads a time before 1970 or after tomorrow as a time that cannot be read", async () => {
+    const tomorrow = new Date(NOW + 86_400_000).toISOString().slice(0, 19).replace("T", " ");
+    const later = new Date(NOW + 86_400_000 + 1000).toISOString().slice(0, 19).replace("T", " ");
+    const dump = makeDump({
+      timeZone: null,
+      url: [
+        ["future", "https://a.example/", "A", "2031-01-01 00:00:00", "192.0.2.1", 7],
+        ["old", "https://b.example/", "B", "2020-01-01 00:00:00", "192.0.2.2", 5],
+        ["edge", "https://c.example/", "C", tomorrow, "192.0.2.3", 0],
+        ["noclicks", "https://d.example/", "D", "1969-12-31 23:59:59", "192.0.2.4", 0],
+      ],
+      log: [
+        ["2031-05-05 10:00:00", "old", "direct", CHROME, "192.0.2.1", "US"],
+        ["1969-05-05 10:00:00", "old", "direct", CHROME, "192.0.2.1", "US"],
+        [later, "old", "direct", CHROME, "192.0.2.1", "US"],
+        ["2021-03-03 10:00:00", "old", "direct", CHROME, "192.0.2.1", "US"],
+        ["2022-02-02 10:00:00", "future", "direct", CHROME, "192.0.2.1", "US"],
+        [tomorrow, "future", "direct", CHROME, "192.0.2.1", "US"],
+      ],
+    });
+    const dry = await dryRun(input(dump), settings({ mysqlTimeZone: null }), context());
+    // Nothing blocks the import, and the report counts the times.
+    expect(dry.report.blockers).toEqual([]);
+    expect(dry.report.time.invalid).toEqual({ timestamp: 2, clickTime: 3 });
+    expect(dry.report.counts.logRowsBadTime).toBe(3);
+    expect(dry.report.counts.logRowsImported).toBe(3);
+    // A link with such a date gets its first click, or the time of the run.
+    expect(planned(dry, "future").createdAt).toBe(Date.UTC(2022, 1, 2, 10));
+    expect(planned(dry, "future").timestampRead).toBeNull();
+    expect(planned(dry, "noclicks").createdAt).toBe(NOW);
+    expect(planned(dry, "edge").createdAt).toBe(NOW + 86_400_000);
+    // A click with such a time is not a click total. It stays in the counter remainder.
+    expect(planned(dry, "old")).toMatchObject({ logRows: 1, offset: 4 });
+    expect(dry.report.span).toMatchObject({ first: "2021-03-03" });
+    // Every value that is sent is in the range that the write step takes.
+    const { writer, sent } = fakeWriter();
+    await writeImport(dry, writer);
+    const maxDay = dayOf(NOW) + 1;
+    for (const l of sent.links.flatMap((b) => b.links)) {
+      expect(l.created_at).toBeGreaterThanOrEqual(0);
+      expect(l.created_at).toBeLessThanOrEqual(NOW + 86_400_000);
+    }
+    const days = sent.totals.flatMap((b) => [...b.days, ...b.dims]).map((r) => r.day);
+    expect(days.length).toBeGreaterThan(0);
+    for (const day of days) {
+      expect(day).toBeGreaterThanOrEqual(0);
+      expect(day).toBeLessThanOrEqual(maxDay);
+    }
   });
 });
 
@@ -991,6 +1044,62 @@ describe("YOURLS importer: writing", () => {
     const partly = fakeWriter();
     await writeImport(dry, partly.writer, { skipTotalsRows: 1999 });
     expect(partly.sent.totals.map((b) => b.index)).toEqual([1, 2, 3]);
+  });
+
+  it("keeps the position of every total row when a link changes between two runs", async () => {
+    // 3 links with 600 days each: 1,800 day rows and 3,600 breakdown rows.
+    const dry = await dryRun(input(bigDump(3, 600)), settings(), context());
+    const stored = new Set<string>();
+    let done = 0;
+    const ids: Record<string, number> = { k0: 1, k1: 2, k2: 3 };
+    const writerFor = (kept: string[], stopAfter: number | null): ImportWriter => {
+      let left = stopAfter;
+      return {
+        writeLinks: async (b) =>
+          b.links.map((l) =>
+            kept.includes(l.slug)
+              ? { slug: l.slug, id: null, status: "kept" as const }
+              : { slug: l.slug, id: ids[l.slug] as number, status: "matched" as const },
+          ),
+        writeTotals: async (b) => {
+          if (left !== null && left-- <= 0) throw new Error("budget");
+          expect(b.days.length + b.dims.length).toBeGreaterThan(0);
+          expect(b.end - b.start).toBeGreaterThanOrEqual(b.days.length + b.dims.length);
+          for (const d of b.days) stored.add(`${d.link}|${d.day}`);
+          done = Math.max(done, b.end);
+        },
+      };
+    };
+    // Run 1 stops after 3 batches of totals.
+    await expect(writeImport(dry, writerFor([], 3))).rejects.toThrow("budget");
+    expect(done).toBe(3000);
+    // The owner deletes (or edits) the first link. The server now answers `kept` for it.
+    const summary = await writeImport(dry, writerFor(["k0"], null), { skipTotalsRows: done });
+    expect(summary.totalsRows).toBe(5400);
+    expect(done).toBe(5400);
+    for (const id of [2, 3]) {
+      expect([...stored].filter((key) => key.startsWith(`${id}|`))).toHaveLength(600);
+    }
+    // No row of the kept link was sent in run 2 (run 1 sent all 600 of its days).
+    expect([...stored].filter((key) => key.startsWith("1|"))).toHaveLength(600);
+    expect([...stored].some((key) => key.startsWith("0|"))).toBe(false);
+
+    // The same when the second dry run already knows that the slug is taken (the admin and
+    // the command line read the links of the domain first): the link is kept, not sent, and
+    // the positions of the other rows do not move.
+    stored.clear();
+    done = 0;
+    await expect(writeImport(dry, writerFor([], 3))).rejects.toThrow("budget");
+    const existing = new Map([
+      ["k0", { destination: "https://site.example/0", source: "yourls-import", deleted: true }],
+    ]);
+    const second = await dryRun(input(bigDump(3, 600)), settings(), context({ existing }));
+    expect(second.report.counts).toMatchObject({ keep: 1, create: 2 });
+    expect(second.totalsTotal).toBe(dry.totalsTotal);
+    await writeImport(second, writerFor([], null), { skipTotalsRows: done });
+    for (const id of [2, 3]) {
+      expect([...stored].filter((key) => key.startsWith(`${id}|`))).toHaveLength(600);
+    }
   });
 
   it("matches the renamed link of an earlier import, so a second import makes no -2", async () => {

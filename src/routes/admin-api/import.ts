@@ -27,6 +27,7 @@ import {
   readRunState,
   type StepContext,
   startRun,
+  TotalsBatchError,
   writeLinkBatch,
   writeTotalsBatch,
 } from "../../importers/write";
@@ -430,7 +431,8 @@ export function importRoutes(app: AdminApp): void {
   });
 
   // Starts a run, or returns the open run with the same fingerprint (resume). The audit
-  // event comes first. Every other open run of the domain stops.
+  // event comes first. Another open run stays open: it stops when this run writes its first
+  // links, or at the first `clear` step, which the owner confirms.
   app.post("/domains/:domainId/import/runs", requireFresh, async (c) => {
     const domain = c.get("domain");
     const b = await body(c.req.raw);
@@ -527,8 +529,17 @@ export function importRoutes(app: AdminApp): void {
     if (days.length + dims.length > TOTALS_MAX) {
       return jsonError(400, "too_many_rows", `A batch has at most ${TOTALS_MAX} rows.`);
     }
+    // The position after the batch. The browser counts the rows of every planned link, also
+    // of a link that got no ID (they are not in the batch), so `end` can be past the rows sent.
+    const sent = start + days.length + dims.length;
+    const end = b.end === undefined ? sent : int(b.end, "end", sent, 1_000_000_000);
     return step(ctx, async () => {
-      await writeTotalsBatch(ctx, days, dims, start + days.length + dims.length);
+      try {
+        await writeTotalsBatch(ctx, days, dims, end);
+      } catch (error) {
+        if (error instanceof TotalsBatchError) throw bad(error.message, "days");
+        throw error;
+      }
       return json({ ok: true });
     });
   });

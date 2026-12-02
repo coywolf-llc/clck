@@ -426,9 +426,14 @@ export function Import() {
             return r.results;
           }
           await apiFetch(`/domains/${domain.id}/import/runs/${run.id}/totals`, {
-            body: { start: request.start, days: request.days, dims: request.dims },
+            body: {
+              start: request.start,
+              end: request.end,
+              days: request.days,
+              dims: request.dims,
+            },
           });
-          totalsDone = request.start + request.days.length + request.dims.length;
+          totalsDone = request.end;
           show();
           return null;
         } catch (e) {
@@ -1214,6 +1219,14 @@ function DryRunResult(props: {
               ? "1 link is newer than its first click."
               : `${n(r.time.linksNewerThanFirstClick)} links are newer than their first click.`}{" "}
             Check the MySQL time zone.
+          </p>
+        ) : null}
+        {r.time.invalid.timestamp + r.time.invalid.clickTime > 0 ? (
+          <p class="note warn">
+            {count(r.time.invalid.timestamp, "link date", "link dates")} and{" "}
+            {count(r.time.invalid.clickTime, "click time", "click times")} cannot be read, or are
+            before 1970 or later than tomorrow. Such a link gets the date of its first click, or
+            today. Such a click is not in the daily totals. It stays in the click count of its link.
           </p>
         ) : null}
         <SampleTable title="Links (timestamp)" samples={r.time.samples.url} />
