@@ -42,6 +42,7 @@
     "@testing-library/preact": "^3.2.6",
     "@types/node": "^26.6.11",
     "happy-dom": "^21.0.4",
+    "oauth4webapi": "3.8.9",
     "preact": "^11.2.0",
     "preact-iso": "^2.12.2",
     "typescript": "^7.0.2",

@@ -70,16 +70,34 @@ describe("the MCP script in the source", () => {
     }
   });
 
-  it("no file of the Worker, the admin, the scripts, or shared/ imports the official MCP packages", () => {
+  it("no file of the Worker, the admin, the scripts, or shared/ imports the outside clients", () => {
+    // The official MCP packages (Q145) and oauth4webapi (docs/plan-phase-6.md, Q173) are dev
+    // packages for the tests with outside clients only.
+    const outside = /@modelcontextprotocol\/|\boauth4webapi\b/;
     const sources = ["src", "admin/src", "scripts", "shared"].flatMap((d) =>
       files(d, /\.(ts|tsx|mjs|js)$/),
     );
-    const users = sources.filter((f) => /@modelcontextprotocol\//.test(readFileSync(f, "utf8")));
+    const users = sources.filter((f) => outside.test(readFileSync(f, "utf8")));
     expect(users).toEqual([]);
     const tests = files("test", /\.(ts|tsx)$/).filter((f) =>
-      /@modelcontextprotocol\//.test(code(readFileSync(f, "utf8"))),
+      imports(readFileSync(f, "utf8")).some((m) => outside.test(m)),
     );
-    expect(tests).toEqual([join("test", "node", "mcp-sdk-client.test.ts")]);
+    expect(tests.sort()).toEqual(
+      [
+        join("test", "node", "mcp-sdk-client.test.ts"),
+        join("test", "worker", "mcp-sdk-http.test.ts"),
+        join("test", "worker", "oauth-client-flow.test.ts"),
+      ].sort(),
+    );
+    // Dev packages only, each pinned to one version.
+    const pkg = JSON.parse(readFileSync("package.json", "utf8")) as {
+      dependencies: Record<string, string>;
+      devDependencies: Record<string, string>;
+    };
+    for (const name of ["@modelcontextprotocol/client", "oauth4webapi"]) {
+      expect(pkg.dependencies[name], name).toBeUndefined();
+      expect(pkg.devDependencies[name], name).toMatch(/^\d+\.\d+\.\d+$/);
+    }
   });
 
   it("sends no DELETE: there is no tool that deletes a link (Q144)", () => {
