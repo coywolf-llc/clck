@@ -854,6 +854,9 @@ describe("link analytics: destination checks (Task 10)", () => {
     expect(screen.getByText("This link may be unsafe.")).toBeTruthy();
     expect(screen.getByText(/Visitors see a warning page before the destination/)).toBeTruthy();
     expect(
+      screen.getByText(/Google allows the warning only for a time after each check/),
+    ).toBeTruthy();
+    expect(
       screen.getByRole("link", { name: "Learn more about unwanted software" }).getAttribute("href"),
     ).toBe("https://www.google.com/about/company/unwanted-software-policy.html");
     expect(screen.getByRole("link", { name: "Advisory provided by Google" })).toBeTruthy();

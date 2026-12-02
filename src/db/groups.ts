@@ -236,7 +236,7 @@ export function insertChannelLinksStatement(
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, source,
        external_key, created_by, created_at, updated_at, group_id, channel, expires_at,
        max_clicks, password_hash, preview, path_passthrough, targeting, safety_status,
-       safety_checked_at, safety_threat)
+       safety_checked_at, safety_threat, safety_valid_until)
      SELECT m.domain_id, json_extract(j.value, '$.slug'), m.destination, m.title,
        m.status_code, m.query_mode, json_extract(j.value, '$.source'),
        COALESCE(json_extract(j.value, '$.medium'), m.utm_medium), m.utm_campaign,
@@ -244,7 +244,7 @@ export function insertChannelLinksStatement(
        json_extract(j.value, '$.external_key'), json_extract(j.value, '$.created_by'), ?3, ?3,
        m.group_id, json_extract(j.value, '$.channel'), m.expires_at, m.max_clicks,
        m.password_hash, m.preview, m.path_passthrough, m.targeting, m.safety_status,
-       m.safety_checked_at, m.safety_threat
+       m.safety_checked_at, m.safety_threat, m.safety_valid_until
      FROM json_each(?2) j
      CROSS JOIN links m
      WHERE m.domain_id = ?1 AND m.slug = json_extract(j.value, '$.main')

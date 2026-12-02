@@ -699,7 +699,7 @@ To turn the check off again, delete the key: `npm run cf -- secrets delete SAFE_
 | You make one link (admin, `POST /api/v1/links`, YOURLS `shorturl`), or change a destination or the targeting | One request before the save. A match refuses the save with `422` (`unsafe_destination`, with the field and the threat type), for every role. No match: the link is saved as `ok`. When the check fails (Google does not answer in 2 seconds, an error, or a refused key), the save goes on and the link is `pending`. |
 | Bulk create (`POST /api/v1/links/bulk`) | With the Paid plan values (`D1_WRITE_BUDGET=0`), the same check in the request, for every link. One match refuses the whole request. With the Free plan values, the links are saved as `pending` without a request (100 links can need 3,000 hashes, too much CPU time for one request there), and the checks run checks them. |
 | A YOURLS import | No check in the request. Imported links have no result. The checks run checks them over time. |
-| The checks run, each day at 06:47 UTC | `pending` links first, then links without a result (imported, made without a key, or queued with **Check on the next run**), then the links whose last check is the oldest. A destination that turns bad later is found this way, and a flag that Google removed is cleared. |
+| The checks run, each day at 06:47 UTC | `flagged` links first (so each run checks them again, see below), then `pending` links, then links without a result (imported, made without a key, or queued with **Check on the next run**), then the links whose last check is the oldest. A destination that turns bad later is found this way, and a flag that Google removed is cleared. |
 
 With the Free plan values, a run computes at most 40 hashes, so it checks about 4 to 10 links a day (a link with one destination needs 4 to 10 hashes in most cases, and 30 at most). The share is small because the run must fit in 10 ms of CPU time (see [Plan limits](#plan-limits)). With the Paid plan values, a run checks for up to 10 minutes. An install on the Free plan that makes many links a day with bulk create should not set the key, or should use the Paid plan: links that wait for more than 24 hours get a page (below).
 
@@ -710,15 +710,16 @@ With the Free plan values, a run computes at most 40 hashes, so it checks about 
 | (none) | Never checked: made without a key, or imported. The link redirects as before. |
 | `pending` | Made or changed while a key was set, and not checked yet. |
 | `ok` | No match at the time of the check. This does not mean that the destination is safe. |
-| `flagged` | A match. `threat` names the threat type: `MALWARE`, `SOCIAL_ENGINEERING`, `UNWANTED_SOFTWARE`, or `POTENTIALLY_HARMFUL_APPLICATION`. |
+| `flagged` | A match. `threat` names the threat type: `MALWARE`, `SOCIAL_ENGINEERING`, `UNWANTED_SOFTWARE`, or `POTENTIALLY_HARMFUL_APPLICATION`. `valid_until` is the time until which Google allows the app to show the match as a warning (below). |
 
 **What a visitor sees.** Only while the key is set:
 
 - A **flagged** link does not redirect. It shows a page "This link may be unsafe", the threat ("Google Safe Browsing lists the destination as suspected malware."), the line "Advisory provided by Google" with a link to Google's advisory, a link to learn more about the threat, the destination as text, and **Continue anyway**.
+- **Google allows a warning only while its answer is valid.** Each answer of Google has a cache duration, and Google's rules say that a warning may be shown only until that time after the check. The app stores that time with the match (`valid_until`, at most one day after the check). After it, a flagged link still does not redirect: it shows a neutral page, "This link was not checked recently.", with the destination and **Continue**, and no word of Google or of a threat. The next checks run checks flagged links first: a match shows the warning again, and no match clears the flag. How long an answer is valid is Google's choice, and it can be a few minutes, so most visitors of a flagged link may see the neutral page.
 - A link that is **`pending` for more than 24 hours** shows "This link was not checked yet." with the destination and **Continue**. So a destination that nobody checked is not opened without a word. This happens when Google did not answer for a day, when the checks run did not run, or when more links wait than a run checks.
 - A link without a result (made before the key was set, or imported) redirects as before.
 
-Both pages record the click, as the redirect does, and have the headers of the preview page (no script, `no-store`, `noindex`).
+These pages record the click, as the redirect does, and have the headers of the preview page (no script, `no-store`, `noindex`).
 
 **It can be wrong.** The check can miss a bad page, and it can flag a good one. A false match stops the direct redirect of a working link until Google clears it and the checks run checks the link again (use **Check on the next run** to put it first). The page still lets a visitor go on. The admin never says that a destination is safe: it says "Safe Browsing: no match". If your install tells its users that it protects them, Google asks you to tell them that the protection is not perfect.
 

@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   base64Url,
+  CACHE_MAX_MS,
   canonicalUrlText,
   enforceableThreat,
   expressionHashes,
   MAX_EXPRESSIONS,
   normalizeIpv4,
   readSearchAnswer,
+  readSearchResponse,
   sha256,
   THREAT_NAMES,
   toHex,
@@ -17,6 +19,7 @@ import {
 import {
   bytesField,
   CACHE_300,
+  cacheField,
   detail,
   fullHashEntry,
   tag,
@@ -338,6 +341,38 @@ describe("the reader of the answer (protobuf, field numbers of safebrowsing.prot
     expect(readSearchAnswer(Uint8Array.from(new Array(11).fill(0xff)))).toBeNull();
     // A group (wire type 3) is not a field of this message.
     expect(readSearchAnswer(Uint8Array.from([0x0b, 0x0c]))).toBeNull();
+  });
+
+  it("reads the cache duration: how long a match may be shown (Google's rule for warnings)", async () => {
+    const hit = await hashOf("evil.example/");
+    const match = fullHash(hit, [detail(1)]);
+    const read = (bytes: number[]) => readSearchResponse(Uint8Array.from(bytes));
+    expect(read([...match, ...CACHE])).toMatchObject({ cacheMs: 300_000 });
+    expect(read([...match, ...CACHE])?.answer.size).toBe(1);
+    expect(read([...match, ...cacheField(1, 500_000_000)])?.cacheMs).toBe(1_500);
+    // No cache duration: a match of the answer is never shown as a warning.
+    expect(read(match)?.cacheMs).toBe(0);
+    expect(read([])).toEqual({ answer: new Map(), cacheMs: 0 });
+    // A duration over a day is cut to a day. A negative one (a 10-byte varint) and a nanos
+    // value that is not valid count as none.
+    expect(read([...match, ...cacheField(10 * 86_400)])?.cacheMs).toBe(CACHE_MAX_MS);
+    expect(CACHE_MAX_MS).toBe(86_400_000);
+    const minusOne = [...tag(1, 0), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+    expect(read([...match, ...bytesField(2, minusOne)])?.cacheMs).toBe(0);
+    expect(read([...match, ...cacheField(300, 1_000_000_000)])?.cacheMs).toBe(0);
+    // A cut duration makes the answer unreadable, as any cut answer.
+    expect(read([...match, ...CACHE.slice(0, -1)])).toBeNull();
+    // The JSON form: seconds with up to 9 decimals and "s".
+    const json = (cacheDuration: unknown) =>
+      readSearchResponse(new TextEncoder().encode(JSON.stringify({ cacheDuration })))?.cacheMs;
+    expect(json("300s")).toBe(300_000);
+    expect(json("1.5s")).toBe(1_500);
+    expect(json("0.000000001s")).toBe(0);
+    expect(json("-5s")).toBe(0);
+    expect(json("300")).toBe(0);
+    expect(json(300)).toBe(0);
+    expect(json(undefined)).toBe(0);
+    expect(json("999999s")).toBe(CACHE_MAX_MS);
   });
 
   it("reads the JSON form too, in case the service answers JSON", async () => {

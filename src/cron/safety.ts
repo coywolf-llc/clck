@@ -1,4 +1,5 @@
 import {
+  CACHE_MAX_MS,
   expressionHashes,
   type SearchAnswer,
   THREAT_NAMES,
@@ -21,10 +22,11 @@ import type { CheckCode } from "./status";
  * The Safe Browsing step of the checks run (docs/plan-phase-4.md, section 3, "Safe Browsing",
  * Q116). It runs only with `SAFE_BROWSING_API_KEY`.
  *
- * - The links come from the start batch of the run: not deleted, not expired, `pending` first,
- *   then the links without a check time (never checked, imported, or queued by "Check on the
- *   next run"), then the oldest check (`safetyListStatement()`). So imported links and old
- *   links are checked over time, and a destination that turns bad later is found.
+ * - The links come from the start batch of the run: not deleted, not expired, `flagged` first
+ *   (so each run checks them again), then `pending`, then the links without a check time (never
+ *   checked, imported, or queued by "Check on the next run"), then the oldest check
+ *   (`safetyListStatement()`). So imported links and old links are checked over time, and a
+ *   destination that turns bad later is found.
  * - What is checked: every destination of a link, its own and those of its targeting rules and
  *   A/B variants. A link is flagged when one of them matches.
  * - The step is sized by hashes, not by links: the safety share of the run (40 SHA-256 hashes
@@ -39,12 +41,15 @@ import type { CheckCode } from "./status";
  *   request, from `Job.rowsLeft()` (`budget`).
  * - Each result `UPDATE` names the destination and the targeting that were checked (review
  *   finding 10): a link that changed during the check gets no result.
- * - A match sets `flagged` and the threat type. No match sets `ok`, also for a link that was
- *   flagged: Google no longer lists it.
+ * - A match sets `flagged`, the threat type, and `safety_valid_until`: the time before the
+ *   request plus the `cache_duration` of Google's answer (at most a day). Google allows a
+ *   warning only while its answer is valid; after that time the redirect shows the neutral
+ *   "not checked recently" page. No match sets `ok`, also for a link that was flagged: Google
+ *   no longer lists it.
  * - With the Paid plan values (`D1_WRITE_BUDGET=0`), the links are read again, 1,000 at a time,
  *   while time, calls, and hashes are left.
  *
- * Only a status, a threat name, and the time are stored.
+ * Only a status, a threat name, and two times are stored.
  */
 
 /** Rows that one result can write: the link row, and its row in `links_safety_flagged`. */
@@ -64,6 +69,11 @@ interface UrlState {
   hashes: UrlHashes;
   /** The threat of the answer, null for no match, undefined before an answer. */
   threat?: ThreatType | null;
+  /**
+   * Until when the answer may be shown as a warning: the time before the request plus the
+   * `cache_duration` of the answer (the shortest one when the URL needed more requests).
+   */
+  validUntil?: number;
 }
 
 function key(link: SafetyLink): string {
@@ -154,9 +164,13 @@ export async function safetyStep(
         }
         if (batch.length === 0) return "ok";
 
-        // The request (more than one only for one link with very many destinations).
+        // The request (more than one only for one link with very many destinations). Google's
+        // rule: a match may be shown only while its answer is valid, from "now" plus the
+        // answer's `cache_duration`. The time before the request is the earlier "now".
         const list = [...prefixes];
         const answer: SearchAnswer = new Map();
+        const sentAt = clock();
+        let cacheMs = CACHE_MAX_MS;
         for (let i = 0; i < list.length; i += PREFIXES_PER_REQUEST) {
           if (late()) return "late";
           counts.requests += 1;
@@ -168,6 +182,7 @@ export async function safetyStep(
           );
           // The links of the request keep their old result and stay at the front of the list.
           if (!result.ok) return result.code;
+          cacheMs = Math.min(cacheMs, result.cacheMs);
           for (const [hash, details] of result.answer) {
             answer.set(hash, [...(answer.get(hash) ?? []), ...details]);
           }
@@ -177,19 +192,27 @@ export async function safetyStep(
         for (const link of batch) {
           for (const u of urlsOf(link)) {
             const state = urls.get(u) as UrlState;
-            if (state.threat === undefined) state.threat = urlThreat(state.hashes.full, answer);
+            if (state.threat === undefined) {
+              state.threat = urlThreat(state.hashes.full, answer);
+              state.validUntil = sentAt + cacheMs;
+            }
           }
         }
 
         // One D1 call for the results of the request.
         const at = clock();
         const results = batch.map((link) => {
-          const found = new Set(urlsOf(link).map((u) => urls.get(u)?.threat ?? null));
+          const states = urlsOf(link).map((u) => urls.get(u) as UrlState);
+          const found = new Set(states.map((state) => state.threat ?? null));
           const threat = THREAT_NAMES.find((t) => found.has(t)) ?? null;
-          return { link, threat };
+          // A flag is valid while every answer that found a match of the link is valid.
+          const validUntil = threat
+            ? Math.min(...states.filter((x) => x.threat).map((x) => x.validUntil ?? at))
+            : null;
+          return { link, threat, validUntil };
         });
         const written = await job.batch(
-          results.map(({ link, threat }) =>
+          results.map(({ link, threat, validUntil }) =>
             safetyResultStatement(job.db, {
               domainId: link.domain_id,
               id: link.id,
@@ -198,6 +221,7 @@ export async function safetyStep(
               status: threat ? "flagged" : "ok",
               threat,
               checkedAt: at,
+              validUntil,
             }),
           ),
         );

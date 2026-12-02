@@ -39,6 +39,7 @@ interface RedirectRow {
   safety_status: string | null;
   safety_checked_at: number | null;
   safety_threat: string | null;
+  safety_valid_until: number | null;
   /**
    * Today's `write_usage` numbers as JSON `[click_rows, used rows, clicks_stopped]`. Read only
    * for a limited link, and only when clicks can stop. Null otherwise, and when the day has no
@@ -95,6 +96,7 @@ export async function lookupRedirect(
        l.utm_campaign, l.utm_term, l.utm_content, l.utm_extra, l.deleted_at,
        l.path_passthrough, l.password_hash, l.preview, l.expires_at, l.max_clicks,
        l.counted_clicks, l.targeting, l.safety_status, l.safety_checked_at, l.safety_threat,
+       l.safety_valid_until,
        CASE WHEN l.max_clicks IS NOT NULL AND ?4 = 1 THEN
          (SELECT json_array(u.click_rows,
                             u.click_rows + u.import_rows + u.cron_rows + u.api_rows,
@@ -143,6 +145,7 @@ export async function lookupRedirect(
     safety_status: row.safety_status,
     safety_checked_at: row.safety_checked_at,
     safety_threat: row.safety_threat,
+    safety_valid_until: row.safety_valid_until,
     utm: utmOf({
       utm_source: row.utm_source,
       utm_medium: row.utm_medium,

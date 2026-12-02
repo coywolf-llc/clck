@@ -211,13 +211,22 @@ export interface SafetyView {
   status: "ok" | "pending" | "flagged" | null;
   threat: ThreatType | null;
   checked_at: string | null;
+  /**
+   * For `flagged`: until when Google's answer is valid. Visitors get the warning page until
+   * then, and the neutral "not checked recently" page after it, until the next check. Null for
+   * every other status.
+   */
+  valid_until: string | null;
 }
 
 const SAFETY_STATUSES = ["ok", "pending", "flagged"] as const;
 
 /** The Safe Browsing result of a link row. A stored value that is not a known name is null. */
 export function safetyView(
-  row: Pick<LinkRow, "safety_status" | "safety_threat" | "safety_checked_at">,
+  row: Pick<
+    LinkRow,
+    "safety_status" | "safety_threat" | "safety_checked_at" | "safety_valid_until"
+  >,
 ): SafetyView {
   const status = (SAFETY_STATUSES as readonly string[]).includes(row.safety_status ?? "")
     ? (row.safety_status as SafetyView["status"])
@@ -227,6 +236,10 @@ export function safetyView(
     threat: status === "flagged" ? threatName(row.safety_threat) : null,
     checked_at:
       row.safety_checked_at === null ? null : new Date(row.safety_checked_at).toISOString(),
+    valid_until:
+      status === "flagged" && row.safety_valid_until !== null
+        ? new Date(row.safety_valid_until).toISOString()
+        : null,
   };
 }
 

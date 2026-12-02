@@ -69,7 +69,7 @@ export function FlaggedWarning(props: { safety: SafetyResult | undefined; keySet
         <strong>This link may be unsafe.</strong> Google Safe Browsing lists a destination of it as
         suspected {threat ? THREAT_TEXT[threat] : "harmful"}.{" "}
         {props.keySet
-          ? "Visitors see a warning page before the destination, and can continue."
+          ? "Visitors see a warning page before the destination, and can continue. Google allows the warning only for a time after each check (its answer has a limit): after that, visitors see a page that only says that the link was not checked recently, until the next check."
           : "No Safe Browsing key is set now, so visitors are redirected as before."}
       </p>
       <p>

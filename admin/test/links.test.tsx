@@ -1132,7 +1132,9 @@ describe("links list: link health and Safe Browsing (Task 10)", () => {
     });
     render(<App />);
     expect(await screen.findByText("1 link may have an unsafe destination.")).toBeTruthy();
-    expect(screen.getByText(/Visitors see a warning page before the destination\./)).toBeTruthy();
+    expect(
+      screen.getByText(/Visitors see a warning page before the destination, or,/),
+    ).toBeTruthy();
     const advisory = screen.getByRole("link", { name: "Advisory provided by Google" });
     expect(advisory.getAttribute("href")).toBe(
       "https://developers.google.com/safe-browsing/v4/advisory",

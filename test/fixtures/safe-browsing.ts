@@ -65,6 +65,11 @@ export function fullHashEntry(hash: Uint8Array, details: number[][]): number[] {
 /** A `cache_duration` of 300 seconds (google.protobuf.Duration: seconds = 1). */
 export const CACHE_300 = bytesField(2, varintField(1, 300));
 
+/** A `cache_duration` of `seconds` and `nanos` (google.protobuf.Duration: 1 and 2). */
+export function cacheField(seconds: number, nanos = 0): number[] {
+  return bytesField(2, [...varintField(1, seconds), ...(nanos ? varintField(2, nanos) : [])]);
+}
+
 /** A listed expression of a made-up Safe Browsing list. */
 export interface Listed {
   /** A host and path expression, such as `evil.example/`. */
@@ -77,7 +82,11 @@ export interface Listed {
  * The answer that Google would send for the prefixes of a request (URL-safe base64, as the app
  * sends them), with a made-up list: every listed expression whose 4-byte prefix was asked for.
  */
-export async function answerFor(prefixes: string[], listed: Listed[]): Promise<Uint8Array> {
+export async function answerFor(
+  prefixes: string[],
+  listed: Listed[],
+  cache: number[] = CACHE_300,
+): Promise<Uint8Array> {
   const out: number[] = [];
   for (const item of listed) {
     const hash = await sha256(item.expression);
@@ -86,7 +95,7 @@ export async function answerFor(prefixes: string[], listed: Listed[]): Promise<U
       out.push(...fullHashEntry(hash, [detail(item.threat, item.attributes ?? [])]));
     }
   }
-  out.push(...CACHE_300);
+  out.push(...cache);
   return Uint8Array.from(out);
 }
 

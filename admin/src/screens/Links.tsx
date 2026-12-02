@@ -783,7 +783,7 @@ function FlaggedLinksNote(props: {
         Google Safe Browsing lists {n === 1 ? "a destination of it" : "their destinations"} as
         suspected malware, phishing, or unwanted software.{" "}
         {props.keySet
-          ? "Visitors see a warning page before the destination."
+          ? "Visitors see a warning page before the destination, or, when Google's answer is older than Google allows, a page that only says that the link was not checked recently."
           : "No Safe Browsing key is set now, so visitors are redirected as before."}
       </p>
       {props.shown ? null : (

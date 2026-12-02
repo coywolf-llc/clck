@@ -1,4 +1,4 @@
-import { readSearchAnswer, type SearchAnswer } from "../../shared/safe-browsing";
+import { readSearchResponse, type SearchAnswer } from "../../shared/safe-browsing";
 import { type OutboundRuntime, sendOutbound } from "../outbound/fetch";
 
 /**
@@ -40,7 +40,13 @@ export const ANSWER_MAX_BYTES = 256 * 1024;
  */
 export type SearchFailure = "auth" | "rate" | "limit" | "error";
 
-export type SearchResult = { ok: true; answer: SearchAnswer } | { ok: false; code: SearchFailure };
+/**
+ * The answer of a search, with `cacheMs`: how long a match of it may be shown as a warning
+ * (Google's `cache_duration`, `SearchResponse` of shared/safe-browsing.ts).
+ */
+export type SearchResult =
+  | { ok: true; answer: SearchAnswer; cacheMs: number }
+  | { ok: false; code: SearchFailure };
 
 /** The URL of one search: only the prefixes, as URL-safe base64 (no escape needed). */
 export function searchUrl(prefixes: readonly string[]): string {
@@ -57,7 +63,7 @@ export async function searchHashes(
   runtime: OutboundRuntime,
   timeoutMs: number,
 ): Promise<SearchResult> {
-  if (prefixes.length === 0) return { ok: true, answer: new Map() };
+  if (prefixes.length === 0) return { ok: true, answer: new Map(), cacheMs: 0 };
   if (prefixes.length > PREFIXES_PER_REQUEST) return { ok: false, code: "error" };
   const answer = await sendOutbound(
     {
@@ -80,6 +86,8 @@ export async function searchHashes(
   }
   if (answer.status === 429) return { ok: false, code: "rate" };
   if (answer.status !== 200) return { ok: false, code: "error" };
-  const read = readSearchAnswer(answer.body ?? new Uint8Array());
-  return read === null ? { ok: false, code: "error" } : { ok: true, answer: read };
+  const read = readSearchResponse(answer.body ?? new Uint8Array());
+  return read === null
+    ? { ok: false, code: "error" }
+    : { ok: true, answer: read.answer, cacheMs: read.cacheMs };
 }

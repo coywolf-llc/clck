@@ -699,6 +699,8 @@ const NEW_COLUMNS: Record<string, Record<string, Value>> = {
     safety_status: null,
     safety_checked_at: null,
     safety_threat: null,
+    // 0015_safety_valid_until.sql
+    safety_valid_until: null,
   },
   clicks: { variant: null },
   // 0013_fathom.sql

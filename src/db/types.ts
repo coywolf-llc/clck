@@ -140,6 +140,11 @@ export interface LinkRow {
   safety_checked_at: number | null;
   /** The threat type of a flagged link, or NULL. */
   safety_threat: string | null;
+  /**
+   * The time when the match of a flagged link stops being valid (the `cache_duration` of
+   * Google's answer after the check, migration 0015). A warning is shown only before it.
+   */
+  safety_valid_until: number | null;
 }
 
 export interface ApiTokenRow {

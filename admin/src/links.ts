@@ -85,6 +85,11 @@ export interface SafetyResult {
   status: "ok" | "pending" | "flagged" | null;
   threat: ThreatType | null;
   checked_at: string | null;
+  /**
+   * For `flagged`: until when Google's answer is valid. Visitors get the warning page until
+   * then, and a neutral "not checked recently" page after it, until the next check.
+   */
+  valid_until?: string | null;
 }
 
 /** Why a link no longer redirects. */

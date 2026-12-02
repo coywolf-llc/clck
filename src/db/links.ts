@@ -1361,8 +1361,10 @@ export interface SafetyLink {
 
 /**
  * The links of the Safe Browsing step, for the whole install: not deleted and not expired.
- * `pending` first (the oldest first), then the links without a check time (never checked, or
- * queued by "Check on the next run"), then the oldest `safety_checked_at`. No index for this
+ * `flagged` first (a warning may be shown only while Google's answer is valid, so a flagged link
+ * is checked again in each run, the oldest first), then `pending` (the oldest first), then the
+ * links without a check time (never checked, or queued by "Check on the next run"), then the
+ * oldest `safety_checked_at`. No index for this
  * order: the statement reads every link of the install and sorts (about 2 rows for each link,
  * as the health list). An index would add a written row to every new link and every check.
  */
@@ -1377,8 +1379,8 @@ export function safetyListStatement(
      FROM links l
      WHERE l.domain_id IN (SELECT d.id FROM domains d)
        AND l.deleted_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > ?1)
-     ORDER BY l.safety_status IS NOT 'pending', l.safety_checked_at IS NOT NULL,
-       l.safety_checked_at, l.id
+     ORDER BY l.safety_status IS NOT 'flagged', l.safety_status IS NOT 'pending',
+       l.safety_checked_at IS NOT NULL, l.safety_checked_at, l.id
      LIMIT ?2`,
     now,
     limit,
@@ -1395,6 +1397,8 @@ export interface SafetyResultRow {
   status: "ok" | "flagged";
   threat: string | null;
   checkedAt: number;
+  /** For `flagged`: until when the match may be shown as a warning. Else null. */
+  validUntil: number | null;
 }
 
 /**
@@ -1406,7 +1410,8 @@ export interface SafetyResultRow {
 export function safetyResultStatement(db: D1Database, r: SafetyResultRow): D1PreparedStatement {
   return stmt(
     db,
-    `UPDATE links SET safety_status = ?5, safety_threat = ?6, safety_checked_at = ?7
+    `UPDATE links SET safety_status = ?5, safety_threat = ?6, safety_checked_at = ?7,
+       safety_valid_until = ?8
      WHERE domain_id = ?1 AND id = ?2 AND destination = ?3 AND targeting IS ?4
        AND deleted_at IS NULL`,
     r.domainId,
@@ -1416,5 +1421,6 @@ export function safetyResultStatement(db: D1Database, r: SafetyResultRow): D1Pre
     r.status,
     r.threat,
     r.checkedAt,
+    r.status === "flagged" ? r.validUntil : null,
   );
 }

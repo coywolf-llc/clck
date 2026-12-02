@@ -21,6 +21,7 @@ import { apiV1 } from "./routes/api-v1/index";
 import { health } from "./routes/health";
 import {
   type LinkPath,
+  notRecentPage,
   passwordFormPage,
   passwordPost,
   previewPage,
@@ -266,6 +267,7 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
   if (result.kind === "redirect") return redirectResponse(result.location, result.status);
   if (result.kind === "unsafe") return unsafePage(result.location, result.threat);
   if (result.kind === "unchecked") return uncheckedPage(result.location);
+  if (result.kind === "stale") return notRecentPage(result.location);
   return previewPage(result.location);
 }
 

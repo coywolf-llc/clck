@@ -51,6 +51,7 @@ function link(extra: Partial<ResolveLink> = {}): ResolveLink {
     safety_status: null,
     safety_checked_at: null,
     safety_threat: null,
+    safety_valid_until: null,
     utm: normalizeUtm(null),
     ...extra,
   };
@@ -254,8 +255,16 @@ describe("resolve: the Safe Browsing pages (Q116)", () => {
   const HOUR = 60 * 60_000;
   const key = { safeBrowsing: true };
 
+  /** A match whose answer is valid for another 5 minutes. */
+  const valid = { safety_valid_until: NOW + 5 * 60_000 };
+
   it("gives a flagged link the warning page, not the redirect, with its threat", () => {
-    const l = link({ safety_status: "flagged", safety_threat: "MALWARE", safety_checked_at: 1 });
+    const l = link({
+      safety_status: "flagged",
+      safety_threat: "MALWARE",
+      safety_checked_at: 1,
+      ...valid,
+    });
     expect(resolve(l, input(key))).toEqual({
       kind: "unsafe",
       location: PATH_DESTINATION,
@@ -273,13 +282,47 @@ describe("resolve: the Safe Browsing pages (Q116)", () => {
       rules: [{ id: "de", countries: ["DE"], destination: "https://example.com/de" }],
     });
     const targeting = checked.ok ? checked.json : null;
-    const l = link({ targeting, safety_status: "flagged", safety_threat: "SOCIAL_ENGINEERING" });
+    const l = link({
+      targeting,
+      safety_status: "flagged",
+      safety_threat: "SOCIAL_ENGINEERING",
+      ...valid,
+    });
     expect(resolve(l, input({ ...key, country: "DE" }))).toMatchObject({
       kind: "unsafe",
       location: "https://example.com/de",
       variant: "r:de",
     });
     expect(resolve(l, input({ ...key, country: "US" }))).toMatchObject({ kind: "unsafe" });
+  });
+
+  it("gives the warning only while Google's answer is valid, then the neutral page (Google's rule)", () => {
+    const flagged = { safety_status: "flagged", safety_threat: "MALWARE", safety_checked_at: 1 };
+    const neutral = {
+      kind: "stale",
+      location: PATH_DESTINATION,
+      limited: false,
+      variant: null,
+      threat: null,
+    };
+    // One millisecond before the end, the warning. At the end and after it, the neutral page
+    // with no threat. A flag without a validity never shows the warning.
+    const until = NOW + 1;
+    expect(resolve(link({ ...flagged, safety_valid_until: until }), input(key)).kind).toBe(
+      "unsafe",
+    );
+    expect(resolve(link({ ...flagged, safety_valid_until: NOW }), input(key))).toEqual(neutral);
+    expect(resolve(link({ ...flagged, safety_valid_until: NOW - HOUR }), input(key))).toEqual(
+      neutral,
+    );
+    expect(resolve(link({ ...flagged, safety_valid_until: null }), input(key))).toEqual(neutral);
+    // Still never a redirect, also with the preview page and the ~ suffix, and with a key only.
+    const stale = link({ ...flagged, safety_valid_until: NOW - 1, preview: 1 });
+    expect(resolve(stale, input({ ...key, tilde: true })).kind).toBe("stale");
+    expect(resolve(stale, input()).kind).toBe("preview");
+    // A validity on a link that is not flagged changes nothing.
+    const ok = link({ safety_status: "ok", safety_checked_at: 1, safety_valid_until: NOW + HOUR });
+    expect(resolve(ok, input(key)).kind).toBe("redirect");
   });
 
   it("redirects a pending link of 23 hours and pages one of 25 hours", () => {
@@ -321,7 +364,7 @@ describe("resolve: the Safe Browsing pages (Q116)", () => {
       resolve(link({ ...flagged, max_clicks: 1 }), input({ ...key, method: "HEAD" })).kind,
     ).toBe("not_found");
     // A limited link that is flagged records its click on the warning page.
-    expect(resolve(link({ ...flagged, max_clicks: 5 }), input(key))).toMatchObject({
+    expect(resolve(link({ ...flagged, ...valid, max_clicks: 5 }), input(key))).toMatchObject({
       kind: "unsafe",
       limited: true,
     });

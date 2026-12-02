@@ -155,7 +155,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       safety: {
         type: "object",
         description:
-          "The Google Safe Browsing result of every destination of the link (its own and those of its targeting rules and A/B variants), only when the install has a Safe Browsing key. ok: no match at checked_at (never a promise that a page is safe). flagged: a match, with the threat type; a visitor gets a warning page. pending: made or changed while a key was set, not checked yet (checked_at is the time it got this status); after 24 hours a visitor gets a page before the destination. null: never checked (made without a key, or imported).",
+          "The Google Safe Browsing result of every destination of the link (its own and those of its targeting rules and A/B variants), only when the install has a Safe Browsing key. ok: no match at checked_at (never a promise that a page is safe). flagged: a match, with the threat type; a visitor gets a warning page while Google's answer is valid (until valid_until), and a neutral page that says the link was not checked recently after it, until the next check. pending: made or changed while a key was set, not checked yet (checked_at is the time it got this status); after 24 hours a visitor gets a page before the destination. null: never checked (made without a key, or imported).",
         properties: {
           status: { enum: ["ok", "pending", "flagged", null] },
           threat: {
@@ -168,6 +168,12 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             ],
           },
           checked_at: { type: ["string", "null"], format: "date-time" },
+          valid_until: {
+            type: ["string", "null"],
+            format: "date-time",
+            description:
+              "For flagged: until when Google's answer is valid (Google's cache duration after the check, at most a day). Null otherwise.",
+          },
         },
       },
     },

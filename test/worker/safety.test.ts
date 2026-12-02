@@ -15,6 +15,7 @@ import { WORKERS_CLIENT_IP } from "../../src/webhooks/deliver";
 import {
   answerFor,
   CANARY,
+  cacheField,
   type Listed,
   MALWARE,
   prefixesOf,
@@ -74,11 +75,13 @@ interface SafetyRow {
   safety_status: string | null;
   safety_checked_at: number | null;
   safety_threat: string | null;
+  safety_valid_until: number | null;
 }
 
 async function safety(id: number): Promise<SafetyRow> {
   return (await env.DB.prepare(
-    "SELECT id, destination, safety_status, safety_checked_at, safety_threat FROM links WHERE id = ?",
+    `SELECT id, destination, safety_status, safety_checked_at, safety_threat, safety_valid_until
+     FROM links WHERE id = ?`,
   )
     .bind(id)
     .first<SafetyRow>()) as SafetyRow;
@@ -88,16 +91,19 @@ async function linkCount(): Promise<number> {
   return (await env.DB.prepare("SELECT COUNT(*) AS n FROM links").first<number>("n")) ?? 0;
 }
 
+/** Sets the stored result. `validUntil`: until when a match may be shown (migration 0015). */
 async function setSafety(
   id: number,
   status: string | null,
   checkedAt: number | null,
   threat: string | null = null,
+  validUntil: number | null = null,
 ): Promise<void> {
   await env.DB.prepare(
-    "UPDATE links SET safety_status = ?, safety_checked_at = ?, safety_threat = ? WHERE id = ?",
+    `UPDATE links SET safety_status = ?, safety_checked_at = ?, safety_threat = ?,
+       safety_valid_until = ? WHERE id = ?`,
   )
-    .bind(status, checkedAt, threat, id)
+    .bind(status, checkedAt, threat, validUntil, id)
     .run();
 }
 
@@ -349,7 +355,8 @@ describe("the check before a write (Q115)", () => {
     const mainId = (await env.DB.prepare("SELECT id FROM links WHERE channel IS NULL").first(
       "id",
     )) as number;
-    await setSafety(mainId, "pending", 5);
+    // A flagged main link: the copy has the same threat and the same validity of the match.
+    await setSafety(mainId, "flagged", 5, "MALWARE", 9);
     const sent = calls.length;
     const add = await api(`/domains/${domainId}/links/${mainId}/channels`, {
       cookie: owner.cookie,
@@ -360,9 +367,15 @@ describe("the check before a write (Q115)", () => {
     expect(calls.length).toBe(sent);
     expect(
       await env.DB.prepare(
-        "SELECT safety_status, safety_checked_at FROM links WHERE channel = 'y'",
+        `SELECT safety_status, safety_checked_at, safety_threat, safety_valid_until
+         FROM links WHERE channel = 'y'`,
       ).first(),
-    ).toEqual({ safety_status: "pending", safety_checked_at: 5 });
+    ).toEqual({
+      safety_status: "flagged",
+      safety_checked_at: 5,
+      safety_threat: "MALWARE",
+      safety_valid_until: 9,
+    });
   });
 
   it("does not block when the check fails: the link is pending, with the time", async () => {
@@ -608,7 +621,7 @@ describe("the redirect (Q116)", () => {
     const id = await seedLink(domainId, "bad", 'https://bad.example/a?b=<c>&d="e"', {
       utm_source: "news",
     });
-    await setSafety(id, "flagged", NOW - HOUR, "MALWARE");
+    await setSafety(id, "flagged", NOW - HOUR, "MALWARE", NOW + 60_000);
     const res = await open("/bad");
     expect(res.status).toBe(200);
     expect(res.headers.get("Location")).toBeNull();
@@ -642,10 +655,38 @@ describe("the redirect (Q116)", () => {
     const id = await seedLink(domainId, "rule", GOOD, {
       targeting: targeting({ rules: [{ id: "de", countries: ["DE"], destination: EVIL }] }),
     });
-    await setSafety(id, "flagged", NOW, "SOCIAL_ENGINEERING");
+    await setSafety(id, "flagged", NOW, "SOCIAL_ENGINEERING", NOW + 60_000);
     const res = await open("/rule");
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("suspected phishing (social engineering)");
+  });
+
+  it("gives a flagged link the neutral page with no word of Google once Google's answer is no longer valid", async () => {
+    const id = await seedLink(domainId, "late", EVIL, { utm_source: "news" });
+    // The answer was valid until one millisecond ago (Google's rule for warnings).
+    await setSafety(id, "flagged", NOW - HOUR, "MALWARE", NOW - 1);
+    const res = await open("/late");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Location")).toBeNull();
+    expect(res.headers.get("Content-Security-Policy")).toBe(PAGE_CSP);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const html = await res.text();
+    expect(html).toContain("<h1>This short link goes to</h1>");
+    expect(html).toContain("This link was not checked recently.");
+    const shown = `${EVIL}?utm_source=news`;
+    expect(html).toContain(`<a class="button" href="${shown}">Continue</a>`);
+    for (const word of ["Google", "Safe Browsing", "malware", "unsafe", "Advisory"]) {
+      expect(html).not.toContain(word);
+    }
+    expect(html).not.toContain('class="warning"');
+    // A flag without a validity (written before migration 0015) gets the same page.
+    await setSafety(id, "flagged", NOW - HOUR, "MALWARE", null);
+    expect(await (await open("/late")).text()).toContain("This link was not checked recently.");
+    // Both views record the click.
+    expect(await storedClicks()).toHaveLength(2);
+    // With a validity that has not ended, the warning again.
+    await setSafety(id, "flagged", NOW - HOUR, "MALWARE", NOW + 1);
+    expect(await (await open("/late")).text()).toContain("This link may be unsafe");
   });
 
   it("redirects a pending link of 23 hours, and gives one of 25 hours the not-checked page", async () => {
@@ -678,7 +719,7 @@ describe("the redirect (Q116)", () => {
 
   it("needs one query, and the warning page does not wait for the click write (spec section 17)", async () => {
     const id = await seedLink(domainId, "wait", EVIL);
-    await setSafety(id, "flagged", NOW, "MALWARE");
+    await setSafety(id, "flagged", NOW, "MALWARE", NOW + 60_000);
     let openGate = () => {};
     const gate = new Promise<void>((resolve) => {
       openGate = resolve;
@@ -762,7 +803,7 @@ describe("the Safe Browsing step of the checks run (Q116)", () => {
     expect(sent).toEqual([]);
   });
 
-  it("takes pending links first, then links without a check, then the oldest check", async () => {
+  it("takes flagged links first, then pending links, then links without a check, then the oldest check", async () => {
     // Each destination is one hash: a host of two labels and the path /.
     const a = await seedLink(domainId, "a", "https://a.example/");
     await setSafety(a, "ok", AT - 100 * DAY);
@@ -778,15 +819,18 @@ describe("the Safe Browsing step of the checks run (Q116)", () => {
     expect(sent).toHaveLength(1);
     expect(prefixesOf((sent[0] as OutboundCall).url)).toHaveLength(3);
     expect(result.counts).toMatchObject({ safety_hashes: 3, safety_checked: 3, requests: 1 });
-    for (const id of [c, b, a]) {
+    // The flagged link first (Google no longer lists it), then the pending one, then the one
+    // without a check.
+    expect(await safety(e)).toMatchObject({ safety_status: "ok", safety_threat: null });
+    for (const id of [e, c, b]) {
       expect(await safety(id)).toMatchObject({ safety_status: "ok", safety_checked_at: AT });
     }
+    expect((await safety(a)).safety_checked_at).toBe(AT - 100 * DAY);
     expect((await safety(d)).safety_checked_at).toBe(AT - 10 * DAY);
-    expect((await safety(e)).safety_status).toBe("flagged");
-    // The next run goes on with the oldest: e, then d.
+    // The next run goes on with the oldest: a, then d.
     const next = await run({ limits: share(2) });
     expect(next.result.counts.safety_checked).toBe(2);
-    expect(await safety(e)).toMatchObject({ safety_status: "ok", safety_threat: null });
+    expect((await safety(a)).safety_checked_at).toBe(AT);
     expect((await safety(d)).safety_checked_at).toBe(AT);
   });
 
@@ -823,12 +867,22 @@ describe("the Safe Browsing step of the checks run (Q116)", () => {
       ]);
     const { result } = await run();
     expect(result.steps.safety).toBe("ok");
-    expect(await safety(own)).toMatchObject({ safety_status: "flagged", safety_threat: "MALWARE" });
+    // A match is valid for the cache duration of the answer (300 seconds here) after the check.
+    expect(await safety(own)).toMatchObject({
+      safety_status: "flagged",
+      safety_threat: "MALWARE",
+      safety_valid_until: AT + 300_000,
+    });
     expect(await safety(variant)).toMatchObject({
       safety_status: "flagged",
       safety_threat: "MALWARE",
+      safety_valid_until: AT + 300_000,
     });
-    expect(await safety(cleared)).toMatchObject({ safety_status: "ok", safety_threat: null });
+    expect(await safety(cleared)).toMatchObject({
+      safety_status: "ok",
+      safety_threat: null,
+      safety_valid_until: null,
+    });
     // 1 flagged at the start, 2 new, 1 cleared.
     expect(result.counts).toMatchObject({ links_flagged: 2, flagged_total: 2, safety_checked: 3 });
     const status = JSON.parse(
@@ -838,6 +892,39 @@ describe("the Safe Browsing step of the checks run (Q116)", () => {
     );
     expect(status.steps.safety).toBe("ok");
     expect(status.counts).toMatchObject({ links_flagged: 2, flagged_total: 2 });
+  });
+
+  it("stores the validity of a match from the answer's cache duration, and none without one", async () => {
+    const own = await seedLink(domainId, "own", EVIL);
+    let cache = cacheField(90, 500_000_000);
+    reply = async (c) =>
+      new Response(await answerFor(prefixesOf(c.url), LIST, cache), {
+        headers: { "Content-Type": "application/x-protobuf" },
+      });
+    // The time before the request is the start of the validity: the clock moves on after it.
+    let time = AT;
+    await run({
+      clock: () => {
+        const t = time;
+        time += 1_000;
+        return t;
+      },
+    });
+    const row = await safety(own);
+    expect(row.safety_status).toBe("flagged");
+    expect((row.safety_valid_until ?? 0) - 90_500).toBeLessThan(row.safety_checked_at ?? 0);
+    expect(row.safety_valid_until).toBeGreaterThanOrEqual(AT + 90_500);
+    // An answer without a cache duration: the match is stored, and never valid as a warning.
+    cache = [];
+    await setSafety(own, null, null);
+    await run();
+    expect(await safety(own)).toMatchObject({ safety_status: "flagged", safety_valid_until: AT });
+    const res = await openLink(`https://${HOST}/own`, {
+      headers: PERSON,
+      env: WITH_KEY,
+      recorder: isolate(fixedSource({ now: AT + 1 })),
+    });
+    expect(await res.text()).toContain("This link was not checked recently.");
   });
 
   it("gives no result to a link whose destination or targeting changed during the check", async () => {

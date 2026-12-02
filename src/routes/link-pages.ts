@@ -282,3 +282,20 @@ export function uncheckedPage(location: string): Response {
     continueText: "Continue",
   });
 }
+
+/**
+ * The page of a flagged link after Google's answer stopped being valid (its `cache_duration`
+ * ended, `safety_valid_until`). Google allows a Safe Browsing warning only while the answer is
+ * valid, so this page says nothing of Google or of a threat: the destination page with the text
+ * "This link was not checked recently." and "Continue". The link does not redirect straight to
+ * a destination that was flagged, and gets the warning page again after the next check that
+ * finds a match.
+ */
+export function notRecentPage(location: string): Response {
+  return destinationPage({
+    heading: "This short link goes to",
+    intro: ["This link was not checked recently. Look at the address before you go on."],
+    location,
+    continueText: "Continue",
+  });
+}

@@ -484,6 +484,31 @@ export interface HashDetail {
 /** The answer: each full hash (hex) of the answer with its details. */
 export type SearchAnswer = Map<string, HashDetail[]>;
 
+/**
+ * The longest time that the app keeps a match valid, whatever the answer says. Google's rule
+ * for warnings: a warning may be shown only while the answer that found the match is valid
+ * (its `cache_duration` after the check). A shorter time is always within the rule, so a longer
+ * duration is cut to one day, the time between two checks runs.
+ */
+export const CACHE_MAX_MS = 24 * 60 * 60_000;
+
+/** An answer with its cache duration: how long its matches may be shown, in milliseconds. */
+export interface SearchResponse {
+  answer: SearchAnswer;
+  /**
+   * `cache_duration` in milliseconds, from 0 to `CACHE_MAX_MS`. 0 when the answer has none, so
+   * a match of such an answer is never shown as a warning.
+   */
+  cacheMs: number;
+}
+
+/** Seconds and nanoseconds of a `google.protobuf.Duration` as milliseconds within the limits. */
+function durationMs(seconds: number, nanos: number): number {
+  const ms = seconds * 1000 + Math.floor(nanos / 1_000_000);
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.min(Math.floor(ms), CACHE_MAX_MS);
+}
+
 /** A protobuf reader for the three messages of the answer. Throws on broken or cut data. */
 class ProtoReader {
   readonly bytes: Uint8Array;
@@ -579,21 +604,49 @@ function readFullHash(r: ProtoReader, answer: SearchAnswer): void {
   answer.set(key, [...(answer.get(key) ?? []), ...details]);
 }
 
-/** Reads a protobuf `SearchHashesResponse`. Null when the data is broken or cut off. */
-export function readProtoAnswer(bytes: Uint8Array): SearchAnswer | null {
+/**
+ * Reads a `google.protobuf.Duration`: `int64 seconds = 1; int32 nanos = 2;`. A negative value
+ * is a varint of 10 bytes, which reads as a number above 2^53: it counts as no duration (0), as
+ * does a nanos value that is not valid. A long valid duration is cut to `CACHE_MAX_MS`.
+ */
+function readDuration(r: ProtoReader): number {
+  let seconds = 0;
+  let nanos = 0;
+  while (!r.done()) {
+    const { field, wire } = r.tag();
+    if (field === 1 && wire === 0) seconds = r.varint();
+    else if (field === 2 && wire === 0) nanos = r.varint();
+    else r.skip(wire);
+  }
+  if (seconds > Number.MAX_SAFE_INTEGER || nanos >= 1_000_000_000) return 0;
+  return durationMs(seconds, nanos);
+}
+
+/**
+ * Reads a protobuf `SearchHashesResponse` with its `cache_duration` (field 2). Null when the
+ * data is broken or cut off.
+ */
+export function readProtoResponse(bytes: Uint8Array): SearchResponse | null {
   const answer: SearchAnswer = new Map();
+  let cacheMs = 0;
   try {
     const r = new ProtoReader(bytes, 0, bytes.length);
     while (!r.done()) {
       const { field, wire } = r.tag();
       if (field === 1 && wire === 2) readFullHash(r.sub(), answer);
-      // `cache_duration` (2) and any field of a later version: the app keeps no cache.
+      else if (field === 2 && wire === 2) cacheMs = readDuration(r.sub());
+      // Any field of a later version.
       else r.skip(wire);
     }
   } catch {
     return null;
   }
-  return answer;
+  return { answer, cacheMs };
+}
+
+/** Reads a protobuf `SearchHashesResponse` without its cache duration. */
+export function readProtoAnswer(bytes: Uint8Array): SearchAnswer | null {
+  return readProtoResponse(bytes)?.answer ?? null;
 }
 
 /** Standard or URL-safe base64, with or without padding, as bytes. Null when not valid. */
@@ -624,6 +677,22 @@ const ATTRIBUTE_ENUM = ["THREAT_ATTRIBUTE_UNSPECIFIED", "CANARY", "FRAME_ONLY"];
  * such an answer is read, not a failure of every check.
  */
 export function readJsonAnswer(text: string): SearchAnswer | null {
+  return readJsonResponse(text)?.answer ?? null;
+}
+
+/**
+ * A `Duration` in the proto3 JSON mapping: seconds with up to 9 decimals and the letter `s`,
+ * such as `"300s"` or `"1.5s"`. 0 when it is missing or not in that form.
+ */
+function jsonDurationMs(value: unknown): number {
+  if (typeof value !== "string") return 0;
+  const m = /^(\d{1,12})(?:\.(\d{1,9}))?s$/.exec(value);
+  if (!m) return 0;
+  return durationMs(Number(m[1]), Number((m[2] ?? "").padEnd(9, "0")));
+}
+
+/** Reads the JSON form with its `cacheDuration`. Null when it cannot be read. */
+export function readJsonResponse(text: string): SearchResponse | null {
   let data: unknown;
   try {
     data = JSON.parse(text);
@@ -631,6 +700,7 @@ export function readJsonAnswer(text: string): SearchAnswer | null {
     return null;
   }
   if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
+  const cacheMs = jsonDurationMs((data as { cacheDuration?: unknown }).cacheDuration);
   const list = (data as { fullHashes?: unknown }).fullHashes ?? [];
   if (!Array.isArray(list)) return null;
   const answer: SearchAnswer = new Map();
@@ -653,7 +723,7 @@ export function readJsonAnswer(text: string): SearchAnswer | null {
     const key = toHex(hash);
     answer.set(key, [...(answer.get(key) ?? []), ...details]);
   }
-  return answer;
+  return { answer, cacheMs };
 }
 
 /**
@@ -662,10 +732,15 @@ export function readJsonAnswer(text: string): SearchAnswer | null {
  * Null when the body cannot be read, also when it is cut off: never a crash.
  */
 export function readSearchAnswer(body: Uint8Array): SearchAnswer | null {
+  return readSearchResponse(body)?.answer ?? null;
+}
+
+/** `readSearchAnswer()` with the cache duration of the answer (`SearchResponse`). */
+export function readSearchResponse(body: Uint8Array): SearchResponse | null {
   let first = 0;
   while (first < body.length && [0x20, 0x09, 0x0a, 0x0d].includes(body[first] as number)) first++;
-  if (body[first] === 0x7b) return readJsonAnswer(new TextDecoder().decode(body));
-  return readProtoAnswer(body);
+  if (body[first] === 0x7b) return readJsonResponse(new TextDecoder().decode(body));
+  return readProtoResponse(body);
 }
 
 /**

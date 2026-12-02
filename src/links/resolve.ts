@@ -44,6 +44,7 @@ export type ResolveLink = Pick<
   | "safety_status"
   | "safety_checked_at"
   | "safety_threat"
+  | "safety_valid_until"
 > & { utm: Utm };
 
 /** The parts of the request that the rules read. */
@@ -99,8 +100,11 @@ export type ResolvePostInput = Pick<ResolveInput, "now" | "rest" | "search" | "l
  * - `preview`: `preview` is on, or the slug segment ended with `~` (Q106).
  * - `unsafe`: Safe Browsing flagged a destination of the link: the warning page (Q116).
  * - `unchecked`: the link is `pending` for more than 24 hours: the "not checked yet" page.
+ * - `stale`: the link is flagged, but Google's answer is no longer valid (its `cache_duration`
+ *   ended): the neutral "not checked recently" page, with no word of Google, until the next
+ *   check. Google allows a warning only while its answer is valid.
  */
-export type PageKind = "preview" | "unsafe" | "unchecked";
+export type PageKind = "preview" | "unsafe" | "unchecked" | "stale";
 
 /** Why a link does not redirect. Each one gets the not-found behavior of the domain. */
 export type NotFoundReason =
@@ -230,17 +234,22 @@ function finish(
 
 /**
  * The Safe Browsing page of a link, or null (Q116). Only while a key is set:
- * - `flagged`: the warning page, not a redirect.
+ * - `flagged`: the warning page, not a redirect, while Google's answer is valid
+ *   (`safety_valid_until` is after now). After that, and for a flag without a validity, the
+ *   neutral "not checked recently" page (`stale`), until the checks run checks it again.
  * - `pending` for more than 24 hours (or without a time): the "not checked yet" page. A link
  *   with NULL (made without a key, or imported) redirects as before. The checks run checks it
  *   over time, and a match gives it the warning page.
  */
 function safetyPage(
-  link: Pick<ResolveLink, "safety_status" | "safety_checked_at">,
+  link: Pick<ResolveLink, "safety_status" | "safety_checked_at" | "safety_valid_until">,
   input: Pick<ResolveInput, "now" | "safeBrowsing">,
-): "unsafe" | "unchecked" | null {
+): "unsafe" | "stale" | "unchecked" | null {
   if (!input.safeBrowsing) return null;
-  if (link.safety_status === "flagged") return "unsafe";
+  if (link.safety_status === "flagged") {
+    const until = link.safety_valid_until;
+    return until !== null && input.now < until ? "unsafe" : "stale";
+  }
   if (link.safety_status !== "pending") return null;
   const since = link.safety_checked_at;
   return since === null || input.now - since > UNCHECKED_AFTER_MS ? "unchecked" : null;
@@ -265,8 +274,9 @@ function safetyPage(
  *    part, and never changes the host), then the query mode and the UTM values. Null (a rest
  *    that is refused, or more than 8,192 characters) is the not-found behavior. With path
  *    passthrough off, the rest is ignored, as before Phase 4.
- * 6. With a Safe Browsing key: a flagged link gets the warning page, and a link that is
- *    `pending` for more than 24 hours the "not checked yet" page (Q116). Else `preview` is on,
+ * 6. With a Safe Browsing key: a flagged link gets the warning page while Google's answer is
+ *    valid and the "not checked recently" page after that, and a link that is `pending` for
+ *    more than 24 hours the "not checked yet" page (Q116). Else `preview` is on,
  *    or the slug segment ended with `~`: the preview page with the final URL (Q106). Else the
  *    redirect with the link's status code.
  */
