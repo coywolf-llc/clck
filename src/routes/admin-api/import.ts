@@ -1,9 +1,14 @@
 import type { Context } from "hono";
-import { CLEARING, existingLinksStatement, type LinkRowJson } from "../../../shared/importers/sql";
+import {
+  type CheckedImportLink,
+  checkImportLink,
+  type ImportLinkInput,
+} from "../../../shared/importers/link-row";
+import { CLEARING, existingLinksStatement } from "../../../shared/importers/sql";
 import { TimeZone } from "../../../shared/importers/timezone";
 import type { DayTotal, DimTotal, ImportDim } from "../../../shared/importers/types";
 import { PREFIX_PATTERN } from "../../../shared/importers/yourls/detect";
-import { checkLink } from "../../../shared/link-rules";
+import { RUN_REPORT_COUNTS } from "../../../shared/importers/yourls/report";
 import { REFERRER_HOST_MAX } from "../../../shared/referrer";
 import { SLUG_MAX_LENGTH } from "../../../shared/slug";
 import { logEvent } from "../../auth/events";
@@ -48,19 +53,8 @@ const SETTINGS_MAX = 1_000_000;
 const COLLISIONS_MAX = 20_000;
 const EXISTING_PAGE = 1000;
 const DIMS: readonly ImportDim[] = ["referrer_host", "country", "device", "browser", "os"];
-const COUNT_KEYS = [
-  "links",
-  "create",
-  "rename",
-  "match",
-  "keep",
-  "skip",
-  "logRows",
-  "logRowsImported",
-  "logRowsBots",
-  "dayRows",
-  "dimRows",
-] as const;
+/** The counts that a run keeps: the same list as the command-line importer. */
+const COUNT_KEYS = RUN_REPORT_COUNTS;
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
@@ -253,11 +247,9 @@ function parseReport(value: unknown): Record<string, unknown> {
 }
 
 /** A link of a batch, checked with the link rules, or the rule that it breaks (`refused`). */
-type CheckedImportLink =
-  | { ok: true; sentSlug: string; link: LinkRowJson }
-  | { ok: false; sentSlug: string; code: string; field: string; message: string };
+type CheckedBatchLink = CheckedImportLink & { sentSlug: string };
 
-function parseLink(value: unknown, domain: DomainRow): CheckedImportLink {
+function parseLink(value: unknown, domain: DomainRow): CheckedBatchLink {
   const l = object(value, "links");
   const slug = text(l.slug, "links.slug", 200);
   const destination = text(l.destination, "links.destination", 4096);
@@ -266,40 +258,22 @@ function parseLink(value: unknown, domain: DomainRow): CheckedImportLink {
   const createdAt = int(l.created_at, "links.created_at", 0, Date.now() + 86_400_000);
   const offset = int(l.imported_click_offset, "links.imported_click_offset", 0, 1e15);
   const utm = l.utm === undefined || l.utm === null ? null : object(l.utm, "links.utm");
-  // The same rules as every other path (shared/link-rules.ts). The slug is stored as the
-  // domain stores it: lowercase on a domain that is not case-sensitive.
-  const check = checkLink(
-    { slug, destination, title, note, utm: utm as Parameters<typeof checkLink>[0]["utm"] },
+  // The same rules and the same row as the command-line importer (shared/importers/link-row.ts,
+  // which uses shared/link-rules.ts). The slug is stored as the domain stores it: lowercase on
+  // a domain that is not case-sensitive.
+  const check = checkImportLink(
+    {
+      slug,
+      destination,
+      title,
+      note,
+      utm: utm as ImportLinkInput["utm"],
+      created_at: createdAt,
+      imported_click_offset: offset,
+    },
     domain.case_sensitive === 1,
   );
-  if (!check.ok) {
-    return {
-      ok: false,
-      sentSlug: slug,
-      code: check.code,
-      field: check.field,
-      message: check.message,
-    };
-  }
-  const u = check.link.utm;
-  return {
-    ok: true,
-    sentSlug: slug,
-    link: {
-      slug: check.link.slug,
-      destination: check.link.destination,
-      title: check.link.title,
-      note: check.link.note,
-      utm_source: u.source,
-      utm_medium: u.medium,
-      utm_campaign: u.campaign,
-      utm_term: u.term,
-      utm_content: u.content,
-      utm_extra: Object.keys(u.extra).length > 0 ? JSON.stringify(u.extra) : null,
-      created_at: createdAt,
-      offset,
-    },
-  };
+  return { ...check, sentSlug: slug };
 }
 
 function parseDays(value: unknown, today: number): DayTotal[] {

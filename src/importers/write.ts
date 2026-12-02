@@ -1,4 +1,4 @@
-import { dayOf, dayStart } from "../../shared/day";
+import { dayOf, dayStart } from "../../shared/day.ts";
 import {
   CLEAR_ROWS_PER_STEP,
   CLEAR_TABLES,
@@ -40,17 +40,23 @@ import {
   totalsBatchRows,
   totalsWriteStatements,
   usageStatement,
-} from "../../shared/importers/sql";
-import type { DayTotal, DimTotal, LinkWriteResult } from "../../shared/importers/types";
-import { ADMIN_RESERVE_ROWS } from "../budget";
-import type { Config } from "../config";
-import type { ImportRunRow } from "../db/types";
+} from "../../shared/importers/sql.ts";
+import type { DayTotal, DimTotal, LinkWriteResult } from "../../shared/importers/types.ts";
+import { ADMIN_RESERVE_ROWS } from "../budget.ts";
+import type { Config } from "../config.ts";
+import type { ImportRunRow } from "../db/types.ts";
 
 /**
  * Runs the import statements of shared/importers/sql.ts on D1 (docs/plan-phase-2.md,
  * Task 12). Each step reads first (the run, the budget, and the rows that the step writes),
  * then sends one batch that starts with the gate. So the check and the rows are one
  * transaction: when the run cannot write the batch, nothing of it is written.
+ *
+ * The command-line importer (scripts/import-yourls.mjs, Task 13) runs this same file in
+ * Node.js, with a `db` that sends each statement to the D1 `query` API, or with the local D1
+ * of `wrangler dev`. So the Worker and the CLI differ only in how a statement reaches D1.
+ * For Node.js type stripping (Q57), every import that is not type-only names its `.ts` file,
+ * and this file uses only `prepare().bind()`, `first()`, `run()`, and `batch()` of D1.
  */
 
 /** Why a step did not write. The route turns it into an answer. */

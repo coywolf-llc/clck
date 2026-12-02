@@ -1,3 +1,4 @@
+import { openRunStatement } from "../../shared/importers/sql";
 import type { YourlsConvert } from "../../shared/importers/yourls/keywords";
 import { all, first } from "./query";
 import type { ImportRunRow } from "./types";
@@ -41,14 +42,9 @@ export function findOpenRun(
   domainId: number,
   fingerprint: string,
 ): Promise<ImportRunRow | null> {
-  return first<ImportRunRow>(
-    db,
-    `SELECT * FROM import_runs
-     WHERE domain_id = ? AND fingerprint = ? AND status IN ('running', 'paused')
-     ORDER BY id DESC LIMIT 1`,
-    domainId,
-    fingerprint,
-  );
+  // The same statement as the command-line importer (shared/importers/sql.ts).
+  const s = openRunStatement(domainId, fingerprint);
+  return first<ImportRunRow>(db, s.sql, ...s.params);
 }
 
 /** The domain's `import_fingerprint`: the import whose numbers it holds, `clearing`, or null. */

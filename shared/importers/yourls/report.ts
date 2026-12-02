@@ -160,6 +160,53 @@ export interface DryRunReport {
   blockers: Blocker[];
 }
 
+/** The counts of the dry run that an import run keeps in `import_runs.report`. */
+export const RUN_REPORT_COUNTS = [
+  "links",
+  "create",
+  "rename",
+  "match",
+  "keep",
+  "skip",
+  "logRows",
+  "logRowsImported",
+  "logRowsBots",
+  "dayRows",
+  "dimRows",
+] as const;
+
+/** What an import run keeps of its dry run. */
+export interface RunReport {
+  yourlsVersion: string | null;
+  counts: Record<(typeof RUN_REPORT_COUNTS)[number], number>;
+  span: { first: string | null; last: string | null; days: number };
+  writes: { rows: number };
+  sequential: { nextId: string | null; reservedWithoutLink: string | null };
+}
+
+/**
+ * The numbers of the dry run that an import run keeps in `import_runs.report`: only numbers
+ * and short fixed texts, no list of the dump (keywords, URLs, titles). The command-line
+ * importer stores this object. The admin route builds the same object from the report that
+ * the browser sends, and checks every value (src/routes/admin-api/import.ts, `parseReport`).
+ */
+export function runReport(report: DryRunReport): RunReport {
+  const counts = Object.fromEntries(
+    RUN_REPORT_COUNTS.map((key) => [key, report.counts[key]]),
+  ) as RunReport["counts"];
+  const version = report.yourlsVersion;
+  return {
+    yourlsVersion: version !== null && /^[0-9A-Za-z.\-+]{1,20}$/.test(version) ? version : null,
+    counts,
+    span: { first: report.span.first, last: report.span.last, days: report.span.days },
+    writes: { rows: report.writes.rows },
+    sequential: {
+      nextId: report.sequential.nextId,
+      reservedWithoutLink: report.sequential.reservedWithoutLink,
+    },
+  };
+}
+
 /** The cap of every list in the report. */
 export const REPORT_LIST_MAX = 200;
 

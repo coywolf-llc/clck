@@ -853,6 +853,35 @@ export function clearEndStatement(domainId: number): SqlStatement {
 }
 
 // ---------------------------------------------------------------------------------------
+// Reads before a run
+
+/** The open run of a domain with this fingerprint: the run to resume. */
+export function openRunStatement(domainId: number, fingerprint: string): SqlStatement {
+  return {
+    sql: `SELECT * FROM import_runs
+      WHERE domain_id = ?1 AND fingerprint = ?2 AND status IN ('running', 'paused')
+      ORDER BY id DESC LIMIT 1`,
+    params: [domainId, fingerprint],
+  };
+}
+
+/** A domain by its hostname (the command-line importer names the domain this way). */
+export function domainByHostnameStatement(hostname: string): SqlStatement {
+  return {
+    sql: "SELECT id, hostname, case_sensitive FROM domains WHERE hostname = ?1",
+    params: [hostname],
+  };
+}
+
+/** Today's `write_usage` numbers. Not a domain table: the budget is for the whole install. */
+export function usageReadStatement(today: number): SqlStatement {
+  return {
+    sql: "SELECT click_rows, import_rows, cron_rows FROM write_usage WHERE day = ?1",
+    params: [today],
+  };
+}
+
+// ---------------------------------------------------------------------------------------
 // The domain's links, for the dry run
 
 /** One page of the domain's links by slug, for the dry run: slug, destination, source, deleted. */

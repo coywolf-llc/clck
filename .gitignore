@@ -5,6 +5,8 @@ dist/
 .env
 *.sql
 backup*.sql
+# The dry-run report of a YOURLS import holds link data.
+yourls-*.csv
 coverage/
 .DS_Store
 !migrations/*.sql

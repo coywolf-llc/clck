@@ -19,7 +19,7 @@
     "deploy": "node scripts/check-config.mjs && node scripts/sync-routes.mjs && npm run build && npm run db:migrate:remote && wrangler deploy",
     "setup": "node scripts/setup.mjs",
     "cf": "node scripts/cf.mjs",
-    "import:yourls": "node scripts/import-yourls.mjs"
+    "import:yourls": "node --experimental-strip-types scripts/import-yourls.mjs"
   },
   "dependencies": {
     "@hono/standard-validator": "^0.4.1",

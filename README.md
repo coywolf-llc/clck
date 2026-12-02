@@ -32,9 +32,9 @@ CLCK is built in phases. Phase 1 of 5 is done, and Phase 2 is in progress:
 - Click recording without IP addresses, and the daily job that rolls up clicks into daily totals.
 - Invites and roles for each domain: the owner invites users by link and gives each a role (viewer or editor) on each domain.
 - Click reports: totals for each domain, all-time clicks and a 14-day sparkline for each link, and link analytics with clicks for each day or hour, the previous period, referrers, countries, devices, browsers, operating systems, the destination history, and CSV export. The REST API has `/links/{id}/stats` and `/stats`, and the YOURLS-compatible API has `url-stats`, `stats`, and `db-stats`.
-- YOURLS import in the admin: the dump is read in the browser (IP addresses never leave your computer), a dry run with a report, then links and daily click totals inside the daily write budget. It can be resumed, run again, and removed.
+- YOURLS import in the admin and on the command line (`npm run import:yourls`): the dump is read on your computer (IP addresses never leave it), a dry run with a report, then links and daily click totals inside the daily write budget. It can be resumed, run again, and removed.
 
-Not built yet: the command-line YOURLS importer, UTM templates and channel links, QR codes, Fathom, Safe Browsing, link rules (expiry, password, preview), and link-in-bio pages. See [docs/spec.md](docs/spec.md#16-phases).
+Not built yet: UTM templates and channel links, QR codes, Fathom, Safe Browsing, link rules (expiry, password, preview), and link-in-bio pages. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 

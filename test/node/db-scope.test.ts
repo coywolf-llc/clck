@@ -46,12 +46,16 @@ describe("domain scope of SQL statements", () => {
     expect(sqlStrings('const a = "SELECT 1"; const b = `\n  DELETE FROM links`;')).toHaveLength(2);
   });
 
-  it("every statement in src/ and in the import statements filters by domain_id", () => {
+  it("every statement in src/, in the import statements, and in the CLI filters by domain_id", () => {
     const problems: string[] = [];
     // The import statements are shared by the Worker and the CLI (docs/plan-phase-2.md).
     const importSql = join("shared", "importers", "sql.ts");
     expect(sqlStrings(readFileSync(importSql, "utf8")).length).toBeGreaterThan(20);
-    for (const file of [...files("src"), importSql]) {
+    // The command-line importer and its D1 client have a few statements of their own.
+    const cli = [join("scripts", "import-yourls.mjs"), join("scripts", "lib", "d1-rest.mjs")];
+    for (const file of cli)
+      expect(sqlStrings(readFileSync(file, "utf8")).length).toBeGreaterThan(0);
+    for (const file of [...files("src"), importSql, ...cli]) {
       for (const sql of sqlStrings(readFileSync(file, "utf8"))) {
         const p = scopeProblems(sql);
         if (p) problems.push(`${file}: ${p}`);

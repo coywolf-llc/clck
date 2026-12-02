@@ -101,6 +101,10 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 5. Tell the user to open **Domains and API** in the admin. In **Add a domain**, they type the domain and select **Add domain**. That makes the domain's settings and API.
 6. Ask the user where the root of the new domain must go. Tell them to set it in **Root of the domain**.
 
+## Import from YOURLS
+
+Follow "Import from YOURLS" in `docs/setup.md`. The owner imports in the admin (**Import**), or on the command line with `npm run import:yourls`. Ask the user for the dump file, the domain, `YOURLS_URL_CONVERT`, and the time zone of the YOURLS database. You can run the dry run (`--dry-run`) and explain the report. It writes nothing. The import itself asks the user to type the domain name, so tell the user to run it in their own terminal, with the setup token in their shell. Never commit the dump or the CSV report. They hold the user's link data.
+
 ## Back up before risky changes
 
 Before a migration that the user is unsure about, export the database:

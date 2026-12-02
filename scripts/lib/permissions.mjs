@@ -6,7 +6,10 @@ export const SETUP_TOKEN_PERMISSIONS = [
     label: "Account > Workers Scripts > Edit",
     use: "Deploy, secrets, versions, rollback, and custom domains",
   },
-  { label: "Account > D1 > Edit", use: "Make the database and apply migrations" },
+  {
+    label: "Account > D1 > Edit",
+    use: "Make the database, apply migrations, and import from YOURLS on the command line",
+  },
   { label: "Account > Account Settings > Read", use: "Find the account" },
   { label: "Zone > Zone > Read", use: "Find the zone of a domain" },
   { label: "Zone > DNS > Edit", use: "Delete DNS records that block a custom domain" },

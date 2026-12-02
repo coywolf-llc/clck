@@ -8,6 +8,7 @@ import type {
   ImportSummary,
   LinkWriteResult,
 } from "../../../shared/importers/types";
+import { type CollisionGroup, collisionGroups } from "../../../shared/importers/yourls/collisions";
 import { type DetectResult, detect } from "../../../shared/importers/yourls/detect";
 import {
   dryRun,
@@ -17,7 +18,6 @@ import {
   type YourlsSettings,
 } from "../../../shared/importers/yourls/index";
 import { type DryRunReport, dryRunCsv } from "../../../shared/importers/yourls/report";
-import { slugProblem } from "../../../shared/slug";
 
 /**
  * The YOURLS import in the browser (docs/plan-phase-2.md, Task 12, Q42). This runs in the
@@ -31,12 +31,6 @@ import { slugProblem } from "../../../shared/slug";
  */
 
 export const READ_CHUNK = 1024 * 1024;
-
-/** A case collision group: keywords that are the same in lowercase. */
-export interface CollisionGroup {
-  slug: string;
-  keywords: string[];
-}
 
 export interface DryRunDone {
   report: DryRunReport;
@@ -101,24 +95,6 @@ export async function* readChunks(
   }
   const rest = decoder.decode();
   if (rest) yield rest;
-}
-
-/** Every case collision group of a dry run, in the order of the dump. */
-export function collisionGroups(dry: YourlsDryRun, caseSensitive: boolean): CollisionGroup[] {
-  if (caseSensitive) return [];
-  const groups = new Map<string, string[]>();
-  for (const l of dry.links) {
-    if (l.reason === "duplicate" || l.destination === null || slugProblem(l.keyword) !== null) {
-      continue;
-    }
-    const key = l.keyword.toLowerCase();
-    const list = groups.get(key);
-    if (list) list.push(l.keyword);
-    else groups.set(key, [l.keyword]);
-  }
-  return [...groups]
-    .filter(([, keywords]) => keywords.length > 1)
-    .map(([slug, keywords]) => ({ slug, keywords }));
 }
 
 /**

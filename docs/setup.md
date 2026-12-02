@@ -24,12 +24,12 @@ You make API tokens in the Cloudflare dashboard: **My Profile** > **API Tokens**
 
 ### The setup token (stays on your computer)
 
-`npm run setup`, `npm run cf`, and `npm run deploy` use this token. Keep it in a password manager. The tools read it from your shell and never store it.
+`npm run setup`, `npm run cf`, `npm run deploy`, and `npm run import:yourls` use this token. Keep it in a password manager. The tools read it from your shell and never store it.
 
 | Permission | Use |
 |---|---|
 | Account > Workers Scripts > Edit | Deploy, secrets, versions, rollback, and custom domains |
-| Account > D1 > Edit | Make the database and apply migrations |
+| Account > D1 > Edit | Make the database, apply migrations, and import from YOURLS on the command line |
 | Account > Account Settings > Read | Find the account |
 | Zone > Zone > Read | Find the zone of a domain |
 | Zone > DNS > Edit | Delete DNS records that block a custom domain |
@@ -534,6 +534,8 @@ Each `stats` or `db-stats` call reads about two rows for each link of the domain
 
 Only the owner imports. Import YOURLS into a domain before the domain points to CLCK, so the old short links keep working when you switch.
 
+You can import in the admin (steps 2 and 3) or on the command line (see [Import on the command line](#import-on-the-command-line)). Both do the same dry run, the same checks, and write the same rows. Use the command line for a large dump.
+
 ### 1. Make a dump of the YOURLS database
 
 On the YOURLS server, make a `mysqldump` file of the three YOURLS tables. Use your own database user and name. If your table prefix is not `yourls_`, change the table names.
@@ -595,9 +597,77 @@ Check a few links in the links list and their reports. Then point the domain to 
 
 **Import** shows **Remove imported clicks** when a domain has imported clicks. Type the domain name to confirm. Every imported click number of the domain becomes 0. The imported links stay, and the clicks that CLCK recorded stay.
 
-### Large databases
+### Import on the command line
 
-The command-line importer (`npm run import:yourls`) for large dumps is not built yet. The admin import reads a dump of about 50 MB in the browser.
+The command line does the same as the admin import. Use it for a dump that is too large for the browser. The dump stays on your computer. The command never reads the IP address columns of YOURLS. It sends the links and the daily click totals to your D1 database with your setup token.
+
+You need Node.js 22.12 or later, this repository with `npm install` done, and the `wrangler.jsonc` of your install. `npm run setup` writes the account ID and the database ID into it. On Node.js 22.12 to 22.17, Node.js prints a warning that type stripping is experimental. You can ignore it.
+
+1. Make the dump and find the time zone of the YOURLS database. See step 1 above.
+
+2. Run the dry run. It writes nothing. Without a token, it makes no call to Cloudflare. Use your own domain and the time zone from step 1:
+
+   ```sh
+   npm run import:yourls -- --file yourls.sql --domain clck.io --prefix yourls_ \
+     --convert 36 --mysql-timezone America/Chicago --dry-run
+   ```
+
+   - `--convert` is `YOURLS_URL_CONVERT` in the `config.php` of YOURLS. Use `36` when it is not there.
+   - `--php-timezone` is `UTC` when you do not give it. Change it only when a plugin changed the time zone of YOURLS.
+   - `--prefix` is the table prefix. Without it, the command finds the prefix in the dump.
+
+   Read the report as in step 2 above. Check that the times in UTC are right. Without a token, the dry run cannot see the links that the domain already has in CLCK. It assumes that the domain has no links and is not case-sensitive. The import checks both before it writes.
+
+   To save the report with one line for each link, add `--report yourls-dry-run.csv`. The file holds your link data. Do not commit it.
+
+   The choices of the report are options:
+
+   | Option | Use |
+   |---|---|
+   | `--reserved rename` | Keywords that are reserved paths (for example `admin`) get a `-1` suffix. Without it, they are skipped. |
+   | `--invalid rename` | Keywords with characters that CLCK does not allow get a `-1` suffix. Without it, they are skipped. |
+   | `--keep <keyword>` | In a case collision (for example `Abc` and `abc`), the keyword that keeps the slug. Give it once for each group. |
+   | `--keep-file <file>` | A file with one `--keep` keyword on each line, for many groups. |
+   | `--keep-first` | In each group without `--keep`, the first keyword of the dump keeps the slug. |
+   | `--others rename` | The other keywords of each group get a `-1` suffix. Without it, they are skipped. |
+   | `--all-dims` | Also import devices, browsers, and operating systems. |
+   | `--max-rows <n>` | Write at most `n` rows each day. Without it, the import writes what the write budget of the day allows. |
+
+   After you change an option, run the dry run again.
+
+3. Put the setup token in your shell. `read -rs` keeps it out of your shell history. Paste the token and press Enter:
+
+   ```sh
+   read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN
+   ```
+
+   The token needs **Account > D1 > Edit** (see [The setup token](#the-setup-token-stays-on-your-computer)). The command never stores or prints it. With the token in your shell, a dry run also reads the links that the domain already has. It only reads.
+
+4. Run the same command without `--dry-run`:
+
+   ```sh
+   npm run import:yourls -- --file yourls.sql --domain clck.io --prefix yourls_ \
+     --convert 36 --mysql-timezone America/Chicago
+   ```
+
+   The command runs the dry run again and shows the domain, the links to create, the rows to write, and the rows that the write budget allows today. When the domain has the imported clicks of another import, it says that it removes them first. Type the domain name to go on. There is no `--yes`.
+
+5. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the command to run then. Run that command after that time. The import goes on where it stopped. You can also stop the command with Ctrl+C and run it again later. It never adds a link or a click twice.
+
+6. When the command says `Done.`, do step 4 above (Verify and cut over).
+
+The admin and the command line use the same import runs. An import that you started in the admin goes on with the command line when you use the same file and the same choices, and the other way around.
+
+On the Workers Paid plan, with `D1_WRITE_BUDGET` set to `0`, the import has no daily limit.
+
+To try an import on your computer first, use the local database of `npm run dev` (see [Run it on your computer](#run-it-on-your-computer)). Add the domain there, or use `localhost`. Stop `npm run dev`. Then run the command with `--local`, and start `npm run dev` again when it is done:
+
+```sh
+npm run import:yourls -- --file yourls.sql --domain localhost --convert 36 \
+  --mysql-timezone America/Chicago --local
+```
+
+`--local` writes only to the local database on your computer. It needs no token.
 
 ## Update
 
@@ -708,7 +778,7 @@ npm run deploy
 | Passkey sign-in fails | You opened the sign-in page on a different domain | Use `https://<primary-domain>/login`. |
 | The root of a domain redirects to an old URL | The browser keeps 301 redirects in its cache | Change the root redirect to 302. Clear the browser cache. |
 | An imported YOURLS slug is `admin`, `login`, or `api` | These are reserved paths | In the dry run, choose **Rename with a -1 suffix**, or **Skip these**. |
-| The import says "Today's limit is reached" | The import reached the write budget of the day | After 00:00 UTC, choose the same file with the same settings and select **Resume the import**. See [Import from YOURLS](#import-from-yourls). |
+| The import says "Today's limit is reached" | The import reached the write budget of the day | After 00:00 UTC, choose the same file with the same settings and select **Resume the import**. On the command line, run the command that it printed. See [Import from YOURLS](#import-from-yourls). |
 | The import asks to remove the clicks of an earlier import | The domain has the imported clicks of another file, or of other settings | Type the domain name. The old numbers are removed first, so no old number stays. |
 | Clicks of today are not counted after some time | The click limit (`MAX_CLICKS_PER_DAY`) or the write budget (`D1_WRITE_BUDGET`) was reached. Redirects still work. | Wait until 00:00 UTC. If it happens often, see [Plan limits](#plan-limits). |
 | Every redirect fails until 00:00 UTC | The account reached a D1 daily limit. The writes and reads of other D1 databases in the account count too. | Lower `D1_WRITE_BUDGET` by the rows that the other databases write each day. Or use the Workers Paid plan. |
