@@ -21,7 +21,8 @@
     "cf": "node scripts/cf.mjs",
     "import:yourls": "node --experimental-strip-types scripts/import-yourls.mjs",
     "import:csv": "node --experimental-strip-types scripts/import-csv.mjs",
-    "import:stop": "node --experimental-strip-types scripts/import-stop.mjs"
+    "import:stop": "node --experimental-strip-types scripts/import-stop.mjs",
+    "mcp": "node --experimental-strip-types scripts/mcp.mjs"
   },
   "dependencies": {
     "@hono/standard-validator": "^0.4.1",
@@ -36,6 +37,7 @@
     "@cloudflare/vitest-plugin": "^1.10.2",
     "@fontsource-variable/inter": "^5.3.0",
     "@fontsource-variable/space-grotesk": "^5.3.0",
+    "@modelcontextprotocol/client": "2.4.0",
     "@preact/preset-vite": "^2.10.6",
     "@testing-library/preact": "^3.2.6",
     "@types/node": "^26.6.11",

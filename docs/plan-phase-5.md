@@ -78,7 +78,9 @@ scripts/
   import-csv.mjs                  (new) `npm run import:csv`: a CSV file or a Bitly export into one domain
   import-yourls.mjs               Uses scripts/lib/import-run.mjs. No change in behavior.
   lib/import-run.mjs              (new) What both import commands share: arguments, the D1 connection, the typed domain name, the budget lines, the batch loop, pause and resume
-  mcp.mjs                         (new) `npm run mcp`: the MCP script. One file, only `node:` imports.
+  mcp.mjs                         (new) `npm run mcp`: the MCP script. Only the Node.js parts: `node:` imports and shared/mcp/ (owner, Task 10).
+
+shared/mcp/                       (new, owner, Task 10) The protocol and the tools, with no runtime API, for the script and a later hosted endpoint
   import-stop.mjs                 (new) `npm run import:stop -- --domain <host>`: stops the open run of a domain
 
 test/
@@ -352,7 +354,7 @@ The header and footer that a browser adds to a printed page (the date, the title
 
 ### MCP script
 
-`npm run mcp` runs `node scripts/mcp.mjs` (Q143). An MCP client starts it as a local server and talks to it over stdin and stdout. The owner's settings are in the environment of the script, never in its arguments:
+`npm run mcp` runs `node --experimental-strip-types scripts/mcp.mjs` (Q143; the flag loads shared/mcp/, see "The read of MCP revision 2026-07-28" in section 6). An MCP client runs the `node` command itself: npm writes its own lines to stdout, which must hold only MCP messages. An MCP client starts it as a local server and talks to it over stdin and stdout. The owner's settings are in the environment of the script, never in its arguments:
 
 | Variable | Use |
 |---|---|
@@ -376,9 +378,9 @@ Protocol (Q145). Task 10 reads the stdio, versioning, lifecycle, and tools pages
 - `notifications/cancelled` with the ID of a request that is still running: the script aborts the API request of that call (an `AbortController`) and sends nothing for that request afterwards, no result and no error. A cancel for an ID that is unknown or done is ignored.
 - The modern form (revision 2026-07-28): no `initialize`. The version and the capabilities are in `_meta` of each request. `server/discover` returns the versions that are served, the capability `tools`, the instructions, and `ttlMs` and `cacheScope`. `tools/list` has `ttlMs` and `cacheScope` too. Every result has `resultType: "complete"` and `serverInfo` in `_meta`. A request with a version that the script does not serve gets the error `-32022` with the list `supported`.
 - The legacy form: an `initialize` request selects it, as the spec says. The answer has `protocolVersion`: the version that the client asked for when the script serves it, else the newest legacy version that the script serves. It is never the error `-32022`. The client decides whether it goes on. Then `notifications/initialized` (no answer), `ping`, `tools/list`, and `tools/call`.
-- Versions: `2026-07-28` and `2025-11-25`. The list has only versions that the official client runs against the script in a test (Task 10). `2025-06-18` is added only when that client can be set to it in the test. `2025-03-26` is not served: that revision has JSON-RPC batches, and the script does not take them.
+- Versions: `2026-07-28`, `2025-11-25`, and `2025-06-18` (Task 10: the official client can be set to `2025-06-18`). The list has only versions that the official client runs against the script in a test. `2025-03-26` is not served: that revision has JSON-RPC batches, and the script does not take them.
 - Methods: `server/discover`, `initialize`, `ping`, `tools/list`, `tools/call`, and the two notifications above. Every other request gets the error `-32601`. Only the capability `tools`. No resources, no prompts, no sampling, no logging to the client.
-- A line over 1 MB and a line that is not JSON get the error `-32700` with a null ID. An array (a batch) gets `-32600` and is not run.
+- A line over 1 MB and a line that is not JSON get the error `-32700` without an `id` (Task 10: the MCP schema has no null ID). An array (a batch) gets `-32600` and is not run.
 
 Tools (Q144, Q146):
 
@@ -652,6 +654,40 @@ So the feature ships with the claim of section 3, for Chrome only: the PDF has t
 
 Built without one item of section 3: "all-time clicks with the offset named". The answer of `GET …/links/:id/stats` has no all-time number and no offset, and link analytics does not show them. Q141 (approved) says a report view reads what the two stats routes return and adds no query, so the link report shows the totals of the range, as the screen does.
 
+#### The read of MCP revision 2026-07-28 (Task 10)
+
+Done on 2026-12-02, before the code, from the source of the specification (github.com/modelcontextprotocol/modelcontextprotocol, `docs/specification/2026-07-28/` and `schema/2026-07-28/schema.ts`, and the same for `2025-11-25`): the pages on the base protocol, versioning, the stdio transport, `server/discover`, cancellation, caching, tools, the changelog, and the deprecated features, and the legacy pages on the lifecycle, ping, cancellation, and tools. The official client `@modelcontextprotocol/client` 2.4.0 (Apache-2.0, published 2026-10-23, the latest on npm) was read for its version options.
+
+What section 3 had right, now checked word for word:
+
+- stdio: one JSON-RPC message on each line, no embedded newline, nothing on stdout that is not an MCP message, logs on stderr. The server "SHOULD exit promptly" when stdin ends.
+- A notification gets no answer ("The receiver MUST NOT send a response").
+- Cancel on stdio: the client "MUST send a `notifications/cancelled`"; the server "SHOULD stop work … and MUST NOT send any further messages for it". An unknown or finished ID, and a broken notification, "SHOULD be ignored".
+- The modern form has no `initialize`; the version is `_meta["io.modelcontextprotocol/protocolVersion"]` of each request. A version that is not served gets `-32022` with `data.supported` and `data.requested`.
+- A dual-era server: "An `initialize` request selects legacy semantics, scoped to the stdio process." The legacy server answers with the client's version when it serves it, else with another version that it serves ("SHOULD be the latest").
+- Every modern result has `resultType` (`"complete"`). `server/discover` and `tools/list` must have `ttlMs` (at least 0) and `cacheScope` (`public` or `private`). `serverInfo` goes in `_meta["io.modelcontextprotocol/serverInfo"]` of every result (SHOULD), also of `server/discover`.
+- Tools: `inputSchema` is JSON Schema 2020-12 with `type: "object"`. With an `outputSchema`, `structuredContent` must fit it, and "SHOULD also return the serialized JSON in a TextContent block". Servers "MUST … rate limit tool invocations" and "sanitize tool outputs".
+
+What changed from section 3, or what section 3 did not say:
+
+1. **No null ID.** Both schemas have `id?: RequestId` (a string or a number) in an error answer, and the stdio rule allows only valid MCP messages on stdout. So an error for a line that has no readable ID (`-32700`, and `-32600` for a batch or a bad `id`) has no `id` at all. Section 3 said "a null ID".
+2. **A modern request without its `_meta`.** "A request missing any required field is malformed; the server MUST reject it with … `-32602`." The required fields are the protocol version and `clientCapabilities`. A request without the version that comes before `initialize` gets `-32602` for `server/discover`, `tools/list`, and `tools/call`, and `-32601` for an unknown method.
+3. **`ping` is legacy only.** 2026-07-28 removed `ping`: a modern `ping` gets `-32601`. A `ping` without the modern `_meta` is legacy, and the legacy lifecycle allows it before `initialize`: it gets `{}`.
+4. **A modern request after `initialize` stays modern.** The form of each request is decided by its `_meta`, as the spec says ("A request carrying modern per-request `_meta` is served statelessly according to this revision").
+5. **The version lists.** `server/discover` (`supportedVersions`) and `-32022` (`supported`) list every served version, the modern one first, as the spec's dual-era example does. A modern request that names a legacy version gets `-32022`: the legacy form needs `initialize`. The official client keeps only the modern versions of the list.
+6. **`2025-06-18` is served.** The official client takes `supportedProtocolVersions: ["2025-06-18"]` for its `initialize`, so the test runs it. The tools part of `2025-06-18` (`title`, `outputSchema`, `structuredContent`) is the same as in `2025-11-25` for what the script uses.
+7. **Unknown tool and bad arguments.** An unknown tool (or one whose switch is off) is the protocol error `-32602`, `Unknown tool: <name>`, in both revisions. Arguments that do not fit the schema are a tool result with `isError: true` ("Input validation errors"), so the model can correct them. A `tools/call` without a string `name`, or with `arguments` that is not an object, is `-32602`.
+8. **Caching values.** `ttlMs` is 300,000 (5 minutes) for both. `cacheScope` is `public` for `server/discover` (the same for every caller) and `private` for `tools/list` (it depends on the switches of the install, and a hosted endpoint will have tools by token).
+9. **Error codes.** The script uses only the JSON-RPC codes and `-32022`: the range `-32000` to `-32019` "SHOULD NOT" be used by new code, and `-32020` to `-32099` holds only codes of the spec.
+10. **No `cursor`.** `tools/list` has one page. A `cursor` gets `-32602` ("Invalid or expired cursor values").
+11. **Logging.** The logging feature is deprecated in 2026-07-28 ("log to `stderr` for stdio"). The script has no logging capability, as planned.
+12. **`npm run mcp` cannot be the client's command.** npm writes `> clck@ mcp` and the command to stdout (checked with npm 11.20.0), and the protocol allows only MCP messages there. The docs give the `node` command.
+13. **The official client.** Its default is the legacy form. `versionNegotiation: { mode: { pin: "2026-07-28" } }` runs the modern form only; `mode: "auto"` probes with `server/discover` on a second, short-lived process first. The test runs all of these.
+
+Owner's change for Phase 6 (2026-12-02): the protocol and the tools are in `shared/mcp/`, with no runtime API (no `process`, no `Buffer`, no `fetch`), so a hosted endpoint on the Worker can import them. `scripts/mcp.mjs` holds only the Node.js parts. So the script is no longer one file with only `node:` imports: it imports `../shared/mcp/*.ts`, which Node.js loads with `--experimental-strip-types` (Q57), and a copy to another computer needs `scripts/mcp.mjs` and `shared/mcp/` with the same layout. `mcp-source.test.ts` checks both import rules.
+
+Windows (Task 10's choice, the most secure one): the token file is refused on Windows, because the script cannot check who can read it there (POSIX mode bits and the owner are not what Windows uses). `CLCK_API_TOKEN` from the client's secret store, or the script in WSL, are the ways on Windows. The state file holds no secret, so on Windows it is made without the mode checks.
+
 Not measured: CPU time of a links batch with tags in the Worker (the YOURLS batch of 100 links is the base, and the tag statement adds one D1 call), and anything on Cloudflare's servers.
 
 D1 calls of one links batch request: the session, the domain, the run state, the link state, the link plan, the tag plan, the batch, and the link state after it. That is 8, under the 50 of the Free plan.
@@ -791,11 +827,11 @@ Nothing was deployed, and nothing will be: no task waits for a result from a dep
 - **Edge, Firefox, and Safari.** No file was made. Firefox: only the release note of 158 (tags for "save as PDF", and for printing on Linux and macOS). Safari: only reports from 2019 to 2022, which say no tags. Whether an inline SVG stays a vector drawing in them is unknown. Task 8 ran none of them (Edge is not installed on the build computer; Firefox and Safari were not run). Task 12 checks what can be run, and the docs name only browsers that passed.
 - **The rows of a tombstone.** 5 is expected. Task 1 measures it.
 - **That `import_runs.created_at` can be read inside the link insert** at the planned cost (one more row read for each batch, none written). Task 1 checks it with `meta.rows_read`.
-- **The MCP revision 2026-07-28 on stdio, line by line.** The pages were read in summary for this plan. Not read line by line: how `_meta` carries the version on stdio, the exact form of `server/discover` and of its result (`ttlMs`, `cacheScope`, where `serverInfo` goes), the error codes `-32022` and `-32020` and their data, and what the revision says about `notifications/cancelled` and about `ping` in the legacy form. Task 10 reads them first and corrects section 3.
-- **`@modelcontextprotocol/client` 2.4.0.** Its version, license, and size are from npm. Not checked: that it can start a stdio server and speak both the modern and the legacy form, that it can be set to one version in a test, and that it runs under Vitest in Node.js 22.12. If it cannot, the conformance suite is the other choice, and the version list follows the tests.
+- **The MCP revision 2026-07-28 on stdio, line by line.** The pages were read in summary for this plan. Not read line by line: how `_meta` carries the version on stdio, the exact form of `server/discover` and of its result (`ttlMs`, `cacheScope`, where `serverInfo` goes), the error codes `-32022` and `-32020` and their data, and what the revision says about `notifications/cancelled` and about `ping` in the legacy form. Task 10 reads them first and corrects section 3. **Done in Task 10:** see "The read of MCP revision 2026-07-28" in section 6.
+- **`@modelcontextprotocol/client` 2.4.0.** Its version, license, and size are from npm. Not checked: that it can start a stdio server and speak both the modern and the legacy form, that it can be set to one version in a test, and that it runs under Vitest in Node.js 22.12. If it cannot, the conformance suite is the other choice, and the version list follows the tests. **Done in Task 10:** it starts the script as a stdio server and runs `2026-07-28` (pinned and probed), `2025-11-25`, and `2025-06-18` in Vitest (`test/node/mcp-sdk-client.test.ts`).
 - **Which clients send which revision.** Only Claude Code is known to use 2026-07-28. Cursor's docs page could not be read (it redirected to another site). Task 12 tries Claude Code. The owner tries any other client.
 - **`${CLCK_API_TOKEN}` in client config files.** Claude Code and VS Code document a form of it. The exact text for each client goes into `docs/setup.md` only after Task 11 tries it.
-- **File modes on Windows.** The check of the token file and of the state file uses POSIX mode bits. On Windows the script cannot make that check: Task 10 decides between a refusal and a warning on stderr, and the docs say which.
+- **File modes on Windows.** The check of the token file and of the state file uses POSIX mode bits. On Windows the script cannot make that check: Task 10 decides between a refusal and a warning on stderr, and the docs say which. **Task 10: a refusal** (section 6, "The read of MCP revision 2026-07-28").
 - **Whether a fixed bearer token on an HTTP MCP endpoint is allowed by the spec** (option B of Q143). The spec says that authorization is optional and never names API keys. The plan does not need the answer.
 - **The Safe Browsing estimate in days.** The share of a checks run is known (`CHECKS_SAFETY_HASHES_FREE` = 150). How many hash prefixes the run counts for one link, and so the days for a file, is read from the Phase 4 code in Task 3.
 - **CPU time of a links batch with tags on Cloudflare's servers.** Only the local row counts exist. The batch is the YOURLS batch plus one or two statements.

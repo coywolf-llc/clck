@@ -1,0 +1,124 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+
+/**
+ * The layout rules of the MCP script (docs/plan-phase-5.md, section 1, Q143 to Q146). The
+ * tests read the source.
+ */
+
+const SCRIPT = join("scripts", "mcp.mjs");
+const CORE = join("shared", "mcp");
+
+function files(dir: string, ext: RegExp): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (name === "node_modules" || name === "dist") return [];
+    return statSync(path).isDirectory() ? files(path, ext) : ext.test(name) ? [path] : [];
+  });
+}
+
+/** A source text without its comments. */
+function code(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+/** The module names of every `import … from "x"` and `import("x")` of a source. */
+function imports(source: string): string[] {
+  const text = code(source);
+  const out: string[] = [];
+  for (const m of text.matchAll(/\bfrom\s+["']([^"']+)["']/g)) out.push(m[1] as string);
+  for (const m of text.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g)) out.push(m[1] as string);
+  for (const m of text.matchAll(/^\s*import\s+["']([^"']+)["']/gm)) out.push(m[1] as string);
+  for (const m of text.matchAll(/\brequire\s*\(/g)) out.push(`require at ${m.index}`);
+  return out;
+}
+
+const coreFiles = files(CORE, /\.ts$/);
+
+describe("the MCP script in the source", () => {
+  it("finds the imports of a source", () => {
+    expect(
+      imports(
+        'import { a } from "node:fs";\nimport "./x.ts";\nconst m = await import("pkg");\n// import { b } from "c";',
+      ),
+    ).toEqual(["node:fs", "pkg", "./x.ts"]);
+  });
+
+  it("scripts/mcp.mjs imports only node: modules and shared/mcp/", () => {
+    const found = imports(readFileSync(SCRIPT, "utf8"));
+    expect(found.length).toBeGreaterThan(0);
+    const other = found.filter(
+      (m) => !m.startsWith("node:") && !/^\.\.\/shared\/mcp\/[a-z-]+\.ts$/.test(m),
+    );
+    expect(other).toEqual([]);
+  });
+
+  it("shared/mcp/ imports only its own files, and uses no runtime API", () => {
+    expect(coreFiles.length).toBeGreaterThanOrEqual(5);
+    for (const file of coreFiles) {
+      const source = readFileSync(file, "utf8");
+      expect(
+        imports(source).filter((m) => !/^\.\/[a-z-]+\.ts$/.test(m)),
+        file,
+      ).toEqual([]);
+      // No Node.js API, no network, no clock or random of its own: those are injected.
+      expect(code(source), file).not.toMatch(
+        /\bprocess\.|\bBuffer\b|\bfetch\s*\(|\bconsole\.|\bDeno\b|\bBun\b|\bcrypto\./,
+      );
+    }
+  });
+
+  it("no file of the Worker, the admin, the scripts, or shared/ imports the official MCP packages", () => {
+    const sources = ["src", "admin/src", "scripts", "shared"].flatMap((d) =>
+      files(d, /\.(ts|tsx|mjs|js)$/),
+    );
+    const users = sources.filter((f) => /@modelcontextprotocol\//.test(readFileSync(f, "utf8")));
+    expect(users).toEqual([]);
+    const tests = files("test", /\.(ts|tsx)$/).filter((f) =>
+      /@modelcontextprotocol\//.test(code(readFileSync(f, "utf8"))),
+    );
+    expect(tests).toEqual([join("test", "node", "mcp-sdk-client.test.ts")]);
+  });
+
+  it("sends no DELETE: there is no tool that deletes a link (Q144)", () => {
+    for (const file of [SCRIPT, ...coreFiles]) {
+      const source = code(readFileSync(file, "utf8"));
+      expect(source, file).not.toMatch(/DELETE/);
+      expect(source, file).not.toMatch(/method\s*:\s*["'`]delete/i);
+      expect(source, file).not.toMatch(/delete_link|remove_link/);
+    }
+    // The client of the script refuses every other method too.
+    expect(readFileSync(SCRIPT, "utf8")).toContain(
+      'const ALLOWED_METHODS = new Set(["GET", "POST", "PATCH"]);',
+    );
+  });
+
+  it("sends requests to CLCK_URL only, with redirect error, from one call of fetch", () => {
+    const source = code(readFileSync(SCRIPT, "utf8"));
+    expect(source.match(/fetchImpl\s*\(/g)).toHaveLength(1);
+    expect(source.match(/[^.\w]fetch\s*\(/g)).toBeNull();
+    expect(source).toContain('redirect: "error",');
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the text of the source.
+    expect(source).toContain("const url = new URL(`${origin}/api/v1${req.path}`);");
+    expect(source).toContain("if (url.origin !== origin)");
+  });
+
+  it("writes to stdout only through the line writer, and never logs with console", () => {
+    const source = code(readFileSync(SCRIPT, "utf8"));
+    expect(source).not.toMatch(/\bconsole\./);
+    // The writer of the messages, and the empty write that waits for them before the end.
+    expect(source.match(/output\.write\(/g)).toHaveLength(1);
+    expect(source.match(/process\.stdout\.write\(/g)).toEqual(["process.stdout.write("]);
+    expect(source).toContain('process.stdout.write("", () => process.exit(0))');
+    // stderr: one line with a code and a fixed text.
+    expect(source.match(/process\.stderr\.write\(/g)).toHaveLength(1);
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the text of the source.
+    expect(source).toContain("process.stderr.write(`clck-mcp: ${code}: ${text}\\n`);");
+  });
+
+  it("removes CLCK_API_TOKEN from its environment after it read it", () => {
+    expect(code(readFileSync(SCRIPT, "utf8"))).toContain("delete env.CLCK_API_TOKEN;");
+  });
+});
