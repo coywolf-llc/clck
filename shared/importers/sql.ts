@@ -147,8 +147,8 @@ const RUN_MAX = `(SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INT
 const ALLOWED = `MIN(
     CASE WHEN ?7 > 0 THEN
       ?7 - ?8
-      - COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows FROM write_usage u
-                  WHERE u.day = ?4), 0)
+      - COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+                  FROM write_usage u WHERE u.day = ?4), 0)
       - CASE WHEN ?9 > 0
           THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
           ELSE 0 END
@@ -1079,7 +1079,7 @@ export function domainByHostnameStatement(hostname: string): SqlStatement {
 /** Today's `write_usage` numbers. Not a domain table: the budget is for the whole install. */
 export function usageReadStatement(today: number): SqlStatement {
   return {
-    sql: "SELECT click_rows, import_rows, cron_rows FROM write_usage WHERE day = ?1",
+    sql: "SELECT click_rows, import_rows, cron_rows, api_rows FROM write_usage WHERE day = ?1",
     params: [today],
   };
 }

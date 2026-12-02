@@ -7,10 +7,14 @@ import type { Config } from "./config";
  * runs, so every redirect fails until 00:00 UTC. The app stays under the limit by itself:
  *
  * - `write_usage` has one row for each UTC day. Used today is
- *   `click_rows + import_rows + cron_rows`. `click_rows` is an estimate: 1 click in
- *   `CLICK_USAGE_SAMPLE` adds `CLICK_USAGE_SAMPLE`.
- * - `ADMIN_RESERVE_ROWS` of the budget are kept for the admin and the APIs. Their writes are
- *   small, are not counted, and are never refused by the budget.
+ *   `click_rows + import_rows + cron_rows + api_rows`. `click_rows` is an estimate: 1 click
+ *   in `CLICK_USAGE_SAMPLE` adds `CLICK_USAGE_SAMPLE`.
+ * - `ADMIN_RESERVE_ROWS` of the budget are kept for the admin and the APIs. A small write
+ *   (one link, a change, a sign-in) is not counted and is never refused by the budget.
+ * - An API write of many rows (a main link with channel links, "Add channel", Q79) counts
+ *   its rows before the write and adds them to `api_rows` in the same batch. It may use the
+ *   reserve, and a gate statement refuses it at the full `D1_WRITE_BUDGET`
+ *   (`apiBudgetGate()` in src/db/write-usage.ts).
  * - Clicks stop when `click_rows` reaches the click limit of the day, or when the used rows
  *   reach `D1_WRITE_BUDGET` minus the reserve. Redirects go on. `0` means no limit.
  * - With a budget, the click limit of the day is never above `maxClicksInBudget()`: one
@@ -110,12 +114,28 @@ export interface UsageNumbers {
   click_rows: number;
   import_rows: number;
   cron_rows: number;
+  /** Rows of the API writers that count (Q79, migrations/0008_api_rows.sql). */
+  api_rows: number;
 }
 
 /** The rows that the large writers used today. */
 export function usedRows(usage: UsageNumbers | null | undefined): number {
   if (!usage) return 0;
-  return usage.click_rows + usage.import_rows + usage.cron_rows;
+  return usage.click_rows + usage.import_rows + usage.cron_rows + (usage.api_rows ?? 0);
+}
+
+/**
+ * True when an API write of `rows` rows fits in today's budget (Q79): the used rows plus
+ * `rows` are at most the full `D1_WRITE_BUDGET`, so it may use the reserve. Always true
+ * without a budget. The gate statement of the write makes the same test inside the batch.
+ */
+export function apiRowsFit(
+  config: Pick<Config, "d1WriteBudget">,
+  usage: UsageNumbers | null | undefined,
+  rows: number,
+): boolean {
+  if (config.d1WriteBudget === 0) return true;
+  return usedRows(usage) + rows <= config.d1WriteBudget;
 }
 
 /**

@@ -678,6 +678,11 @@ describe("import through the D1 query API", () => {
 
   it("prints the limits and where they come from, before the typed name", async () => {
     const configPath = configWith({ D1_WRITE_BUDGET: "80000", MAX_CLICKS_PER_DAY: "500" });
+    // The rows of the API writers (Q79) are used rows too.
+    await d1.db
+      .prepare("INSERT INTO write_usage (day, api_rows) VALUES (?1, ?2)")
+      .bind(Math.floor(Date.now() / 86_400_000), 1234)
+      .run();
     const res = await runCli(ARGS, {
       token: TOKEN,
       fetch: fakeD1Api(d1.db).fetch,
@@ -691,6 +696,7 @@ describe("import through the D1 query API", () => {
     );
     expect(limits).toBeGreaterThan(-1);
     expect(limits).toBeLessThan(text.indexOf(`[asked to type ${HOST}]`));
+    expect(text).toContain("Clicks, imports, the daily job, and the APIs used 1,234.");
     // The fake API has no Worker: the command says that it could not compare.
     expect(text).toContain("The command could not read the vars of the deployed Worker");
   });

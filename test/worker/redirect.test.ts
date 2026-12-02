@@ -3,9 +3,13 @@ import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildDestination } from "../../shared/build-url";
 import { handleRequest } from "../../src/app";
+import { findDomainById } from "../../src/db/domains";
+import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
+import { createLinks } from "../../src/links/create-many";
+import { changeLink } from "../../src/links/service";
 import { CHROME_UA, fixedSource, isolate, openLink, wrapDb } from "./helpers/clicks";
-import { resetDb, seedDomain, seedLink } from "./helpers/db";
+import { groupErrors, resetDb, seedDomain, seedLink } from "./helpers/db";
 
 const HOST = "https://two.example.net";
 const get = (path: string, init?: RequestInit) =>
@@ -25,6 +29,43 @@ async function clicksWithReferrer(referrer: string): Promise<number> {
 }
 
 let domainId: number;
+
+/**
+ * A main link with two channel links on the test domain (Phase 3): `<slug>`, `<slug>-bs`,
+ * and `<slug>-nl`. Returns their IDs.
+ */
+async function seedGroup(
+  slug: string,
+  destination: string,
+  extra: Record<string, unknown> = {},
+): Promise<number[]> {
+  await env.DB.prepare(
+    `INSERT INTO channels (domain_id, key, name, source, medium, suffix, created_at)
+     VALUES (?1, 'bluesky', 'Bluesky', 'bluesky', 'social', 'bs', 0),
+            (?1, 'newsletter', 'Newsletter', 'newsletter', 'email', 'nl', 0)
+     ON CONFLICT DO NOTHING`,
+  )
+    .bind(domainId)
+    .run();
+  const domain = (await findDomainById(env.DB, domainId)) as DomainRow;
+  const made = await createLinks(
+    env.DB,
+    domain,
+    { destination, slug, channels: ["bluesky", "newsletter"], ...extra },
+    { userId: null, source: "api" },
+    { config: { d1WriteBudget: 0 } },
+  );
+  return made.links.map((l) => l.link.id);
+}
+
+/** The slug that a hot-path test opens: a link without a group, or a channel link (Q72). */
+const KINDS = [
+  [
+    "a link without a group",
+    (slug: string, to: string) => seedLink(domainId, slug, to).then(() => slug),
+  ],
+  ["a channel link", (slug: string, to: string) => seedGroup(slug, to).then(() => `${slug}-bs`)],
+] as const;
 
 describe("redirect path", () => {
   beforeEach(async () => {
@@ -73,6 +114,50 @@ describe("redirect path", () => {
       expect(res.headers.get("Cache-Control")).toBe(expected);
       expect(res.headers.get("Referrer-Policy")).toBeNull();
       expect(await clicksWithReferrer(referrer)).toBe(1);
+    }
+  });
+
+  it("sends a channel link to the group's destination with the channel's UTM values (Q72)", async () => {
+    const [, , nl] = (await seedGroup("grp", "https://example.com/post?ref=site", {
+      utm: { campaign: "launch", medium: "web" },
+    })) as [number, number, number];
+    const location = async (path: string) =>
+      new URL((await get(path)).headers.get("Location") ?? "");
+    const atBs = await location("/grp-bs");
+    expect(atBs.origin + atBs.pathname).toBe("https://example.com/post");
+    expect(atBs.searchParams.get("ref")).toBe("site");
+    expect(atBs.searchParams.get("utm_source")).toBe("bluesky");
+    expect(atBs.searchParams.get("utm_medium")).toBe("social");
+    expect(atBs.searchParams.get("utm_campaign")).toBe("launch");
+    expect((await location("/grp")).searchParams.get("utm_medium")).toBe("web");
+    // A change of the destination through a channel link moves every link of the group.
+    const domain = (await findDomainById(env.DB, domainId)) as DomainRow;
+    await changeLink(
+      env.DB,
+      domain,
+      nl,
+      { destination: "https://example.com/moved" },
+      {
+        userId: null,
+        source: "api",
+      },
+    );
+    for (const path of ["/grp", "/grp-bs", "/grp-nl"]) {
+      const to = await location(path);
+      expect(to.origin + to.pathname, path).toBe("https://example.com/moved");
+    }
+    expect(await groupErrors()).toEqual([]);
+  });
+
+  it("adds Cache-Control: private, max-age=90 to 301 and 308 channel links too (spec section 17)", async () => {
+    for (const status of [301, 302, 307, 308]) {
+      await seedGroup(`ch${status}`, "https://example.com/", { status_code: status });
+      for (const path of [`/ch${status}-bs`, `/ch${status}-nl`]) {
+        const res = await get(path);
+        expect(res.status).toBe(status);
+        const expected = status === 301 || status === 308 ? "private, max-age=90" : null;
+        expect(res.headers.get("Cache-Control")).toBe(expected);
+      }
     }
   });
 
@@ -131,80 +216,88 @@ describe("redirect path", () => {
     expect((await get("/drop?x=1")).headers.get("Location")).toBe("https://example.com/d");
   });
 
-  it("the response needs one query, and every other statement runs inside waitUntil", async () => {
-    await seedLink(domainId, "hot", "https://example.com/hot");
-    const log: string[] = [];
-    const db = wrapDb(env.DB, {
-      onPrepare: (sql) => log.push(`prepare: ${sql.replace(/\s+/g, " ").trim()}`),
-      beforeBatch: () => {
-        log.push("batch");
-      },
-    });
-    const ctx = createExecutionContext();
-    const waitUntil = ctx.waitUntil.bind(ctx);
-    ctx.waitUntil = (promise) => {
-      log.push("waitUntil");
-      waitUntil(promise);
-    };
-    const res = await handleRequest(
-      new Request(`${HOST}/hot`, { headers: { "User-Agent": CHROME_UA } }),
-      { ...env, DB: db } as AppEnv,
-      ctx,
-      isolate(fixedSource({ now: Date.now(), sample: "always" })),
-    );
-    expect(res.status).toBe(301);
-    await waitOnExecutionContext(ctx);
+  it.each(KINDS)(
+    "the response needs one query, and every other statement runs inside waitUntil, for %s",
+    async (_name, seed) => {
+      const path = await seed("hot", "https://example.com/hot");
+      const log: string[] = [];
+      const db = wrapDb(env.DB, {
+        onPrepare: (sql) => log.push(`prepare: ${sql.replace(/\s+/g, " ").trim()}`),
+        beforeBatch: () => {
+          log.push("batch");
+        },
+      });
+      const ctx = createExecutionContext();
+      const waitUntil = ctx.waitUntil.bind(ctx);
+      ctx.waitUntil = (promise) => {
+        log.push("waitUntil");
+        waitUntil(promise);
+      };
+      const res = await handleRequest(
+        new Request(`${HOST}/${path}`, { headers: { "User-Agent": CHROME_UA } }),
+        { ...env, DB: db } as AppEnv,
+        ctx,
+        isolate(fixedSource({ now: Date.now(), sample: "always" })),
+      );
+      expect(res.status).toBe(301);
+      await waitOnExecutionContext(ctx);
 
-    // One SELECT (the lookup), then waitUntil, then only the click statements.
-    expect(log[0]).toMatch(/^prepare: SELECT d\.id AS d_id/);
-    expect(log[1]).toBe("waitUntil");
-    const later = log.slice(2);
-    expect(later.filter((l) => l === "waitUntil")).toEqual([]);
-    for (const entry of later) {
-      expect(entry).toMatch(/^batch$|^prepare: .*\b(salts|clicks|write_usage)\b/);
-    }
-    expect(later.some((l) => l.startsWith("prepare: INSERT OR IGNORE INTO clicks"))).toBe(true);
-    expect(later).toContain("batch");
-  });
+      // One SELECT (the lookup), then waitUntil, then only the click statements.
+      expect(log[0]).toMatch(/^prepare: SELECT d\.id AS d_id/);
+      expect(log[1]).toBe("waitUntil");
+      const later = log.slice(2);
+      expect(later.filter((l) => l === "waitUntil")).toEqual([]);
+      for (const entry of later) {
+        expect(entry).toMatch(/^batch$|^prepare: .*\b(salts|clicks|write_usage)\b/);
+      }
+      expect(later.some((l) => l.startsWith("prepare: INSERT OR IGNORE INTO clicks"))).toBe(true);
+      expect(later).toContain("batch");
+    },
+  );
 
-  it("the response arrives while the click write is still waiting (spec section 17)", async () => {
-    await seedLink(domainId, "gate", "https://example.com/gate");
-    let openGate = () => {};
-    const gate = new Promise<void>((resolve) => {
-      openGate = resolve;
-    });
-    let waiting = 0;
-    const wait = async () => {
-      waiting += 1;
-      await gate;
-    };
-    // The first statement (the lookup) runs as usual. Every later statement and every
-    // batch waits for the gate.
-    const db = wrapDb(env.DB, {
-      beforeRun: (_sql, index) => (index === 0 ? undefined : wait()),
-      beforeBatch: wait,
-    });
-    const ctx = createExecutionContext();
-    const referrer = "https://gate.example/section-17";
-    const pending = handleRequest(
-      new Request(`${HOST}/gate`, { headers: { "User-Agent": CHROME_UA, Referer: referrer } }),
-      { ...env, DB: db } as AppEnv,
-      ctx,
-      isolate(fixedSource({ now: Date.now() })),
-    );
-    try {
-      const first = await Promise.race([pending, sleep(1000).then(() => "no response")]);
-      expect(first).toBeInstanceOf(Response);
-      expect((first as Response).status).toBe(301);
-      // The click function started, and it is waiting at the gate.
-      expect(waiting).toBeGreaterThan(0);
-      expect(await clicksWithReferrer(referrer)).toBe(0);
-    } finally {
-      openGate();
-    }
-    await waitOnExecutionContext(ctx);
-    expect(await clicksWithReferrer(referrer)).toBe(1);
-  });
+  it.each(KINDS)(
+    "the response arrives while the click write is still waiting, for %s (spec section 17)",
+    async (_name, seed) => {
+      const path = await seed("gate", "https://example.com/gate");
+      let openGate = () => {};
+      const gate = new Promise<void>((resolve) => {
+        openGate = resolve;
+      });
+      let waiting = 0;
+      const wait = async () => {
+        waiting += 1;
+        await gate;
+      };
+      // The first statement (the lookup) runs as usual. Every later statement and every
+      // batch waits for the gate.
+      const db = wrapDb(env.DB, {
+        beforeRun: (_sql, index) => (index === 0 ? undefined : wait()),
+        beforeBatch: wait,
+      });
+      const ctx = createExecutionContext();
+      const referrer = "https://gate.example/section-17";
+      const pending = handleRequest(
+        new Request(`${HOST}/${path}`, {
+          headers: { "User-Agent": CHROME_UA, Referer: referrer },
+        }),
+        { ...env, DB: db } as AppEnv,
+        ctx,
+        isolate(fixedSource({ now: Date.now() })),
+      );
+      try {
+        const first = await Promise.race([pending, sleep(1000).then(() => "no response")]);
+        expect(first).toBeInstanceOf(Response);
+        expect((first as Response).status).toBe(301);
+        // The click function started, and it is waiting at the gate.
+        expect(waiting).toBeGreaterThan(0);
+        expect(await clicksWithReferrer(referrer)).toBe(0);
+      } finally {
+        openGate();
+      }
+      await waitOnExecutionContext(ctx);
+      expect(await clicksWithReferrer(referrer)).toBe(1);
+    },
+  );
 
   it("the response arrives when the click writes never finish", async () => {
     await seedLink(domainId, "stuck", "https://example.com/stuck");

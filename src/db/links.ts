@@ -56,22 +56,22 @@ export function findLinkByExternalKey(
 }
 
 /**
- * Inserts a link, its `link_totals` row, and its tags in one batch (one transaction).
- * Throws a UNIQUE error when the slug or the external key is taken.
+ * The insert of one link, with its group when it has one (a new main link with channel
+ * links, whose group row is in the same batch). Returns the row.
  */
-export async function insertLink(
+export function insertLinkStatement(
   db: D1Database,
   domainId: number,
   link: NewLink,
-  tags: string[],
   now: number,
-): Promise<LinkRow> {
-  const insert = stmt(
+  groupId: number | null = null,
+): D1PreparedStatement {
+  return stmt(
     db,
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
-       external_key, created_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+       external_key, created_by, created_at, updated_at, group_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
     domainId,
     link.slug,
     link.destination,
@@ -90,7 +90,22 @@ export async function insertLink(
     link.created_by,
     now,
     now,
+    groupId,
   );
+}
+
+/**
+ * Inserts a link, its `link_totals` row, and its tags in one batch (one transaction).
+ * Throws a UNIQUE error when the slug or the external key is taken.
+ */
+export async function insertLink(
+  db: D1Database,
+  domainId: number,
+  link: NewLink,
+  tags: string[],
+  now: number,
+): Promise<LinkRow> {
+  const insert = insertLinkStatement(db, domainId, link, now);
   const tagInserts = tags.map((tag) =>
     stmt(
       db,
@@ -148,14 +163,30 @@ const CHANGE_COLUMNS = [
 ] as const;
 
 /**
- * Updates a link, its tags (when `tags` is given), and the destination history
- * (when the destination changes), in one batch. Every statement checks that the link
- * is not deleted, so nothing is written for a link that was deleted after it was read.
+ * Updates a link, its tags (when `tags` is given), and the destination history (when the
+ * destination changes), in one batch. Every statement checks that the link is not deleted,
+ * so nothing is written for a link that was deleted after it was read. Only the ID of the
+ * link that was read is used: no statement binds another value of that row.
+ *
+ * A destination change runs the same statements for every link, in a group or not
+ * (docs/plan-phase-3.md, "Groups", Q77). The group of the link is read inside each
+ * statement, by sub-select from the link row, so a group that another request made after
+ * the read is seen:
+ *
+ * 1. One history row for the link and for each other link of its group that is not
+ *    deleted and whose destination changes, with the destination before the change.
+ * 2. The new destination on the link and on every link of its group, deleted ones too, so
+ *    every link of a group always has the group's destination (Q72).
+ * 3. The new destination on the group row. No row for a link without a group.
+ * 4. The other fields on the one link.
+ *
+ * Task 9 adds the `links.updated` outbox statement to this batch: one event for every link
+ * of the group.
  */
 export async function updateLink(
   db: D1Database,
   domainId: number,
-  before: LinkRow,
+  link: Pick<LinkRow, "id">,
   changes: LinkChanges,
   tags: string[] | undefined,
   changedBy: number | null,
@@ -165,6 +196,7 @@ export async function updateLink(
   const sets: string[] = [];
   const params: Param[] = [];
   for (const col of CHANGE_COLUMNS) {
+    if (col === "destination") continue;
     if (changes[col] !== undefined) {
       sets.push(`${col} = ?`);
       params.push(changes[col] ?? null);
@@ -174,20 +206,46 @@ export async function updateLink(
   params.push(now);
   const statements: D1PreparedStatement[] = [];
   if (changes.destination !== undefined) {
-    // Runs before the UPDATE and records the destination that the row has now, so two
+    // Runs before the UPDATE and records the destination that each row has now, so two
     // changes at the same time do not both record the same old destination.
     statements.push(
       stmt(
         db,
         `INSERT INTO destination_history (domain_id, link_id, destination, changed_by, source, changed_at)
-         SELECT domain_id, id, destination, ?, ?, ? FROM links
-         WHERE domain_id = ? AND id = ? AND deleted_at IS NULL AND destination <> ?`,
+         SELECT domain_id, id, destination, ?4, ?5, ?6 FROM links
+         WHERE domain_id = ?1 AND deleted_at IS NULL AND destination <> ?3
+           AND (id = ?2 OR group_id = (SELECT g.group_id FROM links g
+                                       WHERE g.domain_id = ?1 AND g.id = ?2
+                                         AND g.deleted_at IS NULL))`,
+        domainId,
+        link.id,
+        changes.destination,
         changedBy,
         source,
         now,
+      ),
+      stmt(
+        db,
+        `UPDATE links SET destination = ?3, updated_at = ?4
+         WHERE domain_id = ?1 AND destination <> ?3
+           AND ((id = ?2 AND deleted_at IS NULL)
+             OR group_id = (SELECT g.group_id FROM links g
+                            WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL))`,
         domainId,
-        before.id,
+        link.id,
         changes.destination,
+        now,
+      ),
+      stmt(
+        db,
+        `UPDATE destination_groups SET destination = ?3, updated_at = ?4
+         WHERE domain_id = ?1 AND destination <> ?3
+           AND id = (SELECT g.group_id FROM links g
+                     WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL)`,
+        domainId,
+        link.id,
+        changes.destination,
+        now,
       ),
     );
   }
@@ -199,7 +257,7 @@ export async function updateLink(
        WHERE domain_id = ? AND id = ? AND deleted_at IS NULL RETURNING *`,
       ...params,
       domainId,
-      before.id,
+      link.id,
     ),
   );
   if (tags !== undefined) {
@@ -209,9 +267,9 @@ export async function updateLink(
         `DELETE FROM link_tags WHERE domain_id = ? AND link_id = ?
            AND EXISTS (SELECT 1 FROM links WHERE domain_id = ? AND id = ? AND deleted_at IS NULL)`,
         domainId,
-        before.id,
+        link.id,
         domainId,
-        before.id,
+        link.id,
       ),
     );
     for (const tag of tags) {
@@ -223,7 +281,7 @@ export async function updateLink(
            WHERE domain_id = ? AND id = ? AND deleted_at IS NULL`,
           tag,
           domainId,
-          before.id,
+          link.id,
         ),
       );
     }
@@ -232,22 +290,56 @@ export async function updateLink(
   return results[updateIndex]?.results[0] ?? null;
 }
 
-/** Soft delete. Returns false when there is no such link on the domain. */
+/** A link that a delete changed. */
+export type DeletedLink = Pick<LinkRow, "id" | "slug" | "channel">;
+
+/**
+ * Soft delete (Q98). Deleting a main link also deletes its channel links, in one batch:
+ *
+ * 1. The channel links of the link's group, only when the link is a main link that is not
+ *    deleted. The sub-select reads the main link, which this statement never changes, so
+ *    the answer does not depend on the order in which SQLite visits the rows.
+ * 2. The link itself.
+ *
+ * Deleting a channel link deletes only that link. Returns the deleted links, the link
+ * first. An empty list when there is no such link on the domain. Task 9 adds the
+ * `links.deleted` outbox statement to this batch: one event that names every deleted link.
+ */
 export async function softDeleteLink(
   db: D1Database,
   domainId: number,
   id: number,
   now: number,
-): Promise<boolean> {
-  const result = await stmt(
-    db,
-    "UPDATE links SET deleted_at = ?, updated_at = ? WHERE domain_id = ? AND id = ? AND deleted_at IS NULL",
-    now,
-    now,
-    domainId,
-    id,
-  ).run();
-  return result.meta.changes === 1;
+): Promise<DeletedLink[]> {
+  const [channels, link] = await db.batch<DeletedLink>([
+    stmt(
+      db,
+      `UPDATE links SET deleted_at = ?3, updated_at = ?3
+       WHERE domain_id = ?1 AND deleted_at IS NULL AND channel IS NOT NULL
+         AND group_id = (SELECT g.group_id FROM links g
+                         WHERE g.domain_id = ?1 AND g.id = ?2 AND g.channel IS NULL
+                           AND g.deleted_at IS NULL)
+       RETURNING id, slug, channel`,
+      domainId,
+      id,
+      now,
+    ),
+    stmt(
+      db,
+      `UPDATE links SET deleted_at = ?3, updated_at = ?3
+       WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL
+       RETURNING id, slug, channel`,
+      domainId,
+      id,
+      now,
+    ),
+  ]);
+  const self = link?.results ?? [];
+  if (self.length === 0) return [];
+  const others = [...(channels?.results ?? [])].sort((x, y) =>
+    (x.channel ?? "").localeCompare(y.channel ?? ""),
+  );
+  return [...self, ...others];
 }
 
 export async function tagsForLinks(
@@ -273,11 +365,24 @@ export async function tagsForLinks(
   return map;
 }
 
+/**
+ * Which links of groups a list shows: `all`, only main links and links without a group
+ * (`fold`, the channel links are folded under their main link), or only channel links
+ * (`only`).
+ */
+export type ChannelListMode = "all" | "fold" | "only";
+
 export interface ListFilter {
   q?: string | undefined;
   tag?: string | undefined;
   source?: string | undefined;
   campaign?: string | undefined;
+  /** The links of one group. */
+  group?: number | undefined;
+  /** The channel links of one channel key. */
+  channel?: string | undefined;
+  /** Default `all`. */
+  channels?: ChannelListMode | undefined;
   /** Rows older than this position (created_at, id). For the order "newest". */
   before?: { createdAt: number; id: number } | undefined;
   /** Rows after this position (all-time clicks, id). For the order "clicks". */
@@ -290,7 +395,10 @@ function likePattern(q: string): string {
   return `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 }
 
-/** The conditions of a filter (search, source, campaign, tag) on `links`, without the position. */
+/**
+ * The conditions of a filter (search, source, campaign, tag, group, channel) on `links`,
+ * without the position.
+ */
 function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
   const where: string[] = [];
   const params: Param[] = [];
@@ -310,6 +418,16 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
     where.push("utm_campaign = ?");
     params.push(f.campaign);
   }
+  if (f.group !== undefined) {
+    where.push("group_id = ?");
+    params.push(f.group);
+  }
+  if (f.channel) {
+    where.push("channel = ?");
+    params.push(f.channel);
+  }
+  if (f.channels === "fold") where.push("channel IS NULL");
+  if (f.channels === "only") where.push("channel IS NOT NULL");
   if (f.tag) {
     where.push(
       "id IN (SELECT link_id FROM link_tags WHERE domain_id = links.domain_id AND tag = ?)",

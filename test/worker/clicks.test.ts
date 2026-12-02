@@ -606,11 +606,12 @@ async function seedUsage(row: {
   click_rows?: number;
   import_rows?: number;
   cron_rows?: number;
+  api_rows?: number;
 }): Promise<void> {
   await env.DB.prepare(
-    "INSERT INTO write_usage (day, click_rows, import_rows, cron_rows) VALUES (?, ?, ?, ?)",
+    "INSERT INTO write_usage (day, click_rows, import_rows, cron_rows, api_rows) VALUES (?, ?, ?, ?, ?)",
   )
-    .bind(row.day, row.click_rows ?? 0, row.import_rows ?? 0, row.cron_rows ?? 0)
+    .bind(row.day, row.click_rows ?? 0, row.import_rows ?? 0, row.cron_rows ?? 0, row.api_rows ?? 0)
     .run();
 }
 
@@ -862,7 +863,8 @@ describe("recording clicks", () => {
     });
 
     it("D1_WRITE_BUDGET: the reserve of 5,000 and the other writers count", async () => {
-      await seedUsage({ day: D, import_rows: 1_000 });
+      // The rows of the API writers (Q79) count as much as the import's.
+      await seedUsage({ day: D, import_rows: 500, api_rows: 500 });
       const recorder = isolate(fixedSource({ now: NOW, sample: "always" }));
       const limited = { D1_WRITE_BUDGET: "6000", MAX_CLICKS_PER_DAY: "7500" };
       await openLink(`${TWO}/a`, { headers: PERSON, env: limited, recorder });
@@ -871,7 +873,7 @@ describe("recording clicks", () => {
 
       // One row under: the click is written.
       await env.DB.prepare(
-        "UPDATE write_usage SET import_rows = 600, cron_rows = 399, clicks_stopped = 0 WHERE day = ?",
+        "UPDATE write_usage SET import_rows = 300, cron_rows = 399, api_rows = 300, clicks_stopped = 0 WHERE day = ?",
       )
         .bind(D)
         .run();

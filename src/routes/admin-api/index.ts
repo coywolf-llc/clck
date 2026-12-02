@@ -40,7 +40,7 @@ export function createAdminApi(): AdminApp {
 
 export function errorResponse(err: unknown): Response {
   if (err instanceof ServiceError) {
-    return jsonError(err.status, err.code, err.message);
+    return jsonError(err.status, err.code, err.message, err.headers);
   }
   if (err instanceof ConfigError) {
     return jsonError(500, "config", err.message);

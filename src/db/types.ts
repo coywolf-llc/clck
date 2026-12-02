@@ -207,6 +207,8 @@ export interface WriteUsageRow {
   click_rows: number;
   import_rows: number;
   cron_rows: number;
+  /** Rows of the API writers that count (Q79): channel links, "Add channel", bulk create. */
+  api_rows: number;
   clicks_stopped: 0 | 1;
 }
 

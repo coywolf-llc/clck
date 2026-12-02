@@ -24,6 +24,22 @@ export function findChannel(
   );
 }
 
+/** The channels of a domain with these keys, for a batch. */
+export function channelsByKeyStatement(
+  db: D1Database,
+  domainId: number,
+  keys: string[],
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT c.* FROM json_each(?2) j
+     CROSS JOIN channels c
+     WHERE c.domain_id = ?1 AND c.key = j.value`,
+    domainId,
+    JSON.stringify(keys),
+  );
+}
+
 /** The channels of a domain that have this key or this slug ending. */
 export function channelsWithKeyOrSuffix(
   db: D1Database,

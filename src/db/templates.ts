@@ -1,5 +1,5 @@
 import type { Utm } from "../../shared/utm";
-import { all, first, type Param, run } from "./query";
+import { all, first, type Param, run, stmt } from "./query";
 import type { UtmTemplateRow } from "./types";
 
 /** The UTM templates of one domain, by name. */
@@ -22,6 +22,35 @@ export function findTemplate(
     domainId,
     id,
   );
+}
+
+/** The read of `findTemplate()`, for a batch. */
+export function templateStatement(
+  db: D1Database,
+  domainId: number,
+  id: number,
+): D1PreparedStatement {
+  return stmt(db, "SELECT * FROM utm_templates WHERE domain_id = ? AND id = ?", domainId, id);
+}
+
+/** The UTM values of a template row. A value can hold `{slug}` (Q75). */
+export function templateUtm(row: UtmTemplateRow): Utm {
+  let extra: Record<string, string> = {};
+  if (row.extra) {
+    try {
+      extra = JSON.parse(row.extra) as Record<string, string>;
+    } catch {
+      extra = {};
+    }
+  }
+  return {
+    source: row.source,
+    medium: row.medium,
+    campaign: row.campaign,
+    term: row.term,
+    content: row.content,
+    extra,
+  };
 }
 
 /** The template columns of UTM values. Custom parameters are JSON, or NULL when empty. */

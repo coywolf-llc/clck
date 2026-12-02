@@ -29,11 +29,14 @@ import {
   insertTemplate,
   listTemplates,
   type TemplateChanges,
+  templateUtm,
   templateUtmColumns,
   updateTemplate,
 } from "../db/templates";
 import type { ChannelRow, UtmTemplateRow } from "../db/types";
 import { parseInput, ServiceError } from "./service";
+
+export { templateUtm };
 
 /**
  * UTM templates and channels of a domain (docs/plan-phase-3.md, Task 2). The admin API and
@@ -71,26 +74,6 @@ export function channelView(row: ChannelRow): ChannelView {
     suffix: row.suffix,
     position: row.position,
     created_at: new Date(row.created_at).toISOString(),
-  };
-}
-
-/** The UTM values of a template row. */
-export function templateUtm(row: UtmTemplateRow): Utm {
-  let extra: Record<string, string> = {};
-  if (row.extra) {
-    try {
-      extra = JSON.parse(row.extra) as Record<string, string>;
-    } catch {
-      extra = {};
-    }
-  }
-  return {
-    source: row.source,
-    medium: row.medium,
-    campaign: row.campaign,
-    term: row.term,
-    content: row.content,
-    extra,
   };
 }
 

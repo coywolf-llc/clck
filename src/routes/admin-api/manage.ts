@@ -3,6 +3,7 @@ import { UTM_FIELDS, type UtmField } from "../../../shared/utm";
 import { visibleDomains } from "../../auth/access";
 import { createApiToken, parseScopes } from "../../auth/api-tokens";
 import { logEvent } from "../../auth/events";
+import { readConfig } from "../../config";
 import { deleteApiToken, listApiTokens } from "../../db/api-tokens";
 import {
   type DomainSettings,
@@ -12,17 +13,19 @@ import {
   insertDomain,
   updateDomain,
 } from "../../db/domains";
-import { listAllDomainLinks, utmValues } from "../../db/links";
+import { channelLinkCounts, groupLinks } from "../../db/groups";
+import { type ChannelListMode, listAllDomainLinks, tagsForLinks, utmValues } from "../../db/links";
 import type { DomainRow } from "../../db/types";
 import { memberCounts } from "../../db/user-domains";
 import type { AppEnv } from "../../env";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
+import { addChannels, createLinks, type ManyResult } from "../../links/create-many";
 import {
+  type BaseUrl,
   changeLink,
   checkSlug,
-  createLink,
   decodeCursor,
   encodeCursor,
   getLink,
@@ -47,6 +50,20 @@ import {
 
 /** The largest page of the links list with `stats=1`: one range read for each link. */
 const LIST_STATS_MAX = 50;
+
+const CHANNEL_LIST_MODES: readonly ChannelListMode[] = ["fold", "only", "all"];
+
+/**
+ * The admin answer of a request that made links: `link` (the main link), `links` (all, the
+ * main link first, each with `created`), and `skipped`. `201` when a link was made.
+ */
+function madeLinks(result: ManyResult, base: BaseUrl): Response {
+  const links = result.links.map((l) => ({ ...toView(l.link, l.tags, base), created: l.created }));
+  return json(
+    { link: links[0], links, skipped: result.skipped },
+    result.links.some((l) => l.created) ? 201 : 200,
+  );
+}
 
 export function domainView(d: DomainRow) {
   return {
@@ -272,19 +289,40 @@ export function manageRoutes(app: AdminApp): void {
     if (!(LINK_SORTS as readonly string[]).includes(sort)) {
       return jsonError(400, "invalid_sort", "The order is newest or clicks.");
     }
+    // Channel links are folded under their main link by default (Q92). A search always
+    // reads all links.
+    const mode = q.channels === undefined || q.channels === "" ? "fold" : q.channels;
+    if (!(CHANNEL_LIST_MODES as readonly string[]).includes(mode)) {
+      return jsonError(400, "invalid_channels", "channels is fold, only, or all.");
+    }
+    const channels = q.q?.trim() ? "all" : (mode as ChannelListMode);
     const withStats = q.stats === "1";
     const page = await searchLinks(c.env.DB, domain.id, {
       q: q.q,
       tag: q.tag,
       source: q.source,
       campaign: q.campaign,
+      channels,
       cursor: q.cursor,
       limit: q.limit ? Number(q.limit) : undefined,
       sort: sort as LinkSort,
       maxLimit: withStats ? LIST_STATS_MAX : undefined,
     });
     const b = base(c, domain);
-    const links = page.links.map((l) => toView(l.link, l.tags, b));
+    // The number of channel links of each main link of the page: one query.
+    const mains = page.links.filter((l) => l.link.group_id !== null && l.link.channel === null);
+    const counts = await channelLinkCounts(
+      c.env.DB,
+      domain.id,
+      mains.map((l) => l.link.group_id as number),
+    );
+    const links = page.links.map((l) => ({
+      ...toView(l.link, l.tags, b),
+      channel_links:
+        l.link.group_id !== null && l.link.channel === null
+          ? (counts.get(l.link.group_id) ?? 0)
+          : 0,
+    }));
     if (!withStats) return json({ links, nextCursor: page.nextCursor });
     const [stats] = await runParts(c.env.DB, [
       listStatsPart(
@@ -301,20 +339,56 @@ export function manageRoutes(app: AdminApp): void {
     });
   });
 
+  // A new link. With `channels`, also one link for each channel, in one group (Q73).
   app.post("/domains/:domainId/links", requireDomainRole("editor"), async (c) => {
     const domain = c.get("domain");
-    const result = await createLink(c.env.DB, domain, await jsonBody(c.req.raw), {
-      userId: c.get("session").user_id,
-      source: "admin",
-    });
-    return json({ link: toView(result.link, result.tags, base(c, domain)) }, 201);
+    const result = await createLinks(
+      c.env.DB,
+      domain,
+      await jsonBody(c.req.raw),
+      { userId: c.get("session").user_id, source: "admin" },
+      { config: readConfig(c.env) },
+    );
+    return madeLinks(result, base(c, domain));
   });
 
+  // "Add channel": channel links for a main link that exists. Makes the group when the link
+  // has none. 400 for a channel link. Counted in the write budget (Q79).
+  app.post("/domains/:domainId/links/:id/channels", requireDomainRole("editor"), async (c) => {
+    const domain = c.get("domain");
+    const result = await addChannels(
+      c.env.DB,
+      domain,
+      Number(c.req.param("id")),
+      await jsonBody(c.req.raw),
+      { userId: c.get("session").user_id, source: "admin" },
+      { config: readConfig(c.env) },
+    );
+    return madeLinks(result, base(c, domain));
+  });
+
+  // One link. A link in a group also has `group`: the group ID and its links that are not
+  // deleted, the main link first.
   app.get("/domains/:domainId/links/:id", async (c) => {
     const domain = c.get("domain");
     const found = await getLink(c.env.DB, domain.id, Number(c.req.param("id")));
     if (!found) return jsonError(404, "not_found", "There is no such link on this domain.");
-    return json({ link: toView(found.link, found.tags, base(c, domain)) });
+    const b = base(c, domain);
+    const link = toView(found.link, found.tags, b);
+    if (found.link.group_id === null) return json({ link, group: null });
+    const rows = await groupLinks(c.env.DB, domain.id, found.link.group_id);
+    const tags = await tagsForLinks(
+      c.env.DB,
+      domain.id,
+      rows.map((r) => r.id),
+    );
+    return json({
+      link,
+      group: {
+        id: found.link.group_id,
+        links: rows.map((r) => toView(r, tags.get(r.id) ?? [], b)),
+      },
+    });
   });
 
   app.patch("/domains/:domainId/links/:id", requireDomainRole("editor"), async (c) => {

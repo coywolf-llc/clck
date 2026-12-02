@@ -536,6 +536,60 @@ The REST API lists the templates and channels of a domain at `GET https://<domai
 
 The `links:read` scope lets the plugin read the links, and the UTM templates and channels of the domain (`GET /api/v1/utm-templates`). The `links:write` scope lets it make and change links.
 
+### How EmDash makes its links
+
+When a post is published, the plugin makes a main link and one channel link for each channel. All of them are one **group**: they always have the same destination. These examples use `curl`. Set your domain and token first:
+
+```sh
+CLCK=https://clck.io/api/v1
+TOKEN=clck_your_token
+```
+
+**Publish.** One call makes the main link and its channel links. The external key `emdash:<siteId>:<postId>` makes the call safe to repeat. Each channel link gets the key `emdash:<siteId>:<postId>:<channel key>` and the slug `<main slug>-<slug ending>`:
+
+```sh
+curl -X POST "$CLCK/links" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"destination": "https://example.com/emdash-review/", "slug": "emdash-review",
+       "template": 3, "channels": ["bluesky", "mastodon"],
+       "external_key": "emdash:site1:42"}'
+```
+
+The answer is `201` with `{ "links": [ … ], "skipped": [] }`: the main link first (`emdash-review`), then `emdash-review-bs` and `emdash-review-ma`. Each link has `created`, `group_id`, and `channel`.
+
+**Publish again.** Send the same call. The links that exist come back as they are, with `created: false`, and nothing changes. The answer is `200` when every link exists. A channel that is new in the list gets its link, in the same group, with the group's destination. This works also when the template or a channel was deleted since, as long as no new link must be made.
+
+**Permalink change.** Send the new destination for each link of the post. The first call changes every link of the group, and each link gets one row in its destination history. The next calls find the same destination and change nothing:
+
+```sh
+curl -X PATCH "$CLCK/links/1234" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"destination": "https://example.com/2026/emdash-review/"}'
+```
+
+Other rules:
+
+- A main link and its channel links cannot have different destinations. A change of the destination of any link of a group changes the whole group.
+- Deleting a main link deletes its channel links too. Deleting a channel link deletes only that link. A deleted channel link is not made again: a publish again names it in `skipped`. Deleted slugs and keys cannot be used again, so a publish again after the main link was deleted gets `409`.
+- `GET /api/v1/links?group=<group_id>` lists the links of a group. `GET /api/v1/links?channel=bluesky` lists the channel links of one channel.
+- A request with channels counts its rows in the daily write budget (see [Plan limits](#plan-limits)). One link without channels does not.
+
+The error codes of `POST /links`:
+
+| Status | Code | Meaning |
+|---|---|---|
+| `400` | `unknown_template` | The domain has no template with this ID, and a link must be made. |
+| `400` | `unknown_channel` | The domain has no channel with this key, and its link must be made. |
+| `400` | `slug_invalid`, `slug_reserved` | A slug, or the slug of a channel link made from it, breaks the slug rules (for example more than 100 characters) or is a reserved path. Nothing is made. |
+| `400` | `external_key_too_long` | The external key, `:`, and a channel key have more than 200 characters. |
+| `400` | `invalid_request` | The body is not valid, for example more than 10 channels. |
+| `409` | `slug_taken`, `slug_taken_deleted`, `slug_taken_yourls` | A slug that you chose, or the slug of a channel link made from it, belongs to another link, a deleted link, or the old YOURLS install. Nothing is made. |
+| `409` | `external_key_deleted` | The main key belongs to a deleted link. |
+| `409` | `external_key_is_channel_link` | The main key is the key of a channel link, for example `emdash:site1:42:bluesky`. |
+| `409` | `external_key_taken` | Another link has the key that a channel link needs. Nothing is made. |
+| `429` | `budget_reached` | Today's write budget is used up. `Retry-After` gives the seconds to 00:00 UTC. |
+| `503` | `try_again`, `no_free_slug` | Other requests changed the same links at the same time. Send the same call again. |
+
 The `stats:read` scope lets the plugin read click numbers:
 
 - `GET /api/v1/links/{id}/stats`: totals, a daily series, the previous period, and breakdowns by referrer host, country, device, browser, and OS for one link.
@@ -821,11 +875,12 @@ These are the Workers Free plan limits that apply to this app:
 | CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself. |
 | D1 queries | 50 for each request or job run | The daily job makes at most 40. |
 | D1 rows read | 5 million each day | A redirect and its click read about 3 rows. A page of the links list with its click numbers reads a few hundred rows, also when it is sorted by clicks. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. |
-| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A new link writes 5 or 6 rows, and 3 more for each tag. A changed link and a sign-in write a few rows. |
+| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A new link writes 5 or 6 rows, and 3 more for each tag. In a group, a link writes 1 more row. A changed link and a sign-in write a few rows. |
 | D1 storage | 500 MB for one database (5 GB for the account) | A raw click uses about 130 bytes, and up to 1.2 KB with a long referrer. At 7,500 clicks each day, 90 days of raw clicks use about 90 MB. Daily totals are kept permanently: 20 to 230 bytes for each click. The storage guard (`STORAGE_GUARD_MB`) acts at 400 MB. |
 
-The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, and imports check it. 5,000 rows of it are kept for the admin and the APIs.
+The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, imports, and requests that make channel links check it. 5,000 rows of it are kept for the admin and the APIs.
 
+- A request that makes a link with channel links (`POST /links` with `channels`, or **Add channel** in the admin) counts its rows before it writes. A post with four channels and 2 tags on each link counts about 67 rows. With 10 channels and 20 tags, about 740. It may use the 5,000 rows of the reserve. When its rows would pass the full `D1_WRITE_BUDGET`, it gets `429` and writes nothing. These rows count as used rows, so on a day with many such requests clicks stop earlier. One link without channels is not counted and never refused.
 - When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC.
 - The daily job stops where the budget ends and goes on the next day. It keeps the rows that the clicks of the rest of the day can still need, so the job never takes the place of a click. A domain with a day that does not fit waits, and the other domains go on.
 - If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
@@ -853,6 +908,7 @@ With these values:
 - Every click is recorded.
 - The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 150 domain-days. A longer backlog takes more runs.
 - An import has no daily limit. **Rows to write each day** in the admin, or `--max-rows` on the command line, still sets one.
+- A request that makes channel links is never refused by the budget.
 - The storage guard acts at 8,000 MB, under the 10 GB of a database.
 - The app still counts its rows in the database, so a change back to the Free plan sees the rows of the day.
 - A click can cost up to 11 rows written (see the table above). 50 million rows each month are about 150,000 clicks each day in the worst case, and more when clicks go to a few links.

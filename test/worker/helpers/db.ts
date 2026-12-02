@@ -223,3 +223,45 @@ export async function sortClicksErrors(): Promise<string[]> {
       : `link_totals: domain ${r.domain_id}, link ${r.link_id} sort_clicks ${r.sort_clicks}, expected ${r.expected}`,
   );
 }
+
+/**
+ * The rules of destination groups (docs/plan-phase-3.md, "Groups", Q72). Returns one line for
+ * each link whose destination is not the destination of its group, each `group_id` without
+ * a group row on the same domain, each `channel` without a `group_id`, and each group without
+ * exactly one main link. A test that writes groups calls it at its end and expects an empty
+ * list.
+ */
+export async function groupErrors(): Promise<string[]> {
+  const checks: [string, string][] = [
+    [
+      "destination",
+      `SELECT l.domain_id, l.id, l.group_id FROM links l
+       JOIN destination_groups g ON g.id = l.group_id AND g.domain_id = l.domain_id
+       WHERE l.destination <> g.destination`,
+    ],
+    [
+      "no group row",
+      `SELECT l.domain_id, l.id, l.group_id FROM links l
+       LEFT JOIN destination_groups g ON g.id = l.group_id AND g.domain_id = l.domain_id
+       WHERE l.group_id IS NOT NULL AND g.id IS NULL`,
+    ],
+    [
+      "channel without a group",
+      `SELECT domain_id, id, group_id FROM links WHERE channel IS NOT NULL AND group_id IS NULL`,
+    ],
+    [
+      "not one main link",
+      `SELECT g.domain_id, NULL AS id, g.id AS group_id FROM destination_groups g
+       WHERE (SELECT COUNT(*) FROM links l
+              WHERE l.domain_id = g.domain_id AND l.group_id = g.id AND l.channel IS NULL) <> 1`,
+    ],
+  ];
+  const results = await env.DB.batch<{ domain_id: number; id: number | null; group_id: number }>(
+    checks.map(([, sql]) => env.DB.prepare(sql)),
+  );
+  return results.flatMap((r, i) =>
+    r.results.map(
+      (row) => `${checks[i]?.[0]}: domain ${row.domain_id}, group ${row.group_id}, link ${row.id}`,
+    ),
+  );
+}

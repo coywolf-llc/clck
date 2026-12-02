@@ -29,7 +29,7 @@ export function addClickRows(
        SELECT 1 FROM write_usage
        WHERE day = ?1
          AND ((?3 > 0 AND click_rows >= ?3)
-           OR (?4 > 0 AND click_rows + import_rows + cron_rows >= ?4 - ?5))
+           OR (?4 > 0 AND click_rows + import_rows + cron_rows + api_rows >= ?4 - ?5))
      )
      ON CONFLICT (day) DO UPDATE SET click_rows = click_rows + excluded.click_rows`,
     day,
@@ -67,7 +67,7 @@ export async function markClicksStopped(
     `UPDATE write_usage SET clicks_stopped = 1
      WHERE day = ?1 AND clicks_stopped = 0
        AND ((?2 > 0 AND click_rows >= ?2)
-         OR (?3 > 0 AND click_rows + import_rows + cron_rows >= ?3 - ?4))`,
+         OR (?3 > 0 AND click_rows + import_rows + cron_rows + api_rows >= ?3 - ?4))`,
     day,
     limits.maxClicks,
     limits.budget,
@@ -77,7 +77,11 @@ export async function markClicksStopped(
 
 /** Today's numbers, for the budget of the daily job. No row means nothing was written. */
 export function readUsage(db: D1Database, day: number): D1PreparedStatement {
-  return stmt(db, "SELECT click_rows, import_rows, cron_rows FROM write_usage WHERE day = ?1", day);
+  return stmt(
+    db,
+    "SELECT click_rows, import_rows, cron_rows, api_rows FROM write_usage WHERE day = ?1",
+    day,
+  );
 }
 
 /** Adds rows that the daily job wrote (`meta.rows_written`) to the day's `cron_rows`. */
@@ -94,4 +98,69 @@ export function addCronRows(db: D1Database, day: number, rows: number): D1Prepar
 /** Deletes the rows of days before `beforeDay`. */
 export function deleteOldUsage(db: D1Database, beforeDay: number): D1PreparedStatement {
   return stmt(db, "DELETE FROM write_usage WHERE day < ?1", beforeDay);
+}
+
+/**
+ * The rows of an API write that counts (Q79): a fixed number, and `perMainTag` rows for each
+ * tag that the main link has when the batch runs (a new channel link of a main link that
+ * exists copies its tags inside SQL, so the tags are counted there too). The count is an
+ * upper bound: exact or a little high, never low.
+ */
+export interface ApiRows {
+  rows: number;
+  perMainTag: number;
+  domainId: number;
+  /** The main link whose tags count, or null. */
+  mainSlug: string | null;
+}
+
+/**
+ * The first statement of a counted API write. It writes nothing while the used rows of the
+ * day plus the rows of the write are at most the full `D1_WRITE_BUDGET` (the write may use
+ * the reserve). Else it tries to write `clicks_stopped = 2`, which the CHECK of that column
+ * refuses, so D1 rolls back the whole batch. No test without a budget (`0`).
+ */
+export function apiBudgetGate(
+  db: D1Database,
+  day: number,
+  budget: number,
+  count: ApiRows,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, clicks_stopped)
+     SELECT ?1, 2
+     WHERE ?2 > 0
+       AND COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+                     FROM write_usage u WHERE u.day = ?1), 0)
+         + ?3 + ?4 * (SELECT COUNT(*) FROM link_tags t
+                      WHERE t.domain_id = ?5
+                        AND t.link_id = (SELECT m.id FROM links m
+                                         WHERE m.domain_id = ?5 AND m.slug = ?6)) > ?2`,
+    day,
+    budget,
+    count.rows,
+    count.perMainTag,
+    count.domainId,
+    count.mainSlug,
+  );
+}
+
+/** Adds the rows of a counted API write to the day's `api_rows`, in the same batch. */
+export function addApiRows(db: D1Database, day: number, count: ApiRows): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, api_rows)
+     VALUES (?1, CAST(?2 + ?3 * (SELECT COUNT(*) FROM link_tags t
+                                WHERE t.domain_id = ?4
+                                  AND t.link_id = (SELECT m.id FROM links m
+                                                   WHERE m.domain_id = ?4 AND m.slug = ?5))
+                 AS INTEGER))
+     ON CONFLICT (day) DO UPDATE SET api_rows = api_rows + excluded.api_rows`,
+    day,
+    count.rows,
+    count.perMainTag,
+    count.domainId,
+    count.mainSlug,
+  );
 }

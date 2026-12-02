@@ -1149,7 +1149,11 @@ function printBudget(io, limits, budget, maxRows, rows, at, source) {
     runMax = stored;
   }
   const imported = Number(usage?.import_rows ?? 0);
-  const used = Number(usage?.click_rows ?? 0) + imported + Number(usage?.cron_rows ?? 0);
+  const used =
+    Number(usage?.click_rows ?? 0) +
+    imported +
+    Number(usage?.cron_rows ?? 0) +
+    Number(usage?.api_rows ?? 0);
   let left =
     limits.d1WriteBudget === 0 ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(state.allowed));
   if (runMax > 0) left = Math.min(left, Math.max(0, runMax - imported));
@@ -1157,7 +1161,7 @@ function printBudget(io, limits, budget, maxRows, rows, at, source) {
     io.print("D1_WRITE_BUDGET is 0 (Workers Paid plan): the import has no daily limit of its own.");
   } else {
     io.print(
-      `Today (${today} UTC): the write budget is ${n(limits.d1WriteBudget)} rows. Clicks, imports, and the daily job used ${n(used)}.`,
+      `Today (${today} UTC): the write budget is ${n(limits.d1WriteBudget)} rows. Clicks, imports, the daily job, and the APIs used ${n(used)}.`,
     );
   }
   io.print(

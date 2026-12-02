@@ -761,6 +761,11 @@ describe("migrations over a database with data", () => {
     await expect(
       env.DB.prepare("UPDATE links SET group_id = NULL WHERE id = 11").run(),
     ).rejects.toThrow(/CHECK constraint failed/);
+
+    // 0008: the old usage rows have 0 rows of the API writers (Q79).
+    const usage = await env.DB.prepare("SELECT day, api_rows FROM write_usage ORDER BY day").all();
+    expect(usage.results.length).toBeGreaterThan(0);
+    for (const row of usage.results) expect(row).toMatchObject({ api_rows: 0 });
   });
 
   it("the orphan check finds rows without a link on their own domain", async () => {

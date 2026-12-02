@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { createSession } from "../../src/auth/sessions";
 import type { AppEnv } from "../../src/env";
 import { adminApi } from "../../src/routes/admin-api/app";
-import { resetDb, seedDomain, seedLink, sortClicksErrors } from "./helpers/db";
+import { groupErrors, resetDb, seedDomain, seedLink, sortClicksErrors } from "./helpers/db";
 import { api, type Member, memberSession, type Owner, setupOwner } from "./helpers/request";
 
 /**
@@ -89,6 +89,8 @@ const OWNER_ONLY = new Set([
 /** Bodies that make the routes for editors work. */
 const BODIES: Record<string, unknown> = {
   "POST /domains/:domainId/links": { destination: "https://example.com/new" },
+  // "Add channel" (Phase 3, Task 3): editors add channel links.
+  "POST /domains/:domainId/links/:id/channels": { channels: ["seeded"] },
   "PATCH /domains/:domainId/links/:id": { title: "Changed" },
   // UTM templates and channels (Phase 3, Task 2): editors change them (Q88).
   "POST /domains/:domainId/channels": { key: "made", name: "Made", source: "made", suffix: "md" },
@@ -147,6 +149,7 @@ describe("roles for each domain", () => {
     for (const k of [
       "GET /domains/:domainId/links",
       "POST /domains/:domainId/links",
+      "POST /domains/:domainId/links/:id/channels",
       "PATCH /domains/:domainId/links/:id",
       "DELETE /domains/:domainId/links/:id",
       "GET /domains/:domainId/stats",
@@ -219,6 +222,7 @@ describe("roles for each domain", () => {
       }
     }
     expect(await sortClicksErrors()).toEqual([]);
+    expect(await groupErrors()).toEqual([]);
   });
 
   it("lets a viewer read the domain", async () => {

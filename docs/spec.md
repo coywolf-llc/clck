@@ -134,7 +134,7 @@ No table has a column for an IP address. A test checks this.
 | `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks`, `imported` |
 | `daily_domain_stats` | `domain_id`, `day`, `clicks`, `uniques`, `bots`, `imported`, `imported_bots` (dashboard totals) |
 | `link_totals` | `domain_id`, `link_id`, `clicks`, `bots`, `imported`, `imported_bots` (all-time totals up to the last rolled-up day), `sort_clicks` (`links.imported_click_offset` + `clicks` + `imported`, for the sort by clicks). Every link has a row, made with the link. |
-| `write_usage` | `day`, `click_rows`, `import_rows`, `cron_rows`, `clicks_stopped` (rows written on one day, for the write budget) |
+| `write_usage` | `day`, `click_rows`, `import_rows`, `cron_rows`, `api_rows` (the counted rows of a request with channel links and of "Add channel"), `clicks_stopped` (rows written on one day, for the write budget) |
 | `salts` | `day`, `salt` (only the current day is kept) |
 | `api_tokens` | `id`, `domain_id`, `name`, `prefix`, `token_hash`, `scopes`, `expires_at`, `last_used_at`, `created_by`, `created_at` |
 | `fathom_daily` | `domain_id`, `campaign`, `source`, `day`, `visits`, `conversions` |
@@ -246,18 +246,33 @@ Scopes: `links:read`, `links:write`, `stats:read`.
 
 | Method and path | Use |
 |---|---|
-| `GET /links` | List and search. Filters: `q`, `tag`, `source`, `campaign`, `health`. Cursor pagination. |
-| `POST /links` | Make a link. Optional `external_key` makes the call idempotent: the same key returns the existing link with `200` and changes nothing. The key of a deleted link returns `409`. |
+| `GET /links` | List and search. Filters: `q`, `tag`, `source`, `campaign`, `health`, `group` (group ID), `channel` (channel key). Cursor pagination. |
+| `POST /links` | Make a link, and one channel link for each channel. Optional `external_key` makes the call idempotent: the same key returns the existing link with `200` and changes nothing. The key of a deleted link returns `409`. |
 | `POST /links/bulk` | Make up to 100 links |
 | `GET /links/{id}` | One link |
-| `PATCH /links/{id}` | Change a link. A destination change writes `destination_history`. |
-| `DELETE /links/{id}` | Soft delete |
+| `PATCH /links/{id}` | Change a link. A destination change writes `destination_history`. A destination change of a link in a group changes every link of the group and the group, with one history row for each link. |
+| `DELETE /links/{id}` | Soft delete. Deleting a main link also deletes its channel links. Deleting a channel link deletes only that link. |
 | `GET /links/{id}/stats?from&to` | Totals, daily series, breakdowns |
 | `GET /stats?from&to` | Domain totals |
 | `GET /utm-templates` | Templates for this domain |
 | `GET /openapi.json` | OpenAPI 3.1 description |
 
-`POST /links` body includes `destination`, optional `slug`, `title`, `tags`, `utm` (manual values), `template` (template ID), `channels` (list of channel names that make one link each), `status_code`, and the redirect options. The response lists every link that was made.
+`POST /links` body includes `destination`, optional `slug`, `title`, `tags`, `utm` (manual values), `template` (template ID), `channels` (list of channel keys that make one link each), `status_code`, and the redirect options. The response is `{ "links": [ … ], "skipped": [ … ] }`: every link that the request names, the main link first, each with `created` (true or false). The status is `201` when at least one link was made, else `200`.
+
+A request with `channels`:
+
+- Makes the main link and one link for each channel, in one group (`destination_groups`). A key that is given two times counts one time. At most 10 channels.
+- The slug of a channel link is `<main slug>-<channel suffix>`, for example `emdash-review-bs`. A taken, reserved, or invalid slug of any link fails the whole request: nothing is made. Only a random main slug is made again instead.
+- A channel link takes every value of the main link (destination, title, tags, status code, query mode, UTM values), except `utm_source` and `utm_medium`, which come from the channel.
+- With `external_key = K`, the channel link of channel `c` gets the key `K:c`. `K:c` must fit in 200 characters.
+- Get or create for each key: a link whose key exists is returned as it is, and nothing of it changes. A missing channel link of a main link that exists joins its group and takes the group's destination. The `destination` of the request is then not used.
+- The template and the channels are checked only when a link must be made. So a request whose links all exist returns them, also after its template or a channel was deleted.
+- The main key of a deleted link gets `409` (`external_key_deleted`). A channel key of a deleted link is not made again: the response names it in `skipped`, and the other links are made or returned.
+- A main key that belongs to a channel link gets `409` (`external_key_is_channel_link`). A channel key that belongs to a link that is not that channel link of this group gets `409` (`external_key_taken`).
+- The rows of the request count in the daily write budget (`write_usage.api_rows`). It may use the reserve. When the rows would pass the full `D1_WRITE_BUDGET`, the answer is `429` (`budget_reached`) with `Retry-After`. One link without channels is not counted.
+- When another request changes the same links at the same time, the request reads again and tries again, at most 3 rounds, then `503` (`try_again`).
+
+The admin has "Add channel" for a main link that exists: it makes the group when the link has none. A channel link cannot get channels (`400`, `not_a_main_link`). A link cannot leave its group.
 
 ### YOURLS-compatible API
 
@@ -266,8 +281,9 @@ Scopes: `links:read`, `links:write`, `stats:read`.
 ### EmDash / Coywolf Pack contract
 
 - On publish: `POST /links` with `destination` (canonical URL), `template`, `channels`, and `external_key = "emdash:<siteId>:<postId>"`. Channel links get `external_key = "emdash:<siteId>:<postId>:<channel>"`.
-- Re-publish: the same keys return the existing links. No duplicates.
-- Permalink change: `PATCH /links/{id}` with the new destination for each link.
+- Re-publish: the same keys return the existing links. No duplicates. A channel that is new in the list gets its link, in the same group, with the group's destination.
+- Permalink change: `PATCH /links/{id}` with the new destination for each link. The first call moves the whole group. The next calls find the same destination and change nothing.
+- Deleting the main link deletes its channel links. A later publish with the same key gets `409`.
 
 ## 12. Admin interface
 

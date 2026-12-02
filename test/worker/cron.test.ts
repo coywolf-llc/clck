@@ -986,7 +986,10 @@ describe("daily job: salts, housekeeping, status, errors", () => {
     const before = await rows("SELECT * FROM link_totals WHERE link_id = ?", kept);
 
     // With no room in the budget, nothing is added.
-    await env.DB.prepare("INSERT INTO write_usage (day, import_rows) VALUES (?, 600)")
+    // The rows of the API writers (Q79) count as much as the import's.
+    await env.DB.prepare(
+      "INSERT INTO write_usage (day, import_rows, api_rows) VALUES (?, 300, 300)",
+    )
       .bind(T)
       .run();
     await runJob(T, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 500) });
