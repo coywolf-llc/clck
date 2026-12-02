@@ -1022,7 +1022,7 @@ git pull
 
 `npm run deploy` applies new migrations before it deploys.
 
-`wrangler.jsonc` has `"compatibility_flags": ["global_fetch_strictly_public"]`. Keep it after the pull. Webhook requests need it (see [Webhooks](#webhooks)).
+`wrangler.jsonc` has `"compatibility_flags": ["global_fetch_strictly_public"],` after `compatibility_date`. Keep it after the pull. Webhook requests need it (see [Webhooks](#webhooks)). `npm run deploy` stops when it is missing.
 
 An update keeps the settings that are in your `wrangler.jsonc`. But check the daily limits after the pull. An update from a version without click reports adds `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to your `wrangler.jsonc`, with the values for the Workers Free plan. With these values, the app records at most 7,500 clicks each day. `npm run deploy` prints the limits that it uses, in a line that starts with `Daily limits:`.
 

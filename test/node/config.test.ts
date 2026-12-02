@@ -364,6 +364,20 @@ describe("check-config", () => {
     bad.observability.enabled = true;
     expect(checkConfig(bad)).toEqual([expect.stringContaining("observability")]);
   });
+
+  it("has global_fetch_strictly_public, and stops when a merge dropped it", () => {
+    expect(config.compatibility_flags).toContain("global_fetch_strictly_public");
+    const ok = structuredClone(config);
+    ok.d1_databases[0].database_id = "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+    for (const flags of [undefined, [], ["nodejs_compat"], "global_fetch_strictly_public"]) {
+      const bad = structuredClone(ok);
+      if (flags === undefined) delete bad.compatibility_flags;
+      else bad.compatibility_flags = flags;
+      expect(checkConfig(bad)).toEqual([expect.stringContaining("global_fetch_strictly_public")]);
+    }
+    ok.compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"];
+    expect(checkConfig(ok)).toEqual([]);
+  });
 });
 
 describe("check-config as a script", () => {

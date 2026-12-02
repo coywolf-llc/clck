@@ -31,6 +31,17 @@ export function checkConfig(config) {
   if (config.observability?.enabled !== false) {
     problems.push("observability.enabled must be false. Request logs can contain IP addresses.");
   }
+  // Without the flag, a webhook request to a host of the Worker's own zone goes straight to
+  // the zone's origin server and skips the zone's security settings (docs/spec.md, section 4).
+  // A merge of `git pull` can drop the line from an owner's wrangler.jsonc.
+  if (
+    !Array.isArray(config.compatibility_flags) ||
+    !config.compatibility_flags.includes("global_fetch_strictly_public")
+  ) {
+    problems.push(
+      'compatibility_flags must have "global_fetch_strictly_public". Webhook requests need it. Add `"compatibility_flags": ["global_fetch_strictly_public"],` after compatibility_date. See docs/setup.md, "Update".',
+    );
+  }
   return problems;
 }
 
