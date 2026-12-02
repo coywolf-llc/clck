@@ -5,7 +5,16 @@ import { findLinkById } from "../../db/links";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
 import { parseBots, parseRange } from "../../reports/range";
-import { domainReportPart, groupPart, linkReportPart, runParts } from "../../reports/service";
+import {
+  domainFathom,
+  domainReportPart,
+  fathomDomainPart,
+  fathomLinkPart,
+  groupPart,
+  linkFathom,
+  linkReportPart,
+  runParts,
+} from "../../reports/service";
 import type { ApiEnv } from "./index";
 
 /**
@@ -29,12 +38,17 @@ export function statsRoutes(
     const bots = parseBots(c.req.query("bots"));
     // A link in a group also has `group`: each link of the group with its own clicks, and
     // the total (Q93). The report of a main link does not add the clicks of its channel links.
+    // `variants` has the clicks of each targeting rule and A/B variant (Phase 4). `fathom` has
+    // the Fathom visits and conversions of the link's campaign (Phase 4, Q120), or null when
+    // the domain has no Fathom site.
     const base = domainBaseUrl(c.env, new URL(c.req.url), domain);
-    const [r, g] = await runParts(c.env.DB, [
-      linkReportPart(c.env.DB, domain.id, link.id, range, bots),
+    const [r, g, f] = await runParts(c.env.DB, [
+      linkReportPart(c.env.DB, domain.id, link, range, bots),
       groupPart(c.env.DB, domain.id, link, range, bots, base),
+      fathomLinkPart(c.env.DB, domain, link, range),
     ] as const);
-    return json({ link_id: link.id, ...r, group: g });
+    const fathom = linkFathom(f, domain, link, range, r.series, r.bots_included);
+    return json({ link_id: link.id, ...r, group: g, fathom: fathom?.report ?? null });
   });
 
   app.get("/stats", requireScope("stats:read"), async (c) => {
@@ -43,9 +57,12 @@ export function statsRoutes(
       { from: c.req.query("from"), to: c.req.query("to") },
       dayOf(Date.now()),
     );
-    const [r] = await runParts(c.env.DB, [
+    // `fathom`: the Fathom visits and conversions of the domain (Phase 4), or null when the
+    // domain has no Fathom site.
+    const [r, f] = await runParts(c.env.DB, [
       domainReportPart(c.env.DB, domain.id, range, parseBots(c.req.query("bots"))),
+      fathomDomainPart(c.env.DB, domain, range),
     ] as const);
-    return json(r);
+    return json({ ...r, fathom: domainFathom(f, domain, range, r) });
   });
 }

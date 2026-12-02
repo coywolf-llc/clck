@@ -64,8 +64,9 @@ const KNOWN: { names: string[]; status: PluginStatus; feature: string }[] = [
   },
   {
     names: ["googlesafebrowsing", "safebrowsing"],
-    status: "later",
-    feature: "The Safe Browsing check is part of a later phase.",
+    status: "built_in",
+    feature:
+      "Set SAFE_BROWSING_API_KEY: new links are checked before they are saved, and imported links are checked by the daily checks run. For non-commercial installs only (docs/setup.md).",
   },
   {
     names: ["expiry", "expirylinks", "linkexpiry"],

@@ -16,12 +16,15 @@ You install it in your own Cloudflare account. Your links and click data stay in
 - Privacy by design. IP addresses are never stored or logged. Referrer data is kept for reports.
 - Passkey sign-in. Authenticator-app (TOTP) codes and recovery codes as a fallback.
 - QR codes (SVG and PNG).
+- Link rules: an expiry, a click limit, a password, a preview page, path passthrough, and 301, 302, 307, or 308 redirects.
+- Targeting by country and device, and A/B splits, with the clicks of each rule and variant.
+- A link-in-bio page for the root of each domain: a title, a short text, and up to 50 links. Text only, no tracking.
 - Optional: Fathom Analytics reports, Google Safe Browsing checks, EmDash integration through Coywolf Pack.
 - YOURLS import, plus a YOURLS-compatible API (`/yourls-api.php`).
 
 ## Status
 
-CLCK is built in phases. Phases 1, 2, and 3 of 5 are done. Built:
+CLCK is built in phases. Phases 1, 2, 3, and 4 of 5 are done. Built:
 
 - Short links on one or more domains, with each domain's root and not-found settings.
 - Passkey sign-in, authenticator-app codes, recovery codes, and a password as a fallback.
@@ -39,12 +42,19 @@ CLCK is built in phases. Phases 1, 2, and 3 of 5 are done. Built:
 - QR codes for each link, made in the browser, with SVG and PNG downloads and a choice of error correction, PNG size, and quiet zone. See [docs/setup.md](docs/setup.md#qr-codes).
 - Webhooks: signed requests (Standard Webhooks) when links are made, changed, or deleted, and when a link passes 100, 1,000, or more clicks, with retries by later changes and by the daily job. The owner manages them in **Domains and API**. See [docs/setup.md](docs/setup.md#webhooks).
 - A command palette (**Jump to**, ⌘K or Ctrl+K): it jumps to a link by the start of its slug, shortens a pasted URL, switches the domain, and opens the other screens. See [docs/setup.md](docs/setup.md#jump-to-command-palette).
+- Link rules, in the admin and in the APIs: an expiry, a click limit, a password with a lock after wrong tries, a preview page (also with `~` after any slug), path passthrough, and the status codes 301, 302, 307, and 308. The links list shows the rules of each link and filters by state (active, expired, click limit reached). See [docs/setup.md](docs/setup.md#link-rules).
+- Targeting rules by country and device, and A/B splits of 2 to 4 destinations by weight. Link analytics has the clicks of each rule and variant, with a CSV file. See [docs/setup.md](docs/setup.md#targeting-and-ab-tests).
+- Link health: a daily checks run (a second Cron Trigger) sends a `GET` to a few link destinations each day, with fixed headers and no data of a visitor, and marks a link broken after two failed checks in a row. Never from a user's request. `GET /api/v1/links?health=broken` lists the broken links. `LINK_HEALTH=off` turns it off. See [docs/setup.md](docs/setup.md#link-health).
+- Fathom Analytics (optional): with a token that can only read, the checks run reads the visits and conversions of your links' campaigns from Fathom each day, and the reports show them next to the clicks: a funnel from clicks to visits to conversions in link analytics, conversions for each channel link, a Fathom card for the domain, and `fathom` in the stats of the REST API. Nothing is sent to Fathom but the site, the event, and the dates. See [docs/setup.md](docs/setup.md#fathom).
+- Google Safe Browsing (optional, for non-commercial installs only): with a key, the destinations of a link and of its targeting rules are checked before a save, with 4-byte hash prefixes only (never a URL), and again over time by the checks run. A match refuses the save. A flagged link shows a warning page while Google's answer is valid, then a neutral page until the next check, and a link that waits for its check for more than 24 hours shows a page before the destination. See [docs/setup.md](docs/setup.md#safe-browsing).
 
-Not built yet: Fathom, Safe Browsing, link rules (expiry, click limits, password, preview), targeting, link-in-bio pages, the Bitly and CSV importers, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
+- A link-in-bio page for each domain, with its own admin screen (**Link-in-bio page**): a title, a short text, and up to 50 short links of the domain or URLs, in the order you set, with a preview. The owner makes it the root of the domain. The public page is made by the Worker: no script, no cookie, no view counter, and every value escaped. A short link on it counts its clicks like every click. See [docs/setup.md](docs/setup.md#link-in-bio-page).
+
+Not built yet: the Bitly and CSV importers, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 
-The app runs on the Cloudflare Workers Free plan and on the Workers Paid plan. It uses one Worker, one D1 database, and one Cron Trigger.
+The app runs on the Cloudflare Workers Free plan and on the Workers Paid plan. It uses one Worker, one D1 database, and two Cron Triggers (the daily job, and the checks run for the requests to other hosts). A Workers Free account allows 5 Cron Triggers in all.
 
 The Free plan has daily limits. The D1 limits are for the whole account: when the account reaches one, no D1 query runs until 00:00 UTC, so redirects stop too. The app stops recording clicks before the limit, so redirects go on. The limit is shared by every D1 database in the account. On the Free plan, the app records about 7,500 clicks each day, and a large YOURLS import takes several days.
 

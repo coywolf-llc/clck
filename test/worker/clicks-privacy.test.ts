@@ -1,5 +1,6 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import { checkTargeting } from "../../shared/targeting";
 import { handleRequest } from "../../src/app";
 import type { AppEnv } from "../../src/env";
 import {
@@ -124,44 +125,66 @@ async function addressesInDatabase(addresses: string[]): Promise<string[]> {
   return found;
 }
 
+/**
+ * A link with an A/B split (Phase 4, Q109): with UNIQUE_VISITORS on, its bucket is an HMAC of
+ * the address in memory, and the click stores only the ID of the variant.
+ */
+const SPLIT = checkTargeting({
+  split: [
+    { id: "a", weight: 1, destination: null },
+    { id: "b", weight: 1, destination: "https://example.com/b" },
+  ],
+});
+
 describe("a click record has no IP value in any column (spec section 17)", () => {
-  let linkId: number;
+  const ids = new Map<string, number>();
 
   beforeEach(async () => {
     await resetDb();
     await seedDomain({ hostname: "links.example.com", is_primary: 1 });
     const domainId = await seedDomain({ hostname: "two.example.net" });
-    linkId = await seedLink(domainId, "a", "https://example.com/a");
+    ids.set("a", await seedLink(domainId, "a", "https://example.com/a"));
+    const targeting = SPLIT.ok ? SPLIT.json : null;
+    ids.set("ab", await seedLink(domainId, "ab", "https://example.com/a", { targeting }));
   });
 
-  for (const unique of ["on", "off"]) {
-    for (const visitor of [VISITOR_V4, VISITOR_V6]) {
-      it(`UNIQUE_VISITORS=${unique}, CF-Connecting-IP ${visitor}`, async () => {
-        // Every 16th click adds to write_usage: "always" makes that row too.
-        const recorder = isolate(fixedSource({ now: Date.now(), sample: "always" }));
-        const res = await openLink(`${TWO}/a`, {
-          headers: {
-            "User-Agent": CHROME_UA,
-            Referer: "https://news.example/item",
-            "CF-Connecting-IP": visitor,
-            ...OTHER_HEADERS,
-          },
-          cf: { country: "DE" },
-          env: { UNIQUE_VISITORS: unique },
-          recorder,
+  for (const [slug, kind] of [
+    ["a", "a link"],
+    ["ab", "a link with an A/B split"],
+  ] as const) {
+    for (const unique of ["on", "off"]) {
+      for (const visitor of [VISITOR_V4, VISITOR_V6]) {
+        it(`${kind}, UNIQUE_VISITORS=${unique}, CF-Connecting-IP ${visitor}`, async () => {
+          // Every 16th click adds to write_usage: "always" makes that row too.
+          const recorder = isolate(fixedSource({ now: Date.now(), sample: "always" }));
+          const res = await openLink(`${TWO}/${slug}`, {
+            headers: {
+              "User-Agent": CHROME_UA,
+              Referer: "https://news.example/item",
+              "CF-Connecting-IP": visitor,
+              ...OTHER_HEADERS,
+            },
+            cf: { country: "DE" },
+            env: { UNIQUE_VISITORS: unique },
+            recorder,
+          });
+          expect(res.status).toBe(301);
+
+          // The check is not empty: the click, and with "on" its hash and salt, are there.
+          const clicks = await storedClicks();
+          expect(clicks).toHaveLength(1);
+          expect(clicks[0]?.link_id).toBe(ids.get(slug));
+          expect(clicks[0]?.visitor_hash === null).toBe(unique === "off");
+          expect((await storedSalts()).length).toBe(unique === "on" ? 1 : 0);
+          // A click on the split link has the ID of its variant, and nothing else of the bucket.
+          expect(clicks[0]?.variant).toEqual(
+            slug === "ab" ? expect.stringMatching(/^s:[ab]$/) : null,
+          );
+
+          expect(await addressesInDatabase(ALL_ADDRESSES)).toEqual([]);
+          expect(await orphanRows()).toEqual([]);
         });
-        expect(res.status).toBe(301);
-
-        // The check is not empty: the click, and with "on" its hash and salt, are there.
-        const clicks = await storedClicks();
-        expect(clicks).toHaveLength(1);
-        expect(clicks[0]?.link_id).toBe(linkId);
-        expect(clicks[0]?.visitor_hash === null).toBe(unique === "off");
-        expect((await storedSalts()).length).toBe(unique === "on" ? 1 : 0);
-
-        expect(await addressesInDatabase(ALL_ADDRESSES)).toEqual([]);
-        expect(await orphanRows()).toEqual([]);
-      });
+      }
     }
   }
 });

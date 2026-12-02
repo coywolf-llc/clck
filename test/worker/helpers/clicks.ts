@@ -13,6 +13,10 @@ export interface FixedSource extends ClickSource {
   samples: number;
   /** The click IDs that `clickId()` gave, in order. */
   ids: number[];
+  /** The A/B bucket that `bucket()` returns (the random bucket of a request). Tests set it. */
+  nextBucket: number;
+  /** How many times `bucket()` was called. */
+  buckets: number;
 }
 
 /** Click IDs count up across every fixed source, so two fake isolates never share one. */
@@ -23,11 +27,13 @@ let lastId = 0;
  * - `sample()` counts up from 1 and returns the count modulo 16 (`counter`), so exactly
  *   every 16th click adds to `click_rows`. `always` returns 0, `never` returns 1.
  * - `salt()` is 32 bytes of `saltByte`.
+ * - `bucket()` returns `nextBucket` (default 0, the first variant of a split).
  */
 export function fixedSource(o: {
   now: number;
   saltByte?: number;
   sample?: "counter" | "always" | "never";
+  bucket?: number;
 }): FixedSource {
   const mode = o.sample ?? "never";
   const source: FixedSource = {
@@ -35,6 +41,8 @@ export function fixedSource(o: {
     saltByte: o.saltByte ?? 0x5a,
     samples: 0,
     ids: [],
+    nextBucket: o.bucket ?? 0,
+    buckets: 0,
     now: () => source.time,
     clickId: () => {
       lastId += 1;
@@ -48,6 +56,10 @@ export function fixedSource(o: {
       return source.samples % 16;
     },
     salt: () => new Uint8Array(32).fill(source.saltByte),
+    bucket: () => {
+      source.buckets += 1;
+      return source.nextBucket;
+    },
   };
   return source;
 }
@@ -120,6 +132,8 @@ export interface StoredClick {
   is_bot: number;
   /** Hex text, or null. */
   visitor_hash: string | null;
+  /** The targeting rule or A/B variant of the click (Phase 4), or null. */
+  variant: string | null;
 }
 
 /** Every click row, oldest first, with the hash as hex text. */
@@ -151,6 +165,8 @@ export async function writeUsage(day: number) {
     click_rows: number;
     import_rows: number;
     cron_rows: number;
+    api_rows: number;
+    attempt_rows: number;
     clicks_stopped: number;
   }>();
 }

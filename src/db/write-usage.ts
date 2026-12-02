@@ -8,14 +8,47 @@ import { outboxRowsSql } from "./webhooks";
  * table: one row for the whole install and day.
  *
  * Both click statements here have the same stop test as the click insert in
- * src/db/clicks.ts. The click insert does not change write_usage, so in one batch the
- * three statements give the same answer.
+ * src/db/clicks.ts and the counter of a limited link in src/db/links.ts (`clicksGoOnSql()`).
+ * Neither the click insert nor the counter changes write_usage, so in one batch the
+ * statements give the same answer.
  */
+
+/** The parameter numbers (`?n`) of the stop test in one statement. */
+export interface StopParams {
+  /** The UTC day. */
+  day: number;
+  /** `ClickLimits.maxClicks`. */
+  maxClicks: number;
+  /** `ClickLimits.budget`. */
+  budget: number;
+  /** `ClickLimits.reserve`. */
+  reserve: number;
+  /** 1 when `ClickLimits.off`, else 0. */
+  off: number;
+}
+
+/**
+ * SQL: true while today's clicks are not stopped. The one stop test of every statement that
+ * a click writes: the click insert, the counter of a limited link, and the usage row. False
+ * when the budget has no room for a click (`off`), when `click_rows` reached the click limit
+ * of the day, or when the used rows reached `D1_WRITE_BUDGET` minus the reserve. `0` means no
+ * limit. `clicksStopped()` in src/budget.ts is the same test in JavaScript.
+ */
+export function clicksGoOnSql(p: StopParams): string {
+  return `?${p.off} = 0 AND NOT EXISTS (
+       SELECT 1 FROM write_usage
+       WHERE day = ?${p.day}
+         AND ((?${p.maxClicks} > 0 AND click_rows >= ?${p.maxClicks})
+           OR (?${p.budget} > 0
+               AND click_rows + import_rows + cron_rows + api_rows >= ?${p.budget} - ?${p.reserve}))
+     )`;
+}
 
 /**
  * Adds `rows` to today's `click_rows`, only while clicks are not stopped. So clicks that
  * were not written do not count, and a flood of requests after the limit cannot use up
- * the budget of the daily job.
+ * the budget of the daily job. A click on a limited link adds twice as much
+ * (`clickWeight()` in src/budget.ts).
  */
 export function addClickRows(
   db: D1Database,
@@ -27,12 +60,7 @@ export function addClickRows(
     db,
     `INSERT INTO write_usage (day, click_rows)
      SELECT ?1, ?2
-     WHERE ?6 = 0 AND NOT EXISTS (
-       SELECT 1 FROM write_usage
-       WHERE day = ?1
-         AND ((?3 > 0 AND click_rows >= ?3)
-           OR (?4 > 0 AND click_rows + import_rows + cron_rows + api_rows >= ?4 - ?5))
-     )
+     WHERE ${clicksGoOnSql({ day: 1, maxClicks: 3, budget: 4, reserve: 5, off: 6 })}
      ON CONFLICT (day) DO UPDATE SET click_rows = click_rows + excluded.click_rows`,
     day,
     rows,
@@ -77,12 +105,61 @@ export async function markClicksStopped(
   );
 }
 
-/** Today's numbers, for the budget of the daily job. No row means nothing was written. */
+/**
+ * Today's numbers, for the budget of the daily job. No row means nothing was written.
+ * `attempt_rows` is in `api_rows` too (migrations/0016_password_caps.sql).
+ */
 export function readUsage(db: D1Database, day: number): D1PreparedStatement {
   return stmt(
     db,
-    "SELECT click_rows, import_rows, cron_rows, api_rows FROM write_usage WHERE day = ?1",
+    `SELECT click_rows, import_rows, cron_rows, api_rows, attempt_rows
+     FROM write_usage WHERE day = ?1`,
     day,
+  );
+}
+
+/** The numbers of the gate of a visitor password check (`attemptBudgetGate()`). */
+export interface AttemptLimits {
+  /** `D1_WRITE_BUDGET`. `0` means no limit. */
+  budget: number;
+  /** The reserve of the admin (`ADMIN_RESERVE_ROWS`). */
+  reserve: number;
+  /** The share of password checks of a day (`attemptRowsPerDay()`). Not used without a budget. */
+  share: number;
+}
+
+/**
+ * The first statement of a visitor password check (Phase 4 review, S1). It writes nothing
+ * while `rows` fit. Else it tries to write `clicks_stopped = 2`, which the CHECK of that column
+ * refuses, so D1 rolls back the whole batch and nothing of the check is written. `rows` do not
+ * fit when:
+ *
+ * - today's `attempt_rows` plus `rows` are more than the share of password checks, or
+ * - the used rows of the day plus `rows` are more than `D1_WRITE_BUDGET` minus the reserve,
+ *   where clicks stop.
+ *
+ * With `D1_WRITE_BUDGET=0` (the Workers Paid plan values) there is no limit.
+ */
+export function attemptBudgetGate(
+  db: D1Database,
+  day: number,
+  limits: AttemptLimits,
+  rows: number,
+): D1PreparedStatement {
+  const share = Number.isFinite(limits.share) ? limits.share : 0;
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, clicks_stopped)
+     SELECT ?1, 2
+     WHERE ?2 > 0
+       AND (COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?1), 0) + ?3 > ?5
+         OR COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+                      FROM write_usage u WHERE u.day = ?1), 0) + ?3 > ?2 - ?4)`,
+    day,
+    limits.budget,
+    rows,
+    limits.reserve,
+    share,
   );
 }
 

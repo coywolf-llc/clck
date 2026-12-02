@@ -8,7 +8,9 @@ import { parseUserAgent, UA_MAX } from "./ua";
  *
  * This is the only file that reads `CF-Connecting-IP` (test/node/ip-headers.test.ts checks
  * it), and it reads it only in `readVisitor()`: when unique visitors are on and the click is
- * not a bot click. No file reads another header that can hold an IP address.
+ * not a bot click. No file reads another header that can hold an IP address. Only the uniques
+ * hash (src/clicks/visitor-hash.ts) and the A/B bucket (src/clicks/split.ts) call
+ * `readVisitor()`.
  */
 
 export type { HeaderReader };
@@ -39,21 +41,38 @@ export interface VisitorInput {
   userAgent: string;
 }
 
-/** A country code from Cloudflare: two letters or digits, for example `DE`, `T1`, or `XX`. */
-function countryOf(cf: unknown): string | null {
+/**
+ * A country code from Cloudflare (`request.cf.country`): two letters or digits, for example
+ * `DE`, `T1`, or `XX`. Never from the IP address. The click and the targeting rules of a link
+ * (src/app.ts) read the country with this one function.
+ */
+export function readCountry(cf: unknown): string | null {
   const country = typeof cf === "object" && cf !== null && "country" in cf ? cf.country : null;
   return typeof country === "string" && /^[A-Z0-9]{2}$/.test(country) ? country : null;
 }
 
-export function readClickInput(request: ClickRequest): ClickInput {
-  const userAgent = request.headers.get("User-Agent");
-  const ua = parseUserAgent(userAgent, {
+/** The user agent and the client hints of a request, parsed (shared/user-agent.ts). */
+function uaOf(request: ClickRequest) {
+  return parseUserAgent(request.headers.get("User-Agent"), {
     mobile: request.headers.get("Sec-CH-UA-Mobile"),
     platform: request.headers.get("Sec-CH-UA-Platform"),
   });
+}
+
+/**
+ * The device of a request, as the click stores it. The targeting rules of a link read it
+ * (src/app.ts), only when a rule names a device.
+ */
+export function readDevice(request: ClickRequest): Device | null {
+  return uaOf(request).device;
+}
+
+export function readClickInput(request: ClickRequest): ClickInput {
+  const userAgent = request.headers.get("User-Agent");
+  const ua = uaOf(request);
   return {
     ...readReferrer(request.headers.get("Referer")),
-    country: countryOf(request.cf),
+    country: readCountry(request.cf),
     device: ua.device,
     browser: ua.browser,
     os: ua.os,
@@ -62,10 +81,11 @@ export function readClickInput(request: ClickRequest): ClickInput {
 }
 
 /**
- * The IP address and user agent for the uniques hash, or null. Null when unique visitors
- * are off, when the click is a bot click, or when the header is missing or not an address.
- * Then the header is not read at all. The caller passes the result straight to the hash and
- * keeps no copy. Never store, log, return, or send it, and never put it in an error.
+ * The IP address and user agent for the uniques hash or the A/B bucket, or null. Null when
+ * unique visitors are off, when the click is a bot click, or when the header is missing or not
+ * an address. Then the header is not read at all. The caller passes the result straight to
+ * one HMAC in memory and keeps no copy. Never store, log, return, or send it, and never put it
+ * in an error.
  */
 export function readVisitor(
   request: ClickRequest,

@@ -1,4 +1,5 @@
-import { dayOf } from "../../../shared/day";
+import { dayOf, formatDay } from "../../../shared/day";
+import { fathomEventProblem, isFathomSiteId } from "../../../shared/schemas";
 import { canStartSlug, normalizeSlug } from "../../../shared/slug";
 import { UTM_FIELDS, type UtmField } from "../../../shared/utm";
 import { visibleDomains } from "../../auth/access";
@@ -6,6 +7,7 @@ import { createApiToken, parseScopes } from "../../auth/api-tokens";
 import { logEvent } from "../../auth/events";
 import { readConfig } from "../../config";
 import { deleteApiTokenWithAudit, listApiTokens } from "../../db/api-tokens";
+import { bioPublished } from "../../db/bio";
 import {
   type DomainSettings,
   deleteDomainWithoutLinks,
@@ -13,22 +15,39 @@ import {
   findDomainByHostname,
   insertDomain,
   updateDomain,
+  updateDomainStatement,
 } from "../../db/domains";
+import {
+  deleteFathomStatements,
+  FATHOM_SITE_CHANGE_ROWS,
+  FATHOM_STATE_ROWS,
+  fathomRowCountStatement,
+  fathomSiteAuditStatement,
+  resetFathomStateStatement,
+} from "../../db/fathom";
 import { channelLinkCounts, groupLinks } from "../../db/groups";
 import {
   type ChannelListMode,
+  clearPasswordLock,
+  countBrokenLinks,
+  countFlaggedLinks,
+  findLinkById,
   jumpLinks,
   listAllDomainLinks,
   tagsForLinks,
   utmValues,
 } from "../../db/links";
+import { fathomStates } from "../../db/reports";
 import type { DomainRow } from "../../db/types";
 import { memberCounts } from "../../db/user-domains";
+import { addApiRows, apiBudgetGate } from "../../db/write-usage";
 import type { AppEnv } from "../../env";
+import { type FathomState, parseFathomState } from "../../fathom/state";
+import { queueCheck } from "../../health/service";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
-import { addChannels, createLinks, type ManyResult } from "../../links/create-many";
+import { addChannels, budgetReached, createLinks, type ManyResult } from "../../links/create-many";
 import {
   type BaseUrl,
   changeLink,
@@ -38,17 +57,21 @@ import {
   getLink,
   LINK_SORTS,
   type LinkSort,
+  linkPasswordHasher,
+  passwordLockFor,
   removeLink,
   ServiceError,
   searchLinks,
   toView,
 } from "../../links/service";
 import { listStatsPart, runParts } from "../../reports/service";
+import { requestSafety, safetyKey } from "../../safety/service";
 import { deliverAfterResponse } from "../../webhooks/deliver";
 import type { AdminApp } from "./index";
 import {
   isOwner,
   jsonBody,
+  noFields,
   requireDomainAccess,
   requireDomainRole,
   requireFresh,
@@ -84,7 +107,22 @@ export function domainView(d: DomainRow) {
     rootStatus: d.root_status,
     notFoundMode: d.not_found_mode,
     defaultStatus: d.default_status,
+    // The Fathom site and the conversion event (Q118, Q121). Not secret: the site ID is in the
+    // tracking code of the site. Never the token.
+    fathomSiteId: d.fathom_site_id,
+    fathomEvent: d.fathom_event,
     createdAt: new Date(d.created_at).toISOString(),
+  };
+}
+
+/** The `fathom_state` of a domain for the owner: days as text, the time, and the code. */
+function fathomStateView(state: FathomState | null) {
+  if (!state) return null;
+  return {
+    through: state.day === null ? null : formatDay(state.day),
+    from: state.from === null ? null : formatDay(state.from),
+    code: state.code,
+    at: new Date(state.at).toISOString(),
   };
 }
 
@@ -122,11 +160,11 @@ function checkUrl(value: unknown): string | null {
 function parseSettings(body: Record<string, unknown>, domain: DomainRow): DomainSettings {
   const s: DomainSettings = {};
   if (body.rootMode !== undefined) {
-    if (body.rootMode !== "redirect" && body.rootMode !== "not_found") {
+    if (body.rootMode !== "redirect" && body.rootMode !== "bio" && body.rootMode !== "not_found") {
       throw new ServiceError(
         400,
         "invalid_root",
-        "The root can be a redirect or not found.",
+        "The root can be a redirect, the link-in-bio page, or not found.",
         "rootMode",
       );
     }
@@ -191,12 +229,85 @@ function parseSettings(body: Record<string, unknown>, domain: DomainRow): Domain
     }
     s.case_sensitive = body.caseSensitive ? 1 : 0;
   }
+  if (body.fathomSiteId !== undefined) {
+    // Only `^[A-Za-z0-9]{1,32}$`, as it is typed: no trim, so a space is refused too.
+    if (body.fathomSiteId === null || body.fathomSiteId === "") s.fathom_site_id = null;
+    else if (isFathomSiteId(body.fathomSiteId)) s.fathom_site_id = body.fathomSiteId;
+    else {
+      throw new ServiceError(
+        400,
+        "invalid_fathom_site",
+        "A Fathom site ID has 1 to 32 letters and digits only, for example CDBUGS.",
+        "fathomSiteId",
+      );
+    }
+  }
+  if (body.fathomEvent !== undefined) {
+    const text = typeof body.fathomEvent === "string" ? body.fathomEvent.trim() : null;
+    if (body.fathomEvent === null || text === "") s.fathom_event = null;
+    else {
+      const problem = text === null ? "The event name is text." : fathomEventProblem(text);
+      if (problem !== null) {
+        throw new ServiceError(400, "invalid_fathom_event", problem, "fathomEvent");
+      }
+      s.fathom_event = text;
+    }
+  }
   const mode = s.root_mode ?? domain.root_mode;
   const url = s.root_url !== undefined ? s.root_url : domain.root_url;
   if (mode === "redirect" && !url) {
     throw new ServiceError(400, "invalid_root_url", "A redirect needs a URL.", "rootUrl");
   }
   return s;
+}
+
+/**
+ * Saves the settings of a domain with a new Fathom site (Q121), or without one. The stored
+ * Fathom numbers and `fathom_state` of the domain are of the old site, so they are deleted in
+ * the same batch, after the `fathom_site_changed` audit row. The rows count in `api_rows`
+ * behind the gate of the full `D1_WRITE_BUDGET` (Q79): 429 when they do not fit today, and
+ * then nothing changes.
+ */
+async function changeFathomSite(
+  env: AppEnv,
+  domain: DomainRow,
+  settings: DomainSettings,
+  actor: { userId: number; ua: string | null },
+): Promise<DomainRow> {
+  const db = env.DB;
+  const now = Date.now();
+  const day = dayOf(now);
+  const counted = await fathomRowCountStatement(db, domain.id).first<{ n: number }>();
+  const count = {
+    rows: Number(counted?.n ?? 0) + FATHOM_STATE_ROWS + FATHOM_SITE_CHANGE_ROWS,
+    copies: [],
+    domainId: domain.id,
+  };
+  const update = updateDomainStatement(db, domain.id, settings);
+  let results: D1Result[];
+  try {
+    results = await db.batch([
+      apiBudgetGate(db, day, { kind: "full", budget: readConfig(env).d1WriteBudget }, count),
+      addApiRows(db, day, count),
+      fathomSiteAuditStatement(db, { ...actor, now, hostname: domain.hostname }),
+      ...deleteFathomStatements(db, domain.id),
+      ...(update ? [update] : []),
+    ]);
+  } catch (e) {
+    if (e instanceof Error && /constraint failed/i.test(e.message)) throw budgetReached(now);
+    throw e;
+  }
+  return (results[results.length - 1]?.results[0] as DomainRow | undefined) ?? domain;
+}
+
+/** The root mode `bio` without a published link-in-bio page of the domain. */
+function bioNotPublished(): ServiceError {
+  return new ServiceError(
+    409,
+    "bio_not_published",
+    "Publish the link-in-bio page of this domain first. Then it can be the root.",
+    "rootMode",
+  );
 }
 
 /** Domains, links, and API tokens (spec section 12). */
@@ -211,19 +322,27 @@ export function manageRoutes(app: AdminApp): void {
     domainBaseUrl(c.env, new URL(c.req.url), d);
 
   // Domains: only the domains of the user, each with the user's role (Q44). The owner also
-  // gets `members`: the number of users with access, the owner included.
+  // gets `members`: the number of users with access, the owner included, and `fathomState`:
+  // the Fathom days that are stored and the code of the last call (Q121), or null.
   app.get("/domains", async (c) => {
     const session = c.get("session");
     const list = await visibleDomains(c.env.DB, session.user);
     if (!isOwner(session)) {
       return json({ domains: list.map((d) => ({ ...domainView(d.domain), role: d.role })) });
     }
-    const counts = await memberCounts(c.env.DB);
+    const [counts, states] = await Promise.all([
+      memberCounts(c.env.DB),
+      fathomStates(c.env.DB).all<{ domain_id: number; value: string }>(),
+    ]);
+    const fathom = new Map(
+      states.results.map((s) => [s.domain_id, fathomStateView(parseFathomState(s.value))]),
+    );
     return json({
       domains: list.map((d) => ({
         ...domainView(d.domain),
         role: d.role,
         members: 1 + (counts.get(d.domain.id) ?? 0),
+        fathomState: fathom.get(d.domain.id) ?? null,
       })),
     });
   });
@@ -242,6 +361,11 @@ export function manageRoutes(app: AdminApp): void {
   app.patch("/domains/:domainId", requireOwner, async (c) => {
     const domain = c.get("domain");
     const settings = parseSettings(await jsonBody(c.req.raw), domain);
+    // The link-in-bio page as the root (Q122): only with a published page of the domain. The
+    // update has the same condition (`updateDomainStatement()`), for a page that is
+    // unpublished at the same moment.
+    const toBio = settings.root_mode === "bio" && domain.root_mode !== "bio";
+    if (toBio && !(await bioPublished(c.env.DB, domain.id))) throw bioNotPublished();
     if (
       settings.case_sensitive !== undefined &&
       settings.case_sensitive !== domain.case_sensitive &&
@@ -253,8 +377,32 @@ export function manageRoutes(app: AdminApp): void {
         "Slug case can change only while the domain has no links.",
       );
     }
+    const siteChanged =
+      settings.fathom_site_id !== undefined && settings.fathom_site_id !== domain.fathom_site_id;
+    const eventChanged =
+      settings.fathom_event !== undefined && settings.fathom_event !== domain.fathom_event;
+    const checked = (row: DomainRow | null | undefined): DomainRow => {
+      if (settings.root_mode === "bio" && row?.root_mode !== "bio") throw bioNotPublished();
+      return row ?? domain;
+    };
+    if (siteChanged) {
+      const actor = { userId: c.get("session").user_id, ua: c.get("ua") };
+      return json({
+        domain: domainView(checked(await changeFathomSite(c.env, domain, settings, actor))),
+      });
+    }
+    if (eventChanged) {
+      // A new conversion event: the next checks run reads the last 31 days again, so their
+      // conversions are of the new event. Older stored days keep the numbers of the old one.
+      const update = updateDomainStatement(c.env.DB, domain.id, settings);
+      const [result] = await c.env.DB.batch([
+        ...(update ? [update] : []),
+        resetFathomStateStatement(c.env.DB, domain.id),
+      ]);
+      return json({ domain: domainView(checked(result?.results[0] as DomainRow | undefined)) });
+    }
     const updated = await updateDomain(c.env.DB, domain.id, settings);
-    return json({ domain: domainView(updated ?? domain) });
+    return json({ domain: domainView(checked(updated)) });
   });
 
   // Removes a domain from CLCK (the D1 row, its API tokens, and its settings). Only a
@@ -311,19 +459,27 @@ export function manageRoutes(app: AdminApp): void {
       source: q.source,
       campaign: q.campaign,
       channels,
+      state: q.state,
+      health: q.health,
+      safety: q.safety,
       cursor: q.cursor,
       limit: q.limit ? Number(q.limit) : undefined,
       sort: sort as LinkSort,
       maxLimit: withStats ? LIST_STATS_MAX : undefined,
     });
     const b = base(c, domain);
-    // The number of channel links of each main link of the page: one query.
+    // The number of channel links of each main link of the page: one query. The counts of the
+    // "broken destinations" and "Flagged" filter buttons: index reads of those links only.
     const mains = page.links.filter((l) => l.link.group_id !== null && l.link.channel === null);
-    const counts = await channelLinkCounts(
-      c.env.DB,
-      domain.id,
-      mains.map((l) => l.link.group_id as number),
-    );
+    const [counts, broken, flaggedCount] = await Promise.all([
+      channelLinkCounts(
+        c.env.DB,
+        domain.id,
+        mains.map((l) => l.link.group_id as number),
+      ),
+      countBrokenLinks(c.env.DB, domain.id),
+      countFlaggedLinks(c.env.DB, domain.id),
+    ]);
     const links = page.links.map((l) => ({
       ...toView(l.link, l.tags, b),
       channel_links:
@@ -331,7 +487,13 @@ export function manageRoutes(app: AdminApp): void {
           ? (counts.get(l.link.group_id) ?? 0)
           : 0,
     }));
-    if (!withStats) return json({ links, nextCursor: page.nextCursor });
+    // `flagged_valid`: the flagged links whose flag Google's answer still covers. The admin
+    // shows Google's advisory only for those (follow-up 1 of the Phase 4 review).
+    const flagged = flaggedCount.flagged;
+    const flagged_valid = flaggedCount.valid;
+    if (!withStats) {
+      return json({ links, nextCursor: page.nextCursor, broken, flagged, flagged_valid });
+    }
     const [stats] = await runParts(c.env.DB, [
       listStatsPart(
         c.env.DB,
@@ -344,18 +506,27 @@ export function manageRoutes(app: AdminApp): void {
       links: links.map((l) => ({ ...l, stats: stats.links.get(l.id) ?? null })),
       nextCursor: page.nextCursor,
       statsRange: { from: stats.from, to: stats.to },
+      broken,
+      flagged,
+      flagged_valid,
     });
   });
 
-  // A new link. With `channels`, also one link for each channel, in one group (Q73).
+  // A new link. With `channels`, also one link for each channel, in one group (Q73). The
+  // redirect rules and a link password need the editor role too (Q124). With a Safe Browsing
+  // key, the destinations are checked first: a match is `422` (Q115).
   app.post("/domains/:domainId/links", requireDomainRole("editor"), async (c) => {
     const domain = c.get("domain");
     const result = await createLinks(
       c.env.DB,
       domain,
       await jsonBody(c.req.raw),
-      { userId: c.get("session").user_id, source: "admin" },
-      { config: readConfig(c.env) },
+      { userId: c.get("session").user_id, source: "admin", ua: c.get("ua") },
+      {
+        config: readConfig(c.env),
+        hash: linkPasswordHasher(c.env),
+        safety: requestSafety(c.env),
+      },
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, result.outbox);
     return madeLinks(result, base(c, domain));
@@ -413,7 +584,8 @@ export function manageRoutes(app: AdminApp): void {
     if (!found) return jsonError(404, "not_found", "There is no such link on this domain.");
     const b = base(c, domain);
     const link = toView(found.link, found.tags, b);
-    if (found.link.group_id === null) return json({ link, group: null });
+    const lock = await passwordLockFor(c.env.DB, domain.id, found.link);
+    if (found.link.group_id === null) return json({ link, group: null, password_lock: lock });
     const rows = await groupLinks(c.env.DB, domain.id, found.link.group_id);
     const tags = await tagsForLinks(
       c.env.DB,
@@ -426,6 +598,7 @@ export function manageRoutes(app: AdminApp): void {
         id: found.link.group_id,
         links: rows.map((r) => toView(r, tags.get(r.id) ?? [], b)),
       },
+      password_lock: lock,
     });
   });
 
@@ -436,13 +609,64 @@ export function manageRoutes(app: AdminApp): void {
       domain,
       Number(c.req.param("id")),
       await jsonBody(c.req.raw),
-      {
-        userId: c.get("session").user_id,
-        source: "admin",
-      },
+      { userId: c.get("session").user_id, source: "admin", ua: c.get("ua") },
+      linkPasswordHasher(c.env),
+      requestSafety(c.env),
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, changed.outbox);
     return json({ link: toView(changed.link, changed.tags, base(c, domain)) });
+  });
+
+  // "Unlock now" (Q103): clears the lock of a link password, its count of wrong passwords, and
+  // its reservations. The `link_lock_cleared` audit row is written first, in the same batch.
+  // 409 for a link without a password.
+  app.post("/domains/:domainId/links/:id/unlock", requireDomainRole("editor"), async (c) => {
+    // No field: a body with one is refused before anything is read or written.
+    await noFields(c.req.raw);
+    const domain = c.get("domain");
+    const id = Number(c.req.param("id"));
+    const before = Number.isSafeInteger(id) ? await findLinkById(c.env.DB, domain.id, id) : null;
+    if (!before) return jsonError(404, "not_found", "There is no such link on this domain.");
+    if (before.password_hash === null) {
+      return jsonError(409, "no_password", "This link has no password.");
+    }
+    const now = Date.now();
+    const audit = {
+      type: "link_lock_cleared",
+      userId: c.get("session").user_id,
+      ua: c.get("ua"),
+      hostname: domain.hostname,
+    } as const;
+    const row = await clearPasswordLock(c.env.DB, domain.id, id, audit, now);
+    if (!row) return jsonError(404, "not_found", "There is no such link on this domain.");
+    const tags = (await tagsForLinks(c.env.DB, domain.id, [id])).get(id) ?? [];
+    return json({
+      link: toView(row, tags, base(c, domain), now),
+      password_lock: await passwordLockFor(c.env.DB, domain.id, row, now),
+    });
+  });
+
+  // "Check on the next run" (Q113): the link is first in the next checks run, for link health
+  // (`LINK_HEALTH` on) and for Safe Browsing (a key is set). It sends no request: no request to
+  // a link destination ever runs inside a user's request, and the Safe Browsing check of the
+  // link waits for the run too. A `pending` link keeps its time, so the 24 hours of the "not
+  // checked yet" page still count (Q116). 409 when both are off.
+  app.post("/domains/:domainId/links/:id/check", requireDomainRole("editor"), async (c) => {
+    // No field: a body with one is refused before anything is read or written.
+    await noFields(c.req.raw);
+    const domain = c.get("domain");
+    const steps = { health: readConfig(c.env).linkHealth, safety: safetyKey(c.env) !== null };
+    if (!steps.health && !steps.safety) {
+      return jsonError(
+        409,
+        "health_off",
+        "Link health is off on this install (LINK_HEALTH), and no Safe Browsing key is set. Nothing is checked.",
+      );
+    }
+    const id = Number(c.req.param("id"));
+    const queued = Number.isSafeInteger(id) && (await queueCheck(c.env.DB, domain.id, id, steps));
+    if (!queued) return jsonError(404, "not_found", "There is no such link on this domain.");
+    return json({ queued: true, health: steps.health, safety: steps.safety });
   });
 
   app.delete("/domains/:domainId/links/:id", requireDomainRole("editor"), async (c) => {

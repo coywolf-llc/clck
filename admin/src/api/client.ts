@@ -7,6 +7,13 @@ export class ApiError extends Error {
     message: string,
     /** For `429`: when to try again (ISO 8601), from the answer. */
     readonly retryAt: string | null = null,
+    /**
+     * The place of the problem when the answer names one, for example `max_clicks` or
+     * `targeting.rules.2.countries`, so a form can show the message at its field.
+     */
+    readonly field: string | null = null,
+    /** For `unsafe_destination` (Safe Browsing): the threat type that Google lists. */
+    readonly threat: string | null = null,
   ) {
     super(message);
   }
@@ -42,7 +49,15 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   }
   if (!res.ok) {
     const error = (
-      data as { error?: { code?: string; message?: string; retryAt?: unknown } } | null
+      data as {
+        error?: {
+          code?: string;
+          message?: string;
+          retryAt?: unknown;
+          field?: unknown;
+          threat?: unknown;
+        };
+      } | null
     )?.error;
     // A 429 gives the time to try again in the body (the import) or in `Retry-After`, in
     // seconds (the write budget of links with channels, Q79).
@@ -58,6 +73,8 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
       error?.code ?? "error",
       error?.message ?? "Something went wrong. Try again.",
       retryAt,
+      typeof error?.field === "string" ? error.field : null,
+      typeof error?.threat === "string" ? error.threat : null,
     );
   }
   return data as T;

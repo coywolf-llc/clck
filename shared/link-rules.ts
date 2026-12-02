@@ -30,7 +30,14 @@ export class LinkRuleError extends Error {
 
 /**
  * The destination as it is stored: an absolute `http` or `https` URL with a host, at most
- * 2,048 characters. Throws LinkRuleError (`invalid_destination`) for anything else.
+ * 2,048 characters, with no user name and no password (`https://user:pass@host/`). Throws
+ * LinkRuleError (`invalid_destination`) for anything else.
+ *
+ * A user name in a destination hides its real host from a person who reads it
+ * (`https://bank.example@evil.example/`), browsers warn about it or drop it, and the link
+ * health check refuses it (shared/check-url.ts). So no link, targeting rule, A/B variant, bio
+ * item, or imported link gets one (Phase 4 review, K2). A link that was stored before this rule
+ * keeps its destination and still redirects.
  */
 export function checkDestination(destination: string): string {
   if (destination.length > DESTINATION_MAX) {
@@ -59,6 +66,13 @@ export function checkDestination(destination: string): string {
   }
   if (!url.hostname) {
     throw new LinkRuleError("invalid_destination", "The destination has no host.", "destination");
+  }
+  if (url.username !== "" || url.password !== "") {
+    throw new LinkRuleError(
+      "invalid_destination",
+      "The destination cannot have a user name or a password before the host (the part that ends with @).",
+      "destination",
+    );
   }
   return url.href;
 }
@@ -141,6 +155,121 @@ export function checkTitle(title: string | null | undefined): string | null {
 
 export function checkNote(note: string | null | undefined): string | null {
   return checkText(note, NOTE_MAX, "invalid_note", "note", "note");
+}
+
+/* The redirect rules of a link (docs/plan-phase-4.md, section 2 and 3). */
+
+/** The most clicks that `max_clicks` can name. */
+export const MAX_CLICKS_LIMIT = 1_000_000_000;
+
+/** An expiry must be at least this far after the save. */
+export const EXPIRY_MIN_AHEAD_MS = 60_000;
+
+/**
+ * An ISO 8601 time with a time zone (`Z` or `+02:00`), as the API takes `expires_at`. A
+ * time without a zone would depend on the clock of the client, so it is refused.
+ */
+const ISO_TIME =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
+
+/**
+ * The time of an ISO text with a time zone in UTC milliseconds, or NaN. Every part must be in
+ * its range: the parser of the runtime takes February 31 and 24:00, and moves them to another
+ * day.
+ */
+export function isoTimeMs(text: string): number {
+  const m = ISO_TIME.exec(text);
+  if (!m) return Number.NaN;
+  const [y, mo, d, h, mi, sec, oh, om] = m.slice(1).map((x) => (x === undefined ? 0 : Number(x)));
+  const days = new Date(Date.UTC(y ?? 0, mo ?? 0, 0)).getUTCDate();
+  const fits =
+    (y ?? 0) >= 1970 &&
+    (mo ?? 0) >= 1 &&
+    (mo ?? 0) <= 12 &&
+    (d ?? 0) >= 1 &&
+    (d ?? 0) <= days &&
+    (h ?? 0) <= 23 &&
+    (mi ?? 0) <= 59 &&
+    (sec ?? 0) <= 59 &&
+    (oh ?? 0) <= 23 &&
+    (om ?? 0) <= 59;
+  return fits ? Date.parse(text) : Number.NaN;
+}
+
+/**
+ * The expiry of a link as it is stored (UTC milliseconds), or null for none. The value is an
+ * ISO time with a time zone, at least 1 minute after `now`. Throws LinkRuleError
+ * (`invalid_expiry`).
+ */
+export function checkExpiresAt(value: string | null | undefined, now: number): number | null {
+  if (value === null || value === undefined) return null;
+  const text = value.trim();
+  const ms = isoTimeMs(text);
+  if (!Number.isSafeInteger(ms)) {
+    throw new LinkRuleError(
+      "invalid_expiry",
+      "The expiry is a date and time with a time zone, for example 2027-01-31T23:59:00Z.",
+      "expires_at",
+    );
+  }
+  if (ms < now + EXPIRY_MIN_AHEAD_MS) {
+    throw new LinkRuleError(
+      "invalid_expiry",
+      "The expiry must be at least 1 minute in the future.",
+      "expires_at",
+    );
+  }
+  return ms;
+}
+
+/**
+ * The click limit of a link, or null for none: a whole number from 1 to 1,000,000,000.
+ * Throws LinkRuleError (`invalid_max_clicks`).
+ */
+export function checkMaxClicks(value: number | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_CLICKS_LIMIT) {
+    throw new LinkRuleError(
+      "invalid_max_clicks",
+      `The click limit is a whole number from 1 to ${MAX_CLICKS_LIMIT.toLocaleString("en-US")}.`,
+      "max_clicks",
+    );
+  }
+  return value;
+}
+
+/**
+ * The length rules of a password: an account password (src/auth/password.ts) and a link
+ * password (Q102) have the same rules, and the admin forms check them with this file too.
+ */
+export const PASSWORD_MIN = 12;
+
+/**
+ * The checks of one link password in a UTC day that may end without the right password. Then
+ * the password form refuses checks until 00:00 UTC (`PASSWORD_DAY_MAX` in src/db/links.ts has
+ * the reasons). It is here so that the admin names the same number as the Worker uses.
+ */
+export const LINK_PASSWORD_DAY_MAX = 100;
+export const PASSWORD_MAX = 256;
+
+/** Why a password cannot be used, or null. */
+export function passwordProblem(password: string): string | null {
+  if (password.length < PASSWORD_MIN) {
+    return `Use at least ${PASSWORD_MIN} characters.`;
+  }
+  if (password.length > PASSWORD_MAX) return `Use at most ${PASSWORD_MAX} characters.`;
+  return null;
+}
+
+/**
+ * A new link password, unchanged (it is hashed, never stored), or null to remove the
+ * password. Throws LinkRuleError (`invalid_password`). The message never has the password.
+ */
+export function checkLinkPassword(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const problem = passwordProblem(value);
+  if (problem) throw new LinkRuleError("invalid_password", `Link password: ${problem}`, "password");
+  return value;
 }
 
 /**

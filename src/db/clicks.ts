@@ -1,6 +1,7 @@
 import type { ClickLimits } from "../budget";
 import { stmt } from "./query";
 import type { Device } from "./types";
+import { clicksGoOnSql } from "./write-usage";
 
 /** A click to write. No IP address and no user agent. */
 export interface NewClick {
@@ -20,6 +21,8 @@ export interface NewClick {
   isBot: boolean;
   /** The first 8 bytes of the uniques hash, or null. */
   visitorHash: Uint8Array | null;
+  /** The targeting rule (`r:<id>`) or A/B variant (`s:<id>`) of the click, or null (Phase 4). */
+  variant: string | null;
 }
 
 /**
@@ -33,14 +36,9 @@ export function insertClick(db: D1Database, c: NewClick, limits: ClickLimits): D
   return stmt(
     db,
     `INSERT OR IGNORE INTO clicks (domain_id, day, link_id, id, ts, referrer, referrer_host,
-       country, device, browser, os, is_bot, visitor_hash)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
-     WHERE ?17 = 0 AND NOT EXISTS (
-       SELECT 1 FROM write_usage
-       WHERE day = ?2
-         AND ((?14 > 0 AND click_rows >= ?14)
-           OR (?15 > 0 AND click_rows + import_rows + cron_rows + api_rows >= ?15 - ?16))
-     )`,
+       country, device, browser, os, is_bot, visitor_hash, variant)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?18
+     WHERE ${clicksGoOnSql({ day: 2, maxClicks: 14, budget: 15, reserve: 16, off: 17 })}`,
     c.domainId,
     c.day,
     c.linkId,
@@ -58,5 +56,6 @@ export function insertClick(db: D1Database, c: NewClick, limits: ClickLimits): D
     limits.budget,
     limits.reserve,
     limits.off ? 1 : 0,
+    c.variant,
   );
 }

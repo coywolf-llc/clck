@@ -5,6 +5,7 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAIN_CRON } from "../../shared/crons.mjs";
 import { dayOf, dayStart } from "../../shared/day";
 import { findDomainById } from "../../src/db/domains";
 import type { DomainRow } from "../../src/db/types";
@@ -62,6 +63,19 @@ const BODY_KEYS = new Set([
   "created_at",
   "updated_at",
   "deleted_at",
+  // The redirect rules (Phase 4). Never the password, the hash, or the lock.
+  "expires_at",
+  "max_clicks",
+  "has_password",
+  "preview",
+  "path_passthrough",
+  "targeting",
+  // targeting (shared/targeting.ts)
+  "rules",
+  "split",
+  "countries",
+  "devices",
+  "weight",
   // utm
   "medium",
   "campaign",
@@ -233,6 +247,7 @@ describe("webhook privacy", () => {
     await worker.scheduled(
       createScheduledController({
         scheduledTime: dayStart(dayOf(Date.now()) + 1) + (6 * 60 + 17) * 60_000,
+        cron: MAIN_CRON,
       }),
       env as AppEnv,
       ctx,

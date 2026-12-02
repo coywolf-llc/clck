@@ -621,6 +621,104 @@ const SEED: Record<string, Row[]> = {
       finished_at: null,
     },
   ],
+
+  // migrations/0013_fathom.sql
+  fathom_daily: [
+    {
+      domain_id: 1,
+      day: DAY - 1,
+      campaign: "launch",
+      source: "newsletter",
+      visits: 40,
+      conversions: 3,
+    },
+    { domain_id: 1, day: DAY - 1, campaign: "launch", source: "", visits: 7, conversions: 0 },
+    {
+      domain_id: 2,
+      day: DAY - 2,
+      campaign: "spring",
+      source: "(other)",
+      visits: 2,
+      conversions: 1,
+    },
+  ],
+
+  // migrations/0014_bio.sql
+  bio_pages: [
+    {
+      domain_id: 1,
+      title: "Links of Example",
+      intro: "Two lines\nof text",
+      published: 1,
+      updated_by: 1,
+      created_at: T + 20,
+      updated_at: T + 21,
+    },
+    {
+      domain_id: 2,
+      title: "Draft",
+      intro: null,
+      published: 0,
+      updated_by: null,
+      created_at: T + 22,
+      updated_at: T + 22,
+    },
+  ],
+  bio_items: [
+    { id: 1, domain_id: 1, position: 0, label: "Launch post", link_id: 10, url: null },
+    {
+      id: 2,
+      domain_id: 1,
+      position: 1,
+      label: "Shop",
+      link_id: null,
+      url: "https://shop.example.com/?ref=bio",
+    },
+    { id: 3, domain_id: 2, position: 0, label: "Two", link_id: 12, url: null },
+  ],
+};
+
+/**
+ * Columns that a later migration adds to a table that has seed rows, with the value that each
+ * old row must get. A new column without a default here fails the test, so each new column is
+ * checked on old rows.
+ */
+const NEW_COLUMNS: Record<string, Record<string, Value>> = {
+  // 0011_link_rules.sql and 0012_link_checks.sql
+  links: {
+    counted_clicks: 0,
+    targeting: null,
+    password_fails: 0,
+    password_locked_until: null,
+    password_pending: 0,
+    password_pending_at: null,
+    health_code: null,
+    health_hops: null,
+    health_reason: null,
+    health_fails: 0,
+    safety_status: null,
+    safety_checked_at: null,
+    safety_threat: null,
+    // 0015_safety_valid_until.sql
+    safety_valid_until: null,
+    // 0016_password_caps.sql
+    password_day: null,
+    password_day_tries: 0,
+  },
+  clicks: { variant: null },
+  // 0013_fathom.sql
+  domains: { fathom_event: null },
+  // 0008 and 0010: older tables, the same check.
+  write_usage: { api_rows: 0, attempt_rows: 0 },
+  // 0017_bio_url_checks.sql
+  bio_items: { safety_checked_at: null },
+  webhooks: { active_since: null },
+};
+
+/** Added columns whose values on old rows are checked by their own part of the test below. */
+const CHECKED_BELOW: Record<string, string[]> = {
+  link_totals: ["sort_clicks"],
+  links: ["channel"],
 };
 
 /**
@@ -788,6 +886,62 @@ describe("migrations over a database with data", () => {
     expect([...seeded].sort()).toEqual([...(await schema()).keys()].sort());
     await expectSeedRows(seeded, "every migration");
     expect(await orphanRows()).toEqual([]);
+
+    // Every column that a later migration added to a table with old rows has its value on
+    // those rows: NULL or the default of the column (Phase 4 adds 15 columns, none rewrites
+    // a row).
+    const finalSchema = await schema();
+    for (const table of seeded) {
+      const seedColumns = Object.keys(SEED[table]?.[0] ?? {});
+      const extra = (finalSchema.get(table) ?? []).filter((c) => !seedColumns.includes(c));
+      const defaults = NEW_COLUMNS[table] ?? {};
+      expect(extra.sort(), `columns added to ${table}`).toEqual(
+        [...Object.keys(defaults), ...(CHECKED_BELOW[table] ?? [])].sort(),
+      );
+      const names = Object.keys(defaults);
+      if (names.length === 0) continue;
+      const rows = await env.DB.prepare(`SELECT ${names.join(", ")} FROM ${table}`).all<Row>();
+      expect(rows.results.length, table).toBe(
+        (SEED[table]?.length ?? 0) + (added[table]?.length ?? 0),
+      );
+      for (const row of rows.results) expect(row, table).toEqual(defaults);
+    }
+
+    // 0011, 0012: the partial indexes have no row of an old link, and the old links of a
+    // group are not channel links, so they are not in links_channel.
+    for (const [name, where] of [
+      ["links_channel", "channel > ''"],
+      ["links_health_broken", "health_status = 'broken'"],
+      ["links_safety_flagged", "safety_status = 'flagged'"],
+    ]) {
+      const index = await env.DB.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+      )
+        .bind(name)
+        .first<{ sql: string }>();
+      expect(index?.sql, name).toContain(`WHERE ${where}`);
+    }
+
+    // 0014: an item names a short link or a URL, never both and never neither, and the
+    // items of a page go with it.
+    await expect(
+      env.DB.prepare(
+        "INSERT INTO bio_items (domain_id, position, label, link_id, url) VALUES (1, 5, 'x', 10, 'https://a.example/')",
+      ).run(),
+    ).rejects.toThrow(/CHECK constraint failed/);
+    await expect(
+      env.DB.prepare(
+        "INSERT INTO bio_items (domain_id, position, label, link_id, url) VALUES (1, 5, 'x', NULL, NULL)",
+      ).run(),
+    ).rejects.toThrow(/CHECK constraint failed/);
+    await expect(
+      env.DB.prepare(
+        "INSERT INTO bio_items (domain_id, position, label, url) VALUES (3, 0, 'x', 'https://a.example/')",
+      ).run(),
+    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    await env.DB.prepare("DELETE FROM bio_pages WHERE domain_id = 2").run();
+    const items = await env.DB.prepare("SELECT id FROM bio_items ORDER BY id").all();
+    expect(items.results).toEqual([{ id: 1 }, { id: 2 }]);
 
     // 0004: sort_clicks is the YOURLS offset + clicks + imported of every link, and the
     // order "Clicks, all time" has its index.

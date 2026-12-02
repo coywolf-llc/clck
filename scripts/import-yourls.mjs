@@ -1207,7 +1207,7 @@ function printBudget(io, limits, budget, maxRows, rows, at, source) {
   if (runMax > 0) io.print(`This import writes at most ${n(runMax)} rows a day.`);
   if (Number.isFinite(left)) {
     io.print(
-      `The import can write about ${n(left)} rows today (after the reserve for the admin, the clicks that can still come today, and the daily job).`,
+      `The import can write about ${n(left)} rows today (after the reserve for the admin, the clicks and the link password checks that can still come today, and the daily job).`,
     );
     if (left < rows) {
       io.print(

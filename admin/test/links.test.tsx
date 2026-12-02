@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
 import type { DomainStats, SeriesDay, UsageNotes } from "../src/reports";
-import { jobProblems } from "../src/screens/Links";
-import { goTo, ME, memberMe, mockApi } from "./helpers";
+import { checksProblems, jobProblems } from "../src/screens/Links";
+import { goTo, liveRegionText, ME, memberMe, mockApi } from "./helpers";
 
 const LINK = {
   id: 7,
@@ -644,6 +644,137 @@ describe("links list: channel links (Q92)", () => {
   });
 });
 
+describe("links list: link rules (Task 6)", () => {
+  const RULES = {
+    expires_at: null,
+    max_clicks: null,
+    counted_clicks: 0,
+    has_password: false,
+    preview: false,
+    path_passthrough: false,
+    targeting: null,
+    active: true,
+    inactive_reason: null,
+  };
+  const ROWS = [
+    { ...LINK, ...RULES, id: 1, slug: "nl-dec", expires_at: "2027-01-31T23:59:00.000Z" },
+    { ...LINK, ...RULES, id: 2, slug: "talk", has_password: true },
+    { ...LINK, ...RULES, id: 3, slug: "gh", path_passthrough: true, preview: true },
+    {
+      ...LINK,
+      ...RULES,
+      id: 4,
+      slug: "old",
+      expires_at: "2026-01-31T23:59:00.000Z",
+      active: false,
+      inactive_reason: "expired",
+    },
+    { ...LINK, ...RULES, id: 5, slug: "limited", max_clicks: 100, counted_clicks: 37 },
+    {
+      ...LINK,
+      ...RULES,
+      id: 6,
+      slug: "used",
+      max_clicks: 100,
+      counted_clicks: 100,
+      active: false,
+      inactive_reason: "limit_reached",
+    },
+    {
+      ...LINK,
+      ...RULES,
+      id: 9,
+      slug: "ab",
+      targeting: {
+        rules: [
+          { id: "de", countries: ["DE"], devices: [], destination: "https://example.com/de" },
+        ],
+        split: [
+          { id: "a", weight: 50, destination: null },
+          { id: "b", weight: 50, destination: "https://example.com/b" },
+        ],
+      },
+    },
+  ];
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  /** The notes of the row of a slug, in order, with "!" for a note that says a link stopped. */
+  function notesOf(slug: string): string[] {
+    const row = screen.getByRole("link", { name: `/${slug}` }).closest("tr") as HTMLElement;
+    return [...row.querySelectorAll(".tags .badge")]
+      .filter((b) => !(b.closest("td") as HTMLElement).previousElementSibling)
+      .map((b) => `${b.classList.contains("warn") ? "!" : ""}${b.textContent}`);
+  }
+
+  it("shows the notes of the rules in each row, in words", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [...ROWS, LINK], nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/nl-dec" });
+    expect(notesOf("nl-dec")).toEqual(["Expires Jan 31, 2027"]);
+    expect(notesOf("talk")).toEqual(["Password protected"]);
+    expect(notesOf("gh")).toEqual(["Preview page", "Path passthrough"]);
+    expect(notesOf("old")).toEqual(["!Expired"]);
+    expect(notesOf("limited")).toEqual(["37 of 100 clicks"]);
+    expect(notesOf("used")).toEqual(["!Click limit reached"]);
+    expect(notesOf("ab")).toEqual(["Targeting", "A/B test"]);
+    // A link of an older answer without the fields has no note.
+    expect(notesOf("spring")).toEqual([]);
+  });
+
+  it("filters by state", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: ROWS, nextCursor: null } }),
+      "GET /domains/1/links?stats=1&state=expired": () => ({
+        body: { links: [ROWS[3]], nextCursor: null },
+      }),
+      "GET /domains/1/links?stats=1&state=limit_reached": () => ({
+        body: { links: [], nextCursor: null },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/nl-dec" });
+    const select = screen.getByLabelText("State") as HTMLSelectElement;
+    expect([...select.options].map((o) => o.textContent)).toEqual([
+      "All states",
+      "Active",
+      "Expired",
+      "Click limit reached",
+    ]);
+    fireEvent.change(select, { target: { value: "expired" } });
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/nl-dec" })).toBeNull());
+    expect(screen.getByRole("link", { name: "/old" })).toBeTruthy();
+    fireEvent.change(select, { target: { value: "limit_reached" } });
+    expect(await screen.findByText("No links match.")).toBeTruthy();
+    expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&state=limit_reached");
+  });
+
+  it("has no state filter in All domains", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /links?scope=all": () => ({
+        body: { links: [{ ...ROWS[1], domain: "links.example.com" }], nextCursor: null },
+      }),
+    });
+    localStorage.setItem("clck.activeDomain", "all");
+    render(<App />);
+    expect(await screen.findByText("Password protected")).toBeTruthy();
+    expect(screen.queryByLabelText("State")).toBeNull();
+  });
+});
+
 describe("quick shorten (Q90)", () => {
   const MADE = {
     ...LINK,
@@ -829,5 +960,410 @@ describe("quick shorten (Q90)", () => {
     render(<App />);
     await screen.findByText(/This view shows links of every domain/);
     expect(screen.queryByRole("form", { name: "Quick shorten" })).toBeNull();
+  });
+});
+
+describe("links list: link health and Safe Browsing (Task 10)", () => {
+  const NONE = { status: null, code: null, hops: null, reason: null, checked_at: null };
+  const NO_SAFETY = { status: null, threat: null, checked_at: null };
+  const HOUR = 60 * 60_000;
+  const row = (id: number, slug: string, extra: Record<string, unknown>) => ({
+    ...LINK,
+    id,
+    slug,
+    health: NONE,
+    safety: NO_SAFETY,
+    ...extra,
+  });
+  const ROWS = [
+    row(1, "wp-plugin", {
+      health: {
+        status: "broken",
+        code: 404,
+        hops: 0,
+        reason: null,
+        checked_at: "2026-12-01T06:47:00.000Z",
+      },
+    }),
+    row(2, "gone", {
+      health: {
+        status: "broken",
+        code: null,
+        hops: 0,
+        reason: "network",
+        checked_at: "2026-12-01T06:47:00.000Z",
+      },
+    }),
+    row(3, "bad", {
+      safety: {
+        status: "flagged",
+        threat: "MALWARE",
+        checked_at: "2026-12-01T06:47:00.000Z",
+        valid_until: "2099-01-01T00:00:00.000Z",
+      },
+    }),
+    row(4, "waiting", {
+      safety: {
+        status: "pending",
+        threat: null,
+        checked_at: new Date(Date.now() - 25 * HOUR).toISOString(),
+      },
+    }),
+    row(5, "young", {
+      safety: {
+        status: "pending",
+        threat: null,
+        checked_at: new Date(Date.now() - HOUR).toISOString(),
+      },
+    }),
+    row(6, "fine", {
+      health: {
+        status: "failing",
+        code: 503,
+        hops: 1,
+        reason: null,
+        checked_at: "2026-12-01T06:47:00.000Z",
+      },
+      safety: { status: "ok", threat: null, checked_at: "2026-12-01T06:47:00.000Z" },
+    }),
+  ];
+  const KEY_ME = { ...ME, linkHealth: true, safeBrowsing: true };
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  /** The check notes of the row of a slug: "!" for warn, "!!" for danger. */
+  function notesOf(slug: string): string[] {
+    const link = screen.getByRole("link", { name: `/${slug}` });
+    const cell = link.closest("td") as HTMLElement;
+    return [...cell.querySelectorAll(".tags .badge")].map(
+      (b) =>
+        `${b.classList.contains("danger") ? "!!" : b.classList.contains("warn") ? "!" : ""}${b.textContent}`,
+    );
+  }
+
+  it("notes a broken destination, a flagged one, and one that waits for 24 hours, in words", async () => {
+    mockApi({
+      "GET /me": () => ({ body: KEY_ME }),
+      "GET /domains/1/links": () => ({
+        body: { links: ROWS, nextCursor: null, broken: 2, flagged: 1 },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/wp-plugin" });
+    expect(notesOf("wp-plugin")).toEqual(["!Destination returns 404"]);
+    expect(notesOf("gone")).toEqual(["!Destination broken: no answer (DNS, connection, or TLS)"]);
+    expect(notesOf("bad")).toEqual(["!!Flagged by Safe Browsing"]);
+    expect(notesOf("waiting")).toEqual(["!Not checked by Safe Browsing"]);
+    expect(notesOf("young")).toEqual([]);
+    // A failing destination (one failed check) is not a note in the list.
+    expect(notesOf("fine")).toEqual([]);
+  });
+
+  it("has no health notes with LINK_HEALTH off, and no 24-hour note without a key", async () => {
+    mockApi({
+      "GET /me": () => ({ body: { ...ME, linkHealth: false, safeBrowsing: false } }),
+      "GET /domains/1/links": () => ({ body: { links: ROWS, nextCursor: null, broken: 2 } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/wp-plugin" });
+    expect(notesOf("wp-plugin")).toEqual([]);
+    expect(notesOf("waiting")).toEqual([]);
+    // A stored flag stays a note: the warning says that visitors are redirected now.
+    expect(notesOf("bad")).toEqual(["!!Flagged by Safe Browsing"]);
+  });
+
+  it("filters by broken destinations and flagged links with toggle buttons that show their counts", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: KEY_ME }),
+      "GET /domains/1/links": () => ({
+        body: { links: ROWS, nextCursor: null, broken: 2, flagged: 1 },
+      }),
+      "GET /domains/1/links?stats=1&health=broken": () => ({
+        body: { links: ROWS.slice(0, 2), nextCursor: null, broken: 2, flagged: 1 },
+      }),
+      "GET /domains/1/links?stats=1&safety=flagged": () => ({
+        body: { links: [ROWS[2]], nextCursor: null, broken: 2, flagged: 1 },
+      }),
+    });
+    render(<App />);
+    const broken = await screen.findByRole("button", { name: "2 broken destinations" });
+    const flagged = screen.getByRole("button", { name: "1 flagged" });
+    expect(broken.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("group", { name: "Destination filters" })).toBeTruthy();
+    fireEvent.click(broken);
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/bad" })).toBeNull());
+    expect(broken.getAttribute("aria-pressed")).toBe("true");
+    expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&health=broken");
+    // The other button turns the first one off: one destination filter at a time.
+    fireEvent.click(flagged);
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/wp-plugin" })).toBeNull());
+    expect(screen.getByRole("link", { name: "/bad" })).toBeTruthy();
+    expect(flagged.getAttribute("aria-pressed")).toBe("true");
+    expect(broken.getAttribute("aria-pressed")).toBe("false");
+    // Pressed again: every link.
+    fireEvent.click(flagged);
+    expect(await screen.findByRole("link", { name: "/wp-plugin" })).toBeTruthy();
+  });
+
+  it("shows no filter buttons without broken or flagged links", async () => {
+    mockApi({
+      "GET /me": () => ({ body: KEY_ME }),
+      "GET /domains/1/links": () => ({
+        body: { links: [LINK], nextCursor: null, broken: 0, flagged: 0 },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    expect(screen.queryByRole("group", { name: "Destination filters" })).toBeNull();
+    expect(screen.queryByText(/may have an unsafe destination/)).toBeNull();
+  });
+
+  it("warns every member about flagged links, with Google's line, and shows them on request", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...memberMe({ 1: "viewer" }), safeBrowsing: true } }),
+      "GET /domains/1/links": () => ({
+        body: { links: ROWS, nextCursor: null, flagged: 1, flagged_valid: 1 },
+      }),
+      "GET /domains/1/links?stats=1&safety=flagged": () => ({
+        body: { links: [ROWS[2]], nextCursor: null, flagged: 1, flagged_valid: 1 },
+      }),
+      "GET /domains/1/stats": () => ({ body: domainStats() }),
+    });
+    render(<App />);
+    expect(await screen.findByText("1 link may have an unsafe destination.")).toBeTruthy();
+    expect(
+      screen.getByText(/Visitors see a warning page before the destination, or,/),
+    ).toBeTruthy();
+    const advisory = screen.getByRole("link", { name: "Advisory provided by Google" });
+    expect(advisory.getAttribute("href")).toBe(
+      "https://developers.google.com/safe-browsing/v4/advisory",
+    );
+    expect(document.body.textContent).not.toMatch(/\bis unsafe\b|\bsafe\b(?! Browsing)/);
+    fireEvent.click(screen.getByRole("button", { name: "Show flagged links" }));
+    await waitFor(() =>
+      expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&safety=flagged"),
+    );
+    expect(screen.queryByRole("button", { name: "Show flagged links" })).toBeNull();
+    // The button went away: the focus is on the pressed filter button, not on the page.
+    const chip = screen.getByRole("button", { name: "1 flagged" });
+    await waitFor(() => expect(document.activeElement).toBe(chip));
+    expect(chip.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("says only that links were flagged at the last check once Google's answer is no longer valid (follow-up 1)", async () => {
+    const stale = ROWS.map((row) =>
+      row.safety?.status === "flagged"
+        ? { ...row, safety: { ...row.safety, valid_until: "2026-12-01T07:00:00.000Z" } }
+        : row,
+    );
+    mockApi({
+      "GET /me": () => ({ body: KEY_ME }),
+      "GET /domains/1/links": () => ({
+        body: { links: stale, nextCursor: null, flagged: 1, flagged_valid: 0 },
+      }),
+      "GET /domains/1/stats": () => ({ body: domainStats() }),
+    });
+    render(<App />);
+    const note = await screen.findByText(
+      /1 link was flagged at the last check\. A new check is due/,
+    );
+    expect(note.closest(".note")?.className).toBe("note warn stack-sm");
+    expect(screen.getByRole("button", { name: "Show flagged links" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Advisory provided by Google" })).toBeNull();
+    expect(document.body.textContent).not.toMatch(/may have an unsafe|suspected|malware/i);
+    const row = (
+      screen.getByRole("link", { name: "/bad" }).closest("td") as HTMLElement
+    ).querySelector(".tags .badge") as HTMLElement;
+    expect(row.textContent).toBe("Flagged at the last check");
+    expect(row.className).toBe("badge warn");
+    cleanup();
+    // Both kinds: the red warning for the valid one, and a plain line for the other.
+    mockApi({
+      "GET /me": () => ({ body: KEY_ME }),
+      "GET /domains/1/links": () => ({
+        body: { links: ROWS, nextCursor: null, flagged: 3, flagged_valid: 1 },
+      }),
+      "GET /domains/1/stats": () => ({ body: domainStats() }),
+    });
+    render(<App />);
+    expect(await screen.findByText("1 link may have an unsafe destination.")).toBeTruthy();
+    expect(
+      screen.getByText(/2 more links were flagged at the last check\. A new check is due/),
+    ).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Advisory provided by Google" })).toBeTruthy();
+  });
+
+  it("shows the owner the warnings of the checks run and the links that wait for 24 hours", async () => {
+    const usage: UsageNotes = {
+      clicks_stopped: false,
+      storage_warning: null,
+      cron_status: null,
+      rollup_day: null,
+      checks_status: {
+        started_at: "2026-11-28T06:47:00.000Z",
+        ended_at: null,
+        last_ok_at: null,
+        steps: { fathom: "off", safety: "auth", health: "ok", fathom_old: "off" },
+        health_share: 10,
+        safety_share: 75,
+        counts: { pending_old: 4, pending_old_more: 0 },
+      },
+      checks_warnings: ["no_end", "late", "step_failed"],
+    };
+    mockApi({
+      "GET /me": () => ({ body: KEY_ME }),
+      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
+      "GET /domains/1/stats": () => ({ body: { ...domainStats(), usage } }),
+    });
+    render(<App />);
+    expect(await screen.findByText("The checks run needs your attention.")).toBeTruthy();
+    expect(screen.getByText(/did not end: Cloudflare ended it/)).toBeTruthy();
+    expect(screen.getByText(/more than 36 hours ago/)).toBeTruthy();
+    expect(
+      screen.getByText(/Safe Browsing: auth \(the service refused the key or the token\)/),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/4 links were not checked by Safe Browsing for more than 24 hours/),
+    ).toBeTruthy();
+  });
+
+  it("words each warning of the checks run", () => {
+    const base: UsageNotes = {
+      clicks_stopped: false,
+      storage_warning: null,
+      cron_status: null,
+      rollup_day: null,
+    };
+    expect(checksProblems(base)).toEqual([]);
+    expect(checksProblems({ ...base, checks_warnings: ["never_ran"] })[0]).toMatch(
+      /^It has not run yet\. It runs each day at 06:47 UTC with the second Cron Trigger\./,
+    );
+    const status = {
+      started_at: "2026-12-01T06:47:00.000Z",
+      ended_at: "2026-12-01T06:47:02.000Z",
+      last_ok_at: "2026-12-01T06:47:02.000Z",
+      steps: { safety: "ok" as const, health: "d1_error" as const },
+      health_share: 20,
+      safety_share: 150,
+      counts: { pending_old: 1, pending_old_more: 1 },
+    };
+    const list = checksProblems({
+      ...base,
+      checks_status: status,
+      checks_warnings: ["step_failed"],
+    });
+    expect(list).toEqual([
+      "In its last run, these steps failed: Link health: d1_error (the database refused a query).",
+      '1 or more links were not checked by Safe Browsing for more than 24 hours. Visitors see a "not checked yet" page before their destinations until the checks run reaches them.',
+    ]);
+    // The codes of the round 2 review fixes (K1, K3) have words too.
+    expect(
+      checksProblems({
+        ...base,
+        checks_status: {
+          ...status,
+          steps: { safety: "too_large" as const, fathom_old: "share" as const },
+          counts: {},
+        },
+        checks_warnings: ["step_failed"],
+      }),
+    ).toEqual([
+      "In its last run, these steps failed: Safe Browsing: too_large (a link has too many destinations to check); Fathom, older days: share (the run had no room left for work that waits).",
+    ]);
+    // A good run with nothing to say.
+    expect(
+      checksProblems({ ...base, checks_status: { ...status, counts: {} }, checks_warnings: [] }),
+    ).toEqual([]);
+    expect(liveRegionText()).toBe("");
+  });
+});
+
+describe("links list: Fathom (Task 12)", () => {
+  const FATHOM = {
+    event: "Newsletter signup",
+    through: "2026-11-30",
+    code: "ok",
+    from: "2026-11-02",
+    to: "2026-11-30",
+    days: 29,
+    clicks: 18_000,
+    visits: 9_000,
+    conversions: 418,
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  function show(fathom: unknown) {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
+      "GET /domains/1/stats": () => ({ body: { ...domainStats(), fathom } }),
+    });
+    render(<App />);
+  }
+
+  it("shows the Fathom conversions card with the share of clicks", async () => {
+    show(FATHOM);
+    expect(await screen.findByText("Fathom conversions")).toBeTruthy();
+    const cards = within(document.querySelector(".stat-cards") as HTMLElement);
+    expect(cards.getByText("418")).toBeTruthy();
+    expect(cards.getByText("2.3% of clicks, on 29 days with Fathom numbers")).toBeTruthy();
+    expect(screen.getByText(/Fathom numbers are estimated/).textContent).toContain(
+      "Last day read: Nov 30, 2026.",
+    );
+  });
+
+  it("shows visits without an event, a warning for a failed read, and no card without a site", async () => {
+    show({ ...FATHOM, event: null, code: "auth" });
+    expect(await screen.findByText("Fathom visits")).toBeTruthy();
+    expect(screen.getByText("9,000")).toBeTruthy();
+    expect(screen.getByText(/Last Fathom read: Fathom refused the token/)).toBeTruthy();
+    cleanup();
+    clearReportCache();
+    vi.unstubAllGlobals();
+    show(null);
+    await screen.findByText("Clicks, 30 days");
+    expect(screen.queryByText(/Fathom/)).toBeNull();
+  });
+
+  it("words a Fathom step that left domains behind", () => {
+    const base: UsageNotes = {
+      clicks_stopped: false,
+      storage_warning: null,
+      cron_status: null,
+      rollup_day: null,
+    };
+    const list = checksProblems({
+      ...base,
+      checks_status: {
+        started_at: "2026-12-01T06:47:00.000Z",
+        ended_at: "2026-12-01T06:47:02.000Z",
+        last_ok_at: null,
+        steps: { fathom: "rate", fathom_old: "budget", safety: "ok", health: "ok" },
+        health_share: 20,
+        safety_share: 150,
+        counts: {},
+      },
+      checks_warnings: ["fathom_failed"],
+    });
+    expect(list).toEqual([
+      "In its last run, Fathom did not read every domain: Fathom: rate (Fathom's rate limit was reached); Fathom, older days: budget (the write budget of the day had no room). The domains that are left wait for the next run, so their Fathom numbers fall behind.",
+    ]);
   });
 });

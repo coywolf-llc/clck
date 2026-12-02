@@ -782,6 +782,25 @@
     border-block-end: 0;
   }
 
+  /* The Fathom funnel (link analytics): the numbers are text, the bars repeat them. */
+  .funnel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .funnel li {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    max-inline-size: none;
+  }
+  .funnel-value {
+    font-variant-numeric: tabular-nums;
+  }
+
   /* Report cards (link analytics) */
   .report-grid {
     display: grid;
@@ -876,6 +895,128 @@
     border-color: transparent;
     color: var(--warn);
     font-weight: 600;
+  }
+
+  .badge.ok {
+    background: var(--ok-soft);
+    border-color: transparent;
+    color: var(--ok);
+    font-weight: 600;
+  }
+
+  .badge.danger {
+    background: var(--danger-soft);
+    border-color: transparent;
+    color: var(--danger);
+    font-weight: 600;
+  }
+
+  /* Quick filters of the links list (Main.dc.html): toggle buttons with their counts. The
+     pressed state has its own border and weight, not only another color. */
+  .filter-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: 0;
+    margin: 0;
+    border: 0;
+    min-inline-size: 0;
+  }
+  .filter-chip {
+    min-block-size: 2.25rem;
+    padding-inline: 0.875rem;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  .filter-chip.warn {
+    border-color: var(--warn);
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-weight: 600;
+  }
+  .filter-chip.danger {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-weight: 600;
+  }
+  .filter-chip[aria-pressed="true"] {
+    border-width: 2px;
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--surface);
+    font-weight: 700;
+  }
+  @media (hover: hover) {
+    .filter-chip:hover:not([aria-pressed="true"]) {
+      background: var(--surface-sunk);
+    }
+  }
+
+  /* The checks of a destination under its field (Create.dc.html). */
+  .destination-check .tags {
+    margin: 0;
+  }
+
+  /* "Redirect rules" of the link form (Create.dc.html): the three check boxes in a row when
+     there is room, one under the other at phone width. */
+  .status-hint {
+    margin-block-end: var(--space-2);
+  }
+  .rule-toggles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+    gap: var(--space-3) var(--space-4);
+    align-items: start;
+  }
+  /* The details of a check box that is on (the password): set in from the start edge. */
+  .rule-detail {
+    padding-inline-start: var(--space-4);
+    border-inline-start: 3px solid var(--border-strong);
+  }
+  /* The targeting rules and the variants of the split, in their order. Each item is a box
+     with its fields and its Move up, Move down, and Remove buttons. */
+  .rule-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .rule-item {
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+  }
+  .rule-item legend {
+    overflow-wrap: anywhere;
+  }
+  /* A password and its "Show" button on one line. */
+  .password-row {
+    display: flex;
+    align-items: stretch;
+    gap: var(--space-2);
+  }
+  .password-input {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+  /* Inputs sized to their content: a click limit, a weight, a date and time. */
+  .input-short {
+    max-inline-size: 12rem;
+  }
+  .input-date {
+    max-inline-size: 16rem;
+  }
+  /* "Rules and variants" of link analytics scrolls inside .table-wrap at phone width. */
+  .variants-table {
+    min-inline-size: 40rem;
   }
 
   /* YOURLS import (Import.dc.html) */
@@ -1210,5 +1351,100 @@
   }
   .qr-options[open] > summary {
     margin-block-end: var(--space-3);
+  }
+  /* The link-in-bio page (Phase 4, Task 14): the editor and the preview side by side, one
+     above the other at phone width. */
+  .bio-layout {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+    gap: var(--space-4);
+    align-items: start;
+  }
+  .bio-picker {
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-control);
+    background: var(--surface-sunk);
+  }
+  .bio-picker-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .bio-pick {
+    justify-content: flex-start;
+    inline-size: 100%;
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+  /* The preview has the styles of the public page (src/bio/page.ts): the same card, heading,
+     text, and links, with the colors of the tokens. */
+  .bio-preview {
+    padding: var(--space-4) var(--space-3);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+  }
+  .bio-preview-page {
+    font-family: system-ui, sans-serif;
+    max-inline-size: 36rem;
+    margin-inline: auto;
+    padding: clamp(1.25rem, 5vw, 2rem);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+  }
+  .bio-preview-page h3 {
+    margin-block: 0 var(--space-3);
+    font-family: inherit;
+    font-size: 1.5rem;
+    line-height: 1.25;
+    text-align: center;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+  }
+  .bio-preview-page .intro {
+    margin-block: 0 1.25rem;
+    line-height: 1.5;
+    color: var(--text-muted);
+    text-align: center;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+    text-wrap: pretty;
+  }
+  .bio-preview-page .links {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .bio-preview-page .links a {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: var(--control-height);
+    padding: 0.625rem 1rem;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid #767b87;
+    border-radius: var(--radius-control);
+    font-weight: 600;
+    line-height: 1.35;
+    text-align: center;
+    text-decoration: none;
+    overflow-wrap: anywhere;
+  }
+  .bio-preview-page .links a:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+  }
+  @media (forced-colors: active) {
+    .bio-preview-page .links a {
+      border-color: LinkText;
+    }
   }
 }

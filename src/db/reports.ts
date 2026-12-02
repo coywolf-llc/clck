@@ -180,6 +180,59 @@ const JOIN_RAW_HOURS = `CROSS JOIN json_each(?5) d
      CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.value AND c.link_id = l.id
        AND c.ts >= ?3 AND c.ts < ?4`;
 
+/** Live clicks without bots of a day (the funnel of a group's main link, Q120). */
+export interface DayClicksRow {
+  day: number;
+  clicks: number;
+}
+
+/**
+ * The live clicks without bots of all links of the group of the link `?2`, for each day of
+ * `daily_link_stats` from `?3` to `?4` up to `rollup_day` (the Fathom funnel of a main link).
+ */
+export function groupDayDailyRows(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT s.day, SUM(CASE WHEN s.day <= ${ROLLUP} THEN s.clicks ELSE 0 END) AS clicks
+     ${groupFrom(JOIN_DAILY)}
+     GROUP BY s.day`,
+    domainId,
+    linkId,
+    from,
+    to,
+  );
+}
+
+/**
+ * The raw clicks without bots of all links of the group of the link `?2`, for each day from
+ * `?3` to `?4` that is after `rollup_day`. Each day and link is one seek.
+ */
+export function groupDayRawRows(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH RECURSIVE ${rawDays("?3", "?4")}
+     SELECT c.day, SUM(c.is_bot = 0) AS clicks
+     ${groupFrom(JOIN_RAW_DAYS)}
+     GROUP BY c.day`,
+    domainId,
+    linkId,
+    from,
+    to,
+  );
+}
+
 /** A link of a group, with the name of its channel (null when the channel was deleted). */
 export interface GroupLinkRow {
   group_id: number;
@@ -317,7 +370,10 @@ export interface DimRow {
   imported: number;
 }
 
-/** The breakdowns of one link from `daily_dim_stats`, `?3` to `?4`, summed over the days. */
+/**
+ * The breakdowns of one link from `daily_dim_stats`, `?3` to `?4`, summed over the days. With
+ * the `variant` rows (Phase 4): the clicks of each targeting rule and A/B variant.
+ */
 export function linkDailyDims(
   db: D1Database,
   domainId: number,
@@ -345,7 +401,8 @@ export function linkDailyDims(
  * `?3` to `?4`, in one statement. Bot clicks are not counted, as in `daily_dim_stats`. A
  * click with no value counts as ''. Referrer hosts follow the rule of the rollup (Q69):
  * for each day, the `?5` hosts with the most clicks, and `?6` for the others. So the
- * numbers do not change when the day is rolled up.
+ * numbers do not change when the day is rolled up. (D1 allows at most 5 terms in a compound
+ * SELECT, so the variants have their own statement: `linkRawVariants()`.)
  */
 export function linkRawDims(
   db: D1Database,
@@ -430,7 +487,8 @@ export function linkHourRows(
 /**
  * The five breakdowns of one link from its raw clicks from `start` to `end` (`range=24h`).
  * Bot clicks are not counted. Referrer hosts: the `?6` hosts with the most clicks in these
- * hours, and `?7` for the others.
+ * hours, and `?7` for the others. The variants have their own statement:
+ * `linkHourVariants()`.
  */
 export function linkHourDims(
   db: D1Database,
@@ -475,6 +533,58 @@ export function linkHourDims(
     JSON.stringify(days),
     topHosts,
     otherHosts,
+  );
+}
+
+/**
+ * The `variant` rows of one link from the raw clicks of the days after `rollup_day`, `?3` to
+ * `?4` (Phase 4): the clicks of each targeting rule (`r:<id>`) and A/B variant (`s:<id>`), as
+ * the rollup writes them. Bot clicks and clicks without a variant are not counted. Each day is
+ * one seek. With `linkDailyDims()`, which has the rows of the days up to `rollup_day`.
+ */
+export function linkRawVariants(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH RECURSIVE ${rawDays("?3", "?4")}
+     SELECT 'variant' AS dim, c.variant AS value, COUNT(*) AS clicks, 0 AS imported
+     FROM days d
+     CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.day AND c.link_id = ?2
+     WHERE c.is_bot = 0 AND c.variant IS NOT NULL
+     GROUP BY c.variant`,
+    domainId,
+    linkId,
+    from,
+    to,
+  );
+}
+
+/** The `variant` rows of one link from its raw clicks from `start` to `end` (`range=24h`). */
+export function linkHourVariants(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  start: number,
+  end: number,
+  days: number[],
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT 'variant' AS dim, c.variant AS value, COUNT(*) AS clicks, 0 AS imported
+     FROM json_each(?5) d
+     CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.value AND c.link_id = ?2
+     WHERE c.ts >= ?3 AND c.ts < ?4 AND c.is_bot = 0 AND c.variant IS NOT NULL
+     GROUP BY c.variant`,
+    domainId,
+    linkId,
+    start,
+    end,
+    JSON.stringify(days),
   );
 }
 
@@ -664,13 +774,93 @@ export function usageToday(db: D1Database, day: number): D1PreparedStatement {
   return stmt(db, "SELECT clicks_stopped FROM write_usage WHERE day = ?1", day);
 }
 
-/** The install settings of the daily job (`domain_id` 0), and the domain's `rollup_day`. */
+/**
+ * The install settings of the daily job and the checks run (`domain_id` 0), and the domain's
+ * `rollup_day`.
+ */
 export function jobSettings(db: D1Database, domainId: number): D1PreparedStatement {
   return stmt(
     db,
     `SELECT domain_id, key, value FROM settings
-     WHERE (domain_id = 0 AND key IN ('cron_status', 'storage_warning'))
+     WHERE (domain_id = 0 AND key IN ('cron_status', 'storage_warning', 'checks_status'))
         OR (domain_id = ?1 AND key = 'rollup_day')`,
     domainId,
+  );
+}
+
+/*
+ * Fathom numbers (docs/plan-phase-4.md, section 3, "Fathom", "The reports", Q120). The primary
+ * key of `fathom_daily` starts with the domain and the day, so a report reads only the rows of
+ * its days (measured: 120 rows for 30 days of a domain with 4 campaigns).
+ */
+
+/** The `fathom_state` of the domain `?1` (JSON), or no row. */
+export function fathomStateRow(db: D1Database, domainId: number): D1PreparedStatement {
+  return stmt(
+    db,
+    "SELECT value FROM settings WHERE domain_id = ?1 AND key = 'fathom_state'",
+    domainId,
+  );
+}
+
+/** A row of `fathom_daily` of one campaign: a day and a source. */
+export interface FathomCampaignRow {
+  day: number;
+  source: string;
+  visits: number;
+  conversions: number;
+}
+
+/** The rows of one campaign of the domain `?1` from `?2` to `?3`, each day and source. */
+export function fathomCampaignRows(
+  db: D1Database,
+  domainId: number,
+  campaign: string,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT f.day, f.source, f.visits, f.conversions FROM fathom_daily f
+     WHERE f.domain_id = ?1 AND f.day BETWEEN ?2 AND ?3 AND f.campaign = ?4`,
+    domainId,
+    from,
+    to,
+    campaign,
+  );
+}
+
+/** Fathom numbers of a day of the domain, every stored campaign and source. */
+export interface FathomDayRow {
+  day: number;
+  visits: number;
+  conversions: number;
+}
+
+/** The Fathom numbers of the domain `?1` for each day from `?2` to `?3`. */
+export function fathomDomainDays(
+  db: D1Database,
+  domainId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT f.day, SUM(f.visits) AS visits, SUM(f.conversions) AS conversions
+     FROM fathom_daily f
+     WHERE f.domain_id = ?1 AND f.day BETWEEN ?2 AND ?3
+     GROUP BY f.day`,
+    domainId,
+    from,
+    to,
+  );
+}
+
+/** The `fathom_state` of every domain (the owner's list of domains). */
+export function fathomStates(db: D1Database): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT s.domain_id, s.value FROM settings s
+     WHERE s.domain_id IN (SELECT id FROM domains) AND s.key = 'fathom_state'`,
   );
 }

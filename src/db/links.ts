@@ -1,3 +1,8 @@
+import { dayOf } from "../../shared/day";
+import type { HealthFilter, HealthStatus } from "../../shared/health";
+import { LINK_PASSWORD_DAY_MAX } from "../../shared/link-rules";
+import type { AuthEventType } from "../auth/events";
+import type { ClickLimits } from "../budget";
 import {
   type EventField,
   linksCreatedStatement,
@@ -6,6 +11,7 @@ import {
 } from "../webhooks/events";
 import { all, first, type Param, stmt } from "./query";
 import type { LinkRow, LinkSource, QueryMode, StatusCode } from "./types";
+import { clicksGoOnSql } from "./write-usage";
 
 export interface NewLink {
   slug: string;
@@ -23,6 +29,53 @@ export interface NewLink {
   source: LinkSource;
   external_key: string | null;
   created_by: number | null;
+  /*
+   * The redirect rules (Phase 4). `password_hash` is the hash of `hashPassword()`, never the
+   * password. `targeting` is the JSON of shared/targeting.ts.
+   */
+  expires_at: number | null;
+  max_clicks: number | null;
+  password_hash: string | null;
+  preview: 0 | 1;
+  path_passthrough: 0 | 1;
+  targeting: string | null;
+  /*
+   * The Safe Browsing result of the check before the write (src/safety/service.ts, Q115):
+   * `ok`, `pending` (the check failed or waits for the checks run), or NULL (no key, or an
+   * import). The time of the check, or of `pending`. A flagged link is never written.
+   */
+  safety_status?: "ok" | "pending" | null;
+  safety_checked_at?: number | null;
+}
+
+/** The redirect rules of a new link without rules. */
+export const NO_RULES: Pick<
+  NewLink,
+  "expires_at" | "max_clicks" | "password_hash" | "preview" | "path_passthrough" | "targeting"
+> = {
+  expires_at: null,
+  max_clicks: null,
+  password_hash: null,
+  preview: 0,
+  path_passthrough: 0,
+  targeting: null,
+};
+
+/**
+ * An audit row of a link password (`link_password_set`, `link_password_removed`, and
+ * `link_lock_cleared` for "Unlock now"). The target is `<hostname>/<slug>`: never the
+ * password, the hash, or a URL with a query.
+ */
+export interface PasswordAudit {
+  type: Extract<AuthEventType, "link_password_set" | "link_password_removed" | "link_lock_cleared">;
+  userId: number | null;
+  ua: string | null;
+  hostname: string;
+}
+
+/** The audit target of a link: `<hostname>/<slug>`, at most 200 characters. */
+export function linkTarget(hostname: string, slug: string): string {
+  return `${hostname}/${slug}`.slice(0, 200);
 }
 
 export function findLinkById(
@@ -76,8 +129,10 @@ export function insertLinkStatement(
     db,
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
-       external_key, created_by, created_at, updated_at, group_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+       external_key, created_by, created_at, updated_at, group_id, expires_at, max_clicks,
+       password_hash, preview, path_passthrough, targeting, safety_status, safety_checked_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     RETURNING *`,
     domainId,
     link.slug,
     link.destination,
@@ -97,6 +152,69 @@ export function insertLinkStatement(
     now,
     now,
     groupId,
+    link.expires_at,
+    link.max_clicks,
+    link.password_hash,
+    link.preview,
+    link.path_passthrough,
+    link.targeting,
+    link.safety_status ?? null,
+    link.safety_checked_at ?? null,
+  );
+}
+
+/**
+ * The audit row of a link password, written in the batch of the change and only while the
+ * link `?2` of the domain `?1` exists and is not deleted. The target comes from the link row.
+ */
+function passwordAuditStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  audit: PasswordAudit,
+  now: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+     SELECT ?3, ?4, ?5, ?6, substr(?7 || '/' || l.slug, 1, 200)
+     FROM links l WHERE l.domain_id = ?1 AND l.id = ?2 AND l.deleted_at IS NULL`,
+    domainId,
+    linkId,
+    audit.userId,
+    audit.type,
+    now,
+    audit.ua,
+    audit.hostname,
+  );
+}
+
+/**
+ * The audit rows of new links with a password, by slug: one row for each slug, written in the
+ * batch that makes the links. For a link and its channel links, the caller names the main
+ * link only.
+ */
+export function passwordAuditBySlugStatement(
+  db: D1Database,
+  domainId: number,
+  slugs: string[],
+  audit: PasswordAudit,
+  now: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+     SELECT ?3, ?4, ?5, ?6, substr(?7 || '/' || l.slug, 1, 200)
+     FROM json_each(?2) j
+     CROSS JOIN links l
+     WHERE l.domain_id = ?1 AND l.slug = j.value`,
+    domainId,
+    JSON.stringify(slugs),
+    audit.userId,
+    audit.type,
+    now,
+    audit.ua,
+    audit.hostname,
   );
 }
 
@@ -113,6 +231,7 @@ export async function insertLink(
   tags: string[],
   now: number,
   eventId: number,
+  audit: PasswordAudit | null = null,
 ): Promise<{ link: LinkRow; outbox: number }> {
   const insert = insertLinkStatement(db, domainId, link, now);
   const tagInserts = tags.map((tag) =>
@@ -138,7 +257,8 @@ export async function insertLink(
     link.slug,
   );
   const outbox = linksCreatedStatement(db, domainId, [{ id: eventId, slugs: [link.slug] }], now);
-  const results = await db.batch<LinkRow>([insert, totals, ...tagInserts, outbox]);
+  const audits = audit ? [passwordAuditBySlugStatement(db, domainId, [link.slug], audit, now)] : [];
+  const results = await db.batch<LinkRow>([insert, totals, ...tagInserts, ...audits, outbox]);
   const row = results[0]?.results[0];
   if (!row) throw new Error("The link was not saved.");
   return { link: row, outbox: results[results.length - 1]?.meta.changes ?? 0 };
@@ -156,6 +276,50 @@ export interface LinkChanges {
   utm_content?: string | null;
   utm_extra?: string | null;
   note?: string | null;
+  expires_at?: number | null;
+  /** A new limit. The count starts at 0 when the link had no limit (Q101). */
+  max_clicks?: number | null;
+  /** A new hash, or null to remove the password. Either one clears the lock (Q103). */
+  password_hash?: string | null;
+  preview?: 0 | 1;
+  path_passthrough?: 0 | 1;
+  targeting?: string | null;
+  /**
+   * The Safe Browsing result of a change of the destination or of the targeting (Q115). Set
+   * whenever one of them changes: without a key it clears the result (NULL), so a result never
+   * describes a destination that it was not made for.
+   */
+  safety?: SafetyWrite;
+}
+
+/**
+ * The Safe Browsing values that a change of the destination or of the targeting writes. The
+ * check covered `destination` and `targeting` as this request writes them:
+ *
+ * - The link gets `status` while its destination is `destination` when the statement runs,
+ *   else `other` (another request changed the destination in between, and this check did not
+ *   cover it).
+ * - A destination change moves the destination of every link of the group (Q77). A link of the
+ *   group whose targeting is `targeting` gets `status`: the check covered all its destinations.
+ *   Any other gets `other`, so the checks run checks it first.
+ *
+ * `other` is `pending` with a key and NULL without one. `checkedAt` is the time of the check,
+ * or of `pending`, or NULL without a key. `safety_threat` becomes NULL: a flagged destination
+ * is never written.
+ *
+ * `keepFlags` (Phase 4 review, S3): the check failed. A failed check must never end a flag, or
+ * an editor could retry until Google does not answer and the flagged destination redirects
+ * for 24 hours. So the batch starts with a gate that fails it, and nothing is written, when a
+ * link that the change would give a new result is flagged when the batch runs
+ * (`flaggedGateStatement()`). The caller answers `503`.
+ */
+export interface SafetyWrite {
+  status: "ok" | "pending" | null;
+  other: "pending" | null;
+  checkedAt: number | null;
+  destination: string;
+  targeting: string | null;
+  keepFlags?: boolean;
 }
 
 const CHANGE_COLUMNS = [
@@ -170,7 +334,31 @@ const CHANGE_COLUMNS = [
   "utm_content",
   "utm_extra",
   "note",
+  "expires_at",
+  "max_clicks",
+  "password_hash",
+  "preview",
+  "path_passthrough",
+  "targeting",
 ] as const;
+
+/**
+ * Columns that change with another column, inside the UPDATE (the values on the right of `=`
+ * are those of the row before the change):
+ *
+ * - A limit on a link that had none starts its count at 0 (Q101). A change of the limit, for
+ *   example from 100 to 200, keeps the count.
+ * - A new password, and a removed password, clear the lock and the reservations (Q103).
+ */
+const WITH_COLUMN: Partial<Record<(typeof CHANGE_COLUMNS)[number], string>> = {
+  max_clicks: "counted_clicks = CASE WHEN max_clicks IS NULL THEN 0 ELSE counted_clicks END",
+  password_hash: `password_fails = 0, password_locked_until = NULL, password_pending = 0,
+    password_pending_at = NULL, password_day = NULL, password_day_tries = 0`,
+};
+
+/** The columns of a health result, cleared: never checked, first in the next checks run. */
+const CLEAR_HEALTH = `health_status = NULL, health_code = NULL, health_hops = NULL,
+  health_reason = NULL, health_fails = 0, health_checked_at = NULL`;
 
 /**
  * The IDs of the link `?2` of the domain `?1` and of every link of its group, deleted ones
@@ -188,6 +376,52 @@ const GROUP_OF_LINK = `
   SELECT l.id FROM links g CROSS JOIN links l
   WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL
     AND l.domain_id = ?1 AND l.group_id = g.group_id`;
+
+/**
+ * The gate of a change whose Safe Browsing check failed (`SafetyWrite.keepFlags`, review S3): it
+ * writes nothing while no link that the change gives a new result is flagged. Else it tries to
+ * write `clicks_stopped = 2`, which the CHECK of that column (or the key of the day's row)
+ * refuses, so D1 rolls back the whole batch. The links are the link `?2`, and with `group` (a
+ * destination change, which moves the group, Q77) every link of its group that is not deleted.
+ */
+export function flaggedGateStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  day: number,
+  group: boolean,
+): D1PreparedStatement {
+  const ids = group ? GROUP_OF_LINK : "SELECT ?2";
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, clicks_stopped)
+     SELECT ?3, 2
+     WHERE EXISTS (SELECT 1 FROM links
+                   WHERE +domain_id = ?1 AND id IN (${ids})
+                     AND deleted_at IS NULL AND safety_status = 'flagged')`,
+    domainId,
+    linkId,
+    day,
+  );
+}
+
+/** True when a link that a change with a failed check would give a new result is flagged. */
+export async function changeHitsFlag(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  group: boolean,
+): Promise<boolean> {
+  const ids = group ? GROUP_OF_LINK : "SELECT ?2";
+  const row = await first<{ n: number }>(
+    db,
+    `SELECT COUNT(*) AS n FROM links
+     WHERE +domain_id = ?1 AND id IN (${ids}) AND deleted_at IS NULL AND safety_status = 'flagged'`,
+    domainId,
+    linkId,
+  );
+  return (row?.n ?? 0) > 0;
+}
 
 /**
  * Updates a link, its tags (when `tags` is given), and the destination history (when the
@@ -222,6 +456,7 @@ export async function updateLinkWithEvent(
   source: LinkSource,
   now: number,
   event: { id: number; others: EventField[] } | null,
+  audit: PasswordAudit | null = null,
 ): Promise<{ link: LinkRow | null; outbox: number }> {
   const sets: string[] = [];
   const params: Param[] = [];
@@ -230,11 +465,32 @@ export async function updateLinkWithEvent(
     if (changes[col] !== undefined) {
       sets.push(`${col} = ?`);
       params.push(changes[col] ?? null);
+      const also = WITH_COLUMN[col];
+      if (also) sets.push(also);
     }
+  }
+  if (changes.safety) {
+    // The result of the check, while the link has the destination that was checked.
+    sets.push(
+      "safety_status = CASE WHEN destination = ? THEN ? ELSE ? END",
+      "safety_checked_at = ?",
+      "safety_threat = NULL",
+    );
+    params.push(
+      changes.safety.destination,
+      changes.safety.status,
+      changes.safety.other,
+      changes.safety.checkedAt,
+    );
   }
   sets.push("updated_at = ?");
   params.push(now);
   const statements: D1PreparedStatement[] = [];
+  if (changes.safety?.keepFlags) {
+    const group = changes.destination !== undefined;
+    statements.push(flaggedGateStatement(db, domainId, link.id, dayOf(now), group));
+  }
+  const eventIndex = statements.length;
   if (event) {
     statements.push(
       linksUpdatedStatement(
@@ -265,15 +521,26 @@ export async function updateLinkWithEvent(
         source,
         now,
       ),
+      // A new destination has no health result yet (docs/plan-phase-4.md, "Link health"): the
+      // columns are cleared and the link is first in the next checks run. A check of the old
+      // destination that is still running finds another destination and writes nothing.
+      // Safe Browsing (Q115): the result of this check for the links whose destinations it
+      // covered, and `pending` (or NULL without a key) for the others (`SafetyWrite`).
       stmt(
         db,
-        `UPDATE links SET destination = ?3, updated_at = ?4
+        `UPDATE links SET destination = ?3, updated_at = ?4, ${CLEAR_HEALTH},
+           safety_status = CASE WHEN targeting IS ?5 THEN ?6 ELSE ?7 END,
+           safety_checked_at = ?8, safety_threat = NULL
          WHERE +domain_id = ?1 AND destination <> ?3
            AND id IN (${GROUP_OF_LINK})`,
         domainId,
         link.id,
         changes.destination,
         now,
+        changes.safety?.targeting ?? null,
+        changes.safety?.status ?? null,
+        changes.safety?.other ?? null,
+        changes.safety?.checkedAt ?? null,
       ),
       stmt(
         db,
@@ -288,6 +555,8 @@ export async function updateLinkWithEvent(
       ),
     );
   }
+  // The audit row of a password change, before the change, only while the link exists.
+  if (audit) statements.push(passwordAuditStatement(db, domainId, link.id, audit, now));
   const updateIndex = statements.length;
   statements.push(
     stmt(
@@ -330,7 +599,7 @@ export async function updateLinkWithEvent(
   const results = await db.batch<LinkRow>(statements);
   return {
     link: results[updateIndex]?.results[0] ?? null,
-    outbox: event ? (results[0]?.meta.changes ?? 0) : 0,
+    outbox: event ? (results[eventIndex]?.meta.changes ?? 0) : 0,
   };
 }
 
@@ -417,6 +686,337 @@ export async function softDeleteLink(
 }
 
 /**
+ * The counter of a limited link (Phase 4, Q100, Q101): adds 1 to `counted_clicks`. It runs in
+ * the batch of the click write (src/clicks/record.ts), in `ctx.waitUntil()`, never before the
+ * redirect, and only for a click that is not a bot click. It writes only while the link has a
+ * limit that is not reached and is not deleted, and while today's clicks are not stopped: the
+ * stop test of the click insert, with the same numbers (`clicksGoOnSql()`). So it never writes
+ * on a day when clicks are stopped, and on such a day the link does not redirect (Q127). Its
+ * row is paid for by the weight of the click (`clickWeight()` in src/budget.ts, Q110).
+ * Measured on the local D1: 1 row written, and 0 when clicks are stopped or the link has no
+ * limit. `updated_at` does not change: a click is not a change of the link.
+ */
+export function countClickStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  day: number,
+  limits: ClickLimits,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE links SET counted_clicks = counted_clicks + 1
+     WHERE domain_id = ?1 AND id = ?2 AND max_clicks IS NOT NULL
+       AND counted_clicks < max_clicks AND deleted_at IS NULL
+       AND ${clicksGoOnSql({ day: 3, maxClicks: 4, budget: 5, reserve: 6, off: 7 })}`,
+    domainId,
+    linkId,
+    day,
+    limits.maxClicks,
+    limits.budget,
+    limits.reserve,
+    limits.off ? 1 : 0,
+  );
+}
+
+/*
+ * The lock of a link password (docs/plan-phase-4.md, "Link password", Q103, and the Phase 4
+ * review: S1, S2, D2). No value of a visitor is read or stored: only counters and times.
+ *
+ * - **One lock row for every link with the same password** (review S2). The links of a group
+ *   (a main link and its channel links) share one hash, because the request that made them
+ *   hashed the password one time. With a lock on each link, a group of 20 links gave 20 times
+ *   the guesses. So the counters of a link live on its lock row (`lockRowSql()`): the oldest
+ *   link that is not deleted among the link and the links of its group with the same hash. For
+ *   a link without a group, and for a link of a group with its own password, that is the link
+ *   itself. For a group, it is the main link, which the request made first. The redirect reads
+ *   none of this: only a `POST` of the form does.
+ * - `password_pending` counts the checks that started in the 60 seconds after
+ *   `password_pending_at`. A reservation older than that does not count, so a check that
+ *   Cloudflare ends after its reservation (the CPU limit) is never a wrong password, and it
+ *   frees its place after 60 seconds at most. A correct password gives its place back at once
+ *   (review D2): so many visitors with the password can come in one minute.
+ * - `password_fails` counts the finished wrong checks in a row. The fifth sets
+ *   `password_locked_until` to 15 minutes later. A lock that has ended starts the count again
+ *   at 0, at the next reservation.
+ * - `password_day_tries` counts the checks of the UTC day `password_day` that did not end with
+ *   the right password: wrong ones, and ones that Cloudflare ended (review S1). At
+ *   `PASSWORD_DAY_MAX`, no check starts until 00:00 UTC. A correct password gives its place back.
+ * - A check may start while the lock row is not locked, the wrong checks plus the reservations
+ *   of the window are fewer than 5, and the checks of the day are fewer than 100. So at most 5
+ *   checks of one password start in a window, fewer after wrong passwords, and at most 100
+ *   that are not correct in a day.
+ * - The rows of a check: the reservation and its usage row, and one row for the result (a wrong
+ *   check, or the place that a correct password gives back). The 3 rows of `ATTEMPT_ROWS` in
+ *   src/auth/link-password.ts, also for a group: only the lock row is written.
+ */
+
+/** The reservations and finished wrong checks that may add up before a check is refused. */
+export const PASSWORD_MAX_TRIES = 5;
+/** How long a reservation counts. */
+export const PASSWORD_WINDOW_MS = 60_000;
+/** How long the form of a link stays locked after the fifth wrong password in a row. */
+export const PASSWORD_LOCK_MS = 15 * 60_000;
+/**
+ * The checks of one password in a UTC day that may end without the right password (review
+ * S1): a wrong password, or a check that Cloudflare ended. Then the form refuses checks until
+ * 00:00 UTC. A killed check never becomes a wrong one, so without this cap one link could start
+ * 7,200 checks a day.
+ */
+export const PASSWORD_DAY_MAX = LINK_PASSWORD_DAY_MAX;
+
+/**
+ * SQL: the ID of the lock row of link `?1`.`?2` (see above), or NULL when the link is deleted,
+ * gone, or has no password. With `hash` (a parameter name such as `?3`), only while the link
+ * still has that hash, so the result of a check of an old password never counts against a new
+ * one. The group is read from the index `links_group_channel`: never every link of the domain.
+ */
+function lockRowSql(hash: string | null = null): string {
+  const same = hash === null ? "" : ` AND g.password_hash = ${hash}`;
+  return `(SELECT MIN(k.id) FROM (
+      SELECT g.id FROM links g
+      WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL
+        AND g.password_hash IS NOT NULL${same}
+      UNION ALL
+      SELECT l.id FROM links g CROSS JOIN links l
+      WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL
+        AND g.password_hash IS NOT NULL${same}
+        AND l.domain_id = ?1 AND l.group_id = g.group_id
+        AND l.deleted_at IS NULL AND l.password_hash = g.password_hash) k)`;
+}
+
+/**
+ * SQL: the lock row may get a reservation. `?3` is the time, `?4` the start of the window (the
+ * time minus `PASSWORD_WINDOW_MS`), `?5` is `PASSWORD_MAX_TRIES`, `?6` the UTC day, and `?7`
+ * `PASSWORD_DAY_MAX`. The statements of a reservation have the same test, and nothing between
+ * them changes the lock row, so all of them write or none does.
+ */
+const RESERVABLE = `(password_locked_until IS NULL OR password_locked_until <= ?3)
+       AND (CASE WHEN password_locked_until IS NOT NULL THEN 0 ELSE password_fails END)
+         + (CASE WHEN password_pending_at > ?4 THEN password_pending ELSE 0 END) < ?5
+       AND (password_day IS NOT ?6 OR password_day_tries < ?7)`;
+
+/** The row of a reservation: the wrong checks in a row before it, and the hash to check. */
+export interface PasswordReservation {
+  password_fails: number;
+  password_hash: string;
+}
+
+/** The lock state of a lock row after a refused reservation, for `Retry-After`. */
+export interface PasswordLockState {
+  password_locked_until: number | null;
+  password_pending_at: number | null;
+  password_day: number | null;
+  password_day_tries: number;
+}
+
+/**
+ * The statements of a reservation, after the budget gate (`attemptBudgetGate()`) in the same
+ * batch:
+ *
+ * 1. The usage row: adds `rows` to today's `api_rows` and `attempt_rows`, only when the lock
+ *    row may get a reservation. So a refused reservation writes no row at all.
+ * 2. The reservation on the lock row: adds 1 to `password_pending` (from 1 again in a new
+ *    window) and to the checks of the day (from 1 again on a new day), clears a lock that has
+ *    ended and its count, and returns `password_fails` and the hash. No row when the link is
+ *    deleted, has no password, or its lock row is locked or has no place left.
+ * 3. The lock state of the lock row, for the `Retry-After` of a refused reservation.
+ *
+ * Measured on the local D1: 2 rows written for a reservation and its usage row, and 0 for a
+ * refused one, also for a link of a group of 5.
+ */
+export function passwordReservationStatements(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  day: number,
+  now: number,
+  rows: number,
+): D1PreparedStatement[] {
+  const params = [
+    domainId,
+    linkId,
+    now,
+    now - PASSWORD_WINDOW_MS,
+    PASSWORD_MAX_TRIES,
+    day,
+    PASSWORD_DAY_MAX,
+  ] as const;
+  const lockRow = lockRowSql();
+  return [
+    stmt(
+      db,
+      `INSERT INTO write_usage (day, api_rows, attempt_rows)
+       SELECT ?6, ?8, ?8
+       WHERE EXISTS (SELECT 1 FROM links WHERE domain_id = ?1 AND id = ${lockRow} AND ${RESERVABLE})
+       ON CONFLICT (day) DO UPDATE SET api_rows = api_rows + excluded.api_rows,
+         attempt_rows = attempt_rows + excluded.attempt_rows`,
+      ...params,
+      rows,
+    ),
+    stmt(
+      db,
+      `UPDATE links SET
+         password_fails = CASE WHEN password_locked_until IS NOT NULL THEN 0 ELSE password_fails END,
+         password_locked_until = NULL,
+         password_pending = CASE WHEN password_pending_at > ?4 THEN password_pending + 1 ELSE 1 END,
+         password_pending_at = CASE WHEN password_pending_at > ?4 THEN password_pending_at ELSE ?3 END,
+         password_day_tries = CASE WHEN password_day = ?6 THEN password_day_tries + 1 ELSE 1 END,
+         password_day = ?6
+       WHERE domain_id = ?1 AND id = ${lockRow} AND ${RESERVABLE}
+       RETURNING password_fails, password_hash`,
+      ...params,
+    ),
+    stmt(
+      db,
+      `SELECT password_locked_until, password_pending_at, password_day, password_day_tries
+       FROM links WHERE domain_id = ?1 AND id = ${lockRow}`,
+      domainId,
+      linkId,
+    ),
+  ];
+}
+
+/**
+ * A finished wrong check: adds 1 to `password_fails` of the lock row. The fifth in a row locks
+ * the form until `lockUntil`. Only while the link still has the hash that was checked. The
+ * check keeps its place in the window and in the day. 1 row written.
+ */
+export function passwordWrongStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  hash: string,
+  lockUntil: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE links SET
+       password_fails = password_fails + 1,
+       password_locked_until = CASE WHEN password_fails + 1 >= ?4 THEN ?5
+                                    ELSE password_locked_until END
+     WHERE domain_id = ?1 AND id = ${lockRowSql("?3")}`,
+    domainId,
+    linkId,
+    hash,
+    PASSWORD_MAX_TRIES,
+    lockUntil,
+  );
+}
+
+/**
+ * A correct check (review D2), one statement on the lock row: `password_fails` goes back to 0,
+ * and the check gives its place back: 1 less in `password_pending`, while the window of the
+ * reservation is the window of the row (it started at or before `now`, in the last 60 seconds),
+ * and 1 less in the checks of the day `day`. Never below 0. A lock that a check in parallel set
+ * stays until its end. Only while the link still has the hash that was checked. 1 row written,
+ * or none when nothing changes.
+ */
+export function passwordCorrectStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  hash: string,
+  now: number,
+  day: number,
+): D1PreparedStatement {
+  const inWindow = "password_pending_at > ?4 AND password_pending_at <= ?5";
+  return stmt(
+    db,
+    `UPDATE links SET
+       password_fails = 0,
+       password_pending = CASE WHEN ${inWindow} AND password_pending > 0
+                               THEN password_pending - 1 ELSE password_pending END,
+       password_day_tries = CASE WHEN password_day = ?6 AND password_day_tries > 0
+                                 THEN password_day_tries - 1 ELSE password_day_tries END
+     WHERE domain_id = ?1 AND id = ${lockRowSql("?3")}
+       AND (password_fails > 0
+         OR (${inWindow} AND password_pending > 0)
+         OR (password_day = ?6 AND password_day_tries > 0))`,
+    domainId,
+    linkId,
+    hash,
+    now - PASSWORD_WINDOW_MS,
+    now,
+    day,
+  );
+}
+
+/** The counters of a lock row, for the admin (`passwordLockView()` in src/links/service.ts). */
+export type PasswordLockRow = Pick<
+  LinkRow,
+  | "password_hash"
+  | "password_fails"
+  | "password_locked_until"
+  | "password_day"
+  | "password_day_tries"
+>;
+
+/**
+ * The counters of the lock row of a link with a password, for the admin: a channel link shows
+ * the lock of its group. Null when the link is deleted, gone, or has no password.
+ */
+export function passwordLockOf(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+): Promise<PasswordLockRow | null> {
+  return first<PasswordLockRow>(
+    db,
+    `SELECT password_hash, password_fails, password_locked_until, password_day,
+       password_day_tries
+     FROM links WHERE domain_id = ?1 AND id = ${lockRowSql()}`,
+    domainId,
+    linkId,
+  );
+}
+
+/**
+ * "Unlock now" (an editor): clears the lock, the count of wrong checks, the reservations, and
+ * the checks of the day, on the link and on its lock row (so on every link of a group with the
+ * same password). The `link_lock_cleared` audit row is written first, in the same batch, and
+ * only while the link exists. Returns the link after the change, or null when it is deleted,
+ * gone, or has no password.
+ */
+export async function clearPasswordLock(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  audit: PasswordAudit,
+  now: number,
+): Promise<LinkRow | null> {
+  const [, changed] = await db.batch<LinkRow>([
+    stmt(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT ?3, ?4, ?5, ?6, substr(?7 || '/' || l.slug, 1, 200)
+       FROM links l
+       WHERE l.domain_id = ?1 AND l.id = ?2 AND l.deleted_at IS NULL
+         AND l.password_hash IS NOT NULL`,
+      domainId,
+      linkId,
+      audit.userId,
+      audit.type,
+      now,
+      audit.ua,
+      audit.hostname,
+    ),
+    stmt(
+      db,
+      `UPDATE links SET password_fails = 0, password_locked_until = NULL,
+         password_pending = 0, password_pending_at = NULL,
+         password_day = NULL, password_day_tries = 0
+       WHERE domain_id = ?1 AND id IN (?2, ${lockRowSql()})
+         AND deleted_at IS NULL AND password_hash IS NOT NULL
+       RETURNING *`,
+      domainId,
+      linkId,
+    ),
+  ]);
+  return changed?.results.find((r) => r.id === linkId) ?? null;
+}
+
+/**
  * The tags of links, by link ID. The IDs are one JSON parameter, so a page of 100 links stays
  * under the 100 bound parameters that D1 allows for one statement. `+t.domain_id` keeps
  * SQLite on the primary key of `link_tags` (`link_id`, `tag`): with the index on
@@ -490,12 +1090,32 @@ export interface ListFilter {
   channel?: string | undefined;
   /** Default `all`. */
   channels?: ChannelListMode | undefined;
+  /** Links that redirect, or that no longer redirect because of their expiry or limit. */
+  state?: LinkState | undefined;
+  /** Links with this health status, or never checked (`unchecked`). */
+  health?: HealthFilter | undefined;
+  /** Links with this Safe Browsing status: `flagged` or `pending`. */
+  safety?: SafetyFilter | undefined;
+  /** The time for `state`. Default `Date.now()`. */
+  now?: number | undefined;
   /** Rows older than this position (created_at, id). For the order "newest". */
   before?: { createdAt: number; id: number } | undefined;
   /** Rows after this position (all-time clicks, id). For the order "clicks". */
   afterClicks?: { clicks: number; id: number } | undefined;
   limit: number;
 }
+
+/** The values of the `safety` filter (Safe Browsing, Q116). */
+export const SAFETY_FILTERS = ["flagged", "pending"] as const;
+export type SafetyFilter = (typeof SAFETY_FILTERS)[number];
+
+/**
+ * The `state` filter (Phase 4): `active` links redirect, `expired` links are past their
+ * expiry, and `limit_reached` links have used their click limit. A deleted link is in no
+ * state: lists never show it.
+ */
+export const LINK_STATES = ["active", "expired", "limit_reached"] as const;
+export type LinkState = (typeof LINK_STATES)[number];
 
 /** Escapes LIKE wildcards. Used with ESCAPE '\'. */
 function likePattern(q: string): string {
@@ -529,12 +1149,14 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
     where.push("group_id = ?");
     params.push(f.group);
   }
+  // `channel > ''` names the channel links as the partial index `links_channel` does
+  // (migrations/0011), so SQLite can read them from it. A channel key is never empty.
   if (f.channel) {
-    where.push("channel = ?");
+    where.push("channel = ? AND channel > ''");
     params.push(f.channel);
   }
   if (f.channels === "fold") where.push("channel IS NULL");
-  if (f.channels === "only") where.push("channel IS NOT NULL");
+  if (f.channels === "only") where.push("channel > ''");
   if (f.tag) {
     // One search of the primary key of `link_tags` (`link_id`, `tag`) for each link that the
     // list reaches. `id IN (SELECT link_id … WHERE tag = ?)` with the domain of the outer
@@ -548,6 +1170,29 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
     );
     params.push(f.tag);
   }
+  const now = f.now ?? Date.now();
+  if (f.state === "active") {
+    where.push(
+      "(expires_at IS NULL OR expires_at > ?) AND (max_clicks IS NULL OR counted_clicks < max_clicks)",
+    );
+    params.push(now);
+  } else if (f.state === "expired") {
+    where.push("expires_at <= ?");
+    params.push(now);
+  } else if (f.state === "limit_reached") {
+    where.push("counted_clicks >= max_clicks");
+  }
+  // `broken` is written as text, not bound, so that SQLite can read the partial index
+  // `links_health_broken` (migrations/0012): only the broken links of the domain.
+  if (f.health === "broken") where.push("health_status = 'broken'");
+  else if (f.health === "unchecked") where.push("health_status IS NULL");
+  else if (f.health) {
+    where.push("health_status = ?");
+    params.push(f.health);
+  }
+  // As text too: `flagged` reads the partial index `links_safety_flagged` (migrations/0012).
+  if (f.safety === "flagged") where.push("safety_status = 'flagged'");
+  else if (f.safety === "pending") where.push("safety_status = 'pending'");
   return { where, params };
 }
 
@@ -559,6 +1204,16 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
  * the few links of the group from the index `links_group_channel` and sorts them. Without
  * the `+` it walked `links_domain_created` and read every link of the domain to find them
  * (measured: 5,003 rows for a group of 3 on a domain with 5,000 links, now 3).
+ *
+ * The channel filters use the partial index `links_channel` (migrations/0011), which has a
+ * row for each channel link only (Phase 3 review, carried over to Phase 4):
+ *
+ * - `channel` (the links of one channel key): a range of the index, already in the order of
+ *   the list. SQLite picks it by itself.
+ * - `channels=only` (every channel link): the index is named (`INDEXED BY`), so SQLite reads
+ *   the channel links of the domain and sorts them. On its own it walked
+ *   `links_domain_created` and read every link of the domain to find a few channel links
+ *   (measured: 5,006 rows for 4 channel links on a domain with 5,000 links).
  */
 export function listLinks(db: D1Database, domainId: number, f: ListFilter): Promise<LinkRow[]> {
   const { where, params } = filterWhere(f);
@@ -567,9 +1222,20 @@ export function listLinks(db: D1Database, domainId: number, f: ListFilter): Prom
     params.push(f.before.createdAt, f.before.createdAt, f.before.id);
   }
   const order = f.group === undefined ? "created_at DESC, id DESC" : "+created_at DESC, +id DESC";
+  const onlyChannels = f.channels === "only" && f.group === undefined && !f.channel;
+  // The broken links of a domain are few: SQLite reads them from the partial index and sorts
+  // them. On its own it walked `links_domain_created` and read every link of the domain.
+  const index =
+    f.health === "broken"
+      ? "INDEXED BY links_health_broken"
+      : f.safety === "flagged"
+        ? "INDEXED BY links_safety_flagged"
+        : onlyChannels
+          ? "INDEXED BY links_channel"
+          : "";
   return all<LinkRow>(
     db,
-    `SELECT * FROM links WHERE domain_id = ? AND deleted_at IS NULL
+    `SELECT * FROM links ${index} WHERE domain_id = ? AND deleted_at IS NULL
      ${where.map((w) => `AND ${w}`).join("\n")}
      ORDER BY ${order} LIMIT ?`,
     domainId,
@@ -708,5 +1374,274 @@ export function listAllDomainLinks(
      ${where.map((w) => `AND ${w}`).join("\n")}
      ORDER BY l.created_at DESC, l.id DESC LIMIT ?`,
     ...params,
+  );
+}
+
+/*
+ * Link health (docs/plan-phase-4.md, section 3, "Link health", Q111, Q113).
+ */
+
+/** The broken links of a domain, for the "broken destinations" filter: an index read. */
+export async function countBrokenLinks(db: D1Database, domainId: number): Promise<number> {
+  const row = await first<{ n: number }>(
+    db,
+    `SELECT COUNT(*) AS n FROM links INDEXED BY links_health_broken
+     WHERE domain_id = ?1 AND health_status = 'broken' AND deleted_at IS NULL`,
+    domainId,
+  );
+  return row?.n ?? 0;
+}
+
+/** A link that the health step of the checks run may check. */
+export interface HealthLink {
+  domain_id: number;
+  id: number;
+  destination: string;
+  health_status: string | null;
+  health_fails: number;
+}
+
+/**
+ * The links of the health step, for the whole install: not deleted and not expired. Never
+ * checked (or queued by "Check on the next run") first, then the links with the status
+ * `failing`, then the oldest `health_checked_at`. There is no index for this order, so the
+ * statement reads every link of the install and sorts (measured: about 2 rows for each link).
+ * An index on `health_checked_at` would add a written row to every new link and every check.
+ */
+export function healthListStatement(
+  db: D1Database,
+  now: number,
+  limit: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT l.domain_id, l.id, l.destination, l.health_status, l.health_fails FROM links l
+     WHERE l.domain_id IN (SELECT d.id FROM domains d)
+       AND l.deleted_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > ?1)
+     ORDER BY l.health_checked_at IS NOT NULL, l.health_status IS NOT 'failing',
+       l.health_checked_at, l.id
+     LIMIT ?2`,
+    now,
+    limit,
+  );
+}
+
+/** The values of one health result. Only a status, numbers, and a fixed code. */
+export interface HealthResultRow {
+  domainId: number;
+  id: number;
+  /** The destination that was checked. */
+  destination: string;
+  /** `health_fails` as the step read it, before the check. */
+  failsBefore: number;
+  status: HealthStatus;
+  code: number | null;
+  hops: number;
+  reason: string | null;
+  fails: number;
+  checkedAt: number;
+}
+
+/**
+ * Stores one health result. The `UPDATE` names the destination that was checked and the count
+ * of failed checks that the step read, so a result never lands on a destination that changed
+ * during the check (the change cleared the columns), and a count that changed is not counted
+ * again (review finding 10). It then writes no row. 1 row written, 2 when the link is or
+ * becomes `broken` (the partial index).
+ */
+export function healthResultStatement(db: D1Database, r: HealthResultRow): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE links SET health_status = ?5, health_code = ?6, health_hops = ?7,
+       health_reason = ?8, health_fails = ?9, health_checked_at = ?10
+     WHERE domain_id = ?1 AND id = ?2 AND destination = ?3 AND health_fails = ?4
+       AND deleted_at IS NULL`,
+    r.domainId,
+    r.id,
+    r.destination,
+    r.failsBefore,
+    r.status,
+    r.code,
+    r.hops,
+    r.reason,
+    r.fails,
+    r.checkedAt,
+  );
+}
+
+/**
+ * "Check on the next run" (Q113): the link is first in the next checks run. It sends no
+ * request. 1 row written. Null when the link is not on the domain or is deleted.
+ *
+ * - `health`: `health_checked_at` becomes NULL.
+ * - `safety`: `safety_checked_at` becomes NULL and the status stays, so the link is in front of
+ *   the Safe Browsing list. A `pending` link keeps its time: it is first in that list already,
+ *   and the 24 hours of the "not checked yet" page count from that time (Q116).
+ */
+export async function queueLinkCheck(
+  db: D1Database,
+  domainId: number,
+  id: number,
+  steps: { health: boolean; safety: boolean },
+): Promise<{ id: number } | null> {
+  return first<{ id: number }>(
+    db,
+    `UPDATE links SET
+       health_checked_at = CASE WHEN ?3 = 1 THEN NULL ELSE health_checked_at END,
+       safety_checked_at = CASE WHEN ?4 = 1 AND safety_status IS NOT 'pending' THEN NULL
+                                ELSE safety_checked_at END
+     WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL RETURNING id`,
+    domainId,
+    id,
+    steps.health ? 1 : 0,
+    steps.safety ? 1 : 0,
+  );
+}
+
+/*
+ * Safe Browsing (docs/plan-phase-4.md, section 3, "Safe Browsing", Q115, Q116).
+ */
+
+/** The flagged links of a domain, and those whose flag Google's answer still covers at `now`. */
+export interface FlaggedCount {
+  /** Flagged links of the domain that are not deleted. */
+  flagged: number;
+  /** Those with `safety_valid_until` after `now`: a warning may be shown for them. */
+  valid: number;
+}
+
+/**
+ * The flagged links of a domain, for the "Flagged" filter and its warning: a read of those
+ * links only, through the index `links_safety_flagged`.
+ */
+export async function countFlaggedLinks(
+  db: D1Database,
+  domainId: number,
+  now: number = Date.now(),
+): Promise<FlaggedCount> {
+  const row = await first<{ n: number; valid: number }>(
+    db,
+    `SELECT COUNT(*) AS n, COALESCE(SUM(safety_valid_until > ?2), 0) AS valid
+     FROM links INDEXED BY links_safety_flagged
+     WHERE domain_id = ?1 AND safety_status = 'flagged' AND deleted_at IS NULL`,
+    domainId,
+    now,
+  );
+  return { flagged: row?.n ?? 0, valid: row?.valid ?? 0 };
+}
+
+/** The flagged links of the install, for `checks_status`: an index read of those links only. */
+export function flaggedTotalStatement(db: D1Database): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT COUNT(*) AS n FROM links INDEXED BY links_safety_flagged
+     WHERE domain_id IN (SELECT d.id FROM domains d) AND safety_status = 'flagged'
+       AND deleted_at IS NULL`,
+  );
+}
+
+/** A link that the Safe Browsing step of the checks run may check. */
+export interface SafetyLink {
+  domain_id: number;
+  id: number;
+  destination: string;
+  targeting: string | null;
+  safety_status: string | null;
+  safety_checked_at: number | null;
+}
+
+/**
+ * The links of the Safe Browsing step, for the whole install: not deleted and not expired, in
+ * two lists. Each list keeps its own order (a `UNION ALL` of two sub-selects, each with its
+ * `ORDER BY` and `LIMIT`); the step tells them apart by `safety_status`.
+ *
+ * 1. The `flagged` links, the oldest check first, at most `safetyFlaggedPage(limit)`. A warning
+ *    may be shown only while Google's answer is valid, so flagged links are checked again in
+ *    each run. They are read with the index `links_safety_flagged`.
+ * 2. The other links, at most `limit`: `pending` first (the oldest first), then the links
+ *    without a check time (never checked, or queued by "Check on the next run"), then the
+ *    oldest `safety_checked_at`. No index for this order: the statement reads every link of the
+ *    install and sorts (about 2 rows for each link, as the health list). An index would add a
+ *    written row to every new link and every check.
+ *
+ * The lists are apart so that many flagged links can never fill the read: the other links are
+ * always in it (Phase 4 review, K1).
+ */
+export function safetyListStatement(
+  db: D1Database,
+  now: number,
+  limit: number,
+): D1PreparedStatement {
+  // The domain filter is written out in both parts: the scope test reads the source.
+  return stmt(
+    db,
+    `SELECT * FROM (
+       SELECT f.domain_id, f.id, f.destination, f.targeting, f.safety_status,
+         f.safety_checked_at
+       FROM links f
+       WHERE f.domain_id IN (SELECT d.id FROM domains d) AND f.safety_status = 'flagged'
+         AND f.deleted_at IS NULL AND (f.expires_at IS NULL OR f.expires_at > ?1)
+       ORDER BY f.safety_checked_at IS NOT NULL, f.safety_checked_at, f.id
+       LIMIT ?3)
+     UNION ALL
+     SELECT * FROM (
+       SELECT l.domain_id, l.id, l.destination, l.targeting, l.safety_status,
+         l.safety_checked_at
+       FROM links l
+       WHERE l.domain_id IN (SELECT d.id FROM domains d) AND l.safety_status IS NOT 'flagged'
+         AND l.deleted_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > ?1)
+       ORDER BY l.safety_status IS NOT 'pending',
+         l.safety_checked_at IS NOT NULL, l.safety_checked_at, l.id
+       LIMIT ?2)`,
+    now,
+    limit,
+    safetyFlaggedPage(limit),
+  );
+}
+
+/**
+ * The most flagged links that one read of `safetyListStatement()` returns, besides `limit`
+ * other links: half of `limit`. Flagged links use at most half of the hashes of a run, and a
+ * link needs one hash at least, so more flagged links could not be checked (Phase 4 review, K1).
+ */
+export function safetyFlaggedPage(limit: number): number {
+  return Math.max(1, Math.floor(limit / 2));
+}
+
+/** The values of one Safe Browsing result. Only a status, a threat name, and a time. */
+export interface SafetyResultRow {
+  domainId: number;
+  id: number;
+  /** The destination and the targeting that were checked. */
+  destination: string;
+  targeting: string | null;
+  status: "ok" | "flagged";
+  threat: string | null;
+  checkedAt: number;
+  /** For `flagged`: until when the match may be shown as a warning. Else null. */
+  validUntil: number | null;
+}
+
+/**
+ * Stores one result of the checks run. The `UPDATE` names the destination and the targeting
+ * that were checked, so a result never lands on a link whose destinations changed during the
+ * check (review finding 10): it then writes no row. 1 row written, 2 when the link enters or
+ * leaves `links_safety_flagged` (the partial index).
+ */
+export function safetyResultStatement(db: D1Database, r: SafetyResultRow): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE links SET safety_status = ?5, safety_threat = ?6, safety_checked_at = ?7,
+       safety_valid_until = ?8
+     WHERE domain_id = ?1 AND id = ?2 AND destination = ?3 AND targeting IS ?4
+       AND deleted_at IS NULL`,
+    r.domainId,
+    r.id,
+    r.destination,
+    r.targeting,
+    r.status,
+    r.threat,
+    r.checkedAt,
+    r.status === "flagged" ? r.validUntil : null,
   );
 }

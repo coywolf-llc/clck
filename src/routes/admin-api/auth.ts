@@ -8,13 +8,16 @@ import {
   userHandleOf,
   verifyAuthentication,
 } from "../../auth/webauthn";
+import { readConfig } from "../../config";
 import { ensurePrimaryDomain } from "../../db/domains";
 import { countUserPasskeys, findPasskeyByCredentialId, markPasskeyUsed } from "../../db/passkeys";
 import { first } from "../../db/query";
 import { countUnusedRecoveryCodes } from "../../db/recovery-codes";
 import { findUserById } from "../../db/users";
+import { fathomToken } from "../../fathom/client";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
+import { safetyKey } from "../../safety/service";
 import type { AdminApp } from "./index";
 import { isOwner, jsonBody, requireSession } from "./index";
 
@@ -119,6 +122,19 @@ export function authRoutes(app: AdminApp): void {
         recoveryCodes,
       },
       session: { fresh: isFresh(session), createdAt: new Date(session.created_at).toISOString() },
+      // The Free plan values (docs/setup.md, "Plan limits"): `D1_WRITE_BUDGET` is not 0. The
+      // code cannot see the plan of the account, so the notes of the link form use this value
+      // (docs/plan-phase-4.md, Q102). A true or false only, for every user, never a var value.
+      freePlanValues: readConfig(c.env).d1WriteBudget !== 0,
+      // Whether the checks run sends health checks to link destinations (`LINK_HEALTH`, Q128),
+      // for the link form and link analytics. A true or false only.
+      linkHealth: readConfig(c.env).linkHealth,
+      // Whether a Safe Browsing key is set (Q116), for the link form and the links list. A true
+      // or false only, never the key.
+      safeBrowsing: safetyKey(c.env) !== null,
+      // Whether a Fathom token is set (Q121), for the Fathom setting and the reports. A true or
+      // false only, never the token.
+      fathom: fathomToken(c.env) !== null,
       // Only whether the optional admin token is set, and only for the owner. Never the token.
       ...(isOwner(session)
         ? { cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) } }

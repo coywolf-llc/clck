@@ -1,5 +1,5 @@
 import { createExecutionContext, env } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { dayOf, dayStart } from "../../shared/day";
 import { fingerprint } from "../../shared/importers/fingerprint";
 import { CRON_ROWS_PER_CLICK } from "../../shared/importers/sql";
@@ -22,13 +22,19 @@ import {
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { handleRequest } from "../../src/app";
 import { createSession } from "../../src/auth/sessions";
-import { ADMIN_RESERVE_ROWS, clickLimits, ROLLUP_ROWS_PER_CLICK } from "../../src/budget";
+import {
+  ADMIN_RESERVE_ROWS,
+  attemptRowsPerDay,
+  clickLimits,
+  ROLLUP_ESTIMATE_PER_CLICK,
+} from "../../src/budget";
 import { readConfig } from "../../src/config";
 import { runDailyJob } from "../../src/cron/index";
 import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
 import { ADMIN_CSP } from "../../src/http/security-headers";
 import { addChannels } from "../../src/links/create-many";
+import { outboundRuntime } from "../../src/outbound/fetch";
 import { LINK_RULE_CASES } from "../fixtures/link-rules";
 import BASIC from "../fixtures/yourls/basic.sql?raw";
 import {
@@ -39,6 +45,7 @@ import {
   seedLink,
   sortClicksErrors,
 } from "./helpers/db";
+import { noRequests } from "./helpers/fake-services";
 import { seedChannels } from "./helpers/groups";
 import { addClicks } from "./helpers/reports";
 import { api, memberSession, type Owner, setupOwner } from "./helpers/request";
@@ -369,6 +376,26 @@ describe("YOURLS import through the admin API", () => {
       { type: "import_started", target: PRIMARY },
       { type: "import_finished", target: PRIMARY },
     ]);
+  });
+
+  it("sends no Safe Browsing request, and the links keep no result (NULL, Q115)", async () => {
+    const spy = vi.spyOn(outboundRuntime, "fetch").mockImplementation(noRequests().fetch);
+    try {
+      const client = new Client(owner.cookie, primaryId, {
+        SAFE_BROWSING_API_KEY: "AIzaTest-import-key",
+      } as Partial<AppEnv>);
+      const done = await client.importAll(BASIC, settings());
+      expect(done.summary.links.created).toBeGreaterThan(0);
+      expect(spy).not.toHaveBeenCalled();
+      expect(
+        await rows(
+          "SELECT DISTINCT safety_status, safety_checked_at FROM links WHERE domain_id = ?",
+          primaryId,
+        ),
+      ).toEqual([{ safety_status: null, safety_checked_at: null }]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("makes no webhook event (Q81)", async () => {
@@ -1366,12 +1393,15 @@ describe("YOURLS import through the admin API", () => {
       (await client.ok<{ budget: { allowed: number | null; resetsAt: string } }>("GET", "/runs"))
         .budget;
     // The click limit of the day is the one of the click statements (src/budget.ts): 100,
-    // but a budget of 1,000 rows after the reserve pays for 90 clicks at 11 rows each.
-    expect(clickLimits(readConfig(limits)).maxClicks).toBe(90);
-    // 6,000 - 5,000 reserved - 42 used today (4 of them by the API writers, Q79) - 58 clicks
-    // that can still come today - 9 rows for each of the 16 clicks of yesterday (the daily
-    // job has not run today).
-    const expected = 6000 - ADMIN_RESERVE_ROWS - 42 - (90 - 32) - CRON_ROWS_PER_CLICK * 16;
+    // but a budget of 1,000 rows after the reserve, minus 25 for password checks (review S1),
+    // pays for 88 clicks at 11 rows each.
+    const tries = attemptRowsPerDay(readConfig(limits));
+    expect(tries).toBe(25);
+    expect(clickLimits(readConfig(limits)).maxClicks).toBe(88);
+    // 6,000 - 5,000 reserved - 42 used today (4 of them by the API writers, Q79) - 56 clicks
+    // that can still come today - 25 rows for the password checks that can still come today -
+    // 10 rows for each of the 16 clicks of yesterday (the daily job has not run today).
+    const expected = 6000 - ADMIN_RESERVE_ROWS - 42 - (88 - 32) - tries - CRON_ROWS_PER_CLICK * 16;
     expect(await budget()).toEqual({
       allowed: expected,
       resetsAt: new Date(dayStart(today + 1)).toISOString(),
@@ -1703,7 +1733,7 @@ describe("YOURLS import through the admin API", () => {
   it("keeps the build rules: worker-src 'self' in the admin CSP, the daily job's rows", () => {
     expect(ADMIN_CSP).toContain("worker-src 'self'");
     expect(ADMIN_CSP).not.toMatch(/worker-src[^;]*blob:/);
-    expect(CRON_ROWS_PER_CLICK).toBe(ROLLUP_ROWS_PER_CLICK);
+    expect(CRON_ROWS_PER_CLICK).toBe(ROLLUP_ESTIMATE_PER_CLICK);
   });
 
   it("removes the import runs with a domain that has no links", async () => {

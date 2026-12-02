@@ -14,27 +14,40 @@ export function listDomains(db: D1Database): Promise<DomainRow[]> {
 }
 
 /**
- * Up to `limit` slugs on the domain that start with `prefix`. These are the candidates
- * for the 404 page, which shows only the near matches. Never show this list as it is:
- * it would let anyone list slugs by prefix.
+ * The slugs that still redirect among the first `limit` slugs on the domain that start with
+ * `prefix`. These are the candidates for the 404 page, which shows only the near matches.
+ * Never show this list as it is: it would let anyone list slugs by prefix.
+ *
+ * A deleted link, an expired link (`expires_at <= now`), and a link at its click limit are
+ * left out (Phase 4, Q125): they no longer redirect. The inner `LIMIT` comes first, so the
+ * read stops after `limit` slugs of the prefix (spec section 7), also when many of them are
+ * deleted or expired.
  */
 export async function slugsWithPrefix(
   db: D1Database,
   domainId: number,
   prefix: string,
   limit: number,
+  now: number = Date.now(),
 ): Promise<string[]> {
   // Slugs are ASCII letters, digits, "-", "_", and ".". "~" sorts after all of them,
   // so this is a range read on the (domain_id, slug) index.
   const rows = await all<{ slug: string }>(
     db,
-    `SELECT slug FROM links
-     WHERE domain_id = ? AND slug >= ? AND slug < ? AND deleted_at IS NULL
-     ORDER BY slug LIMIT ?`,
+    `SELECT slug FROM (
+       SELECT slug, deleted_at, expires_at, max_clicks, counted_clicks FROM links
+       WHERE domain_id = ?1 AND slug >= ?2 AND slug < ?3
+       ORDER BY slug LIMIT ?4
+     )
+     WHERE deleted_at IS NULL
+       AND (expires_at IS NULL OR expires_at > ?5)
+       AND (max_clicks IS NULL OR counted_clicks < max_clicks)
+     ORDER BY slug`,
     domainId,
     prefix,
     `${prefix}~`,
     limit,
+    now,
   );
   return rows.map((r) => r.slug);
 }
@@ -93,6 +106,10 @@ export interface DomainSettings {
   root_status?: 301 | 302;
   not_found_mode?: DomainRow["not_found_mode"];
   default_status?: DomainRow["default_status"];
+  /** A Fathom site ID that passed `isFathomSiteId()` (shared/schemas.ts), or null. */
+  fathom_site_id?: string | null;
+  /** A Fathom event name that passed `fathomEventProblem()`, or null. */
+  fathom_event?: string | null;
 }
 
 const SETTING_COLUMNS = [
@@ -102,13 +119,21 @@ const SETTING_COLUMNS = [
   "root_status",
   "not_found_mode",
   "default_status",
+  "fathom_site_id",
+  "fathom_event",
 ] as const;
 
-export async function updateDomain(
+/**
+ * The `UPDATE … RETURNING *` of the settings that are set, or null when none is. The root mode
+ * `bio` needs a published link-in-bio page of the domain (docs/plan-phase-4.md, "Root (step
+ * 6)"): without one, the statement changes no row and returns none, also when the page is
+ * unpublished at the same moment.
+ */
+export function updateDomainStatement(
   db: D1Database,
   id: number,
   settings: DomainSettings,
-): Promise<DomainRow | null> {
+): D1PreparedStatement | null {
   const sets: string[] = [];
   const params: (string | number | null)[] = [];
   for (const col of SETTING_COLUMNS) {
@@ -117,13 +142,29 @@ export async function updateDomain(
       params.push(settings[col] ?? null);
     }
   }
-  if (sets.length === 0) return findDomainById(db, id);
-  return first<DomainRow>(
-    db,
-    `UPDATE domains SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
-    ...params,
-    id,
-  );
+  if (sets.length === 0) return null;
+  if (settings.root_mode === "bio") {
+    return stmt(
+      db,
+      `UPDATE domains SET ${sets.join(", ")}
+       WHERE id = ? AND EXISTS (SELECT 1 FROM bio_pages WHERE domain_id = ? AND published = 1)
+       RETURNING *`,
+      ...params,
+      id,
+      id,
+    );
+  }
+  return stmt(db, `UPDATE domains SET ${sets.join(", ")} WHERE id = ? RETURNING *`, ...params, id);
+}
+
+export async function updateDomain(
+  db: D1Database,
+  id: number,
+  settings: DomainSettings,
+): Promise<DomainRow | null> {
+  const statement = updateDomainStatement(db, id, settings);
+  if (statement === null) return findDomainById(db, id);
+  return statement.first<DomainRow>();
 }
 
 /** True when the domain has links, deleted or not. */
@@ -234,6 +275,29 @@ export function deleteDomainStatements(
       domainId,
     ),
     stmt(db, `DELETE FROM webhooks WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
+    // Phase 4: the bio page and its items (the items first, though the page deletes them
+    // too), and the Fathom numbers. A domain without links can have a page with URL items.
+    stmt(
+      db,
+      `DELETE FROM bio_items WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(
+      db,
+      `DELETE FROM bio_pages WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(
+      db,
+      `DELETE FROM fathom_daily WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
     stmt(
       db,
       `DELETE FROM domains WHERE id = ? AND is_primary = 0
@@ -247,7 +311,8 @@ export function deleteDomainStatements(
 /**
  * Deletes a domain that has no links (deleted links count too): its API tokens, its
  * settings, its memberships and invite roles, its import runs, its UTM templates, channels,
- * groups, webhooks, and webhook deliveries, and the domain row. An open
+ * groups, webhooks, and webhook deliveries, its bio page and items, its Fathom numbers, and
+ * the domain row. An open
  * invite that has no other domain is revoked. Returns false when the domain has links or is
  * primary.
  */

@@ -1,20 +1,39 @@
+import { dayOf } from "../shared/day";
 import { reservedSegment } from "../shared/reserved";
 import { slugProblem } from "../shared/slug";
+import { hasGrant } from "./auth/link-password";
+import { clickLimits, clicksCanStop } from "./budget";
+import { isBotClick } from "./clicks/bot";
+import { readCountry, readDevice } from "./clicks/input";
 import { type ClickRecorder, clickRecorder } from "./clicks/record";
+import { splitBucket } from "./clicks/split";
+import { readConfig } from "./config";
 import { findDomainByHostname } from "./db/domains";
+import { markClicksStopped } from "./db/write-usage";
 import type { AppEnv } from "./env";
 import { requestDomain } from "./http/context";
 import { methodNotAllowed, plainNotFound, redirect } from "./http/errors";
 import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
+import { resolve, resolvePost } from "./links/resolve";
 import { adminApi } from "./routes/admin-api/app";
 import { adminShell, adminWorkerFile, WORKER_FILES_PREFIX } from "./routes/admin-shell";
 import { apiV1 } from "./routes/api-v1/index";
 import { health } from "./routes/health";
+import {
+  type LinkPath,
+  notRecentPage,
+  passwordFormPage,
+  passwordPost,
+  previewPage,
+  uncheckedPage,
+  unsafePage,
+} from "./routes/link-pages";
 import { notFound } from "./routes/not-found";
-import { lookupRedirect } from "./routes/redirect";
+import { lookupRedirect, redirectResponse } from "./routes/redirect";
 import { favicon, robotsTxt } from "./routes/reserved-files";
 import { root } from "./routes/root";
 import { yourlsApi } from "./routes/yourls";
+import { safetyKey } from "./safety/service";
 
 export interface RequestInfo {
   request: Request;
@@ -26,7 +45,11 @@ export interface RequestInfo {
   clicks: ClickRecorder;
 }
 
-/** The first path segment (decoded) and the rest of the path. */
+/**
+ * The first path segment (decoded) and the rest of the path. Every leading `/` is removed, so
+ * `//evil.example/x` has the segment `evil.example` and the rest `x`. The rest is still encoded
+ * as it was sent: path passthrough checks it with `restProblem()` (shared/build-url.ts).
+ */
 export function splitPath(pathname: string): { segment: string; rest: string; raw: string } {
   const trimmed = pathname.replace(/^\/+/, "");
   const slash = trimmed.indexOf("/");
@@ -42,6 +65,17 @@ export function splitPath(pathname: string): { segment: string; rest: string; ra
 }
 
 const isRead = (method: string) => method === "GET" || method === "HEAD";
+
+/**
+ * The slug of a slug segment, and whether it ended with `~` (the preview page, Q106). The `~`
+ * belongs to the slug segment: `/slug~` and `/slug~/rest`. A slug never ends with `~`
+ * (shared/slug.ts), so no link is hidden by this. `slug~~` keeps one `~` and is not a slug.
+ */
+export function tildeSlug(segment: string): { slug: string; tilde: boolean } {
+  return segment.endsWith("~")
+    ? { slug: segment.slice(0, -1), tilde: true }
+    : { slug: segment, tilde: false };
+}
 
 /**
  * The request router. Checks run in the order of spec section 5.
@@ -86,14 +120,16 @@ export async function handleRequest(
     return redirect(primaryUrl(env, url), 302);
   }
 
-  // 7. Link redirect: the hot path. One query finds the domain and the link.
+  // 7. Link redirect: the hot path. One query finds the domain and the link. A `POST` is the
+  //    password form of a link (Phase 4).
   if (segment !== "" && !reserved) {
+    if (method === "POST") return linkPost(info, segment, rest);
     if (!isRead(method)) {
       return (await findDomainByHostname(env.DB, hostname))
         ? methodNotAllowed("GET, HEAD")
         : plainNotFound();
     }
-    return linkOrNotFound(info, segment);
+    return linkOrNotFound(info, segment, rest);
   }
 
   // Everything below needs a known domain.
@@ -116,7 +152,7 @@ export async function handleRequest(
   if (!isRead(method)) return methodNotAllowed("GET, HEAD");
 
   // 6. Root of the domain.
-  if (segment === "") return root(env.DB, domain);
+  if (segment === "") return root(env, domain, url);
 
   // Reserved files.
   if (reserved === "robots.txt" && rest === "") return robotsTxt();
@@ -139,29 +175,134 @@ async function admin(info: RequestInfo, reserved: string, rest: string): Promise
   return adminShell(env, url, request.method);
 }
 
-async function linkOrNotFound(info: RequestInfo, segment: string): Promise<Response> {
+async function linkOrNotFound(info: RequestInfo, segment: string, rest: string): Promise<Response> {
   const { request, env, ctx, hostname, url, clicks } = info;
-  // A segment that breaks the slug rules is never a link: skip the link lookup.
-  if (slugProblem(segment) !== null) {
+  const { slug, tilde } = tildeSlug(segment);
+  // A segment that breaks the slug rules is never a link: skip the link lookup. With the `~`
+  // removed, a reserved name stays refused, so `/login~` and `/admin~` are never links.
+  if (slugProblem(slug) !== null) {
     const domain = await findDomainByHostname(env.DB, hostname);
     return domain ? notFound(env.DB, domain, null) : plainNotFound();
   }
-  const found = await lookupRedirect(env.DB, hostname, segment, url.search);
+  // One clock for the lookup and the click: the expiry and the day of the usage row.
+  const now = clicks.now();
+  const day = dayOf(now);
+  const config = readConfig(env);
+  const limits = clickLimits(config);
+  const found = await lookupRedirect(
+    env.DB,
+    hostname,
+    slug,
+    day,
+    clicksCanStop(limits),
+    config.uniqueVisitors,
+  );
   if (found.kind === "unknown_host") return plainNotFound();
-  if (found.kind === "link") {
-    // Step 7: record the click after the response is made. The response needs only the
-    // lookup query. The click function starts in a later microtask, never throws, and
-    // never logs. HEAD records no click (Q50).
-    if (request.method === "GET") {
-      const target = { domainId: found.domain.id, linkId: found.linkId };
+  // 8. No link: the not-found behavior of the domain.
+  if (found.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
+
+  // A link with a password: the grant in the cookie is one HMAC in memory, no query (Q104).
+  const { link } = found;
+  const granted =
+    link.password_hash !== null &&
+    (await hasGrant(
+      env,
+      request,
+      found.domain.id,
+      { id: link.id, password_hash: link.password_hash },
+      now,
+    ));
+  const resolution = resolve(link, {
+    now,
+    method: request.method,
+    rest,
+    search: url.search,
+    limits,
+    usage: found.usage,
+    isBot: () => isBotClick(request.headers.get("User-Agent"), request.headers),
+    granted,
+    tilde,
+    country: readCountry(request.cf),
+    device: () => readDevice(request),
+    safeBrowsing: safetyKey(env) !== null,
+  });
+  // Step 4: the A/B split decides. The bucket is one HMAC in memory, or a random number
+  // (src/clicks/split.ts), and needs no query.
+  const result =
+    resolution.kind === "split"
+      ? resolution.pick(
+          await splitBucket(env, request, {
+            linkId: link.id,
+            day,
+            salt: found.salt,
+            uniqueVisitors: config.uniqueVisitors,
+            random: () => clicks.randomBucket(),
+          }),
+        )
+      : resolution;
+  if (result.kind === "not_found") {
+    // A limited link on a day when clicks are stopped (Q127). No click insert runs for it, so
+    // set `clicks_stopped` here, after the response, for the note in the admin. One write a
+    // day at most: the statement writes only while the flag is 0 and a limit is reached.
+    if (result.reason === "clicks_stopped" && !found.usage?.marked) {
       ctx.waitUntil(
         Promise.resolve()
-          .then(() => clicks.record(request, env, target))
+          .then(() => markClicksStopped(env.DB, day, limits))
           .catch(() => {}),
       );
     }
-    return found.response;
+    return notFound(env.DB, found.domain, slug, now);
   }
-  // 8. The not-found behavior of the domain.
-  return notFound(env.DB, found.domain, segment);
+  // Step 3: the password form, status 401. No click is recorded for it.
+  if (result.kind === "password") return passwordFormPage(401);
+
+  // Step 7: record the click after the response is made, for the redirect and for the
+  // preview page and the two Safe Browsing pages. The response needs only the lookup query. The click function starts in a
+  // later microtask, never throws, and never logs. HEAD records no click (Q50).
+  if (request.method === "GET") {
+    const target = {
+      domainId: found.domain.id,
+      linkId: link.id,
+      limited: result.limited,
+      variant: result.variant,
+    };
+    ctx.waitUntil(
+      Promise.resolve()
+        .then(() => clicks.record(request, env, target))
+        .catch(() => {}),
+    );
+  }
+  if (result.kind === "redirect") {
+    return redirectResponse(result.location, result.status, result.noStore);
+  }
+  if (result.kind === "unsafe") return unsafePage(result.location, result.threat);
+  if (result.kind === "unchecked") return uncheckedPage(result.location);
+  if (result.kind === "stale") return notRecentPage(result.location);
+  return previewPage(result.location);
+}
+
+/**
+ * A `POST` on a link: the password form (docs/plan-phase-4.md, "Link password"). The lookup is
+ * the query of the redirect. No link, and a link that would not redirect, get the not-found
+ * behavior of the domain. A link without a password gets `405`, as before Phase 4. Else the
+ * check of src/routes/link-pages.ts. An unknown host gets the plain 404 (spec section 5).
+ */
+async function linkPost(info: RequestInfo, segment: string, rest: string): Promise<Response> {
+  const { request, env, hostname, url, clicks } = info;
+  const { slug, tilde } = tildeSlug(segment);
+  if (slugProblem(slug) !== null) {
+    return (await findDomainByHostname(env.DB, hostname))
+      ? methodNotAllowed("GET, HEAD")
+      : plainNotFound();
+  }
+  const now = clicks.now();
+  const limits = clickLimits(readConfig(env));
+  const found = await lookupRedirect(env.DB, hostname, slug, dayOf(now), clicksCanStop(limits));
+  if (found.kind === "unknown_host") return plainNotFound();
+  if (found.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
+  const post = resolvePost(found.link, { now, rest, limits, usage: found.usage });
+  if (post.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
+  if (post.kind === "no_password") return methodNotAllowed("GET, HEAD");
+  const path: LinkPath = { slug, tilde, rest, search: url.search };
+  return passwordPost(request, env, url, found.domain.id, found.link.id, path, now);
 }

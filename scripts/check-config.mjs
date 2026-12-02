@@ -2,6 +2,7 @@
 // wrangler.jsonc still has a placeholder value that would make the deploy fail.
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { CRONS } from "../shared/crons.mjs";
 import { varProblem } from "./cf.mjs";
 import { parseJsonc } from "./jsonc.mjs";
 import { limitsLine, limitWarnings } from "./lib/limits.mjs";
@@ -12,6 +13,7 @@ import { limitsLine, limitWarnings } from "./lib/limits.mjs";
  */
 const CHECKED_VARS = [
   "UNIQUE_VISITORS",
+  "LINK_HEALTH",
   "RAW_CLICK_RETENTION_DAYS",
   "D1_WRITE_BUDGET",
   "MAX_CLICKS_PER_DAY",
@@ -42,6 +44,15 @@ export function checkConfig(config) {
       'compatibility_flags must have "global_fetch_strictly_public". Webhook requests need it. Add `"compatibility_flags": ["global_fetch_strictly_public"],` after compatibility_date. See docs/setup.md, "Update".',
     );
   }
+  // The Worker starts a run only for these two exact expressions (src/cron/index.ts). A merge
+  // of `git pull` can keep the old list with one trigger, and then the checks run never runs.
+  const crons = Array.isArray(config.triggers?.crons) ? config.triggers.crons : [];
+  const missing = CRONS.filter((c) => !crons.includes(c));
+  if (missing.length > 0) {
+    problems.push(
+      `triggers.crons must have both "${CRONS[0]}" (the daily job) and "${CRONS[1]}" (the checks run). Missing: ${missing.map((c) => `"${c}"`).join(", ")}. Set it to \`"triggers": { "crons": ["${CRONS[0]}", "${CRONS[1]}"] },\`. See docs/setup.md, "Update".`,
+    );
+  }
   return problems;
 }
 
@@ -69,15 +80,14 @@ export function configWarnings(config) {
     const value = config.vars?.[name];
     // A missing var has its default, which fits the Workers Free plan.
     if (value === undefined) continue;
-    // The Worker trims the values, and reads UNIQUE_VISITORS without case.
+    // The Worker trims the values, and reads UNIQUE_VISITORS and LINK_HEALTH without case.
     const text = String(value).trim();
-    const problem = varProblem(
-      name,
-      name === "UNIQUE_VISITORS" ? text.toLowerCase() : text,
-      config,
-    );
+    const onOff = name === "UNIQUE_VISITORS" || name === "LINK_HEALTH";
+    const problem = varProblem(name, onOff ? text.toLowerCase() : text, config);
     if (problem) {
-      const fallback = name === "UNIQUE_VISITORS" ? "off" : "its default";
+      // UNIQUE_VISITORS is on only for `on`. LINK_HEALTH is off only for `off`.
+      const fallback =
+        name === "UNIQUE_VISITORS" ? "off" : name === "LINK_HEALTH" ? "on" : "its default";
       warnings.push(
         `vars.${name} (${JSON.stringify(value)}) is not valid, so the Worker uses ${fallback}. ${problem}`,
       );

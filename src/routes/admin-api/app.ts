@@ -3,7 +3,9 @@ import { authRoutes } from "./auth";
 import { inviteRoutes } from "./auth-invite";
 import { passwordRoutes } from "./auth-password";
 import { recoveryRoutes } from "./auth-recovery";
+import { bioRoutes } from "./bio";
 import { cloudflareRoutes } from "./cloudflare";
+import { fathomRoutes } from "./fathom";
 import { importRoutes } from "./import";
 import { createAdminApi } from "./index";
 import { manageRoutes } from "./manage";
@@ -26,6 +28,8 @@ manageRoutes(adminApi);
 // /domains/:domainId route, the report routes too.
 reportRoutes(adminApi);
 cloudflareRoutes(adminApi);
+// The Fathom site and event lists of the owner (Q121).
+fathomRoutes(adminApi);
 userRoutes(adminApi);
 // After manageRoutes(): the import routes are under /domains/:domainId.
 importRoutes(adminApi);
@@ -33,3 +37,5 @@ importRoutes(adminApi);
 templateRoutes(adminApi);
 // After manageRoutes(): webhooks are under /domains/:domainId (owner only).
 webhookRoutes(adminApi);
+// After manageRoutes(): the link-in-bio page is under /domains/:domainId (Q124).
+bioRoutes(adminApi);

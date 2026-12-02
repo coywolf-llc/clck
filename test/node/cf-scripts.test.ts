@@ -12,9 +12,11 @@ import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 // @ts-expect-error plain JavaScript module without types
-import { runCf, typedConfirm, varProblem } from "../../scripts/cf.mjs";
+import { defaultRollbackTarget, runCf, typedConfirm, varProblem } from "../../scripts/cf.mjs";
 // @ts-expect-error plain JavaScript module without types
 import { configWarnings } from "../../scripts/check-config.mjs";
+// @ts-expect-error plain JavaScript module without types
+import { deployArgs } from "../../scripts/deploy-worker.mjs";
 // @ts-expect-error plain JavaScript module without types
 import { parseJsonc } from "../../scripts/jsonc.mjs";
 // @ts-expect-error plain JavaScript module without types
@@ -23,6 +25,13 @@ import * as cfApi from "../../scripts/lib/cf-api.mjs";
 import { createIo } from "../../scripts/lib/io.mjs";
 // @ts-expect-error plain JavaScript module without types
 import * as perms from "../../scripts/lib/permissions.mjs";
+import {
+  LINK_RULES_LEVEL,
+  schemaLevel,
+  tagLevel,
+  versionTag,
+  // @ts-expect-error plain JavaScript module without types
+} from "../../scripts/lib/schema-level.mjs";
 // @ts-expect-error plain JavaScript module without types
 import { isScriptNotFound, secretNames } from "../../scripts/lib/wrangler.mjs";
 // @ts-expect-error plain JavaScript module without types
@@ -564,12 +573,12 @@ describe("npm run cf", () => {
       ).toBe(0);
       return io.out.join("\n");
     };
-    // 50,000 - 5,000 reserved pay for 4,090 clicks at 11 rows. MAX_CLICKS_PER_DAY is 7,500.
+    // 50,000 - 5,000 reserved - 1,125 for password checks pay for 3,988 clicks at 11 rows.
     const low = await set("D1_WRITE_BUDGET", "50000");
-    expect(low).toMatch(/WARNING: .*D1_WRITE_BUDGET \(50000\) pays for 4090 clicks a day/);
-    expect(low).toContain("records at most 4090 clicks a day");
+    expect(low).toMatch(/WARNING: .*D1_WRITE_BUDGET \(50000\) pays for 3988 clicks a day/);
+    expect(low).toContain("records at most 3988 clicks a day");
     // A click limit that the budget pays for: no warning.
-    expect(await set("MAX_CLICKS_PER_DAY", "4000")).not.toContain("WARNING");
+    expect(await set("MAX_CLICKS_PER_DAY", "3900")).not.toContain("WARNING");
     // No click limit with a budget: the budget sets one.
     expect(await set("MAX_CLICKS_PER_DAY", "0")).toMatch(/MAX_CLICKS_PER_DAY is 0 \(no limit\)/);
     // A budget at or under the reserve: no click is recorded.
@@ -752,37 +761,226 @@ describe("npm run cf", () => {
     ).toBe(0);
   });
 
+  const VERSION = "0f1e2d3c-aaaa-bbbb-cccc-0123456789ab";
+  const OLDER = "11111111-aaaa-bbbb-cccc-0123456789ab";
+
+  /** A fake wrangler: `versions view` answers with the tag of the version, as wrangler prints it. */
+  function versionsSpawn(tags: Record<string, string | null>, deployments: unknown = []) {
+    return fakeSpawn((c) => {
+      if (c.args[1] === "versions" && c.args[2] === "view") {
+        const id = c.args[3] as string;
+        if (!(id in tags)) return { code: 1, stdout: "" };
+        const tag = tags[id];
+        return {
+          stdout: JSON.stringify(
+            { id, number: 7, annotations: tag === null ? {} : { "workers/tag": tag } },
+            null,
+            2,
+          ),
+        };
+      }
+      if (c.args[1] === "deployments") return { stdout: JSON.stringify(deployments, null, 2) };
+      return {};
+    });
+  }
+
   it("runs wrangler for versions and rollback, with the token in the env only", async () => {
-    const { spawn, calls } = fakeSpawn();
+    const { spawn, calls } = versionsSpawn({ [VERSION]: "clck-schema-0017" });
     const { io } = fakeIo();
     expect(await runCf(["versions", "list"], deps({ fetch: base().fetch, spawn, io }))).toBe(0);
     // A rollback needs "rollback" typed. --yes is not enough.
     const refused = fakeIo([], false);
     expect(
       await runCf(
-        ["rollback", "0f1e2d3c-aaaa-bbbb-cccc-0123456789ab", "--yes"],
+        ["rollback", VERSION, "--yes"],
         deps({ fetch: base().fetch, spawn, io: refused.io }),
       ),
     ).toBe(1);
     expect(refused.out.join("\n")).toContain("also its secrets and variables");
+    expect(refused.out.join("\n")).toContain("ignores every rule of a link that it does not know");
     expect(refused.out.join("\n")).toContain("--confirm rollback");
     const wrong = fakeIo(["yes"], true);
     expect(await runCf(["rollback"], deps({ fetch: base().fetch, spawn, io: wrong.io }))).toBe(1);
     expect(calls.map((c) => c.args)).toEqual([["wrangler", "versions", "list"]]);
+    // A version with the mark of the link rules needs no more than "rollback".
+    const marked = fakeIo();
     expect(
       await runCf(
-        ["rollback", "0f1e2d3c-aaaa-bbbb-cccc-0123456789ab", "--confirm", "rollback"],
-        deps({ fetch: base().fetch, spawn, io }),
+        ["rollback", VERSION, "--confirm", "rollback"],
+        deps({ fetch: base().fetch, spawn, io: marked.io }),
       ),
     ).toBe(0);
+    expect(marked.out.join("\n")).toContain("clck-schema-0017: it knows the link rules");
+    expect(marked.out.join("\n")).not.toContain("turn off link rules");
     expect(await runCf(["rollback", "x; rm -rf /"], deps({ fetch: base().fetch, spawn, io }))).toBe(
       1,
     );
     expect(calls.map((c) => c.args)).toEqual([
       ["wrangler", "versions", "list"],
-      ["wrangler", "rollback", "0f1e2d3c-aaaa-bbbb-cccc-0123456789ab"],
+      ["wrangler", "versions", "view", VERSION, "--json"],
+      ["wrangler", "rollback", VERSION],
     ]);
     for (const c of calls) expect(c.args.join(" ")).not.toContain(SETUP);
+  });
+
+  it("refuses a rollback to a version from before the link rules, or without a mark, unless the exact phrase is typed (review F1)", async () => {
+    const rolledBack = (calls: SpawnCall[]) => calls.filter((c) => c.args[1] === "rollback");
+    for (const tag of ["clck-schema-0010", null, "v1", "clck-schema-17", "clck-schema-0000"]) {
+      // "rollback" alone, --yes, an empty text, and another text never confirm.
+      for (const extra of [
+        [],
+        ["--yes"],
+        ["--confirm", ""],
+        ["--confirm", "turn off"],
+        ["--confirm", "Turn Off Link Rules"],
+        ["--confirm", "yes"],
+      ]) {
+        const { spawn, calls } = versionsSpawn({ [VERSION]: tag });
+        const { io, out } = fakeIo([], false);
+        expect(
+          await runCf(
+            ["rollback", VERSION, "--confirm", "rollback", ...extra],
+            deps({ fetch: base().fetch, spawn, io }),
+          ),
+          `${tag} ${extra.join(" ")}`,
+        ).toBe(1);
+        expect(rolledBack(calls)).toEqual([]);
+        const text = out.join("\n");
+        expect(text).toContain("redirect without the password form");
+        expect(text).toContain("expired links and links at their click limit redirect again");
+        expect(text).toContain("redirect without the warning page");
+        expect(text).toContain("The daily job also runs twice a day");
+        expect(text).toContain(tag === "clck-schema-0010" ? "clck-schema-0010" : "no schema mark");
+      }
+      // Typed on a terminal: the wrong text, an empty line, then the phrase.
+      for (const typed of ["rollback", "", "y"]) {
+        const { spawn, calls } = versionsSpawn({ [VERSION]: tag });
+        const { io } = fakeIo(["rollback", typed], true);
+        expect(await runCf(["rollback", VERSION], deps({ fetch: base().fetch, spawn, io }))).toBe(
+          1,
+        );
+        expect(rolledBack(calls)).toEqual([]);
+      }
+      const typed = versionsSpawn({ [VERSION]: tag });
+      const terminal = fakeIo(["rollback", "turn off link rules"], true);
+      expect(
+        await runCf(
+          ["rollback", VERSION],
+          deps({ fetch: base().fetch, spawn: typed.spawn, io: terminal.io }),
+        ),
+      ).toBe(0);
+      expect(rolledBack(typed.calls).map((c) => c.args)).toEqual([
+        ["wrangler", "rollback", VERSION],
+      ]);
+      // Without a terminal: both confirms.
+      const flags = versionsSpawn({ [VERSION]: tag });
+      expect(
+        await runCf(
+          [
+            "rollback",
+            VERSION,
+            "--confirm",
+            "rollback",
+            "--confirm",
+            "turn off link rules",
+            "--yes",
+          ],
+          deps({ fetch: base().fetch, spawn: flags.spawn, io: fakeIo().io }),
+        ),
+      ).toBe(0);
+      expect(rolledBack(flags.calls)).toHaveLength(1);
+    }
+  });
+
+  it("reads the mark of the version that a rollback without an ID goes back to, and passes that ID (review F1)", async () => {
+    const deployments = [
+      { created_on: "2026-12-01T10:00:00Z", versions: [{ version_id: OLDER, percentage: 100 }] },
+      { created_on: "2026-12-02T10:00:00Z", versions: [{ version_id: VERSION, percentage: 100 }] },
+      {
+        created_on: "2026-11-01T10:00:00Z",
+        versions: [{ version_id: "22222222-aaaa", percentage: 100 }],
+      },
+    ];
+    expect(defaultRollbackTarget(deployments)).toBe(OLDER);
+    expect(defaultRollbackTarget([deployments[1]])).toBeNull();
+    expect(defaultRollbackTarget("no")).toBeNull();
+    const { spawn, calls } = versionsSpawn({ [OLDER]: null }, deployments);
+    const refused = fakeIo([], false);
+    expect(
+      await runCf(
+        ["rollback", "--confirm", "rollback"],
+        deps({ fetch: base().fetch, spawn, io: refused.io }),
+      ),
+    ).toBe(1);
+    expect(refused.out.join("\n")).toContain(`The version before the current one is ${OLDER}.`);
+    expect(calls.map((c) => c.args)).toEqual([
+      ["wrangler", "deployments", "list", "--json"],
+      ["wrangler", "versions", "view", OLDER, "--json"],
+    ]);
+    expect(
+      await runCf(
+        ["rollback", "--confirm", "rollback", "--confirm", "turn off link rules"],
+        deps({ fetch: base().fetch, spawn, io: fakeIo().io }),
+      ),
+    ).toBe(0);
+    expect(calls.at(-1)?.args).toEqual(["wrangler", "rollback", OLDER]);
+    // No earlier deployment, or a version that cannot be read: nothing changes.
+    const none = versionsSpawn({}, [deployments[1]]);
+    expect(
+      await runCf(
+        ["rollback", "--confirm", "rollback", "--confirm", "turn off link rules"],
+        deps({ fetch: base().fetch, spawn: none.spawn, io: fakeIo().io }),
+      ),
+    ).toBe(1);
+    const unknown = versionsSpawn({});
+    expect(
+      await runCf(
+        ["rollback", VERSION, "--confirm", "rollback", "--confirm", "turn off link rules"],
+        deps({ fetch: base().fetch, spawn: unknown.spawn, io: fakeIo().io }),
+      ),
+    ).toBe(1);
+    expect(unknown.calls.some((c) => c.args[1] === "rollback")).toBe(false);
+  });
+
+  it("marks each deployed version with the schema level of its migrations (review F1)", () => {
+    const names = readdirSync("migrations");
+    const last = Math.max(...names.map((n) => Number(n.slice(0, 4))));
+    expect(schemaLevel("migrations")).toBe(last);
+    expect(last).toBeGreaterThanOrEqual(17);
+    expect(deployArgs("migrations")).toEqual(["deploy", "--tag", versionTag(last)]);
+    expect(deployArgs("migrations", ["--dry-run"])).toEqual([
+      "deploy",
+      "--tag",
+      versionTag(last),
+      "--dry-run",
+    ]);
+    expect(() => deployArgs("migrations", ["--tag", "mine"])).toThrow(/sets the tag/);
+    expect(() => deployArgs("migrations", ["--message=x"])).toThrow(/sets the tag/);
+    expect(versionTag(17)).toBe("clck-schema-0017");
+    expect(tagLevel("clck-schema-0017")).toBe(17);
+    expect(tagLevel(versionTag(LINK_RULES_LEVEL))).toBe(11);
+    for (const bad of [
+      undefined,
+      null,
+      "",
+      "clck-schema-17",
+      "clck-schema-00170",
+      "x-clck-schema-0017",
+      "clck-schema-0000",
+      17,
+    ]) {
+      expect(tagLevel(bad)).toBeNull();
+    }
+    expect(schemaLevel("x", () => ["readme.md", "0002_b.sql", "0010_c.sql", "0003.sql"])).toBe(10);
+    expect(schemaLevel("x", () => [])).toBeNull();
+    // The link rules start with the migration of that name.
+    expect(names.find((n) => n.startsWith("0011_"))).toBe("0011_link_rules.sql");
+    // npm run deploy ends with the step that sets the tag, after the migrations.
+    const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+    expect(pkg.scripts.deploy).toMatch(
+      /npm run db:migrate:remote && node scripts\/deploy-worker\.mjs$/,
+    );
+    expect(pkg.scripts.deploy).not.toMatch(/wrangler deploy/);
   });
 
   it("needs CLOUDFLARE_API_TOKEN", async () => {

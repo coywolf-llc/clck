@@ -2,6 +2,11 @@ import { env } from "cloudflare:test";
 
 /** Tables in an order that respects foreign keys when rows are deleted. */
 export const TABLES = [
+  // Phase 4 bio pages: the items refer to the pages and to links, the pages to users and
+  // domains. Fathom numbers have no foreign keys.
+  "bio_items",
+  "bio_pages",
+  "fathom_daily",
   // Phase 2 click and report tables. They have no foreign keys (Q68).
   "clicks",
   "salts",
@@ -137,14 +142,24 @@ export async function seedLink(
     utm_extra: string;
     deleted_at: number;
     external_key: string;
+    /* The redirect rules of Phase 4. */
+    expires_at: number | null;
+    max_clicks: number | null;
+    counted_clicks: number;
+    path_passthrough: 0 | 1;
+    targeting: string | null;
+    password_hash: string | null;
+    preview: 0 | 1;
   }> = {},
 ): Promise<number> {
   const now = Date.now();
   const [inserted] = await env.DB.batch<{ id: number }>([
     env.DB.prepare(
       `INSERT INTO links (domain_id, slug, destination, status_code, query_mode, utm_source,
-         utm_medium, utm_campaign, utm_extra, deleted_at, external_key, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+         utm_medium, utm_campaign, utm_extra, deleted_at, external_key, created_at, updated_at,
+         expires_at, max_clicks, counted_clicks, path_passthrough, targeting, password_hash,
+         preview)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     ).bind(
       domainId,
       slug,
@@ -159,6 +174,13 @@ export async function seedLink(
       extra.external_key ?? null,
       now,
       now,
+      extra.expires_at ?? null,
+      extra.max_clicks ?? null,
+      extra.counted_clicks ?? 0,
+      extra.path_passthrough ?? 0,
+      extra.targeting ?? null,
+      extra.password_hash ?? null,
+      extra.preview ?? 0,
     ),
     env.DB.prepare(
       `INSERT INTO link_totals (domain_id, link_id, sort_clicks)

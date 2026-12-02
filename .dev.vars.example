@@ -7,10 +7,14 @@ SESSION_SECRET=
 # Required. A long random string. Encrypts authenticator secrets and stored tokens. Keep a copy.
 ENCRYPTION_KEY=
 
-# Optional. Fathom API token with read access. Enables Fathom funnel reports.
+# Optional. A Fathom API token with "Read some sites" access, for only the Fathom sites of your
+# domains. Never "Full access" or "Manage some sites". Enables the Fathom numbers in the
+# reports. See "Fathom" in docs/setup.md.
 FATHOM_API_TOKEN=
 
-# Optional. Google Safe Browsing API key. Checks destinations when a link is made.
+# Optional. A Google Safe Browsing API key, for non-commercial installs only (Google's terms).
+# Checks link destinations when a link is made or changed, and again in the checks run. Read
+# "Safe Browsing" in docs/setup.md before you set it.
 SAFE_BROWSING_API_KEY=
 
 # Optional. A Cloudflare admin token for the Cloudflare screen in the admin. It needs zone

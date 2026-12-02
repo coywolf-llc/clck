@@ -4,8 +4,8 @@ import { normalizeUtm } from "../../shared/utm";
 import { CASE_CHANNELS, CHANNEL_LINK_CASES } from "../../test/fixtures/channel-links";
 import { ApiError, clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
-import { budgetText, previewLinks } from "../src/links";
-import { goTo, ME, mockApi } from "./helpers";
+import { budgetText, healthBadge, previewLinks, safetyBadge } from "../src/links";
+import { goTo, liveRegionText, ME, mockApi } from "./helpers";
 
 const NOW = "2026-12-01T00:00:00.000Z";
 const CHANNELS = CASE_CHANNELS.map((c, i) => ({ ...c, position: i, created_at: NOW }));
@@ -426,5 +426,776 @@ describe("budget text", () => {
     expect(budgetText(at, now)).toContain("in about 2 hours");
     const none = new ApiError(429, "budget_reached", "x");
     expect(budgetText(none, Date.parse("2026-12-01T23:50:00Z"))).toContain("in about 1 hour.");
+  });
+});
+
+describe("redirect rules of a new link (Task 6)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links/new");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("sends no rule that was not set, and the status code and query mode always", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await waitFor(() => expect(posted(calls)).toBeTruthy());
+    const body = posted(calls) as Record<string, unknown>;
+    expect(body.status_code).toBe(301);
+    expect(body.query_mode).toBe("pass");
+    for (const key of [
+      "expires_at",
+      "max_clicks",
+      "password",
+      "preview",
+      "path_passthrough",
+      "targeting",
+    ]) {
+      expect(body, key).not.toHaveProperty(key);
+    }
+  });
+
+  it("saves the status code, the query string, preview, and path passthrough", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await fillBasics(null);
+    const statuses = screen.getByRole("group", { name: "Status code" });
+    expect(
+      within(statuses)
+        .getAllByRole("radio")
+        .map((r) => r.closest("label")?.textContent),
+    ).toEqual([
+      "301Permanent",
+      "302Temporary",
+      "307Temporary, keeps the request method",
+      "308Permanent, keeps the request method",
+    ]);
+    fireEvent.click(within(statuses).getByLabelText(/^308/));
+    fireEvent.click(screen.getByLabelText("Drop"));
+    fireEvent.click(screen.getByLabelText("Preview page (~)"));
+    fireEvent.click(screen.getByLabelText("Path passthrough"));
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await waitFor(() => expect(posted(calls)).toBeTruthy());
+    expect(posted(calls)).toMatchObject({
+      status_code: 308,
+      query_mode: "drop",
+      preview: true,
+      path_passthrough: true,
+    });
+  });
+
+  it("sends the expiry in UTC, read in the browser's time zone, and shows it in UTC", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByLabelText("On a date"));
+    const input = (await screen.findByLabelText("Expires on")) as HTMLInputElement;
+    expect(input.type).toBe("datetime-local");
+    expect(document.getElementById("expires-at-hint")?.textContent).toContain(
+      Intl.DateTimeFormat().resolvedOptions().timeZone,
+    );
+    fireEvent.input(input, { target: { value: "2099-01-31T23:59" } });
+    const utc = new Date(2099, 0, 31, 23, 59).toISOString();
+    expect(utc.endsWith("Z")).toBe(true);
+    const shown = document.getElementById("expires-at-utc")?.textContent ?? "";
+    expect(shown).toMatch(/^In UTC: [A-Z][a-z]{2} \d{1,2}, 2099, \d{2}:\d{2} UTC\./);
+    expect(input.getAttribute("aria-describedby")).toBe("expires-at-hint expires-at-utc");
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await waitFor(() => expect(posted(calls)).toBeTruthy());
+    expect((posted(calls) as Record<string, unknown>).expires_at).toBe(utc);
+  });
+
+  it("refuses an expiry in the past and an empty one before it sends", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByLabelText("On a date"));
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    expect(
+      await screen.findAllByText("Choose the date and time when the link expires."),
+    ).toHaveLength(2);
+    fireEvent.input(screen.getByLabelText("Expires on"), {
+      target: { value: "2020-01-01T10:00" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    expect(
+      await screen.findAllByText("The expiry must be at least 1 minute in the future."),
+    ).toHaveLength(2);
+    expect(screen.getByLabelText("Expires on").getAttribute("aria-invalid")).toBe("true");
+    expect(posted(calls)).toBeUndefined();
+  });
+
+  it("saves a click limit, with the note on small limits", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByLabelText("After a number of clicks"));
+    const input = await screen.findByLabelText("Click limit");
+    expect(input.getAttribute("inputmode")).toBe("numeric");
+    expect(document.getElementById("max-clicks-note")?.textContent).toBe(
+      "Small limits are approximate: requests at the same moment can pass the limit. Bots and link previews do not get the destination of a link with a click limit. When the click limit of the day or the write budget is reached, this link stops until 00:00 UTC.",
+    );
+    expect(input.getAttribute("aria-describedby")).toContain("max-clicks-note");
+    fireEvent.input(input, { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    expect(
+      await screen.findAllByText("The click limit is a whole number from 1 to 1,000,000,000."),
+    ).toHaveLength(2);
+    fireEvent.input(input, { target: { value: "1,000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await waitFor(() => expect(posted(calls)).toBeTruthy());
+    const body = posted(calls) as Record<string, unknown>;
+    expect(body.max_clicks).toBe(1000);
+    expect(body).not.toHaveProperty("expires_at");
+  });
+
+  it("takes a new password with Show, autocomplete new-password, and the Free plan note", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByLabelText("Password"));
+    const input = (await screen.findByLabelText("Link password")) as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    expect(input.type).toBe("password");
+    expect(input.getAttribute("autocomplete")).toBe("new-password");
+    const show = screen.getByRole("button", { name: "Show password" });
+    expect(show.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.input(input, { target: { value: "too short" } });
+    fireEvent.click(show);
+    expect(show.getAttribute("aria-pressed")).toBe("true");
+    const shown = screen.getByLabelText("Link password") as HTMLInputElement;
+    expect(shown.type).toBe("text");
+    expect(shown.value).toBe("too short");
+    expect(
+      screen.getByText(/Cloudflare can refuse some password checks because of CPU time/),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/We recommend the Workers Paid plan for links with a password/),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    expect(await screen.findAllByText("Link password: Use at least 12 characters.")).toHaveLength(
+      2,
+    );
+    expect(posted(calls)).toBeUndefined();
+    fireEvent.input(shown, { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await waitFor(() => expect(posted(calls)).toBeTruthy());
+    expect((posted(calls) as Record<string, unknown>).password).toBe("correct horse battery");
+    // The password is in no live region of the page.
+    expect(document.querySelector('[role="status"]')?.textContent ?? "").not.toContain(
+      "correct horse",
+    );
+  });
+
+  it("has no Free plan note with the Paid plan values", async () => {
+    mockApi(routes({ "GET /me": () => ({ body: { ...ME, freePlanValues: false } }) }));
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByLabelText("Password"));
+    await screen.findByLabelText("Link password");
+    expect(screen.queryByText(/Cloudflare can refuse some password checks/)).toBeNull();
+  });
+
+  it("saves targeting rules and a split", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByRole("button", { name: "Add targeting rule (country, device)" }));
+    const rule = await screen.findByRole("group", { name: /^Rule 1/ });
+    fireEvent.input(within(rule).getByLabelText("Countries"), { target: { value: "de, at" } });
+    fireEvent.click(within(rule).getByLabelText("Mobile"));
+    fireEvent.input(within(rule).getByLabelText("Destination"), {
+      target: { value: "https://example.com/de" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add A/B split" }));
+    const variant = await screen.findByRole("group", { name: /^Variant 2/ });
+    fireEvent.input(within(variant).getByLabelText("Destination"), {
+      target: { value: "https://example.com/b" },
+    });
+    fireEvent.input(within(variant).getByLabelText("Weight"), { target: { value: "30" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await waitFor(() => expect(posted(calls)).toBeTruthy());
+    const t = (posted(calls) as { targeting: { rules: unknown[]; split: unknown[] } }).targeting;
+    expect(t.rules).toEqual([
+      {
+        id: expect.stringMatching(/^r[a-z0-9]{3}$/),
+        countries: ["DE", "AT"],
+        devices: ["mobile"],
+        destination: "https://example.com/de",
+      },
+    ]);
+    expect(t.split).toEqual([
+      { id: expect.stringMatching(/^v[a-z0-9]{3}$/), weight: 50, destination: null },
+      {
+        id: expect.stringMatching(/^v[a-z0-9]{3}$/),
+        weight: 30,
+        destination: "https://example.com/b",
+      },
+    ]);
+  });
+
+  it("names a bad rule in the error summary and at its field, and sends nothing", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await fillBasics(null);
+    const add = screen.getByRole("button", { name: "Add targeting rule (country, device)" });
+    for (const countries of ["DE", "FR", "Germany"]) {
+      fireEvent.click(add);
+      const n = document.querySelectorAll(".rule-item").length;
+      const rule = await screen.findByRole("group", { name: new RegExp(`^Rule ${n}`) });
+      fireEvent.input(within(rule).getByLabelText("Countries"), { target: { value: countries } });
+      fireEvent.input(within(rule).getByLabelText("Destination"), {
+        target: { value: "https://example.com/x" },
+      });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    const summary = await screen.findByRole("heading", { name: "There is a problem" });
+    const item = within(summary.parentElement as HTMLElement).getByRole("link", {
+      name: "Rule 3: a country is a two-letter code, for example DE.",
+    });
+    expect(item.getAttribute("href")).toBe("#rule-2-countries");
+    fireEvent.click(item);
+    expect(document.activeElement?.id).toBe("rule-2-countries");
+    const field = document.getElementById("rule-2-countries") as HTMLInputElement;
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(document.getElementById("rule-2-countries-error")?.textContent).toContain("Rule 3");
+    expect(posted(calls)).toBeUndefined();
+
+    // A rule without a destination names the rule too.
+    fireEvent.input(field, { target: { value: "DE" } });
+    fireEvent.input(document.getElementById("rule-0-destination") as HTMLInputElement, {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    expect(await screen.findAllByText("Rule 1: Type a destination URL.")).toHaveLength(2);
+  });
+
+  it("shows an error of the server at the field that it names", async () => {
+    mockApi(
+      routes({
+        "POST /domains/1/links": () => ({
+          status: 400,
+          body: {
+            error: {
+              code: "invalid_targeting",
+              field: "targeting.rules.1.countries.0",
+              message: "Rule 2: a country is a two-letter code, for example DE.",
+            },
+          },
+        }),
+      }),
+    );
+    render(<App />);
+    await fillBasics(null);
+    const add = screen.getByRole("button", { name: "Add targeting rule (country, device)" });
+    for (const n of [1, 2]) {
+      fireEvent.click(add);
+      const rule = await screen.findByRole("group", { name: new RegExp(`^Rule ${n}`) });
+      fireEvent.input(within(rule).getByLabelText("Countries"), { target: { value: "DE" } });
+      fireEvent.input(within(rule).getByLabelText("Destination"), {
+        target: { value: "https://example.com/x" },
+      });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    const summary = await screen.findByRole("heading", { name: "There is a problem" });
+    expect(
+      within(summary.parentElement as HTMLElement)
+        .getByRole("link")
+        .getAttribute("href"),
+    ).toBe("#rule-1-countries");
+    expect(document.getElementById("rule-1-countries")?.getAttribute("aria-invalid")).toBe("true");
+  });
+});
+
+describe("redirect rules of a link that exists (Task 6)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links/10");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  const LIMITED = link(10, "launch", {
+    expires_at: "2099-01-31T23:59:00.000Z",
+    max_clicks: 100,
+    counted_clicks: 37,
+    has_password: true,
+    preview: false,
+    path_passthrough: true,
+    targeting: {
+      rules: [{ id: "de", countries: ["DE"], devices: [], destination: "https://example.com/de" }],
+      split: [],
+    },
+    active: true,
+    inactive_reason: null,
+  });
+
+  function editRoutes(
+    linkValue: Record<string, unknown>,
+    lock: unknown,
+    extra: Record<string, Parameters<typeof mockApi>[0][string]> = {},
+  ) {
+    return {
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links/10": () => ({
+        body: { link: linkValue, group: null, password_lock: lock },
+      }),
+      "PATCH /domains/1/links/10": () => ({ body: { link: linkValue } }),
+      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
+      ...extra,
+    };
+  }
+
+  const patched = (calls: { method: string; body: unknown }[]) =>
+    calls.find((c) => c.method === "PATCH")?.body as Record<string, unknown> | undefined;
+
+  it("shows a link with a date and a limit, and sends no rule that did not change", async () => {
+    const { calls } = mockApi(
+      editRoutes(LIMITED, { locked_until: null, fails: 2, daily_limit: false }),
+    );
+    render(<App />);
+    const both = (await screen.findByLabelText(
+      "On a date or after a number of clicks",
+    )) as HTMLInputElement;
+    expect(both.checked).toBe(true);
+    expect((screen.getByLabelText("Expires on") as HTMLInputElement).value).toBe(
+      localInput("2099-01-31T23:59:00.000Z"),
+    );
+    expect((screen.getByLabelText("Click limit") as HTMLInputElement).value).toBe("100");
+    expect(
+      screen.getByText("37 of 100 clicks are counted. A new limit keeps this count."),
+    ).toBeTruthy();
+    expect(screen.getByText("A password is set. It is never shown.")).toBeTruthy();
+    expect(screen.queryByLabelText("Link password")).toBeNull();
+    expect(screen.getByText(/2 wrong passwords in a row/)).toBeTruthy();
+    expect((screen.getByLabelText("Path passthrough") as HTMLInputElement).checked).toBe(true);
+    expect(
+      (
+        within(screen.getByRole("group", { name: /^Rule 1/ })).getByLabelText(
+          "Countries",
+        ) as HTMLInputElement
+      ).value,
+    ).toBe("DE");
+    fireEvent.click(screen.getByRole("button", { name: "Save link" }));
+    await waitFor(() => expect(patched(calls)).toBeTruthy());
+    const body = patched(calls) as Record<string, unknown>;
+    for (const key of [
+      "expires_at",
+      "max_clicks",
+      "password",
+      "preview",
+      "path_passthrough",
+      "targeting",
+    ]) {
+      expect(body, key).not.toHaveProperty(key);
+    }
+  });
+
+  it("removes rules with null, and changes the limit and the password", async () => {
+    const { calls } = mockApi(
+      editRoutes(LIMITED, { locked_until: null, fails: 0, daily_limit: false }),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByLabelText("After a number of clicks"));
+    fireEvent.input(screen.getByLabelText("Click limit"), { target: { value: "200" } });
+    fireEvent.click(screen.getByLabelText("Path passthrough"));
+    fireEvent.click(screen.getByRole("button", { name: "Remove rule 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    const input = await screen.findByLabelText("Link password");
+    fireEvent.input(input, { target: { value: "a brand new password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save link" }));
+    await waitFor(() => expect(patched(calls)).toBeTruthy());
+    expect(patched(calls)).toMatchObject({
+      expires_at: null,
+      max_clicks: 200,
+      password: "a brand new password",
+      path_passthrough: false,
+      targeting: null,
+    });
+  });
+
+  it("removes the password with Remove password", async () => {
+    const { calls } = mockApi(editRoutes(LIMITED, null));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove password" }));
+    await waitFor(() => expect(document.activeElement?.id).toBe("rule-password"));
+    expect((screen.getByLabelText("Password") as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText(/The password is removed when you save/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save link" }));
+    await waitFor(() => expect(patched(calls)).toBeTruthy());
+    expect((patched(calls) as Record<string, unknown>).password).toBeNull();
+  });
+
+  it("shows the lock and unlocks the password form with Unlock now", async () => {
+    const until = "2026-12-02T14:05:00.000Z";
+    const { calls } = mockApi(
+      editRoutes(
+        LIMITED,
+        { locked_until: until, fails: 5, daily_limit: false },
+        {
+          "POST /domains/1/links/10/unlock": () => ({
+            body: {
+              link: LIMITED,
+              password_lock: { locked_until: null, fails: 0, daily_limit: false },
+            },
+          }),
+        },
+      ),
+    );
+    render(<App />);
+    expect(await screen.findByText(/The password form is locked/)).toBeTruthy();
+    expect(screen.getByText(/until Dec 2, 14:05 UTC, after 5 wrong passwords/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Unlock now" }));
+    const done = await screen.findByText(
+      "The password form is unlocked. Visitors can type the password again.",
+    );
+    await waitFor(() => expect(document.activeElement).toBe(done));
+    const post = calls.find((c) => c.path === "/domains/1/links/10/unlock");
+    expect(post?.method).toBe("POST");
+    expect(post?.body).toEqual({});
+    // Unlock is its own request: the link is not saved.
+    expect(patched(calls)).toBeUndefined();
+  });
+
+  it("says when the password form is locked for the rest of the day (review S1)", async () => {
+    mockApi(
+      editRoutes(LIMITED, {
+        locked_until: "2026-12-03T00:00:00.000Z",
+        fails: 2,
+        daily_limit: true,
+      }),
+    );
+    render(<App />);
+    expect(await screen.findByText(/The password form is locked/)).toBeTruthy();
+    expect(
+      // The day of the count is the UTC day, as the end of the lock: never "today".
+      screen.getByText(
+        /until Dec 3, 00:00 UTC, after 100 tries since 00:00 UTC that were not the right/,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/wrong passwords in a row/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Unlock now" })).toBeTruthy();
+  });
+
+  it("says that an expired link expired, and keeps its expiry when it is not changed", async () => {
+    const expired = {
+      ...LIMITED,
+      expires_at: "2026-01-31T23:59:00.000Z",
+      max_clicks: null,
+      inactive_reason: "expired",
+      active: false,
+    };
+    const { calls } = mockApi(editRoutes(expired, null));
+    render(<App />);
+    expect(await screen.findByText(/This link expired on Jan 31, 2026, 23:59 UTC\./)).toBeTruthy();
+    expect((screen.getByLabelText("On a date") as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Save link" }));
+    await waitFor(() => expect(patched(calls)).toBeTruthy());
+    expect(patched(calls)).not.toHaveProperty("expires_at");
+  });
+});
+
+/** The value of a datetime-local input for an ISO time, in the time zone of the test. */
+function localInput(iso: string): string {
+  const d = new Date(iso);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+describe("destination checks: link health and Safe Browsing (Task 10)", () => {
+  const AT = "2026-12-01T06:47:00.000Z";
+  const HOUR = 60 * 60_000;
+  const KEY_ME = { ...ME, linkHealth: true, safeBrowsing: true };
+  const CHECKED = link(10, "launch", {
+    expires_at: null,
+    max_clicks: null,
+    counted_clicks: 0,
+    has_password: false,
+    preview: false,
+    path_passthrough: false,
+    targeting: null,
+    active: true,
+    inactive_reason: null,
+    health: { status: "ok", code: 200, hops: 0, reason: null, checked_at: AT },
+    safety: { status: "ok", threat: null, checked_at: AT },
+  });
+
+  function editRoutes(me: unknown, linkValue: Record<string, unknown>, extra = {}) {
+    return {
+      "GET /me": () => ({ body: me }),
+      "GET /domains/1/links/10": () => ({
+        body: { link: linkValue, group: null, password_lock: null },
+      }),
+      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
+      ...extra,
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("words every health status and every Safe Browsing result, never with a color alone", () => {
+    const h = (o: Record<string, unknown>) =>
+      healthBadge({
+        status: null,
+        code: null,
+        hops: null,
+        reason: null,
+        checked_at: null,
+        ...o,
+      } as never);
+    expect(h({})).toEqual({ text: "Link health: not checked yet", tone: "neutral" });
+    expect(h({ status: "ok", code: 200, hops: 0 })).toEqual({
+      text: "200 OK · no redirect chain",
+      tone: "ok",
+    });
+    expect(h({ status: "ok", code: 204, hops: 2 }).text).toBe("204 No Content · 2 redirects");
+    expect(h({ status: "ok", code: 200, hops: 1 }).text).toBe("200 OK · 1 redirect");
+    expect(h({ status: "failing", code: 404, hops: 0 })).toEqual({
+      text: "Failing: 404 Not Found (one failed check)",
+      tone: "warn",
+    });
+    expect(h({ status: "broken", code: 410 })).toEqual({ text: "Broken: 410 Gone", tone: "warn" });
+    expect(h({ status: "broken", reason: "timeout" }).text).toBe(
+      "Broken: no answer within 5 seconds",
+    );
+    expect(h({ status: "unknown", code: 403 }).text).toBe("Health unknown: 403 Forbidden");
+    expect(h({ status: "unknown", reason: "own_host" }).text).toBe(
+      "Health unknown: a host of this install",
+    );
+    expect(h({ status: "unknown", code: 599 }).text).toBe("Health unknown: 599");
+
+    const now = Date.parse(AT);
+    const sb = (o: Record<string, unknown>) =>
+      safetyBadge({ status: null, threat: null, checked_at: null, ...o } as never, now);
+    expect(sb({})).toEqual({ text: "Safe Browsing: not checked yet", tone: "neutral" });
+    expect(sb({ status: "ok", checked_at: AT })).toEqual({
+      text: "Safe Browsing: no match",
+      tone: "ok",
+    });
+    const later = new Date(now + HOUR).toISOString();
+    expect(sb({ status: "flagged", threat: "SOCIAL_ENGINEERING", valid_until: later })).toEqual({
+      text: "Safe Browsing: may be unsafe (suspected phishing (social engineering))",
+      tone: "danger",
+    });
+    // Google's answer is no longer valid, or the flag has no validity: no threat type.
+    for (const validUntil of [new Date(now).toISOString(), null, undefined, "nonsense"]) {
+      expect(
+        sb({ status: "flagged", threat: "SOCIAL_ENGINEERING", valid_until: validUntil }),
+      ).toEqual({
+        text: "Safe Browsing: flagged at the last check, a new check is due",
+        tone: "warn",
+      });
+    }
+    const young = new Date(now - 23 * HOUR).toISOString();
+    const old = new Date(now - 25 * HOUR).toISOString();
+    expect(sb({ status: "pending", checked_at: young }).text).toBe(
+      "Safe Browsing: not checked yet",
+    );
+    expect(sb({ status: "pending", checked_at: old })).toEqual({
+      text: "Safe Browsing: not checked for more than 24 hours",
+      tone: "warn",
+    });
+    // Never "safe" or "clean".
+    for (const b of [sb({ status: "ok" }), sb({})]) expect(b.text).not.toMatch(/clean|: safe/i);
+  });
+
+  it("shows the stored results under the destination, with their times, and queues a check", async () => {
+    goTo("/admin/links/10");
+    const { calls } = mockApi(
+      editRoutes(KEY_ME, CHECKED, {
+        "POST /domains/1/links/10/check": () => ({
+          body: { queued: true, health: true, safety: true },
+        }),
+      }),
+    );
+    render(<App />);
+    const list = await screen.findByRole("list", { name: "Destination checks" });
+    expect([...list.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "200 OK · no redirect chain",
+      "Safe Browsing: no match",
+    ]);
+    expect(
+      screen.getByText(
+        "Link health checked Dec 1, 06:47 UTC. Safe Browsing checked Dec 1, 06:47 UTC.",
+      ),
+    ).toBeTruthy();
+    // Nothing is asked when the field loses focus.
+    const field = screen.getByLabelText("Long URL");
+    fireEvent.blur(field);
+    expect(calls.some((c) => c.path.includes("/check"))).toBe(false);
+    // The status region is in the page before the result.
+    const status = list
+      .closest(".destination-check")
+      ?.querySelector('[role="status"]') as HTMLElement;
+    expect(status.textContent).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Check on the next run" }));
+    await waitFor(() => expect(status.textContent).toBe("Queued for the next run (06:47 UTC)."));
+    const sent = calls.filter((c) => c.path === "/domains/1/links/10/check");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.method).toBe("POST");
+    expect(liveRegionText()).toContain("Queued for the next run (06:47 UTC).");
+    // A queue is not a save.
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    // A new destination in the field: the results are for the saved one.
+    fireEvent.input(field, { target: { value: "https://example.com/new" } });
+    expect(screen.getByText(/These results are for the saved destination\./)).toBeTruthy();
+  });
+
+  it("shows no health badge and no button with LINK_HEALTH off and no key", async () => {
+    goTo("/admin/links/10");
+    mockApi(editRoutes({ ...ME, linkHealth: false, safeBrowsing: false }, CHECKED));
+    render(<App />);
+    await screen.findByLabelText("Long URL");
+    expect(screen.queryByRole("list", { name: "Destination checks" })).toBeNull();
+    expect(screen.queryByText("200 OK · no redirect chain")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Check on the next run" })).toBeNull();
+  });
+
+  it("shows only Safe Browsing with LINK_HEALTH off and a key", async () => {
+    goTo("/admin/links/10");
+    mockApi(editRoutes({ ...ME, linkHealth: false, safeBrowsing: true }, CHECKED));
+    render(<App />);
+    const list = await screen.findByRole("list", { name: "Destination checks" });
+    expect([...list.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "Safe Browsing: no match",
+    ]);
+    expect(screen.getByRole("button", { name: "Check on the next run" })).toBeTruthy();
+  });
+
+  it("shows the red warning with Google's line for a flagged link", async () => {
+    goTo("/admin/links/10");
+    mockApi(
+      editRoutes(KEY_ME, {
+        ...CHECKED,
+        safety: {
+          status: "flagged",
+          threat: "MALWARE",
+          checked_at: AT,
+          valid_until: "2099-01-01T00:00:00.000Z",
+        },
+      }),
+    );
+    render(<App />);
+    expect(await screen.findByText("This link may be unsafe.")).toBeTruthy();
+    expect(screen.getByText(/as suspected malware\./)).toBeTruthy();
+    expect(screen.getByText("Safe Browsing: may be unsafe (suspected malware)").className).toBe(
+      "badge danger",
+    );
+    expect(
+      screen.getByRole("link", { name: "Advisory provided by Google" }).getAttribute("href"),
+    ).toBe("https://developers.google.com/safe-browsing/v4/advisory");
+    expect(
+      screen.getByRole("link", { name: "Learn more about malware" }).getAttribute("href"),
+    ).toBe("https://developers.google.com/search/docs/monitor-debug/security/malware");
+  });
+
+  it("says when a new link is checked, and asks nothing while the URL is typed", async () => {
+    goTo("/admin/links/new");
+    const { calls } = mockApi(routes({ "GET /me": () => ({ body: KEY_ME }) }));
+    render(<App />);
+    expect(
+      await screen.findByText(
+        "Safe Browsing checks the destination when you save. Link health checks it in the next checks run (06:47 UTC).",
+      ),
+    ).toBeTruthy();
+    const field = screen.getByLabelText("Long URL");
+    fireEvent.input(field, { target: { value: "https://example.com/post" } });
+    fireEvent.blur(field);
+    expect(calls.some((c) => c.path.includes("check") && !c.path.includes("slug-check"))).toBe(
+      false,
+    );
+    expect(screen.queryByRole("button", { name: "Check on the next run" })).toBeNull();
+  });
+
+  it("says Checked in the next checks run for a new link without a key", async () => {
+    goTo("/admin/links/new");
+    mockApi(routes({ "GET /me": () => ({ body: { ...ME, linkHealth: true } }) }));
+    render(<App />);
+    expect(await screen.findByText("Checked in the next checks run (06:47 UTC).")).toBeTruthy();
+  });
+
+  it("shows a refused save (422) at the destination field, with Google's links", async () => {
+    goTo("/admin/links/new");
+    mockApi(
+      routes({
+        "GET /me": () => ({ body: KEY_ME }),
+        "POST /domains/1/links": () => ({
+          status: 422,
+          body: {
+            error: {
+              code: "unsafe_destination",
+              message:
+                "This destination may be unsafe (suspected malware). Advisory provided by Google.",
+              field: "destination",
+              threat: "MALWARE",
+            },
+          },
+        }),
+      }),
+    );
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    const field = screen.getByLabelText("Long URL");
+    await waitFor(() => expect(field.getAttribute("aria-invalid")).toBe("true"));
+    const errorId = (field.getAttribute("aria-describedby") ?? "")
+      .split(" ")
+      .find((id) => id.endsWith("-error")) as string;
+    expect(document.getElementById(errorId)?.textContent).toBe(
+      "Error: This destination may be unsafe (suspected malware).",
+    );
+    expect(screen.getByText(/Not saved\./)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Advisory provided by Google" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Learn more about malware" })).toBeTruthy();
+    // The error summary names the problem and links to the field.
+    expect(
+      screen.getByRole("link", { name: "This destination may be unsafe (suspected malware)." }),
+    ).toBeTruthy();
+  });
+
+  it("shows a refused destination of a targeting rule at the rule's field", async () => {
+    goTo("/admin/links/new");
+    mockApi(
+      routes({
+        "GET /me": () => ({ body: KEY_ME }),
+        "POST /domains/1/links": () => ({
+          status: 422,
+          body: {
+            error: {
+              code: "unsafe_destination",
+              message:
+                "The destination of this targeting rule may be unsafe (suspected phishing (social engineering)). Advisory provided by Google.",
+              field: "targeting.rules.0.destination",
+              threat: "SOCIAL_ENGINEERING",
+            },
+          },
+        }),
+      }),
+    );
+    render(<App />);
+    await fillBasics(null);
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    expect(
+      await screen.findByRole("link", {
+        name: /The destination of this targeting rule may be unsafe/,
+      }),
+    ).toBeTruthy();
+    expect(screen.getByRole("link", { name: /Learn more about phishing/ })).toBeTruthy();
   });
 });

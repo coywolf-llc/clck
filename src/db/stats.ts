@@ -37,7 +37,7 @@ const GUARD = `?2 > COALESCE(${ROLLUP_DAY}, -1)
       WHERE p.domain_id = ?1 AND p.day < ?2 AND p.day > COALESCE(${ROLLUP_DAY}, -1))`;
 
 /** The four breakdowns that are one row for each value. Fixed names, never user input. */
-const PLAIN_DIMS: readonly Exclude<StatsDim, "referrer_host">[] = [
+const PLAIN_DIMS: readonly Exclude<StatsDim, "referrer_host" | "variant">[] = [
   "country",
   "device",
   "browser",
@@ -59,16 +59,19 @@ export { OTHER_HOSTS, TOP_REFERRER_HOSTS };
  * 3. `daily_dim_stats` for `referrer_host`: the 20 hosts with the most clicks for each link,
  *    and one `(other)` row for the rest (Q69). '' (no referrer) is not a host: it always
  *    keeps its own row.
- * 4. `daily_domain_stats`: the sums over the links. Uniques are the sum of the link uniques.
- * 5. `link_totals`: adds the day to the all-time totals and to `sort_clicks`, the column of
+ * 4. `daily_dim_stats` for `variant` (Phase 4, Q110): one row for each targeting rule
+ *    (`r:<id>`) and A/B variant (`s:<id>`) of each link, only for clicks with a variant. Bot
+ *    clicks are not counted. A day without such clicks writes no row.
+ * 5. `daily_domain_stats`: the sums over the links. Uniques are the sum of the link uniques.
+ * 6. `link_totals`: adds the day to the all-time totals and to `sort_clicks`, the column of
  *    the index for the order "Clicks, all time" (Q52). So this row also writes an index row.
- * 6. Only with `thresholdsAt` (the domain has a webhook that is on and has
+ * 7. Only with `thresholdsAt` (the domain has a webhook that is on and has
  *    `link.click_threshold`): the click-threshold events of the day, with this time
  *    (`clickThresholdStatement()` in src/webhooks/events.ts, at most `THRESHOLD_EVENTS_MAX`
  *    rows), and a read that says whether events were cut (`thresholdsCutStatement()`).
- * 7. Sets `visitor_hash` to NULL on the raw clicks of the day, after the uniques are
+ * 8. Sets `visitor_hash` to NULL on the raw clicks of the day, after the uniques are
  *    counted (Q70).
- * 8. `rollup_day`.
+ * 9. `rollup_day`.
  */
 export function rollupStatements(
   db: D1Database,
@@ -134,6 +137,21 @@ export function rollupStatements(
       day,
       TOP_REFERRER_HOSTS,
       OTHER_HOSTS,
+    ),
+  );
+
+  out.push(
+    stmt(
+      db,
+      `INSERT INTO daily_dim_stats (domain_id, link_id, day, dim, value, clicks)
+       SELECT ?1, c.link_id, ?2, 'variant', c.variant, COUNT(*)
+       FROM clicks c
+       WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0 AND c.variant IS NOT NULL
+         AND ${GUARD}
+       GROUP BY c.link_id, c.variant
+       ON CONFLICT (domain_id, link_id, day, dim, value) DO UPDATE SET clicks = excluded.clicks`,
+      domainId,
+      day,
     ),
   );
 
@@ -264,11 +282,12 @@ export function pendingDays(db: D1Database, today: number, perDomain: number): D
 /**
  * The rows that the rollup of one domain-day writes, counted from its raw clicks, without
  * the rows of every day (`ROLLUP_ROWS_PER_DAY`: the domain row and `rollup_day`). The job
- * asks for it only when the worst case (`ROLLUP_ROWS_PER_CLICK` rows for each click) does
+ * asks for it only when the estimate (`ROLLUP_ESTIMATE_PER_CLICK` rows for each click) does
  * not fit in the budget. Each upsert writes one row, and the `link_totals` upsert writes one
  * more for the index on `sort_clicks` (also when the day adds 0 to it), so each link of the
- * day counts 3: its link row, its `link_totals` row, and the index row. This is the number
- * that `meta.rows_written` shows.
+ * day counts 3: its link row, its `link_totals` row, and the index row. The `variant` rows
+ * (Phase 4) count one for each rule and variant of each link. This is the number that
+ * `meta.rows_written` shows.
  */
 export function exactRollupRows(
   db: D1Database,
@@ -292,6 +311,9 @@ export function exactRollupRows(
                   WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0
                   GROUP BY c.link_id, COALESCE(c.referrer_host, '')) g
             GROUP BY g.link_id) h)
+       + (SELECT COUNT(*) FROM (SELECT 1 FROM clicks c
+              WHERE c.domain_id = ?1 AND c.day = ?2 AND c.is_bot = 0 AND c.variant IS NOT NULL
+              GROUP BY c.link_id, c.variant))
        + (SELECT COUNT(*) FROM clicks c
            WHERE c.domain_id = ?1 AND c.day = ?2 AND c.visitor_hash IS NOT NULL)
        AS row_count`,
@@ -529,4 +551,124 @@ export function setStorageWarning(db: D1Database, valueJson: string): D1Prepared
 
 export function clearStorageWarning(db: D1Database): D1PreparedStatement {
   return stmt(db, "DELETE FROM settings WHERE domain_id = 0 AND key = 'storage_warning'");
+}
+
+/*
+ * `checks_status` (domain_id 0): the status of the checks run (docs/plan-phase-4.md, section 3,
+ * "The checks run", src/cron/checks.ts). Only times, numbers, and fixed codes.
+ */
+
+/** One share of the checks run in its start statement: the bound numbers of `checksShare()`. */
+export interface ShareParams {
+  full: number;
+  min: number;
+  step: number;
+}
+
+/**
+ * The share of this run, from the status of the last run (`value`, before the change), as
+ * `nextShare()` in src/budget.ts computes it: half of the last share, at least `min`, when the
+ * last run has a start and no end (Cloudflare ended it); else a quarter of the full share more,
+ * at most `full`. A missing share, or one that is not a whole number above 0, is the full
+ * share. The numbers are cast, because D1
+ * binds a JavaScript number as REAL.
+ */
+function shareSql(key: string, full: string, min: string, step: string): string {
+  const last = `CASE WHEN json_type(value, '$.${key}') = 'integer'
+        AND json_extract(value, '$.${key}') > 0
+      THEN MIN(CAST(${full} AS INTEGER), json_extract(value, '$.${key}'))
+      ELSE CAST(${full} AS INTEGER) END`;
+  const ended = `COALESCE(json_type(value, '$.ended_at') = 'integer'
+      AND json_type(value, '$.started_at') = 'integer'
+      AND json_extract(value, '$.ended_at') >= json_extract(value, '$.started_at'), 0)`;
+  return `CAST(CASE WHEN ${ended}
+      THEN MIN(CAST(${full} AS INTEGER), ${last} + CAST(${step} AS INTEGER))
+      ELSE MAX(CAST(${min} AS INTEGER), (${last}) / 2) END AS INTEGER)`;
+}
+
+/**
+ * The start of a checks run: `started_at`, and the health and safety shares of this run,
+ * computed from the last status in the same statement. The rest of the last status stays, so
+ * a run that dies shows as a start after the last end, and the next run halves its shares.
+ * The first run gets the full shares.
+ */
+export function checksStatusStart(
+  db: D1Database,
+  startedAt: number,
+  health: ShareParams,
+  safety: ShareParams,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO settings (domain_id, key, value)
+     VALUES (0, 'checks_status', json_object('started_at', CAST(?1 AS INTEGER),
+       'health_share', CAST(?2 AS INTEGER), 'safety_share', CAST(?5 AS INTEGER)))
+     ON CONFLICT (domain_id, key) DO UPDATE SET value =
+       CASE WHEN json_valid(value)
+         THEN CASE WHEN json_type(value) = 'object'
+           THEN json_set(value,
+             '$.started_at', CAST(?1 AS INTEGER),
+             '$.health_share', ${shareSql("health_share", "?2", "?3", "?4")},
+             '$.safety_share', ${shareSql("safety_share", "?5", "?6", "?7")})
+           ELSE excluded.value END
+         ELSE excluded.value END`,
+    startedAt,
+    health.full,
+    health.min,
+    health.step,
+    safety.full,
+    safety.min,
+    safety.step,
+  );
+}
+
+/** The stored `checks_status`, or no row. */
+export function readChecksStatus(db: D1Database): D1PreparedStatement {
+  return stmt(db, "SELECT value FROM settings WHERE domain_id = 0 AND key = 'checks_status'");
+}
+
+/** The last status value of one key of `checks_status`, for the end statement. */
+const OLD_CHECKS = (path: string) =>
+  `(SELECT CASE WHEN json_valid(o.value) THEN json_extract(o.value, '${path}') END
+    FROM settings o WHERE o.domain_id = 0 AND o.key = 'checks_status')`;
+
+/**
+ * The end of a checks run: the start and end times, the last end at which every step had the
+ * code `ok` or `off`, the shares of the run (the last ones when the start failed and the run
+ * does not know its own), one code for each step, and the numbers of the run. `stepsJson` and
+ * `countsJson` hold only fixed codes and numbers.
+ */
+export function checksStatusEnd(
+  db: D1Database,
+  s: {
+    startedAt: number;
+    endedAt: number;
+    allOk: boolean;
+    healthShare: number | null;
+    safetyShare: number | null;
+    stepsJson: string;
+    countsJson: string;
+  },
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO settings (domain_id, key, value)
+     SELECT 0, 'checks_status', json_object(
+       'started_at', CAST(?1 AS INTEGER),
+       'ended_at', CAST(?2 AS INTEGER),
+       'last_ok_at', CASE WHEN ?3 = 1 THEN CAST(?2 AS INTEGER) ELSE ${OLD_CHECKS("$.last_ok_at")} END,
+       'health_share', COALESCE(CAST(?4 AS INTEGER), ${OLD_CHECKS("$.health_share")}),
+       'safety_share', COALESCE(CAST(?5 AS INTEGER), ${OLD_CHECKS("$.safety_share")}),
+       'steps', json(?6),
+       'counts', json(?7))
+     WHERE true
+     ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value`,
+    s.startedAt,
+    s.endedAt,
+    s.allOk ? 1 : 0,
+    s.healthShare,
+    s.safetyShare,
+    s.stepsJson,
+    s.countsJson,
+  );
 }

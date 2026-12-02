@@ -5,12 +5,15 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAIN_CRON } from "../../shared/crons.mjs";
 import { DAY_MS, dayStart } from "../../shared/day";
 import {
   ADMIN_RESERVE_ROWS,
+  attemptRowsPerDay,
   JOB_SENDS_PER_WEBHOOK,
   JOB_WEBHOOK_SENDS,
   JOB_WEBHOOK_SENDS_FREE,
+  ROLLUP_ESTIMATE_PER_CLICK,
   ROLLUP_ROWS_PER_CLICK,
   ROLLUP_ROWS_PER_DAY,
   rollupEstimate,
@@ -64,6 +67,8 @@ interface ClickSeed {
   os?: string | null;
   isBot?: boolean;
   hash?: Uint8Array | null;
+  /** The targeting rule or A/B variant of the click (Phase 4). Default: none. */
+  variant?: string | null;
 }
 
 let nextClickId = 1;
@@ -74,8 +79,8 @@ async function addClicks(clicks: ClickSeed[]): Promise<void> {
     const id = nextClickId++;
     return env.DB.prepare(
       `INSERT INTO clicks (domain_id, day, link_id, id, ts, referrer, referrer_host, country,
-         device, browser, os, is_bot, visitor_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         device, browser, os, is_bot, visitor_hash, variant)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       c.domainId,
       c.day,
@@ -90,6 +95,7 @@ async function addClicks(clicks: ClickSeed[]): Promise<void> {
       c.os === undefined ? "macOS" : c.os,
       c.isBot ? 1 : 0,
       c.hash === undefined ? (c.isBot ? null : HASH_A) : c.hash,
+      c.variant ?? null,
     );
   });
   for (let i = 0; i < statements.length; i += 50) {
@@ -210,7 +216,11 @@ function spyDb(
 async function runJob(day: number, vars: Record<string, unknown> = {}, db?: D1Database) {
   const ctx = createExecutionContext();
   const testEnv = { ...env, ...vars, ...(db ? { DB: db } : {}) } as AppEnv;
-  await worker.scheduled(createScheduledController({ scheduledTime: at(day) }), testEnv, ctx);
+  await worker.scheduled(
+    createScheduledController({ scheduledTime: at(day), cron: MAIN_CRON }),
+    testEnv,
+    ctx,
+  );
   await waitOnExecutionContext(ctx);
 }
 
@@ -669,35 +679,139 @@ describe("daily job: budget and calls", () => {
     expect((await cronStatus())?.steps).toEqual(ALL_OK);
   });
 
-  it("writes ROLLUP_ROWS_PER_CLICK rows for a click in the worst case, as D1 counts them", async () => {
+  it.each([
+    ["without a variant", null, ROLLUP_ROWS_PER_CLICK],
+    ["with a variant (Phase 4)", "s:a", ROLLUP_ESTIMATE_PER_CLICK],
+  ] as const)(
+    "writes the worst case of rows for a click %s, as D1 counts them",
+    async (_name, variant, perClick) => {
+      const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+      const links: number[] = [];
+      for (let i = 0; i < 10; i++) links.push(await seedLink(domainId, `l${i}`, "https://e.org/"));
+      // The worst case: each click on another link, with its own value in every breakdown.
+      await addClicks(
+        links.map((linkId, i) => ({
+          domainId,
+          linkId,
+          day: T - 1,
+          referrerHost: `r${i}.example`,
+          country: `C${i}`,
+          device: `d${i}`,
+          browser: `b${i}`,
+          os: `o${i}`,
+          hash: new Uint8Array(8).fill(i + 1),
+          variant,
+        })),
+      );
+      const [exact] = await env.DB.batch([exactRollupRows(env.DB, domainId, T - 1)]);
+      const results = await env.DB.batch(rollupStatements(env.DB, domainId, T - 1));
+      const written = results.reduce((n, r) => n + r.meta.rows_written, 0);
+      // 1 link row, 5 breakdown rows, the link_totals row and its index row (Q52), and the
+      // hash clear for each click, and 1 variant row for a click with a variant (Q110). Plus
+      // the domain row and rollup_day.
+      expect(ROLLUP_ROWS_PER_CLICK).toBe(9);
+      expect(ROLLUP_ESTIMATE_PER_CLICK).toBe(10);
+      expect(written).toBe(10 * perClick + ROLLUP_ROWS_PER_DAY);
+      // The estimate of the job is the worst case with a variant.
+      expect(written).toBeLessThanOrEqual(rollupEstimate(10));
+      const count = (exact?.results[0] as { row_count: number } | undefined)?.row_count;
+      expect(count).toBe(written - ROLLUP_ROWS_PER_DAY);
+      expect(await sortClicksErrors()).toEqual([]);
+    },
+  );
+
+  it("rolls up the variants of a day: one row for each rule and variant of a link, without bots (Phase 4)", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const a = await seedLink(domainId, "a", "https://e.org/a");
+    const b = await seedLink(domainId, "b", "https://e.org/b");
+    const seeds = (linkId: number, variant: string | null, n: number, isBot = false) =>
+      Array.from({ length: n }, () => ({ domainId, linkId, day: T - 1, variant, isBot }));
+    await addClicks([
+      ...seeds(a, "s:a", 3),
+      ...seeds(a, "s:b", 2),
+      ...seeds(a, "r:de", 1),
+      ...seeds(a, null, 4),
+      // A bot click keeps its variant in the raw click, but no breakdown counts it.
+      ...seeds(a, "s:a", 2, true),
+      ...seeds(a, "s:c", 1, true),
+      ...seeds(b, "s:a", 5),
+    ]);
+    const [exact] = await env.DB.batch([exactRollupRows(env.DB, domainId, T - 1)]);
+    const results = await env.DB.batch(rollupStatements(env.DB, domainId, T - 1));
+    const written = results.reduce((n, r) => n + r.meta.rows_written, 0);
+    const count = (exact?.results[0] as { row_count: number } | undefined)?.row_count;
+    expect(count).toBe(written - ROLLUP_ROWS_PER_DAY);
+    const variants = await rows<{ link_id: number; value: string; clicks: number }>(
+      `SELECT link_id, value, clicks FROM daily_dim_stats
+       WHERE domain_id = ? AND dim = 'variant' ORDER BY link_id, value`,
+      domainId,
+    );
+    expect(variants).toEqual([
+      { link_id: a, value: "r:de", clicks: 1 },
+      { link_id: a, value: "s:a", clicks: 3 },
+      { link_id: a, value: "s:b", clicks: 2 },
+      { link_id: b, value: "s:a", clicks: 5 },
+    ]);
+    // A second rollup of the same day changes nothing.
+    const again = await env.DB.batch(rollupStatements(env.DB, domainId, T - 1));
+    expect(again.reduce((n, r) => n + r.meta.rows_written, 0)).toBe(0);
+    expect(await orphanRows()).toEqual([]);
+  });
+
+  it("keeps a day of variant clicks inside the budget: the estimate, then the exact count (Q110)", async () => {
     const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
     const links: number[] = [];
     for (let i = 0; i < 10; i++) links.push(await seedLink(domainId, `l${i}`, "https://e.org/"));
-    // The worst case: each click on another link, with its own value in every breakdown.
+    // Each click on another link with a variant: 10 rows each, 103 for the day.
     await addClicks(
       links.map((linkId, i) => ({
         domainId,
         linkId,
         day: T - 1,
         referrerHost: `r${i}.example`,
-        country: `C${i}`,
-        device: `d${i}`,
-        browser: `b${i}`,
-        os: `o${i}`,
         hash: new Uint8Array(8).fill(i + 1),
+        variant: "s:a",
+      })),
+    );
+    // 100 rows after the reserve: the day does not fit, and waits.
+    await runJob(T, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 100) });
+    expect(await setting(domainId, "rollup_day")).toBeNull();
+    expect((await cronStatus())?.steps.rollup).toBe("budget");
+    expect((await writeUsage(T))?.cron_rows ?? 0).toBeLessThanOrEqual(100);
+    expect(await rows("SELECT 1 FROM daily_dim_stats WHERE dim = 'variant'")).toEqual([]);
+    // With room for the day and the job's own rows, it is rolled up with its variant rows.
+    await runJob(T + 1, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 130) });
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 1));
+    expect((await writeUsage(T + 1))?.cron_rows ?? 0).toBeLessThanOrEqual(130);
+    expect(await rows("SELECT 1 FROM daily_dim_stats WHERE dim = 'variant'")).toHaveLength(10);
+  });
+
+  it("counts the variant rows of a day exactly when the estimate does not fit (Q110)", async () => {
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const linkId = await seedLink(domainId, "one", "https://e.org/");
+    // 10 clicks on one link, two variants: the estimate is 103 rows, the day writes 23
+    // (3 for the link, 5 breakdown rows, 2 variant rows, and 10 hash clears, plus 3).
+    await addClicks(
+      Array.from({ length: 10 }, (_, i) => ({
+        domainId,
+        linkId,
+        day: T - 1,
+        hash: new Uint8Array(8).fill(i + 1),
+        variant: i % 2 === 0 ? "s:a" : "s:b",
       })),
     );
     const [exact] = await env.DB.batch([exactRollupRows(env.DB, domainId, T - 1)]);
-    const results = await env.DB.batch(rollupStatements(env.DB, domainId, T - 1));
-    const written = results.reduce((n, r) => n + r.meta.rows_written, 0);
-    // 1 link row, 5 breakdown rows, the link_totals row and its index row (Q52), and the
-    // hash clear for each click. Plus the domain row and rollup_day.
-    expect(ROLLUP_ROWS_PER_CLICK).toBe(9);
-    expect(written).toBe(rollupEstimate(10));
-    expect(written).toBe(10 * ROLLUP_ROWS_PER_CLICK + ROLLUP_ROWS_PER_DAY);
-    const count = (exact?.results[0] as { row_count: number } | undefined)?.row_count;
-    expect(count).toBe(written - ROLLUP_ROWS_PER_DAY);
-    expect(await sortClicksErrors()).toEqual([]);
+    expect((exact?.results[0] as { row_count: number } | undefined)?.row_count).toBe(20);
+    await runJob(T, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 60) });
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 1));
+    expect((await cronStatus())?.steps.rollup).toBe("ok");
+    expect((await writeUsage(T))?.cron_rows ?? 0).toBeLessThanOrEqual(60);
+    expect(
+      await rows("SELECT value, clicks FROM daily_dim_stats WHERE dim = 'variant' ORDER BY value"),
+    ).toEqual([
+      { value: "s:a", clicks: 5 },
+      { value: "s:b", clicks: 5 },
+    ]);
   });
 
   it("rolls up the domain that is the most days behind first", async () => {
@@ -1627,11 +1741,16 @@ describe("daily job: webhooks", () => {
     ]);
 
     // Room for 3 sends (a round has 4 on the Free plan values) after the room for today's
-    // clicks and the few rows of the job's status: what fits is sent.
+    // clicks and the few rows of the job's status: what fits is sent. The password checks of
+    // the day used their share (review S1), so the job keeps no room for them.
     const budget = 20_000;
     const clickRoom = Math.floor((budget - ADMIN_RESERVE_ROWS) / 11);
-    await env.DB.prepare("UPDATE write_usage SET cron_rows = ?, click_rows = ? WHERE day = ?")
-      .bind(budget - ADMIN_RESERVE_ROWS - clickRoom - 22, clickRoom, T)
+    const tries = attemptRowsPerDay({ d1WriteBudget: budget });
+    await env.DB.prepare(
+      `UPDATE write_usage SET cron_rows = ?, click_rows = ?, api_rows = ?, attempt_rows = ?
+       WHERE day = ?`,
+    )
+      .bind(budget - ADMIN_RESERVE_ROWS - clickRoom - 22 - tries, clickRoom, tries, tries, T)
       .run();
     await runJob(T, { D1_WRITE_BUDGET: String(budget), MAX_CLICKS_PER_DAY: "0" });
     expect(fake.sent).toHaveLength(3);
@@ -1640,7 +1759,10 @@ describe("daily job: webhooks", () => {
     expect(status?.webhooks_due).toBe(60 - fake.sent.length);
     const usage = await writeUsage(T);
     expect(
-      (usage?.cron_rows ?? 0) + (usage?.click_rows ?? 0) + ADMIN_RESERVE_ROWS,
+      (usage?.cron_rows ?? 0) +
+        (usage?.click_rows ?? 0) +
+        (usage?.api_rows ?? 0) +
+        ADMIN_RESERVE_ROWS,
     ).toBeLessThanOrEqual(budget);
   });
 

@@ -71,12 +71,13 @@ describe("admin API", () => {
       cookie: owner.cookie,
     });
     expect(badStatus.status).toBe(400);
+    // The link-in-bio page as the root needs a published page (Phase 4, test/worker/bio.test.ts).
     const bio = await api(`/domains/${otherId}`, {
       method: "PATCH",
       body: { rootMode: "bio" },
       cookie: owner.cookie,
     });
-    expect(bio.status).toBe(400);
+    expect(bio.status).toBe(409);
     const ok = await api(`/domains/${otherId}`, {
       method: "PATCH",
       body: { rootMode: "redirect", rootUrl: "https://example.com/", rootStatus: 301 },

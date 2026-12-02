@@ -1,6 +1,7 @@
-import { buildDestination } from "../../shared/build-url";
+import type { DayUsage } from "../budget";
 import { first } from "../db/query";
 import type { DomainRow, QueryMode, StatusCode } from "../db/types";
+import type { ResolveLink } from "../links/resolve";
 import { utmOf } from "../links/service";
 
 /** Domain columns, prefixed with d_, and the link columns that a redirect needs. */
@@ -15,6 +16,7 @@ interface RedirectRow {
   d_not_found_mode: DomainRow["not_found_mode"];
   d_default_status: StatusCode;
   d_fathom_site_id: string | null;
+  d_fathom_event: string | null;
   d_created_at: number;
   id: number | null;
   destination: string | null;
@@ -27,24 +29,82 @@ interface RedirectRow {
   utm_content: string | null;
   utm_extra: string | null;
   deleted_at: number | null;
+  path_passthrough: 0 | 1 | null;
+  password_hash: string | null;
+  preview: 0 | 1 | null;
+  expires_at: number | null;
+  max_clicks: number | null;
+  counted_clicks: number | null;
+  targeting: string | null;
+  safety_status: string | null;
+  safety_checked_at: number | null;
+  safety_threat: string | null;
+  safety_valid_until: number | null;
+  /**
+   * Today's `write_usage` numbers as JSON `[click_rows, used rows, clicks_stopped]`. Read only
+   * for a limited link, and only when clicks can stop. Null otherwise, and when the day has no
+   * row yet.
+   */
+  usage: string | null;
+  /**
+   * Today's salt as hex, for the A/B bucket (src/clicks/split.ts, Phase 4 review S6). Read only
+   * for a link with targeting, and only with `UNIQUE_VISITORS=on`. Null otherwise, and while the
+   * day has no salt yet.
+   */
+  split_salt: string | null;
 }
 
 export type RedirectLookup =
   | { kind: "unknown_host" }
   | { kind: "not_found"; domain: DomainRow }
-  | { kind: "link"; domain: DomainRow; linkId: number; response: Response };
+  | {
+      kind: "link";
+      domain: DomainRow;
+      link: ResolveLink;
+      usage: DayUsage | null;
+      /** Today's salt as hex, for the A/B bucket, or null (`RedirectRow.split_salt`). */
+      salt: string | null;
+    };
+
+/** The usage JSON of the lookup, or null. A value that cannot be read counts as no row. */
+function parseUsage(json: string | null): DayUsage | null {
+  if (json === null) return null;
+  try {
+    const [clickRows, usedRows, stopped] = JSON.parse(json) as unknown[];
+    if (typeof clickRows !== "number" || typeof usedRows !== "number") return null;
+    return { clickRows, usedRows, marked: stopped === 1 };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The hot path (spec section 8). One D1 query finds the domain by host and the link by
  * slug, with both unique indexes. On a domain that is not case-sensitive, the slug is
  * lowercased in SQL. This is the only query that the response needs. The click is
  * recorded later, in `ctx.waitUntil()` (src/app.ts), with the link ID of the result.
+ *
+ * Phase 4 (docs/plan-phase-4.md, section 3, Q127): the same query reads the columns of the
+ * link rules, and for a limited link (`max_clicks` is set) today's `write_usage` row, in a
+ * sub-select inside `CASE`. So only a limited link reads that row: measured on the local D1,
+ * 2 rows read for a link without a limit (also with 16 KB of targeting), 3 for a limited link,
+ * and 1 for a slug that is not a link. `readUsageRow` is false when clicks cannot stop (the
+ * Workers Paid plan values): then no link reads the row. `day` is the UTC day of the request.
+ *
+ * Phase 4 review (S6): for a link with targeting, the same query also reads today's salt, in a
+ * second sub-select inside `CASE`, for the A/B bucket of a visitor. Only with `readSalt`
+ * (`UNIQUE_VISITORS=on`, the only case in which the bucket reads the address). Measured on the
+ * local D1: 3 rows read for a link with targeting (D1 counts the search for a salt as 1 row also
+ * when the day has no salt yet), 2 with `UNIQUE_VISITORS=off`, and 4
+ * for a limited link with targeting. Other links read no more rows than before.
  */
 export async function lookupRedirect(
   db: D1Database,
   hostname: string,
   slug: string,
-  incomingSearch: string,
+  day: number,
+  readUsageRow: boolean,
+  readSalt = false,
 ): Promise<RedirectLookup> {
   const row = await first<RedirectRow>(
     db,
@@ -52,9 +112,21 @@ export async function lookupRedirect(
        d.case_sensitive AS d_case_sensitive, d.root_mode AS d_root_mode, d.root_url AS d_root_url,
        d.root_status AS d_root_status, d.not_found_mode AS d_not_found_mode,
        d.default_status AS d_default_status, d.fathom_site_id AS d_fathom_site_id,
-       d.created_at AS d_created_at,
+       d.fathom_event AS d_fathom_event, d.created_at AS d_created_at,
        l.id, l.destination, l.status_code, l.query_mode, l.utm_source, l.utm_medium,
-       l.utm_campaign, l.utm_term, l.utm_content, l.utm_extra, l.deleted_at
+       l.utm_campaign, l.utm_term, l.utm_content, l.utm_extra, l.deleted_at,
+       l.path_passthrough, l.password_hash, l.preview, l.expires_at, l.max_clicks,
+       l.counted_clicks, l.targeting, l.safety_status, l.safety_checked_at, l.safety_threat,
+       l.safety_valid_until,
+       CASE WHEN l.max_clicks IS NOT NULL AND ?4 = 1 THEN
+         (SELECT json_array(u.click_rows,
+                            u.click_rows + u.import_rows + u.cron_rows + u.api_rows,
+                            u.clicks_stopped)
+          FROM write_usage u WHERE u.day = ?3)
+       END AS usage,
+       CASE WHEN l.targeting IS NOT NULL AND ?5 = 1 THEN
+         (SELECT hex(s.salt) FROM salts s WHERE s.day = ?3)
+       END AS split_salt
      FROM domains d
      LEFT JOIN links l
        ON l.domain_id = d.id
@@ -62,6 +134,9 @@ export async function lookupRedirect(
      WHERE d.hostname = ?2`,
     slug,
     hostname,
+    day,
+    readUsageRow ? 1 : 0,
+    readSalt ? 1 : 0,
   );
   if (!row) return { kind: "unknown_host" };
   const domain: DomainRow = {
@@ -75,15 +150,28 @@ export async function lookupRedirect(
     not_found_mode: row.d_not_found_mode,
     default_status: row.d_default_status,
     fathom_site_id: row.d_fathom_site_id,
+    fathom_event: row.d_fathom_event,
     created_at: row.d_created_at,
   };
-  if (row.id === null || row.destination === null || row.deleted_at !== null) {
-    return { kind: "not_found", domain };
-  }
-  const location = buildDestination(
-    row.destination,
-    row.query_mode ?? "pass",
-    utmOf({
+  if (row.id === null || row.destination === null) return { kind: "not_found", domain };
+  const link: ResolveLink = {
+    id: row.id,
+    destination: row.destination,
+    status_code: row.status_code ?? 301,
+    query_mode: row.query_mode ?? "pass",
+    deleted_at: row.deleted_at,
+    path_passthrough: row.path_passthrough ?? 0,
+    password_hash: row.password_hash,
+    preview: row.preview ?? 0,
+    expires_at: row.expires_at,
+    max_clicks: row.max_clicks,
+    counted_clicks: row.counted_clicks ?? 0,
+    targeting: row.targeting,
+    safety_status: row.safety_status,
+    safety_checked_at: row.safety_checked_at,
+    safety_threat: row.safety_threat,
+    safety_valid_until: row.safety_valid_until,
+    utm: utmOf({
       utm_source: row.utm_source,
       utm_medium: row.utm_medium,
       utm_campaign: row.utm_campaign,
@@ -91,23 +179,23 @@ export async function lookupRedirect(
       utm_content: row.utm_content,
       utm_extra: row.utm_extra,
     }),
-    incomingSearch,
-  );
-  return {
-    kind: "link",
-    domain,
-    linkId: row.id,
-    response: redirectResponse(location, row.status_code ?? 301),
   };
+  const salt = typeof row.split_salt === "string" && row.split_salt !== "" ? row.split_salt : null;
+  return { kind: "link", domain, link, usage: parseUsage(row.usage), salt };
 }
 
 /**
  * The redirect response. 301 and 308 get `Cache-Control: private, max-age=90`, so that
- * browsers do not keep the redirect for long and clicks are still counted. No
- * Referrer-Policy header (spec section 8).
+ * browsers do not keep the redirect for long and clicks are still counted. With `noStore` (a
+ * link with a rule that a kept redirect would skip, `uncacheable()` in src/links/resolve.ts,
+ * Phase 4 review D4), every status gets `Cache-Control: no-store`. No Referrer-Policy header
+ * (spec section 8).
  */
-export function redirectResponse(location: string, status: StatusCode): Response {
+export function redirectResponse(location: string, status: StatusCode, noStore = false): Response {
   const headers = new Headers({ Location: location });
-  if (status === 301 || status === 308) headers.set("Cache-Control", "private, max-age=90");
+  if (noStore) headers.set("Cache-Control", "no-store");
+  else if (status === 301 || status === 308) {
+    headers.set("Cache-Control", "private, max-age=90");
+  }
   return new Response(null, { status, headers });
 }

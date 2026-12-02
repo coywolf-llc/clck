@@ -1,15 +1,32 @@
 import { toCsv } from "../../shared/csv";
-import { formatDay } from "../../shared/day";
+import { formatDay, parseDay } from "../../shared/day";
+import { parseTargeting, parseVariant, variantInfo, variantTexts } from "../../shared/targeting";
+import {
+  CHECK_CODES,
+  CHECK_STEPS,
+  type CheckCode,
+  type CheckStep,
+  type ChecksCounts,
+  emptyCounts,
+} from "../cron/status";
 import {
   type DailyRow,
+  type DayClicksRow,
   type DimRow,
   destinationHistory,
   domainDailyRows,
   domainLinkTotals,
   domainRawRows,
+  type FathomCampaignRow,
+  type FathomDayRow,
+  fathomCampaignRows,
+  fathomDomainDays,
+  fathomStateRow,
   type GroupClicksRow,
   type GroupLinkRow,
   groupDailyRows,
+  groupDayDailyRows,
+  groupDayRawRows,
   groupDeletedChannels,
   groupHourRows,
   groupLinkRows,
@@ -23,9 +40,11 @@ import {
   linkDailyRows,
   linkHourDims,
   linkHourRows,
+  linkHourVariants,
   linkRawDayRows,
   linkRawDims,
   linkRawRows,
+  linkRawVariants,
   linksDailyRows,
   linkTotalRows,
   type RawDayRow,
@@ -35,7 +54,8 @@ import {
   usageToday,
 } from "../db/reports";
 import { OTHER_HOSTS, TOP_REFERRER_HOSTS } from "../db/stats";
-import type { StatsDim } from "../db/types";
+import type { DomainRow, LinkRow, StatsDim } from "../db/types";
+import { type FathomStateCode, parseFathomState } from "../fathom/state";
 import {
   type DayRange,
   daysOfHours,
@@ -45,6 +65,7 @@ import {
   LIST_SERIES_DAYS,
   previousHours,
   previousRange,
+  rangeDays,
   rangeView,
 } from "./range";
 
@@ -63,11 +84,21 @@ import {
  * - `estimated_uniques` is the sum of the unique visitors of each link and day. A visitor
  *   on two links or two days counts more than once, so it is an estimate.
  * - `imported` is the clicks of an import (YOURLS), which have no uniques.
- * - Breakdowns never count bot clicks: the daily breakdowns do not keep them.
+ * - Breakdowns never count bot clicks: the daily breakdowns do not keep them. Nor do the
+ *   `variants` of a link (Phase 4): the clicks of each targeting rule and A/B variant.
  */
 
+/** A breakdown of the reports: the five of `daily_dim_stats` without `variant`. */
+export type BreakdownDim = Exclude<StatsDim, "variant">;
+
 /** The five breakdowns, in the order of the admin screen. */
-export const DIMS: readonly StatsDim[] = ["referrer_host", "country", "device", "browser", "os"];
+export const DIMS: readonly BreakdownDim[] = [
+  "referrer_host",
+  "country",
+  "device",
+  "browser",
+  "os",
+];
 
 export interface Totals {
   clicks: number;
@@ -95,7 +126,33 @@ export interface BreakdownRow {
   imported: number;
 }
 
-export type Breakdowns = Record<StatsDim, BreakdownRow[]>;
+export type Breakdowns = Record<BreakdownDim, BreakdownRow[]>;
+
+/**
+ * The clicks of one targeting rule or A/B variant of a link in the range (Phase 4, Q108,
+ * Q110), from the `variant` value of the clicks. Bot clicks are not counted, as in the
+ * breakdowns, and imported clicks have no variant.
+ */
+export interface VariantNumbers {
+  /** As the clicks store it: `r:<id>` for a rule, `s:<id>` for a variant of the split. */
+  variant: string;
+  kind: "rule" | "split";
+  id: string;
+  /**
+   * The name in the link's targeting as it is now: `Rule de: DE, AT; mobile`, or
+   * `Variant b: 50%` (its share of the weights). Null when the link no longer has it: then the
+   * ID alone names it.
+   */
+  name: string | null;
+  /**
+   * The destination of the rule or the variant now. Null for the link's own destination, and
+   * for one that was removed.
+   */
+  destination: string | null;
+  /** True when the link no longer has this rule or variant. */
+  removed: boolean;
+  clicks: number;
+}
 
 export interface DayReport {
   from: string;
@@ -109,6 +166,7 @@ export interface DayReport {
 
 export interface LinkDayReport extends DayReport {
   breakdowns: Breakdowns;
+  variants: VariantNumbers[];
 }
 
 export interface HourReport {
@@ -121,6 +179,7 @@ export interface HourReport {
   series: SeriesHour[];
   previous: { from: string; to: string; hours: number; totals: Totals; series: SeriesHour[] };
   breakdowns: Breakdowns;
+  variants: VariantNumbers[];
 }
 
 /**
@@ -290,28 +349,74 @@ export function domainReportPart(
 }
 
 /**
+ * The `variants` of a link: every rule and variant of its targeting now, in order, with its
+ * clicks (also 0), then each rule or variant that clicks name and the link no longer has (the
+ * ID alone), most clicks first. Rows of other dimensions are left out. A value that is not a
+ * variant text is left out.
+ */
+function buildVariants(rows: DimRow[], targetingJson: string | null): VariantNumbers[] {
+  const targeting = parseTargeting(targetingJson);
+  const clicks = new Map<string, number>();
+  for (const r of rows) {
+    if (r.dim !== "variant" || parseVariant(r.value) === null) continue;
+    clicks.set(r.value, (clicks.get(r.value) ?? 0) + num(r.clicks));
+  }
+  const entry = (text: string): VariantNumbers => {
+    const v = parseVariant(text) as { kind: "rule" | "split"; id: string };
+    const info = variantInfo(targeting, text);
+    return {
+      variant: text,
+      kind: v.kind,
+      id: v.id,
+      name: info?.name ?? null,
+      destination: info?.destination ?? null,
+      removed: info === null,
+      clicks: clicks.get(text) ?? 0,
+    };
+  };
+  const current = variantTexts(targeting);
+  const removed = [...clicks.keys()]
+    .filter((t) => !current.includes(t) && (clicks.get(t) ?? 0) > 0)
+    .sort((a, b) => (clicks.get(b) ?? 0) - (clicks.get(a) ?? 0) || (a < b ? -1 : a > b ? 1 : 0));
+  return [...current, ...removed].map(entry);
+}
+
+/** The link of a report: its ID, and its targeting now, which names the variants. */
+export interface ReportLink {
+  id: number;
+  targeting: string | null;
+}
+
+/**
  * Link analytics: the series of `range` and of the period before it, and the five
- * breakdowns of `range`. Call it only for a link of this domain (the routes check it).
+ * breakdowns and the variants of `range`. Call it only for a link of this domain (the routes
+ * check it).
  */
 export function linkReportPart(
   db: D1Database,
   domainId: number,
-  linkId: number,
+  link: ReportLink,
   range: DayRange,
   bots: boolean,
 ): Part<LinkDayReport> {
   const from = previousRange(range).from;
+  const linkId = link.id;
   return {
     statements: [
       linkDailyRows(db, domainId, linkId, from, range.to),
       linkRawRows(db, domainId, linkId, from, range.to),
       linkDailyDims(db, domainId, linkId, range.from, range.to),
       linkRawDims(db, domainId, linkId, range.from, range.to, TOP_REFERRER_HOSTS, OTHER_HOSTS),
+      linkRawVariants(db, domainId, linkId, range.from, range.to),
     ],
-    read: ([daily, raw, dailyDims, rawDims]) => ({
-      ...buildDays(range, rowsOf<DailyRow>(daily), rowsOf<RawDayRow>(raw), bots),
-      breakdowns: buildBreakdowns([...rowsOf<DimRow>(dailyDims), ...rowsOf<DimRow>(rawDims)]),
-    }),
+    read: ([daily, raw, dailyDims, rawDims, rawVariants]) => {
+      const dims = [...rowsOf<DimRow>(dailyDims), ...rowsOf<DimRow>(rawDims)];
+      return {
+        ...buildDays(range, rowsOf<DailyRow>(daily), rowsOf<RawDayRow>(raw), bots),
+        breakdowns: buildBreakdowns(dims),
+        variants: buildVariants([...dims, ...rowsOf<DimRow>(rawVariants)], link.targeting),
+      };
+    },
   };
 }
 
@@ -324,10 +429,11 @@ export function linkReportPart(
 export function linkHourPart(
   db: D1Database,
   domainId: number,
-  linkId: number,
+  link: ReportLink,
   range: HourRange,
   bots: boolean,
 ): Part<HourReport> {
+  const linkId = link.id;
   const prev = previousHours(range);
   const both: HourRange = { start: prev.start, end: range.end };
   return {
@@ -343,8 +449,9 @@ export function linkHourPart(
         TOP_REFERRER_HOSTS,
         OTHER_HOSTS,
       ),
+      linkHourVariants(db, domainId, linkId, range.start, range.end, daysOfHours(range)),
     ],
-    read: ([hours, dims]) => {
+    read: ([hours, dims, variants]) => {
       const byHour = new Map<number, HourRow>();
       for (const r of rowsOf<HourRow>(hours)) byHour.set(num(r.hour), r);
       const series = (offset: number): SeriesHour[] => {
@@ -378,6 +485,7 @@ export function linkHourPart(
         series: current,
         previous: { ...view(prev), totals: sumTotals(before), series: before },
         breakdowns: buildBreakdowns(rowsOf<DimRow>(dims)),
+        variants: buildVariants(rowsOf<DimRow>(variants), link.targeting),
       };
     },
   };
@@ -476,6 +584,251 @@ export function groupPart(
       };
     },
   };
+}
+
+/*
+ * Fathom numbers (docs/plan-phase-4.md, section 3, "Fathom", "The reports", Q118, Q120). Only
+ * for a domain with a Fathom site: without one, a report has `fathom: null`, and the admin shows
+ * no Fathom card.
+ *
+ * - **Days.** Clicks, visits, and conversions use the same days: the days of the range that are
+ *   in the stored range of the domain (`fathom_state`: from `from` to `day`). So a range that
+ *   ends today counts the clicks only up to the newest day that Fathom was read for.
+ * - **Clicks** are live clicks without bots, whatever `bots=1` says: a bot click is never a
+ *   visit, and imported clicks have no campaign.
+ * - **Matching** (Q120). A link with `utm_campaign` matches the rows of that campaign. When the
+ *   link also has `utm_source`, only the rows of that source. A link without a source gets every
+ *   row of the campaign, the `(other)` row too. A link without `utm_campaign` has no numbers.
+ * - **The main link of a group** uses the clicks of the whole group, because its channel links
+ *   share the campaign. So it matches the whole campaign, every source, also when the main link
+ *   has a source of its own: the funnel of a main link is the funnel of the group.
+ * - The numbers are estimated: a visitor can block the Fathom script, a bot click is not a
+ *   visit, and other links or other sites can use the same campaign.
+ */
+
+/** The Fathom part of a report: the days that it covers, the state, and the event. */
+interface FathomBase {
+  /** The conversion event of the domain (Q118), or null: then conversions are 0. */
+  event: string | null;
+  /** The newest day that Fathom was read for, or null before the first read. */
+  through: string | null;
+  /** The code of the last call for the domain (`docs/setup.md`, "Fathom"), or null. */
+  code: FathomStateCode | null;
+  /** The days of the numbers: the days of the range that are stored. Null when none is. */
+  from: string | null;
+  to: string | null;
+  days: number;
+  /** Live clicks without bots, Fathom visits, and conversions, on those days. */
+  clicks: number;
+  visits: number;
+  conversions: number;
+}
+
+/** `fathom` of the report of a link. */
+export interface FathomLinkReport extends FathomBase {
+  /** The campaign that is matched (the link's `utm_campaign`), or null: no numbers. */
+  campaign: string | null;
+  /** The source that is matched, or null: every source of the campaign. */
+  source: string | null;
+  /** True for the main link of a group: the clicks are those of the group. */
+  group: boolean;
+  /**
+   * For a link in a group: the visits and conversions of each source of the campaign on the
+   * same days, for the "Conversions" column of the channel links card. Empty otherwise.
+   */
+  by_source: { source: string; visits: number; conversions: number }[];
+}
+
+/** `fathom` of the domain totals. Only campaigns that links of the domain use are stored. */
+export type FathomDomainReport = FathomBase;
+
+/** What a Fathom part read: the state, and the rows of its days. */
+interface FathomRead<R> {
+  state: ReturnType<typeof parseFathomState>;
+  rows: R[];
+}
+
+/** The days of `range` that are stored for the domain, or null when none is. */
+function storedDays(range: DayRange, state: ReturnType<typeof parseFathomState>): DayRange | null {
+  if (!state || state.day === null || state.from === null) return null;
+  const from = Math.max(range.from, state.from);
+  const to = Math.min(range.to, state.day);
+  return from <= to ? { from, to } : null;
+}
+
+function fathomBase(
+  domain: Pick<DomainRow, "fathom_event">,
+  state: ReturnType<typeof parseFathomState>,
+  days: DayRange | null,
+): FathomBase {
+  return {
+    event: domain.fathom_event,
+    through: state?.day !== null && state?.day !== undefined ? formatDay(state.day) : null,
+    code: state?.code ?? null,
+    from: days ? formatDay(days.from) : null,
+    to: days ? formatDay(days.to) : null,
+    days: days ? rangeDays(days) : 0,
+    clicks: 0,
+    visits: 0,
+    conversions: 0,
+  };
+}
+
+/** Live clicks without bots of the days of a series that are in `days`. */
+function seriesClicks(series: SeriesDay[], botsIncluded: boolean, days: DayRange): number {
+  let n = 0;
+  for (const d of series) {
+    const day = parseDay(d.date);
+    if (day !== null && day >= days.from && day <= days.to) {
+      n += d.clicks - (botsIncluded ? d.bots : 0);
+    }
+  }
+  return n;
+}
+
+/** The link of a Fathom report: its campaign, its source, and its group. */
+export type FathomLink = Pick<
+  LinkRow,
+  "id" | "utm_campaign" | "utm_source" | "group_id" | "channel"
+>;
+
+/** True for the main link of a group: its funnel uses the clicks of the group. */
+function isMainLink(link: FathomLink): boolean {
+  return link.group_id !== null && link.channel === null;
+}
+
+/** The raw part of the Fathom numbers of a link. The clicks of a group come with it. */
+export interface FathomLinkRead extends FathomRead<FathomCampaignRow> {
+  groupClicks: DayClicksRow[] | null;
+}
+
+/**
+ * The statements of the Fathom part of a link report for the days of `range`. Null (no
+ * statement) for a domain without a Fathom site.
+ */
+export function fathomLinkPart(
+  db: D1Database,
+  domain: Pick<DomainRow, "id" | "fathom_site_id">,
+  link: FathomLink,
+  range: DayRange,
+): Part<FathomLinkRead | null> {
+  if (domain.fathom_site_id === null) return { statements: [], read: () => null };
+  const campaign = link.utm_campaign;
+  const statements = [fathomStateRow(db, domain.id)];
+  if (campaign !== null) {
+    statements.push(fathomCampaignRows(db, domain.id, campaign, range.from, range.to));
+    if (isMainLink(link)) {
+      statements.push(groupDayDailyRows(db, domain.id, link.id, range.from, range.to));
+      statements.push(groupDayRawRows(db, domain.id, link.id, range.from, range.to));
+    }
+  }
+  return {
+    statements,
+    read: ([state, rows, daily, raw]) => ({
+      state: parseFathomState(rowsOf<{ value: string }>(state)[0]?.value),
+      rows: rowsOf<FathomCampaignRow>(rows),
+      groupClicks:
+        daily || raw ? [...rowsOf<DayClicksRow>(daily), ...rowsOf<DayClicksRow>(raw)] : null,
+    }),
+  };
+}
+
+/**
+ * The `fathom` of a link report, from its Fathom part and the daily series of its own report
+ * (`series`, with `botsIncluded` as the report has it). Also the rows for the CSV file: day,
+ * source, visits, conversions, of the matched rows on the same days.
+ */
+export function linkFathom(
+  read: FathomLinkRead | null,
+  domain: Pick<DomainRow, "fathom_event">,
+  link: FathomLink,
+  range: DayRange,
+  series: SeriesDay[],
+  botsIncluded: boolean,
+): { report: FathomLinkReport; csvRows: FathomCampaignRow[] } | null {
+  if (!read) return null;
+  const main = isMainLink(link);
+  const days = link.utm_campaign === null ? null : storedDays(range, read.state);
+  const source = main ? null : link.utm_source;
+  const report: FathomLinkReport = {
+    ...fathomBase(domain, read.state, days),
+    campaign: link.utm_campaign,
+    source,
+    group: main,
+    by_source: [],
+  };
+  if (!days) return { report, csvRows: [] };
+  const inDays = read.rows.filter((r) => r.day >= days.from && r.day <= days.to);
+  const matched = inDays.filter((r) => source === null || r.source === source);
+  for (const r of matched) {
+    report.visits += num(r.visits);
+    report.conversions += num(r.conversions);
+  }
+  if (main && read.groupClicks) {
+    for (const r of read.groupClicks) {
+      if (r.day >= days.from && r.day <= days.to) report.clicks += num(r.clicks);
+    }
+  } else {
+    report.clicks = seriesClicks(series, botsIncluded, days);
+  }
+  if (link.group_id !== null) {
+    const bySource = new Map<string, { source: string; visits: number; conversions: number }>();
+    for (const r of inDays) {
+      const row = bySource.get(r.source) ?? { source: r.source, visits: 0, conversions: 0 };
+      row.visits += num(r.visits);
+      row.conversions += num(r.conversions);
+      bySource.set(r.source, row);
+    }
+    report.by_source = [...bySource.values()].sort((a, b) =>
+      a.source < b.source ? -1 : a.source > b.source ? 1 : 0,
+    );
+  }
+  const csvRows = [...matched].sort(
+    (a, b) => a.day - b.day || (a.source < b.source ? -1 : a.source > b.source ? 1 : 0),
+  );
+  return { report, csvRows };
+}
+
+/**
+ * The statements of the Fathom part of the domain totals for the days of `range`. Null (no
+ * statement) for a domain without a Fathom site.
+ */
+export function fathomDomainPart(
+  db: D1Database,
+  domain: Pick<DomainRow, "id" | "fathom_site_id">,
+  range: DayRange,
+): Part<FathomRead<FathomDayRow> | null> {
+  if (domain.fathom_site_id === null) return { statements: [], read: () => null };
+  return {
+    statements: [
+      fathomStateRow(db, domain.id),
+      fathomDomainDays(db, domain.id, range.from, range.to),
+    ],
+    read: ([state, rows]) => ({
+      state: parseFathomState(rowsOf<{ value: string }>(state)[0]?.value),
+      rows: rowsOf<FathomDayRow>(rows),
+    }),
+  };
+}
+
+/** The `fathom` of the domain totals, with the clicks of the domain report on the same days. */
+export function domainFathom(
+  read: FathomRead<FathomDayRow> | null,
+  domain: Pick<DomainRow, "fathom_event">,
+  range: DayRange,
+  report: Pick<DayReport, "series" | "bots_included">,
+): FathomDomainReport | null {
+  if (!read) return null;
+  const days = storedDays(range, read.state);
+  const out = fathomBase(domain, read.state, days);
+  if (!days) return out;
+  for (const r of read.rows) {
+    if (r.day < days.from || r.day > days.to) continue;
+    out.visits += num(r.visits);
+    out.conversions += num(r.conversions);
+  }
+  out.clicks = seriesClicks(report.series, report.bots_included, days);
+  return out;
 }
 
 export interface ListStats {
@@ -621,6 +974,42 @@ export function historyPart(db: D1Database, domainId: number, linkId: number): P
 const STEP_NAMES = ["salts", "rollup", "prune", "storage", "webhooks", "housekeeping"] as const;
 const STEP_CODES = ["ok", "budget", "calls", "late", "d1_error"] as const;
 
+/** A checks run that started this long ago and has no end is not running any more. */
+const CHECKS_RUN_MAX_MS = 15 * 60_000;
+
+/** The owner is warned when the last checks run started longer ago than this. */
+export const CHECKS_LATE_MS = 36 * 60 * 60_000;
+
+/** Codes of a step of the checks run that the owner must look at (a key, a service, D1). */
+const CHECK_FAILED_CODES: readonly CheckCode[] = [
+  "auth",
+  "error",
+  "d1_error",
+  "share",
+  "too_large",
+];
+
+/**
+ * Why the checks run needs the owner's attention (docs/plan-phase-4.md, section 3, "The checks
+ * run"). Fixed codes; the admin has the words:
+ * - `never_ran`: `checks_status` was never written, and a step of the run is on (the second
+ *   Cron Trigger may be missing from `wrangler.jsonc`).
+ * - `no_end`: the last run has a start and no end, and started more than 15 minutes ago (the
+ *   wall time of a scheduled Worker), so Cloudflare ended it.
+ * - `late`: the last run started more than 36 hours ago.
+ * - `step_failed`: a step of the last run has the code `auth`, `error`, `d1_error`, `share`
+ *   (work waits and the run had no room for any of it), or `too_large` (a link that Safe
+ *   Browsing can never check).
+ * - `fathom_failed`: a Fathom step of the last run did not read every domain that was due,
+ *   for another reason than its share: `budget`, `calls`, `late`, `limit`, or `rate` (Task 11).
+ *   `auth`, `error`, and `d1_error` are `step_failed`. The domains that are left wait for the
+ *   next run, so a warning that stays means Fathom numbers that fall behind.
+ */
+export type ChecksWarning = "never_ran" | "no_end" | "late" | "step_failed" | "fathom_failed";
+
+/** Codes of a Fathom step that are a warning besides `CHECK_FAILED_CODES`. */
+const FATHOM_WARNING_CODES: readonly CheckCode[] = ["budget", "calls", "late", "limit", "rate"];
+
 /**
  * The usage notes for the owner (Tasks 4 and 7): raw facts, no thresholds. Only known
  * fields of known types are passed on, so a stored value cannot add other data.
@@ -646,6 +1035,51 @@ export interface UsageNotes {
   } | null;
   /** The last day of this domain whose totals are in the daily tables, or null. */
   rollup_day: string | null;
+  /** The status of the last checks run (Phase 4, Q99), or null before the first run. */
+  checks_status: {
+    started_at: string | null;
+    ended_at: string | null;
+    last_ok_at: string | null;
+    steps: Partial<Record<CheckStep, CheckCode>>;
+    /** The health share (requests) and the safety share (hashes) of the last run. */
+    health_share: number | null;
+    safety_share: number | null;
+    /** The numbers of the last run. */
+    counts: Partial<Record<keyof ChecksCounts, number>>;
+  } | null;
+  /** Why the checks run needs the owner's attention. Empty when it does not. */
+  checks_warnings: ChecksWarning[];
+}
+
+/** What `usagePart()` needs to know of the install for the checks warnings. */
+export interface ChecksNoteInput {
+  /** The time of the request. */
+  now: number;
+  /** A step of the checks run is on: `LINK_HEALTH`, a Safe Browsing key, or a Fathom token. */
+  checksOn: boolean;
+}
+
+/** The warnings of the checks run (see `ChecksWarning`). */
+export function checksWarnings(
+  status: UsageNotes["checks_status"],
+  input: ChecksNoteInput,
+): ChecksWarning[] {
+  if (!status) return input.checksOn ? ["never_ran"] : [];
+  const out: ChecksWarning[] = [];
+  const started = status.started_at ? Date.parse(status.started_at) : null;
+  const ended = status.ended_at ? Date.parse(status.ended_at) : null;
+  if (started !== null && (ended === null || ended < started)) {
+    if (input.now - started > CHECKS_RUN_MAX_MS) out.push("no_end");
+  }
+  if (started === null || input.now - started > CHECKS_LATE_MS) out.push("late");
+  if (Object.values(status.steps).some((code) => CHECK_FAILED_CODES.includes(code))) {
+    out.push("step_failed");
+  }
+  const fathom = [status.steps.fathom, status.steps.fathom_old];
+  if (fathom.some((code) => code !== undefined && FATHOM_WARNING_CODES.includes(code))) {
+    out.push("fathom_failed");
+  }
+  return out;
 }
 
 function parseJson(text: unknown): Record<string, unknown> | null {
@@ -670,7 +1104,12 @@ function intOrNull(v: unknown): number | null {
   return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
 }
 
-export function usagePart(db: D1Database, domainId: number, today: number): Part<UsageNotes> {
+export function usagePart(
+  db: D1Database,
+  domainId: number,
+  today: number,
+  checks: ChecksNoteInput,
+): Part<UsageNotes> {
   return {
     statements: [usageToday(db, today), jobSettings(db, domainId)],
     read: ([usage, settings]) => {
@@ -679,6 +1118,8 @@ export function usagePart(db: D1Database, domainId: number, today: number): Part
         storage_warning: null,
         cron_status: null,
         rollup_day: null,
+        checks_status: null,
+        checks_warnings: [],
       };
       for (const s of rowsOf<{ domain_id: number; key: string; value: string }>(settings)) {
         if (s.domain_id === 0 && s.key === "storage_warning") {
@@ -712,11 +1153,41 @@ export function usagePart(db: D1Database, domainId: number, today: number): Part
             webhooks_failed: intOrNull(v.webhooks_failed),
             thresholds_capped: intOrNull(v.thresholds_capped),
           };
+        } else if (s.domain_id === 0 && s.key === "checks_status") {
+          const v = parseJson(s.value);
+          if (!v) continue;
+          const steps: NonNullable<UsageNotes["checks_status"]>["steps"] = {};
+          const raw = v.steps;
+          if (typeof raw === "object" && raw !== null) {
+            for (const name of CHECK_STEPS) {
+              const code = (raw as Record<string, unknown>)[name];
+              if ((CHECK_CODES as readonly unknown[]).includes(code))
+                steps[name] = code as CheckCode;
+            }
+          }
+          const counts: NonNullable<UsageNotes["checks_status"]>["counts"] = {};
+          const rawCounts = v.counts;
+          if (typeof rawCounts === "object" && rawCounts !== null) {
+            for (const name of Object.keys(emptyCounts()) as (keyof ChecksCounts)[]) {
+              const n = intOrNull((rawCounts as Record<string, unknown>)[name]);
+              if (n !== null) counts[name] = n;
+            }
+          }
+          notes.checks_status = {
+            started_at: isoOrNull(v.started_at),
+            ended_at: isoOrNull(v.ended_at),
+            last_ok_at: isoOrNull(v.last_ok_at),
+            steps,
+            health_share: intOrNull(v.health_share),
+            safety_share: intOrNull(v.safety_share),
+            counts,
+          };
         } else if (s.domain_id === domainId && s.key === "rollup_day") {
           const day = Number(s.value);
           notes.rollup_day = Number.isSafeInteger(day) ? formatDay(day) : null;
         }
       }
+      notes.checks_warnings = checksWarnings(notes.checks_status, checks);
       return notes;
     },
   };
@@ -724,7 +1195,7 @@ export function usagePart(db: D1Database, domainId: number, today: number): Part
 
 /* CSV (shared/csv.ts guards every text cell). */
 
-export const CSV_REPORTS = ["daily", ...DIMS] as const;
+export const CSV_REPORTS = ["daily", ...DIMS, "variants", "fathom"] as const;
 export type CsvReport = (typeof CSV_REPORTS)[number];
 
 /** The daily series as CSV. With bots, the click columns include the bot clicks. */
@@ -751,9 +1222,33 @@ export function dailyCsv(report: DayReport): string {
 }
 
 /** One breakdown as CSV. Breakdowns never count bot clicks. */
-export function breakdownCsv(report: LinkDayReport, dim: StatsDim): string {
+export function breakdownCsv(report: LinkDayReport, dim: BreakdownDim): string {
   return toCsv(
     [dim, "clicks", "imported_clicks"],
     report.breakdowns[dim].map((r) => [r.value, r.clicks, r.imported]),
+  );
+}
+
+/**
+ * The clicks of each targeting rule and A/B variant of a link as CSV (Phase 4). Bot clicks are
+ * not counted. A rule or variant that the link no longer has has its ID and no name.
+ */
+export function variantsCsv(report: LinkDayReport): string {
+  return toCsv(
+    ["variant", "kind", "id", "name", "destination", "clicks"],
+    report.variants.map((v) => [v.variant, v.kind, v.id, v.name, v.destination, v.clicks]),
+  );
+}
+
+/**
+ * The Fathom numbers of a link as CSV (Q120): each day and source of the matched rows, on the
+ * days of the report's `fathom`. A source is text that visitors can make, so it goes through the
+ * formula guard of shared/csv.ts. `''` is a visit without a source, `(other)` every source that
+ * no link uses.
+ */
+export function fathomCsv(rows: FathomCampaignRow[]): string {
+  return toCsv(
+    ["date", "source", "visits", "conversions"],
+    rows.map((r) => [formatDay(r.day), r.source, num(r.visits), num(r.conversions)]),
   );
 }

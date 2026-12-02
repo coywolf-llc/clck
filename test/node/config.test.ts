@@ -11,16 +11,25 @@ import { checkConfig, configWarnings, limitsNote } from "../../scripts/check-con
 import { parseJsonc } from "../../scripts/jsonc.mjs";
 // @ts-expect-error plain JavaScript module without types
 import * as limits from "../../scripts/lib/limits.mjs";
+import { CHECKS_CRON, CRONS, MAIN_CRON } from "../../shared/crons.mjs";
+import { ATTEMPT_SHARE_DIVISOR as SQL_ATTEMPT_SHARE_DIVISOR } from "../../shared/importers/sql";
 import {
   ADMIN_RESERVE_ROWS,
+  ATTEMPT_SHARE_DIVISOR,
+  attemptRoom,
+  attemptRowsPerDay,
   clickLimits,
   clicksOff,
   effectiveMaxClicks,
   jobRowsLeft,
   maxClicksInBudget,
+  ROLLUP_ESTIMATE_PER_CLICK,
   ROLLUP_ROWS_PER_CLICK,
+  ROLLUP_ROWS_PER_DAY,
   ROWS_PER_CLICK,
+  RULE_CLICK_WEIGHT,
   rollupEstimate,
+  VARIANT_ROLLUP_ROWS,
 } from "../../src/budget";
 import { CONFIG_DEFAULTS, CONFIG_RANGES, numberVar, readConfig } from "../../src/config";
 
@@ -46,6 +55,7 @@ describe("wrangler.jsonc", () => {
     expect(vars.sort()).toEqual([
       "CF_ACCOUNT_ID",
       "D1_WRITE_BUDGET",
+      "LINK_HEALTH",
       "MAX_CLICKS_PER_DAY",
       "PRIMARY_DOMAIN",
       "RAW_CLICK_RETENTION_DAYS",
@@ -59,8 +69,14 @@ describe("wrangler.jsonc", () => {
     }
   });
 
-  it("has a daily cron trigger", () => {
-    expect(config.triggers.crons).toHaveLength(1);
+  it("has the two Cron Triggers that the Worker starts runs for (Q99)", () => {
+    expect(config.triggers.crons).toEqual([MAIN_CRON, CHECKS_CRON]);
+    expect(CRONS).toEqual(["17 6 * * *", "47 6 * * *"]);
+  });
+
+  it("turns link health on by default (Q128)", () => {
+    expect(config.vars.LINK_HEALTH).toBe("on");
+    expect(readConfig(config.vars).linkHealth).toBe(true);
   });
 
   it("has the default limits of the Free plan, and the Worker reads the same values", () => {
@@ -76,12 +92,36 @@ describe("wrangler.jsonc", () => {
       maxClicksPerDay: 7_500,
       storageGuardMb: 400,
       uniqueVisitors: true,
+      linkHealth: true,
     });
   });
 });
 
 describe("src/config.ts", () => {
   const defaults = readConfig({});
+
+  it("reads LINK_HEALTH: only off turns it off, in any case and with spaces (Q128)", () => {
+    for (const off of ["off", "OFF", " off ", "Off", "\toff\n"]) {
+      expect(readConfig({ LINK_HEALTH: off }).linkHealth, JSON.stringify(off)).toBe(false);
+    }
+    for (const on of ["on", "ON", "", "no", "false", "0", "of", "offf", "o ff", 0, false, null]) {
+      expect(readConfig({ LINK_HEALTH: on }).linkHealth, JSON.stringify(on)).toBe(true);
+    }
+    expect(defaults.linkHealth).toBe(true);
+  });
+
+  it("varProblem and the deploy check take LINK_HEALTH as on or off only", () => {
+    const c = structuredClone(config);
+    expect(varProblem("LINK_HEALTH", "off", c)).toBeNull();
+    expect(varProblem("LINK_HEALTH", "on", c)).toBeNull();
+    expect(varProblem("LINK_HEALTH", "maybe", c)).toMatch(/LINK_HEALTH is on or off/);
+    c.vars.LINK_HEALTH = " OFF ";
+    expect(configWarnings(c).some((w: string) => w.includes("LINK_HEALTH"))).toBe(false);
+    c.vars.LINK_HEALTH = "disabled";
+    expect(configWarnings(c)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/LINK_HEALTH.*uses on/)]),
+    );
+  });
 
   it("uses the defaults when a var is missing", () => {
     expect(defaults).toEqual({
@@ -90,6 +130,7 @@ describe("src/config.ts", () => {
       maxClicksPerDay: 7_500,
       storageGuardMb: 400,
       uniqueVisitors: false,
+      linkHealth: true,
     });
     expect(CONFIG_DEFAULTS).toEqual({
       RAW_CLICK_RETENTION_DAYS: 90,
@@ -205,6 +246,16 @@ describe("the write budget (src/budget.ts)", () => {
     expect(ROWS_PER_CLICK).toBe(11);
   });
 
+  it("a click with a variant or a counter costs up to 13 rows and weighs 2, so 2 clicks pay for it (Q110)", () => {
+    // Its row, 9 + 1 for the rollup (the variant row), its delete, and the counter of a limit.
+    const worst = 1 + ROLLUP_ROWS_PER_CLICK + VARIANT_ROLLUP_ROWS + 1 + 1;
+    expect(worst).toBe(13);
+    expect(RULE_CLICK_WEIGHT * ROWS_PER_CLICK).toBeGreaterThanOrEqual(worst);
+    // The job plans each raw click with a variant: 10 rows.
+    expect(ROLLUP_ESTIMATE_PER_CLICK).toBe(10);
+    expect(rollupEstimate(7)).toBe(7 * 10 + ROLLUP_ROWS_PER_DAY);
+  });
+
   it("the Free plan defaults keep their click limit, and no budget means no cap", () => {
     expect(effectiveMaxClicks(vars(90_000, 7_500))).toBe(7_500);
     expect(clickLimits(vars(90_000, 7_500))).toEqual({
@@ -226,14 +277,22 @@ describe("the write budget (src/budget.ts)", () => {
         const limit = effectiveMaxClicks(vars(budget, max));
         expect(limit).toBeGreaterThan(0);
         if (max > 0) expect(limit).toBeLessThanOrEqual(max);
-        // The rows that the job may write on a day with no click yet fit the worst rollup.
+        // The rows that the job may write on a day with no click yet fit the worst rollup of a
+        // full day: every click on another link (9 rows each), or every click with a variant
+        // (10 rows each, but each weighs 2, so half as many clicks fit in the day). When the
+        // estimate of 10 rows a click does not fit, the job counts the rows of the day.
         const left = jobRowsLeft(vars(budget, max), null);
-        expect(rollupEstimate(limit)).toBeLessThanOrEqual(Math.max(left, rollupEstimate(1)));
+        const plain = ROLLUP_ROWS_PER_CLICK * limit + ROLLUP_ROWS_PER_DAY;
+        const variants =
+          ROLLUP_ESTIMATE_PER_CLICK * Math.floor(limit / RULE_CLICK_WEIGHT) + ROLLUP_ROWS_PER_DAY;
+        expect(Math.max(plain, variants)).toBeLessThanOrEqual(Math.max(left, rollupEstimate(1)));
         expect(limit * ROWS_PER_CLICK).toBeLessThanOrEqual(budget - ADMIN_RESERVE_ROWS);
       }
     }
-    expect(effectiveMaxClicks(vars(50_000, 7_500))).toBe(4_090);
-    expect(effectiveMaxClicks(vars(50_000, 0))).toBe(4_090);
+    // 45,000 rows after the reserve, minus 1,125 for password checks (review S1), pay for
+    // 3,988 clicks of 11 rows.
+    expect(effectiveMaxClicks(vars(50_000, 7_500))).toBe(3_988);
+    expect(effectiveMaxClicks(vars(50_000, 0))).toBe(3_988);
   });
 
   it("a budget with no room for one click turns clicks off (R3)", () => {
@@ -246,22 +305,59 @@ describe("the write budget (src/budget.ts)", () => {
     expect(clicksOff(vars(0, 0))).toBe(false);
   });
 
+  it("password checks have their own share, and clicks, the job, and imports leave it free (review S1)", () => {
+    // 2,125 rows with the Free plan values: 7,500 clicks of 11 rows and the share fit in the
+    // 85,000 rows after the reserve, so the Free click limit does not change.
+    expect(attemptRowsPerDay(vars(90_000, 7_500))).toBe(2_125);
+    expect(maxClicksInBudget(vars(90_000, 0))).toBe(7_534);
+    expect(effectiveMaxClicks(vars(90_000, 7_500))).toBe(7_500);
+    expect(attemptRowsPerDay(vars(0, 0))).toBe(Number.POSITIVE_INFINITY);
+    expect(attemptRoom(vars(0, 0), { attempt_rows: 5 })).toBe(0);
+    for (const budget of [5_011, 6_000, 20_000, 50_000, 90_000, 1_000_000]) {
+      const share = attemptRowsPerDay(vars(budget, 0));
+      expect(share).toBeGreaterThanOrEqual(0);
+      // The clicks of a day, over their life, and the share fit after the reserve.
+      expect(maxClicksInBudget(vars(budget, 0)) * ROWS_PER_CLICK + share).toBeLessThanOrEqual(
+        budget - ADMIN_RESERVE_ROWS,
+      );
+    }
+    // The job keeps the part of the share that today's checks have not used.
+    const config = vars(90_000, 7_500);
+    const none = { click_rows: 0, import_rows: 0, cron_rows: 0, api_rows: 0, attempt_rows: 0 };
+    expect(attemptRoom(config, none)).toBe(2_125);
+    expect(jobRowsLeft(config, none)).toBe(85_000 - 7_500 - 2_125);
+    const tried = { ...none, api_rows: 1_000, attempt_rows: 1_000 };
+    expect(attemptRoom(config, tried)).toBe(1_125);
+    expect(jobRowsLeft(config, tried)).toBe(85_000 - 1_000 - 7_500 - 1_125);
+    // The commands and the import SQL use the same number.
+    expect(limits.ATTEMPT_SHARE_DIVISOR).toBe(ATTEMPT_SHARE_DIVISOR);
+    expect(SQL_ATTEMPT_SHARE_DIVISOR).toBe(ATTEMPT_SHARE_DIVISOR);
+    expect(limits.clickLimit({ D1_WRITE_BUDGET: "50000", MAX_CLICKS_PER_DAY: "0" }).limit).toBe(
+      maxClicksInBudget(vars(50_000, 0)),
+    );
+  });
+
   it("the daily job keeps the rows that today's clicks still need (R1)", () => {
     const config = vars(90_000, 7_500);
-    // 85,000 after the reserve. No click yet: 7,500 rows stay for the clicks of today.
-    expect(jobRowsLeft(config, null)).toBe(77_500);
+    // 85,000 after the reserve. No click yet: 7,500 rows stay for the clicks of today, and
+    // 2,125 for the password checks of today (review S1).
+    const tries = 2_125;
+    expect(jobRowsLeft(config, null)).toBe(77_500 - tries);
     // 2,000 clicks came: they are used, and 5,500 can still come. The job's own rows count.
     const usage = { click_rows: 2_000, import_rows: 300, cron_rows: 100, api_rows: 0 };
-    expect(jobRowsLeft(config, usage)).toBe(85_000 - 2_400 - 5_500);
-    expect(jobRowsLeft(config, usage, 50)).toBe(85_000 - 2_400 - 5_500 - 50);
+    expect(jobRowsLeft(config, usage)).toBe(85_000 - 2_400 - 5_500 - tries);
+    expect(jobRowsLeft(config, usage, 50)).toBe(85_000 - 2_400 - 5_500 - 50 - tries);
     // The rows of the API writers (Q79) are used rows too.
-    expect(jobRowsLeft(config, { ...usage, api_rows: 600 })).toBe(85_000 - 3_000 - 5_500);
-    // At the click limit, nothing more is kept. Never below 0.
+    expect(jobRowsLeft(config, { ...usage, api_rows: 600 })).toBe(85_000 - 3_000 - 5_500 - tries);
+    // At the click limit, nothing more is kept for clicks. Never below 0.
     const none = { click_rows: 0, import_rows: 0, cron_rows: 0, api_rows: 0 };
-    expect(jobRowsLeft(config, { ...none, click_rows: 7_504 })).toBe(77_496);
+    expect(jobRowsLeft(config, { ...none, click_rows: 7_504 })).toBe(77_496 - tries);
     expect(jobRowsLeft(config, { ...none, import_rows: 90_000 })).toBe(0);
-    // The steady worst case fits: the rollup of a full day, then its delete.
-    expect(rollupEstimate(7_500) + 7_500).toBeLessThanOrEqual(jobRowsLeft(config, null));
+    // The steady worst case fits: the rollup of a full day, then the delete of an old one.
+    const fullDay = ROLLUP_ROWS_PER_CLICK * 7_500 + ROLLUP_ROWS_PER_DAY;
+    expect(fullDay + 7_500).toBeLessThanOrEqual(jobRowsLeft(config, null));
+    // The estimate of a full day (10 rows a click) fits too, so the job needs no count.
+    expect(rollupEstimate(7_500)).toBeLessThanOrEqual(jobRowsLeft(config, null));
   });
 
   it("the commands use the same numbers as the Worker", () => {
@@ -333,10 +429,10 @@ describe("check-config", () => {
     mine.vars.D1_WRITE_BUDGET = "50000";
     expect(configWarnings(mine)).toEqual([
       expect.stringMatching(
-        /D1_WRITE_BUDGET \(50000\) pays for 4090 clicks a day.*at most 4090 clicks/,
+        /D1_WRITE_BUDGET \(50000\) pays for 3988 clicks a day.*at most 3988 clicks/,
       ),
     ]);
-    mine.vars.MAX_CLICKS_PER_DAY = "4090";
+    mine.vars.MAX_CLICKS_PER_DAY = "3988";
     expect(configWarnings(mine)).toEqual([]);
     mine.vars.MAX_CLICKS_PER_DAY = "0";
     expect(configWarnings(mine)).toEqual([expect.stringContaining("is 0 (no limit)")]);
@@ -376,6 +472,31 @@ describe("check-config", () => {
       expect(checkConfig(bad)).toEqual([expect.stringContaining("global_fetch_strictly_public")]);
     }
     ok.compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"];
+    expect(checkConfig(ok)).toEqual([]);
+  });
+
+  it("stops when wrangler.jsonc does not have both cron expressions (Q99)", () => {
+    const ok = structuredClone(config);
+    ok.d1_databases[0].database_id = "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+    expect(checkConfig(ok)).toEqual([]);
+    for (const crons of [
+      undefined,
+      [],
+      ["17 6 * * *"],
+      ["47 6 * * *"],
+      ["17 6 * * *", "47 6  * * *"],
+      ["17 6 * * *", "47 7 * * *"],
+      "17 6 * * *, 47 6 * * *",
+    ]) {
+      const bad = structuredClone(ok);
+      if (crons === undefined) delete bad.triggers;
+      else bad.triggers = { crons };
+      expect(checkConfig(bad), JSON.stringify(crons)).toEqual([
+        expect.stringContaining("triggers.crons must have both"),
+      ]);
+    }
+    // The order does not matter, and another trigger does not stop the deploy.
+    ok.triggers = { crons: ["47 6 * * *", "0 12 * * *", "17 6 * * *"] };
     expect(checkConfig(ok)).toEqual([]);
   });
 });
@@ -440,7 +561,7 @@ describe("check-config as a script", () => {
       expect.stringMatching(/RAW_CLICK_RETENTION_DAYS.*uses its default/),
       expect.stringMatching(/D1_WRITE_BUDGET.*uses its default/),
       // The default budget (90,000) with MAX_CLICKS_PER_DAY=0 sets its own click limit.
-      expect.stringMatching(/D1_WRITE_BUDGET \(90000\) pays for 7727 clicks a day/),
+      expect.stringMatching(/D1_WRITE_BUDGET \(90000\) pays for 7534 clicks a day/),
     ]);
     expect(
       checkConfig({
@@ -473,7 +594,7 @@ describe("package.json", () => {
   it("checks the config before it deploys", () => {
     expect(pkg.scripts.deploy).toMatch(/^node scripts\/check-config\.mjs && /);
     expect(pkg.scripts.deploy.indexOf("db:migrate:remote")).toBeLessThan(
-      pkg.scripts.deploy.indexOf("wrangler deploy"),
+      pkg.scripts.deploy.indexOf("node scripts/deploy-worker.mjs"),
     );
   });
 

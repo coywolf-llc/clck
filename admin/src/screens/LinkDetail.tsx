@@ -13,29 +13,40 @@ import {
 } from "../components/charts";
 import { CopyButton } from "../components/copy";
 import { DateRange, presetRange, type RangeChoice } from "../components/date-range";
+import { DestinationCheck, FlaggedWarning } from "../components/destination-check";
 import { FormDialog } from "../components/dialog";
 import { ErrorSummary, type Problem } from "../components/forms";
+import { FathomFunnel } from "../components/funnel";
 import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
+import { PasswordLockNote } from "../components/redirect-rules";
 import { TableWrap } from "../components/table";
 import {
+  checksOn,
   type LinkItem,
   type MadeLinks,
   makeLinksMessage,
+  type PasswordLock,
+  ruleNotes,
   SOURCE_LABELS,
   shortText,
 } from "../links";
 import {
   changeText,
+  countryName,
   dateTime,
+  dateTimeYear,
+  type FathomLinkNumbers,
   formatNumber,
   type GroupNumbers,
   longDate,
   type SeriesDay,
   type SeriesHour,
+  shareText,
   shortDate,
   type Totals,
   UTC_NOTE,
+  type VariantNumbers,
 } from "../reports";
 import { useApp } from "../state";
 import type { ChannelItem } from "../templates";
@@ -73,6 +84,15 @@ interface Common {
   destination_history: HistoryItem[];
   /** The links of the group of a link in a group, with their clicks (Q93), or null. */
   group: GroupNumbers | null;
+  /** The clicks of each targeting rule and A/B variant (Phase 4). */
+  variants?: VariantNumbers[];
+  /** The lock of the link password, or null for a link without one (Q103). */
+  password_lock?: PasswordLock | null;
+  /**
+   * The Fathom numbers of the link (Phase 4, Q120), or null: the domain has no Fathom site, or
+   * the range is the last 24 hours.
+   */
+  fathom?: FathomLinkNumbers | null;
 }
 
 /** `GET …/links/:id/stats?from&to`. */
@@ -107,14 +127,6 @@ const CHANGED_BY: Record<string, string> = {
   emdash: "EmDash",
 };
 
-const regionNames = (() => {
-  try {
-    return new Intl.DisplayNames(["en"], { type: "region" });
-  } catch {
-    return null;
-  }
-})();
-
 /** The text of a breakdown value. A referrer is always text, never a link. */
 export function breakdownName(dim: Dim, value: string): string {
   if (dim === "referrer_host") {
@@ -126,12 +138,8 @@ export function breakdownName(dim: Dim, value: string): string {
   if (dim === "country") {
     if (value === "T1") return "Tor";
     if (value === "XX") return "Unknown";
-    try {
-      const name = regionNames?.of(value);
-      return name && name !== value ? `${name} (${value})` : value;
-    } catch {
-      return value;
-    }
+    const name = countryName(value);
+    return name ? `${name} (${value})` : value;
   }
   if (dim === "device") return value.charAt(0).toUpperCase() + value.slice(1);
   return value;
@@ -146,12 +154,15 @@ function hostOf(url: string): string {
 }
 
 /**
- * Link analytics (LinkDetail.dc.html within Phase 2): the link, the range, totals, the
- * clicks of each day (or hour) with the previous period, five breakdowns, the destination
- * history (Q53, a list), and a CSV for each report. Days are UTC days (Q62).
+ * Link analytics (LinkDetail.dc.html within Phase 4): the link with its state and its rules,
+ * the lock of its password with "Unlock now" for editors, the range, totals, the clicks of
+ * each day (or hour) with the previous period, the clicks of each targeting rule and A/B
+ * variant, five breakdowns, the destination history (Q53, a list), and a CSV for each report.
+ * Days are UTC days (Q62).
  */
 export function LinkDetail(props: { id: number }) {
-  const { active, canEditLinks, toast } = useApp();
+  const { me, active, canEditLinks, toast } = useApp();
+  const on = checksOn(me);
   const today = dayOf(Date.now());
   const [choice, setChoice] = useState<RangeChoice>("30d");
   const [custom, setCustom] = useState(() => presetRange("30d", today));
@@ -163,6 +174,8 @@ export function LinkDetail(props: { id: number }) {
   const [version, setVersion] = useState(0);
   // The link whose QR code the dialog shows: this link or a link of its group.
   const [qrFor, setQrFor] = useState<QrTarget | null>(null);
+  // The lock after "Unlock now", until the report is read again.
+  const [lockNow, setLockNow] = useState<{ path: string; lock: PasswordLock | null } | null>(null);
 
   const base = active === "all" ? null : `/domains/${active}/links/${props.id}`;
   const days = choice === "24h" ? null : choice === "custom" ? custom : presetRange(choice, today);
@@ -213,6 +226,24 @@ export function LinkDetail(props: { id: number }) {
     <section class="stack" aria-labelledby="page-title">
       <BackLink />
       <LinkHeader link={report?.link ?? null} canEdit={canEditLinks} onQr={setQrFor} />
+      {report && typeof active === "number" && report.link.has_password ? (
+        <PasswordLockNote
+          domainId={active}
+          linkId={report.link.id}
+          lock={lockNow?.path === path ? lockNow.lock : report.password_lock}
+          canEdit={canEditLinks}
+          onUnlocked={(lock) => setLockNow({ path: path ?? "", lock })}
+        />
+      ) : null}
+      {report ? <FlaggedWarning safety={report.link.safety} keySet={on.safety} /> : null}
+      {report && typeof active === "number" && (on.health || on.safety) ? (
+        // The stored checks of the destination (Q111, Q116), and "Check on the next run" for
+        // editors. Nothing is asked from the destination or from Google here.
+        <section class="card stack-sm" aria-labelledby="checks-title">
+          <h2 id="checks-title">Destination checks</h2>
+          <DestinationCheck link={report.link} domainId={active} on={on} canQueue={canEditLinks} />
+        </section>
+      ) : null}
 
       {failed ? (
         <p class="error-text" role="alert">
@@ -260,6 +291,7 @@ export function LinkDetail(props: { id: number }) {
                 domainId={active}
                 link={report.link}
                 group={report.group ?? null}
+                fathom={report.fathom ?? null}
                 canEdit={canEditLinks}
                 period={isHours(report) ? "the last 24 hours" : `these ${report.days} days`}
                 withBots={report.bots_included}
@@ -316,6 +348,10 @@ function LinkHeader(props: {
   const meta = [`Created ${longDate(link.created_at.slice(0, 10))}`];
   if (link.tags.length > 0) meta.push(`Tags: ${link.tags.join(", ")}`);
   if (link.utm.campaign) meta.push(`Campaign: ${link.utm.campaign}`);
+  // The state (active, expired, click limit reached) is a badge with its word. Expired and
+  // limit reached come from ruleNotes(), the same notes as in the links list.
+  const notes = ruleNotes(link);
+  const inactive = link.inactive_reason ?? null;
   return (
     <div class="page-header">
       <div class="stack-sm">
@@ -323,9 +359,27 @@ function LinkHeader(props: {
           <span class="slug">{hostOf(link.short_url)}</span>
         </PageHeading>
         <ul class="tags">
+          {inactive === null ? <li class="badge ok">Active</li> : null}
           <li class="badge accent">{link.status_code} redirect</li>
           <li class="badge">From {SOURCE_LABELS[link.source] ?? link.source}</li>
+          {notes.map((n) => (
+            <li key={n.text} class={n.warn ? "badge warn" : "badge"}>
+              {n.text}
+            </li>
+          ))}
         </ul>
+        {inactive === "expired" && link.expires_at ? (
+          <p class="note warn">
+            This link no longer redirects: it expired on {dateTimeYear(link.expires_at)}. Visitors
+            get the not-found behavior of the domain.
+          </p>
+        ) : null}
+        {inactive === "limit_reached" && typeof link.max_clicks === "number" ? (
+          <p class="note warn">
+            This link no longer redirects: its click limit of {formatNumber(link.max_clicks)} is
+            reached. Visitors get the not-found behavior of the domain.
+          </p>
+        ) : null}
         {link.title ? <strong>{link.title}</strong> : null}
         <span class="truncate" title={link.destination}>
           <span aria-hidden="true">→ </span>
@@ -412,6 +466,21 @@ function Report(props: {
       sub: "From the YOURLS import",
     });
   }
+  // The Fathom cards (LinkDetail.dc.html, Q118): on the days that Fathom numbers are stored for.
+  const fathom = !hours && r.fathom && r.fathom.campaign && r.fathom.days > 0 ? r.fathom : null;
+  if (fathom) {
+    const on = `${formatNumber(fathom.days)} ${fathom.days === 1 ? "day" : "days"} with Fathom numbers`;
+    stats.push({
+      label: "Fathom visits",
+      value: formatNumber(fathom.visits),
+      sub: `${shareText(fathom.visits, fathom.clicks)} of clicks, on ${on}`,
+    });
+    stats.push({
+      label: "Conversions",
+      value: fathom.event ? formatNumber(fathom.conversions) : "–",
+      sub: fathom.event ? `Event: ${fathom.event}` : "No conversion event is set",
+    });
+  }
 
   const points: BarPoint[] = hours
     ? r.series.map((h, i) => {
@@ -475,7 +544,22 @@ function Report(props: {
         />
       </section>
 
+      {!hours && r.fathom ? (
+        <FathomFunnel
+          fathom={r.fathom}
+          csv={days ? csvLink(props.csvBase, days, "fathom", withBots) : null}
+        />
+      ) : null}
+
       {props.children}
+
+      {r.variants && r.variants.length > 0 ? (
+        <Variants
+          variants={r.variants}
+          csv={days ? csvLink(props.csvBase, days, "variants", withBots) : null}
+          period={hours ? "the last 24 hours" : `these ${r.days} days`}
+        />
+      ) : null}
 
       <div class="report-grid">
         {DIMS.map((dim) => {
@@ -499,6 +583,69 @@ function Report(props: {
         })}
       </div>
     </>
+  );
+}
+
+/**
+ * "Rules and variants" (Phase 4): the clicks of each targeting rule and A/B variant of the
+ * link in the range, with its share. A rule or variant that the link no longer has shows with
+ * its ID. Bot clicks are never counted here.
+ */
+function Variants(props: { variants: VariantNumbers[]; csv: string | null; period: string }) {
+  const total = props.variants.reduce((a, v) => a + v.clicks, 0);
+  return (
+    <section class="card report-card" aria-labelledby="variants-title">
+      <div class="report-card-head">
+        <h2 id="variants-title">Rules and variants</h2>
+        <ExportLink href={props.csv} what="rules and variants" />
+      </div>
+      <TableWrap label="Clicks of each rule and variant">
+        <table class="variants-table">
+          <thead>
+            <tr>
+              <th scope="col">Rule or variant</th>
+              <th scope="col">Destination</th>
+              <th scope="col" class="num">
+                Clicks
+              </th>
+              <th scope="col">Share of clicks</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.variants.map((v) => {
+              const share = total > 0 ? Math.round((v.clicks / total) * 100) : 0;
+              const kind = v.kind === "rule" ? "Rule" : "Variant";
+              return (
+                <tr key={v.variant}>
+                  <th scope="row">
+                    {v.removed || v.name === null ? `${kind} ${v.id} (removed)` : v.name}
+                  </th>
+                  <td class="history-dest">
+                    {v.removed ? "–" : (v.destination ?? "The link's own destination")}
+                  </td>
+                  <td class="num">{formatNumber(v.clicks)}</td>
+                  <td>
+                    <span class="share">
+                      <span class="breakdown-track" aria-hidden="true">
+                        <span
+                          class="breakdown-bar"
+                          style={{ inlineSize: `${Math.max(share > 0 ? 1 : 0, share)}%` }}
+                        />
+                      </span>
+                      <span class="share-value">{total > 0 ? `${share}%` : "–"}</span>
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </TableWrap>
+      <p class="muted small">
+        Clicks in {props.period}, without bots. A visitor that no rule matched, on a link without an
+        A/B split, is in the totals only.
+      </p>
+    </section>
   );
 }
 
@@ -544,12 +691,16 @@ function utmPair(source: string | null, medium: string | null): string {
  * its clicks in the range and its share of the group's clicks, and a "Total" row. Each link
  * has its own clicks: the main link does not add the clicks of its channel links (Q93).
  * Editors get "Add channel" with the channels that the group does not have yet.
- * Conversions are Phase 4.
+ * With a Fathom site and a conversion event (Phase 4, Q120), the "Conversions" column has the
+ * conversions of each link's source of the campaign, on the days that Fathom numbers are stored
+ * for: the main link has the visits without a source (or of its own source).
  */
 function ChannelLinks(props: {
   domainId: number;
   link: LinkItem;
   group: GroupNumbers | null;
+  /** The Fathom numbers of the report, for the "Conversions" column, or null. */
+  fathom: FathomLinkNumbers | null;
   canEdit: boolean;
   period: string;
   withBots: boolean;
@@ -626,6 +777,17 @@ function ChannelLinks(props: {
   };
 
   const total = group?.total_clicks ?? 0;
+  // The conversions of each link: the row of its source of the campaign. Only with an event.
+  const f = props.fathom;
+  const showConversions = f !== null && f.campaign !== null && f.event !== null;
+  const conversionsOf = (source: string | null): number | null => {
+    if (!showConversions || !f || f.days === 0) return null;
+    return f.by_source.find((s) => s.source === (source ?? ""))?.conversions ?? 0;
+  };
+  const totalConversions = (group?.links ?? []).reduce(
+    (n, l) => n + (conversionsOf(l.utm_source) ?? 0),
+    0,
+  );
   return (
     <section class="card report-card" aria-labelledby="channel-links-title">
       <div class="report-card-head">
@@ -655,6 +817,11 @@ function ChannelLinks(props: {
                   <th scope="col" class="num">
                     Clicks
                   </th>
+                  {showConversions ? (
+                    <th scope="col" class="num">
+                      Conversions
+                    </th>
+                  ) : null}
                   <th scope="col">Share of clicks</th>
                 </tr>
               </thead>
@@ -693,6 +860,14 @@ function ChannelLinks(props: {
                         <code>{utmPair(l.utm_source, l.utm_medium)}</code>
                       </td>
                       <td class="num">{formatNumber(l.clicks)}</td>
+                      {showConversions ? (
+                        <td class="num">
+                          {(() => {
+                            const c = conversionsOf(l.utm_source);
+                            return c === null ? "–" : formatNumber(c);
+                          })()}
+                        </td>
+                      ) : null}
                       <td>
                         <span class="share">
                           <span class="breakdown-track" aria-hidden="true">
@@ -715,6 +890,11 @@ function ChannelLinks(props: {
                   <td class="num">
                     <strong>{formatNumber(total)}</strong>
                   </td>
+                  {showConversions ? (
+                    <td class="num">
+                      <strong>{f && f.days > 0 ? formatNumber(totalConversions) : "–"}</strong>
+                    </td>
+                  ) : null}
                   <td>{total > 0 ? "100%" : "–"}</td>
                 </tr>
               </tfoot>
@@ -724,6 +904,11 @@ function ChannelLinks(props: {
             Clicks in {props.period}
             {props.withBots ? ", with bots" : ""}. Each link counts its own clicks: the main link
             does not include the clicks of its channel links.
+            {showConversions && f
+              ? f.days > 0
+                ? ` Conversions: Fathom's ${f.event} by the source of each link, on ${f.days} ${f.days === 1 ? "day" : "days"} with Fathom numbers (estimated). Sources that no link uses are not in the table.`
+                : " Conversions: Fathom has no stored numbers for these days."
+              : ""}
           </p>
         </>
       ) : (

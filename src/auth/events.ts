@@ -54,7 +54,26 @@ export type AuthEventType =
   | "webhook_turned_off"
   | "webhook_secret_made"
   | "webhook_removed"
-  | "webhook_disabled";
+  | "webhook_disabled"
+  // Link passwords (docs/plan-phase-4.md, Q102): the target is `<hostname>/<slug>`, never the
+  // password, its hash, or a URL with a query. Written in the batch of the link change
+  // (src/db/links.ts). `link_lock_cleared` is "Unlock now" of an editor (Q103).
+  | "link_password_set"
+  | "link_password_removed"
+  | "link_lock_cleared"
+  // Fathom (docs/plan-phase-4.md, Q121): a new Fathom site of a domain, which deletes the
+  // stored Fathom numbers of the domain. The target is the hostname, never the token. Written
+  // first in the batch of the change (src/routes/admin-api/manage.ts).
+  | "fathom_site_changed"
+  // The link-in-bio page of a domain (docs/plan-phase-4.md, Q122): the target is the hostname.
+  // Written first in the batch of a save or a delete, after the gate of the write budget
+  // (src/db/bio.ts). `bio_published` and `bio_unpublished` when the page starts or stops being
+  // public, `bio_saved` for every other save, and `bio_deleted` for the delete of a page that
+  // was not published.
+  | "bio_published"
+  | "bio_unpublished"
+  | "bio_saved"
+  | "bio_deleted";
 
 export async function logEvent(
   db: D1Database,

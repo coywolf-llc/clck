@@ -61,6 +61,24 @@ export const LinkCreateSchema = v.object({
   template: v.optional(v.nullable(v.pipe(v.number(), v.safeInteger(), v.minValue(1)))),
   /** Channel keys: one more link for each channel (Q73). */
   channels: v.optional(v.nullable(ChannelKeysSchema)),
+  /*
+   * The redirect rules of a link (Phase 4). The values are checked by shared/link-rules.ts
+   * and shared/targeting.ts, so the messages are the same on every path.
+   */
+  /** An ISO time with a time zone, at least 1 minute ahead, or null for none. */
+  expires_at: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(64)))),
+  /** 1 to 1,000,000,000 clicks, or null for none. */
+  max_clicks: v.optional(v.nullable(v.number())),
+  /**
+   * Write only: hashed, never stored as text and never returned. `null` removes it. Any type
+   * passes here, so that a message of the schema never repeats the value
+   * (`checkPasswordField()` in src/links/service.ts checks it).
+   */
+  password: v.optional(v.unknown()),
+  preview: v.optional(v.boolean()),
+  path_passthrough: v.optional(v.boolean()),
+  /** Rules and the A/B split (shared/targeting.ts), or null for none. */
+  targeting: v.optional(v.unknown()),
 });
 
 /**
@@ -116,6 +134,26 @@ export const TemplateCreateSchema = v.strictObject({
 /** A change to a template. Only the fields in the request change. */
 export const TemplatePatchSchema = v.partial(TemplateCreateSchema);
 
+/**
+ * The body of a save of a link-in-bio page (docs/plan-phase-4.md, "Link-in-bio page", Q122). A
+ * strict object, with strict items: a field that the route does not know is refused with
+ * `400 unknown_field`, also inside an item. These schemas only check the types and keep long
+ * texts out. `checkBioPage()` of shared/bio.ts checks the values, so the editor and the
+ * Worker have the same messages.
+ */
+export const BioItemSchema = v.strictObject({
+  label: v.optional(v.nullable(shortText)),
+  link_id: v.optional(v.nullable(v.number())),
+  url: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(DESTINATION_MAX + 100)))),
+});
+
+export const BioPageSchema = v.strictObject({
+  title: v.optional(v.nullable(shortText)),
+  intro: v.optional(v.nullable(v.pipe(v.string(), v.maxLength(2_000)))),
+  published: v.optional(v.boolean()),
+  items: v.optional(v.array(BioItemSchema)),
+});
+
 export type ChannelCreateInput = v.InferOutput<typeof ChannelCreateSchema>;
 export type ChannelPatchInput = v.InferOutput<typeof ChannelPatchSchema>;
 export type TemplateCreateInput = v.InferOutput<typeof TemplateCreateSchema>;
@@ -144,3 +182,11 @@ export function firstIssue(issues: [v.BaseIssue<unknown>, ...v.BaseIssue<unknown
       .join(".") ?? "";
   return { field, message: field ? `${field}: ${issue.message}` : issue.message };
 }
+
+/** The Fathom settings of a domain (shared/fathom.ts, no package, so the admin uses it too). */
+export {
+  FATHOM_EVENT_MAX,
+  FATHOM_SITE_ID_PATTERN,
+  fathomEventProblem,
+  isFathomSiteId,
+} from "./fathom.ts";

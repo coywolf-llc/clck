@@ -7,10 +7,26 @@ import { applyTemplate, checkTemplate } from "../../../shared/templates";
 import { UTM_FIELDS, type Utm } from "../../../shared/utm";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { ChannelPicker, channelBoxId } from "../components/channel-picker";
+import {
+  DestinationCheck,
+  FlaggedWarning,
+  refusalText,
+  SafetyRefusal,
+} from "../components/destination-check";
 import { FormDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
 import { QrCode } from "../components/qr";
+import {
+  newRules,
+  RedirectRules,
+  type RulesDraft,
+  type RulesOriginal,
+  rulesBody,
+  rulesErrorProblem,
+  rulesFromLink,
+} from "../components/redirect-rules";
+import { isTargetingError } from "../components/targeting-editor";
 import {
   checkDraft,
   draftFromUtm,
@@ -21,9 +37,11 @@ import {
   useUtmSuggestions,
 } from "../components/utm-fields";
 import {
+  checksOn,
   type LinkItem,
   type MadeLinks,
   makeLinksMessage,
+  type PasswordLock,
   type PreviewLink,
   previewLinks,
   shortBase,
@@ -72,14 +90,18 @@ function fieldFor(
   if (code === "invalid_tag") return "tags";
   if (code === "unknown_template") return "template";
   if (code === "unknown_channel") return ctx.firstChannel;
+  // Safe Browsing refused the destination (Q115). A rule or a variant has its own field.
+  if (code === "unsafe_destination") return "destination";
   return null;
 }
 
 /**
- * New link and edit (Create.dc.html within Phase 3). Three UTM modes: None, From template,
+ * New link and edit (Create.dc.html within Phase 4). Three UTM modes: None, From template,
  * and Manual (an edit has None and Manual: a template is applied when a link is made).
  * With a template or manual values, a link can also get one link for each channel (Q73).
- * "Links to create" shows every link that the server makes, from the same rules.
+ * "Links to create" shows every link that the server makes, from the same rules. "Redirect
+ * rules" has the status code, the query string, the expiry, the click limit, the password,
+ * the preview page, path passthrough, and targeting (components/redirect-rules.tsx).
  */
 export function LinkForm(props: { id?: number }) {
   const { domain, canEditLinks } = useApp();
@@ -127,8 +149,10 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
   const [templateId, setTemplateId] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [draft, setDraft] = useState<UtmDraft>(emptyDraft);
-  const [status, setStatus] = useState<number>(domain.defaultStatus);
-  const [queryMode, setQueryMode] = useState<"pass" | "drop">("pass");
+  const [rules, setRules] = useState<RulesDraft>(() => newRules(domain.defaultStatus));
+  // The rules of the stored link (an edit): a rule that did not change is not sent.
+  const [original, setOriginal] = useState<RulesOriginal | null>(null);
+  const [lock, setLock] = useState<PasswordLock | null>(null);
   const [tags, setTags] = useState("");
   const [note, setNote] = useState("");
   const [group, setGroup] = useState<GroupInfo | null>(null);
@@ -138,21 +162,30 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  // The link as it is saved, for its stored checks (health and Safe Browsing).
+  const [saved, setSaved] = useState<LinkItem | null>(null);
+  // A save that Safe Browsing refused (422): the threat type, or "" without one.
+  const [refused, setRefused] = useState<string | null>(null);
   const checkTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const suggestions = useUtmSuggestions(domain.id, utmMode === "manual");
 
   // Edit: load the link, and the size of its group.
   useEffect(() => {
     if (!editing) return;
-    apiFetch<{ link: LinkItem; group: { id: number; links: LinkItem[] } | null }>(
-      `/domains/${domain.id}/links/${props.id}`,
-    )
-      .then(({ link, group: g }) => {
+    apiFetch<{
+      link: LinkItem;
+      group: { id: number; links: LinkItem[] } | null;
+      password_lock?: PasswordLock | null;
+    }>(`/domains/${domain.id}/links/${props.id}`)
+      .then(({ link, group: g, password_lock }) => {
+        setSaved(link);
         setDestination(link.destination);
         setSlug(link.slug);
         setTitle(link.title ?? "");
-        setStatus(link.status_code);
-        setQueryMode(link.query_mode);
+        const stored = rulesFromLink(link);
+        setRules(stored.draft);
+        setOriginal(stored.original);
+        setLock(password_lock ?? null);
         setTags(link.tags.join(", "));
         setNote(link.note ?? "");
         const hasUtm =
@@ -239,7 +272,7 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
     destination,
     slug: editing || customSlug ? slug : null,
     caseSensitive: domain.caseSensitive,
-    queryMode,
+    queryMode: rules.queryMode,
     template: utmMode === "template" ? (template?.utm ?? null) : null,
     utm: utmMode === "manual" ? draftInput(draft) : null,
     channels: chosen,
@@ -250,6 +283,16 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
     const t = templates.find((x) => String(x.id) === value);
     // The channels of the template are selected (Q75). They can be changed here.
     setSelected(t ? t.channels : []);
+  };
+
+  const changeRules = (patch: Partial<RulesDraft>) => {
+    setRules((r) => ({ ...r, ...patch }));
+    // A rule that moved or was removed takes the place of another: its old errors go.
+    if (patch.targeting) {
+      setErrors((e) =>
+        Object.fromEntries(Object.entries(e).filter(([key]) => !isTargetingError(key))),
+      );
+    }
   };
 
   const fail = (list: Problem[]) => {
@@ -302,6 +345,8 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
         message: `Choose at most ${CHANNELS_PER_REQUEST_MAX} channels for one link.`,
       });
     }
+    const checkedRules = rulesBody(rules, original, Date.now());
+    list.push(...checkedRules.problems);
     if (list.length > 0) {
       fail(list);
       return;
@@ -314,9 +359,8 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
         .split(",")
         .map((t) => t.trim())
         .filter(Boolean),
-      status_code: status,
-      query_mode: queryMode,
       note: note.trim() || null,
+      ...checkedRules.body,
     };
     // A template is applied by the server when the link is made (Q75). Manual values are
     // lowercase now. "None" clears every value.
@@ -326,6 +370,7 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
     if (customSlug) body.slug = slug.trim();
     setBusy(true);
     setProblems([]);
+    setRefused(null);
     try {
       if (editing) {
         const res = await apiFetch<{ link: LinkItem }>(`/domains/${domain.id}/links/${props.id}`, {
@@ -344,7 +389,19 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
       }
       route("/admin/links");
     } catch (error) {
-      const message = makeLinksMessage(error, errorMessage);
+      // Safe Browsing refused a destination (422): the message at its field, and a note with
+      // Google's links in the Destination card.
+      const unsafe = error instanceof ApiError && error.code === "unsafe_destination";
+      if (unsafe) setRefused(error.threat ?? "");
+      // A rule error names its place (`targeting.rules.2.countries`): it shows at its field.
+      const rule = error instanceof ApiError ? rulesErrorProblem(error, rules) : null;
+      if (rule) {
+        fail([unsafe ? { ...rule, message: refusalText(rule.message) } : rule]);
+        return;
+      }
+      const message = unsafe
+        ? refusalText((error as ApiError).message)
+        : makeLinksMessage(error, errorMessage);
       const field =
         error instanceof ApiError
           ? fieldFor(error.code, { customSlug, utmMode, firstChannel })
@@ -470,6 +527,17 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
                 />
               )}
             </Field>
+            {refused !== null ? <SafetyRefusal threat={refused || null} /> : null}
+            {editing && saved ? (
+              <FlaggedWarning safety={saved.safety} keySet={me.safeBrowsing === true} />
+            ) : null}
+            <DestinationCheck
+              link={editing ? saved : null}
+              domainId={domain.id}
+              on={checksOn(me)}
+              canQueue={editing}
+              changed={editing && saved !== null && destination.trim() !== saved.destination}
+            />
             <Field id="title" label="Title (optional)">
               {(aria) => (
                 <input
@@ -637,54 +705,19 @@ function LinkFormFor(props: { domain: DomainInfo; id?: number | undefined }) {
             ) : null}
           </div>
 
-          <div class="card stack">
-            <h2>Redirect rules</h2>
-            <fieldset>
-              <legend>Status code</legend>
-              <div class="choices">
-                {(status === 307 || status === 308 ? [301, 302, status] : [301, 302]).map(
-                  (code) => (
-                    <label class="choice" key={code}>
-                      <input
-                        type="radio"
-                        name="status"
-                        checked={status === code}
-                        onChange={() => setStatus(code)}
-                      />
-                      {code === 301
-                        ? "301 Permanent"
-                        : code === 302
-                          ? "302 Temporary"
-                          : String(code)}
-                    </label>
-                  ),
-                )}
-              </div>
-            </fieldset>
-            <fieldset>
-              <legend>Query string</legend>
-              <div class="choices">
-                <label class="choice">
-                  <input
-                    type="radio"
-                    name="query"
-                    checked={queryMode === "pass"}
-                    onChange={() => setQueryMode("pass")}
-                  />
-                  Pass through, link UTMs win
-                </label>
-                <label class="choice">
-                  <input
-                    type="radio"
-                    name="query"
-                    checked={queryMode === "drop"}
-                    onChange={() => setQueryMode("drop")}
-                  />
-                  Drop
-                </label>
-              </div>
-            </fieldset>
-          </div>
+          <RedirectRules
+            draft={rules}
+            onChange={changeRules}
+            original={original}
+            errors={errors}
+            freePlan={me.freePlanValues !== false}
+            announce={toast}
+            lock={
+              editing && original?.hasPassword && props.id !== undefined
+                ? { domainId: domain.id, linkId: props.id, lock, onUnlocked: setLock }
+                : null
+            }
+          />
 
           <div class="card stack">
             <h2>Organize</h2>

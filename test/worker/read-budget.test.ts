@@ -2,6 +2,7 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
+import { healthListStatement, safetyListStatement } from "../../src/db/links";
 import type { AppEnv } from "../../src/env";
 import { groupErrors, resetDb, sortClicksErrors } from "./helpers/db";
 import { seedChannels, seedTemplate } from "./helpers/groups";
@@ -211,6 +212,141 @@ describe("rows read on a domain with many links", () => {
     await within(200, "GET", `/api/v1/links?group=${g}&channel=bluesky`);
   });
 
+  it("the channel filters read the channel links only, from links_channel (Phase 4, 0011)", async () => {
+    await makeGroup("post");
+    await makeGroup("note");
+    const d = `/admin/api/domains/${domainId}`;
+    const one = await within<{ links: Made[] }>(200, "GET", "/api/v1/links?channel=bluesky");
+    expect(one.links.map((l) => l.slug)).toEqual(["note-bs", "post-bs"]);
+    const page = await within<{ links: Made[]; next_cursor: string | null }>(
+      200,
+      "GET",
+      "/api/v1/links?channel=bluesky&limit=1",
+    );
+    expect(page.links.map((l) => l.slug)).toEqual(["note-bs"]);
+    await within(200, "GET", `/api/v1/links?channel=bluesky&cursor=${page.next_cursor}`);
+    const only = await within<{ links: Made[] }>(200, "GET", `${d}/links?channels=only`);
+    expect(only.links.map((l) => l.slug).sort()).toEqual([
+      "note-bs",
+      "note-ma",
+      "post-bs",
+      "post-ma",
+    ]);
+    await within(200, "GET", `${d}/links?channels=only&limit=2`);
+  });
+
+  it("the broken filter and its count read the broken links only, from links_health_broken (Phase 4, Task 8)", async () => {
+    // 3 broken links among 5,000, and a deleted broken one.
+    await env.DB.prepare(
+      `UPDATE links SET health_status = 'broken', health_fails = 2,
+         deleted_at = CASE WHEN slug = 'old4' THEN 1 ELSE NULL END
+       WHERE domain_id = ? AND slug IN ('old1', 'old2', 'old3', 'old4')`,
+    )
+      .bind(domainId)
+      .run();
+    const d = `/admin/api/domains/${domainId}`;
+    const api = await within<{ links: Made[] }>(200, "GET", "/api/v1/links?health=broken");
+    expect(api.links.map((l) => l.slug)).toEqual(["old3", "old2", "old1"]);
+    await within(200, "GET", "/api/v1/links?health=broken&limit=1");
+    const admin = await within<{ links: Made[]; broken: number }>(
+      200,
+      "GET",
+      `${d}/links?health=broken`,
+    );
+    expect(admin.links.map((l) => l.slug)).toEqual(["old3", "old2", "old1"]);
+    expect(admin.broken).toBe(3);
+    // The count of the plain list is an index read too.
+    const plain = await within<{ broken: number }>(200, "GET", `${d}/links?limit=10`);
+    expect(plain.broken).toBe(3);
+    // "Check on the next run" reads the link by its ID.
+    const one = await env.DB.prepare("SELECT id FROM links WHERE domain_id = ? AND slug = 'old1'")
+      .bind(domainId)
+      .first<number>("id");
+    await within(200, "POST", `${d}/links/${one}/check`, {});
+  });
+
+  it("the health list of the checks run reads about 2 rows for each link of the install (docs/setup.md)", async () => {
+    const list = await healthListStatement(env.DB, Date.now(), 20).all();
+    expect(list.results).toHaveLength(20);
+    // No index for its order: it reads every link of the install and sorts.
+    expect(list.meta.rows_read).toBeGreaterThan(LINKS);
+    expect(list.meta.rows_read).toBeLessThan(2.2 * LINKS);
+  });
+
+  it("the flagged filter and its count read the flagged links only, from links_safety_flagged (Phase 4, Task 9)", async () => {
+    await env.DB.prepare(
+      `UPDATE links SET safety_status = 'flagged', safety_threat = 'MALWARE',
+         deleted_at = CASE WHEN slug = 'old8' THEN 1 ELSE NULL END
+       WHERE domain_id = ? AND slug IN ('old5', 'old6', 'old7', 'old8')`,
+    )
+      .bind(domainId)
+      .run();
+    const d = `/admin/api/domains/${domainId}`;
+    const api = await within<{ links: Made[] }>(200, "GET", "/api/v1/links?safety=flagged");
+    expect(api.links.map((l) => l.slug)).toEqual(["old7", "old6", "old5"]);
+    const admin = await within<{ links: Made[]; flagged: number }>(
+      200,
+      "GET",
+      `${d}/links?safety=flagged`,
+    );
+    expect(admin.links.map((l) => l.slug)).toEqual(["old7", "old6", "old5"]);
+    expect(admin.flagged).toBe(3);
+    const plain = await within<{ flagged: number }>(200, "GET", `${d}/links?limit=10`);
+    expect(plain.flagged).toBe(3);
+  });
+
+  it("the Safe Browsing list of the checks run reads about 2 rows for each link of the install (docs/setup.md)", async () => {
+    const list = await safetyListStatement(env.DB, Date.now(), 150).all();
+    expect(list.results).toHaveLength(150);
+    expect(list.meta.rows_read).toBeGreaterThan(LINKS);
+    expect(list.meta.rows_read).toBeLessThan(2.2 * LINKS);
+  });
+
+  it("the Fathom numbers of a report read the rows of its days only (Phase 4, Task 12)", async () => {
+    await env.DB.prepare(
+      "UPDATE domains SET fathom_site_id = 'CDBUGS', fathom_event = 'x' WHERE id = ?",
+    )
+      .bind(domainId)
+      .run();
+    const today = Math.floor(Date.now() / 86_400_000);
+    // 31 days of 4 campaigns with 3 sources each: 372 rows, and 300 more days before them.
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 330)
+       INSERT INTO fathom_daily (domain_id, day, campaign, source, visits, conversions)
+       SELECT ?1, ?2 - 1 - n.i, c.value, s.value, 1, 1
+       FROM n, json_each('["c", "d", "e", "f"]') c, json_each('["", "bluesky", "(other)"]') s`,
+    )
+      .bind(domainId, today)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO settings (domain_id, key, value) VALUES (?, 'fathom_state', ?)`,
+    )
+      .bind(domainId, JSON.stringify({ day: today - 1, from: today - 331, code: "ok", at: 1 }))
+      .run();
+    const made = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
+      destination: "https://example.com/f",
+      slug: "fathom",
+      utm: { campaign: "c" },
+      channels: ["bluesky"],
+    });
+    const main = made.links[0] as Made;
+    const d = `/admin/api/domains/${domainId}`;
+    const report = { statement: 500, request: 1_500 };
+    const r = await within<{ fathom: { visits: number; days: number } }>(
+      200,
+      "GET",
+      `${d}/links/${main.id}/stats`,
+      undefined,
+      report,
+    );
+    // The days of the default range that are stored (29, or one less at 00:00 UTC).
+    expect(r.fathom.days).toBeGreaterThanOrEqual(28);
+    expect(r.fathom.visits).toBe(r.fathom.days * 3);
+    await within(200, "GET", `/api/v1/links/${main.id}/stats`, undefined, report);
+    await within(200, "GET", `${d}/stats`, undefined, report);
+    await within(200, "GET", "/api/v1/stats", undefined, report);
+  });
+
   it("every other Phase 3 request for one link, group, template, or channel", async () => {
     const template = await seedTemplate(domainId, "T", { campaign: "c" });
     const group = await makeGroup("post");
@@ -356,7 +492,8 @@ describe("rows read by the tag filter of the links list", () => {
   /**
    * Both lists, in each order: the REST API, and the admin by newest and by clicks. The
    * admin list leaves the channel links out (`channels=fold`) unless the request asks for
-   * them.
+   * them. The state filter of Phase 4 (links that are not expired and not at their click
+   * limit) goes with the tag filter in one statement.
    */
   const lists = () => [
     "/api/v1/links?",
@@ -365,6 +502,8 @@ describe("rows read by the tag filter of the links list", () => {
     `/admin/api/domains/${domainId}/links?stats=1&`,
     `/admin/api/domains/${domainId}/links?channels=all&`,
     `/admin/api/domains/${domainId}/links?channels=all&sort=clicks&`,
+    "/api/v1/links?state=active&",
+    `/admin/api/domains/${domainId}/links?state=active&sort=clicks&`,
   ];
 
   beforeAll(async () => {

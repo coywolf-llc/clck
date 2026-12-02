@@ -141,6 +141,26 @@ describe("navigation", () => {
     }
   });
 
+  it("shows the link-in-bio page to every member, viewers included (Q126)", async () => {
+    for (const me of [ME, memberMe({ 1: "editor" }), memberMe({ 1: "viewer" })]) {
+      goTo("/admin/bio");
+      mockApi({
+        ...routes(me),
+        "GET /domains/1/bio": () => ({ body: { page: null, is_root: false } }),
+      });
+      render(<App />);
+      const link = await screen.findByRole("link", { name: "Link-in-bio page" });
+      expect(link.getAttribute("href")).toBe("/admin/bio");
+      expect(link.getAttribute("aria-current")).toBe("page");
+      expect(
+        await screen.findByRole("heading", { level: 1, name: "Link-in-bio page" }),
+      ).toBeTruthy();
+      // The mockup's "Link-in-bio pages" (plural) is one page for each domain here.
+      expect(screen.queryByRole("link", { name: "Link-in-bio pages" })).toBeNull();
+      cleanup();
+    }
+  });
+
   it("has no links to screens that do not exist yet", async () => {
     goTo("/admin/links");
     mockApi(routes());
@@ -151,6 +171,7 @@ describe("navigation", () => {
       "/admin/domains",
       "/admin/links",
       "/admin/templates",
+      "/admin/bio",
       "/admin/domains",
       "/admin/users",
       "/admin/import",

@@ -104,17 +104,33 @@ const WEBHOOK_ROUTES = [
   "GET /domains/:domainId/webhooks/:webhookId/deliveries",
 ];
 
+/** The redirect rules of Phase 4 and a link password: editors set them (Q124). */
+const RULES = {
+  expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+  max_clicks: 10,
+  password: "a long link password",
+  preview: true,
+  path_passthrough: true,
+  targeting: { rules: [{ id: "r1", countries: ["DE"], destination: "https://example.com/de" }] },
+};
+
 /** Bodies that make the routes for editors work. */
 const BODIES: Record<string, unknown> = {
-  "POST /domains/:domainId/links": { destination: "https://example.com/new" },
+  "POST /domains/:domainId/links": { destination: "https://example.com/new", ...RULES },
   // "Add channel" (Phase 3, Task 3): editors add channel links.
   "POST /domains/:domainId/links/:id/channels": { channels: ["seeded"] },
-  "PATCH /domains/:domainId/links/:id": { title: "Changed" },
+  "PATCH /domains/:domainId/links/:id": { title: "Changed", ...RULES },
   // UTM templates and channels (Phase 3, Task 2): editors change them (Q88).
   "POST /domains/:domainId/channels": { key: "made", name: "Made", source: "made", suffix: "md" },
   "PATCH /domains/:domainId/channels/:key": { name: "Changed" },
   "POST /domains/:domainId/utm-templates": { name: "Made" },
   "PATCH /domains/:domainId/utm-templates/:templateId": { name: "Changed" },
+  // The link-in-bio page (Phase 4, Q124): editors save and delete it.
+  "PUT /domains/:domainId/bio": {
+    title: "Links",
+    published: true,
+    items: [{ label: "Site", url: "https://example.com/site" }],
+  },
 };
 
 async function call(
@@ -170,6 +186,8 @@ describe("roles for each domain", () => {
       "POST /domains/:domainId/links/:id/channels",
       "PATCH /domains/:domainId/links/:id",
       "DELETE /domains/:domainId/links/:id",
+      // "Check on the next run" (Phase 4, Task 8): editors queue a link.
+      "POST /domains/:domainId/links/:id/check",
       "GET /domains/:domainId/stats",
       "GET /domains/:domainId/links/:id/stats.csv",
       "GET /domains/:domainId/tokens",
@@ -182,6 +200,10 @@ describe("roles for each domain", () => {
       "POST /domains/:domainId/utm-templates",
       "PATCH /domains/:domainId/utm-templates/:templateId",
       "DELETE /domains/:domainId/utm-templates/:templateId",
+      // The link-in-bio page (Phase 4, Task 13): members read it, editors change it (Q124).
+      "GET /domains/:domainId/bio",
+      "PUT /domains/:domainId/bio",
+      "DELETE /domains/:domainId/bio",
       ...OWNER_ONLY,
       ...WEBHOOK_ROUTES,
     ]) {
@@ -230,6 +252,18 @@ describe("roles for each domain", () => {
     expect(await linkCount(b)).toBe(1);
     expect(await rowCount("channels", b)).toBe(1);
     expect(await rowCount("utm_templates", b)).toBe(1);
+    // A viewer saves no link-in-bio page (Q124).
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM bio_pages WHERE domain_id = ?")
+        .bind(b)
+        .first("n"),
+    ).toBe(0);
+    // A viewer sets no rule and no password (Q124).
+    expect(
+      await env.DB.prepare("SELECT password_hash, max_clicks, targeting FROM links WHERE id = ?")
+        .bind(linkB)
+        .first(),
+    ).toEqual({ password_hash: null, max_clicks: null, targeting: null });
 
     for (const r of mutating) {
       const key = `${r.method} ${r.path}`;
@@ -240,6 +274,14 @@ describe("roles for each domain", () => {
         expect(res.status, `${key} on the editor's domain`).toBeLessThan(300);
       }
     }
+    // The editor set the rules and a password on the link and on the new link.
+    const ruled = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM links
+       WHERE domain_id = ? AND password_hash IS NOT NULL AND max_clicks = 10 AND targeting IS NOT NULL`,
+    )
+      .bind(a)
+      .first<number>("n");
+    expect(ruled).toBe(2);
     expect(await sortClicksErrors()).toEqual([]);
     expect(await groupErrors()).toEqual([]);
   });
@@ -296,6 +338,7 @@ describe("roles for each domain", () => {
       `/domains/${b}/utm-values?field=source`,
       `/domains/${b}/channels`,
       `/domains/${b}/utm-templates`,
+      `/domains/${b}/bio`,
     ]) {
       expect((await api(path, { cookie: viewer.cookie })).status, path).toBe(200);
     }
@@ -619,5 +662,24 @@ describe("roles for each domain", () => {
     expect(
       await env.DB.prepare("SELECT COUNT(*) AS n FROM invite_domains").first<number>("n"),
     ).toBe(0);
+  });
+
+  it("gives 403 on the Fathom lists to an editor and a viewer, and lets the owner read them (Q121)", async () => {
+    const user = await memberSession("fathom@example.com", { [a]: "editor", [b]: "viewer" });
+    const token = { FATHOM_API_TOKEN: "fathom-token" } as Partial<AppEnv>;
+    for (const path of ["/fathom/sites", "/fathom/sites/CDBUGS/events"]) {
+      const res = await api(path, { cookie: user.cookie, env: token });
+      expect(res.status, path).toBe(403);
+      // The owner gets past the role check: without a token, 409.
+      const own = await api(path, { cookie: owner.cookie, env: { FATHOM_API_TOKEN: "" } });
+      expect(own.status, path).toBe(409);
+    }
+    // The site of a domain is a setting of the owner.
+    const res = await api(`/domains/${a}`, {
+      method: "PATCH",
+      body: { fathomSiteId: "CDBUGS" },
+      cookie: user.cookie,
+    });
+    expect(res.status).toBe(403);
   });
 });

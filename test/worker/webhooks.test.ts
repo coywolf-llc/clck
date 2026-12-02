@@ -728,8 +728,9 @@ describe("the outbox (Q84)", () => {
     );
     expect(made.outbox).toBe(2);
     const counted = await usage();
-    // 2 links (7 each), 1 group, the usage row, and 1 event for 2 webhooks (3 rows each).
-    expect(counted).toBe(2 * 7 + 1 + 1 + 2 * 3);
+    // 2 links (7 each), the links_channel row of the channel link, 1 group, the usage row,
+    // and 1 event for 2 webhooks (3 rows each).
+    expect(counted).toBe(2 * 7 + 1 + 1 + 1 + 2 * 3);
     expect(counted).toBeGreaterThanOrEqual(written);
 
     written = 0;
@@ -815,6 +816,39 @@ describe("the outbox (Q84)", () => {
       previous_destination: "https://example.com/u",
     });
     expect(JSON.stringify(rows)).not.toContain("private");
+  });
+
+  it("names the redirect rules that change, never with a value, and no row when they stay (Phase 4)", async () => {
+    const hook = await makeWebhook(a.id);
+    const { link } = await createLink(env.DB, a, { destination: "https://example.com/r" }, api);
+    await env.DB.prepare("DELETE FROM webhook_deliveries").run();
+    const hash = async () => "pbkdf2-sha256$i=1$p=1$c2FsdA$aGFzaA";
+    const rules = {
+      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      max_clicks: 5,
+      preview: true,
+      path_passthrough: true,
+      targeting: {
+        rules: [{ id: "r1", devices: ["mobile"], destination: "https://example.com/m" }],
+      },
+    };
+    expect((await changeLink(env.DB, a, link.id, rules, api, hash)).outbox).toBe(1);
+    // The same rules again are no change.
+    expect((await changeLink(env.DB, a, link.id, rules, api, hash)).outbox).toBe(0);
+    expect(
+      (await changeLink(env.DB, a, link.id, { password: "a link password" }, api, hash)).outbox,
+    ).toBe(1);
+    expect((await changeLink(env.DB, a, link.id, { password: null }, api, hash)).outbox).toBe(1);
+    // A password that the link does not have is no change.
+    expect((await changeLink(env.DB, a, link.id, { password: null }, api, hash)).outbox).toBe(0);
+    const rows = await deliveryRows();
+    expect(rows.map((r) => [r.webhook_id, subjectOf(r).changed])).toEqual([
+      [hook.id, ["expires_at", "max_clicks", "preview", "path_passthrough", "targeting"]],
+      [hook.id, ["password"]],
+      [hook.id, ["password"]],
+    ]);
+    expect(JSON.stringify(rows)).not.toContain("a link password");
+    expect(JSON.stringify(rows)).not.toContain("pbkdf2");
   });
 
   it("writes one links.updated event for a group's new destination, with every link of the group", async () => {

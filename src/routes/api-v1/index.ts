@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { bearerToken, checkToken, type Scope } from "../../auth/api-tokens";
+import { uaSummary } from "../../auth/ua-summary";
 import { readConfig } from "../../config";
 import type { ApiTokenRow, DomainRow } from "../../db/types";
 import type { AppEnv } from "../../env";
@@ -12,11 +13,13 @@ import {
   type BaseUrl,
   changeLink,
   getLink,
+  linkPasswordHasher,
   removeLink,
   searchLinks,
   toView,
 } from "../../links/service";
 import { templatesAndChannels } from "../../links/templates";
+import { requestSafety } from "../../safety/service";
 import { deliverAfterResponse } from "../../webhooks/deliver";
 import { errorResponse, jsonBody } from "../admin-api/index";
 import { openApiDocument } from "./openapi";
@@ -59,9 +62,13 @@ export function createdAnswer(result: ItemResult, base: BaseUrl) {
 }
 
 /** The source of the links of an API request: `emdash` for an EmDash key, else `api`. */
-function apiActor(externalKey: string | null): Actor {
-  return { userId: null, source: externalKey?.startsWith("emdash:") ? "emdash" : "api" };
+function apiActor(externalKey: string | null, ua: string | null = null): Actor {
+  return { userId: null, source: externalKey?.startsWith("emdash:") ? "emdash" : "api", ua };
 }
+
+/** The browser and OS of a request, for an audit row (never the full user agent). */
+const requestUa = (req: { header(name: string): string | undefined }) =>
+  uaSummary(req.header("User-Agent") ?? null);
 
 /** The largest body of `POST /links/bulk` (docs/plan-phase-3.md, section 3). */
 export const BULK_BODY_MAX = 512 * 1024;
@@ -97,6 +104,9 @@ export function createApiV1(): Hono<ApiEnv> {
       campaign: q.campaign,
       group: q.group,
       channel: q.channel,
+      state: q.state,
+      health: q.health,
+      safety: q.safety,
       cursor: q.cursor,
       limit,
     });
@@ -110,9 +120,17 @@ export function createApiV1(): Hono<ApiEnv> {
   app.post("/links", requireScope("links:write"), async (c) => {
     const body = await jsonBody(c.req.raw);
     const key = typeof body.external_key === "string" ? body.external_key : null;
-    const result = await createLinks(c.env.DB, c.get("domain"), body, apiActor(key), {
-      config: readConfig(c.env),
-    });
+    const result = await createLinks(
+      c.env.DB,
+      c.get("domain"),
+      body,
+      apiActor(key, requestUa(c.req)),
+      {
+        config: readConfig(c.env),
+        hash: linkPasswordHasher(c.env),
+        safety: requestSafety(c.env),
+      },
+    );
     deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, result.outbox);
     const answer = createdAnswer(result, base(c));
     return json(answer.body, answer.status);
@@ -122,8 +140,11 @@ export function createApiV1(): Hono<ApiEnv> {
   // (Q79). The scope is checked before the body is read.
   app.post("/links/bulk", requireScope("links:write"), async (c) => {
     const body = await jsonBody(c.req.raw, BULK_BODY_MAX);
+    // Safe Browsing (Q115): checked in the request with the Paid plan values, `pending` for
+    // the checks run with the Free plan values.
     const result = await createBulk(c.env.DB, c.get("domain"), body, apiActor, {
       config: readConfig(c.env),
+      safety: requestSafety(c.env),
     });
     deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, result.outbox);
     const b = base(c);
@@ -142,10 +163,15 @@ export function createApiV1(): Hono<ApiEnv> {
 
   app.patch("/links/:id", requireScope("links:write"), async (c) => {
     const body = await jsonBody(c.req.raw);
-    const changed = await changeLink(c.env.DB, c.get("domain"), linkId(c.req.param("id")), body, {
-      userId: null,
-      source: "api",
-    });
+    const changed = await changeLink(
+      c.env.DB,
+      c.get("domain"),
+      linkId(c.req.param("id")),
+      body,
+      { userId: null, source: "api", ua: requestUa(c.req) },
+      linkPasswordHasher(c.env),
+      requestSafety(c.env),
+    );
     deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, changed.outbox);
     return json({ link: toView(changed.link, changed.tags, base(c)) });
   });

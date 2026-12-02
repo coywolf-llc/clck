@@ -5,6 +5,7 @@ import { ApiError, errorMessage } from "./api/client";
 import { Palette, usePaletteShortcut } from "./components/palette";
 import { Sidebar } from "./components/sidebar";
 import { Account } from "./screens/Account";
+import { Bio } from "./screens/Bio";
 import { Cloudflare } from "./screens/Cloudflare";
 import { Domains } from "./screens/Domains";
 import { Import } from "./screens/Import";
@@ -115,6 +116,7 @@ function Screen() {
   const stats = /^\/admin\/links\/(\d+)\/stats$/.exec(path);
   if (stats) return <LinkDetail id={Number(stats[1])} />;
   if (path === "/admin/templates") return <Templates />;
+  if (path === "/admin/bio") return <Bio />;
   if (path === "/admin/domains")
     return (
       <OwnerOnly>

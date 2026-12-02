@@ -10,6 +10,7 @@ import { TableWrap } from "../components/table";
 import { shortBase } from "../links";
 import { type DomainInfo, useApp } from "../state";
 import { type CfZone, Command, type DomainCheckResult, DomainChecks } from "./Cloudflare";
+import { type FathomInfo, FathomSettings, type FathomStateInfo } from "./domains/Fathom";
 import { Webhooks } from "./domains/Webhooks";
 
 interface Token {
@@ -34,10 +35,14 @@ function date(value: string | null): string {
 
 function rootText(d: DomainInfo): string {
   if (d.rootMode === "redirect" && d.rootUrl) return `${d.rootStatus} to ${d.rootUrl}`;
+  if (d.rootMode === "bio") return "Link-in-bio page";
   return "Not found (404)";
 }
 
-/** Domains and API (Domains.dc.html, Phase 1 parts, and the webhooks of a domain, Phase 3). */
+/**
+ * Domains and API (Domains.dc.html, Phase 1 parts, the webhooks of a domain, Phase 3, and the
+ * Fathom site of a domain, Phase 4).
+ */
 export function Domains() {
   const { me, active, isOwner, refresh, toast } = useApp();
   const primary = me.domains.find((d) => d.isPrimary) ?? me.domains[0];
@@ -49,13 +54,41 @@ export function Domains() {
     if (active !== "all") setSelectedId(active);
   }, [active]);
   const selected = me.domains.find((d) => d.id === selectedId) ?? primary;
-  // Members: the number of users with access to each domain, the owner included (Q44).
+  // Members: the number of users with access to each domain, the owner included (Q44). The
+  // same answer has the Fathom site, event, and state of each domain (the state for the owner).
   const [members, setMembers] = useState<Map<number, number> | null>(null);
+  const [fathom, setFathom] = useState<Map<number, FathomInfo> | null>(null);
+  const [version, setVersion] = useState(0);
   useEffect(() => {
-    apiFetch<{ domains: { id: number; members?: number }[] }>("/domains")
-      .then((r) => setMembers(new Map(r.domains.map((d) => [d.id, d.members ?? 0]))))
-      .catch(() => setMembers(new Map()));
-  }, [me.domains]);
+    apiFetch<{
+      domains: {
+        id: number;
+        members?: number;
+        fathomSiteId?: string | null;
+        fathomEvent?: string | null;
+        fathomState?: FathomStateInfo | null;
+      }[];
+    }>("/domains")
+      .then((r) => {
+        setMembers(new Map(r.domains.map((d) => [d.id, d.members ?? 0])));
+        setFathom(
+          new Map(
+            r.domains.map((d) => [
+              d.id,
+              {
+                siteId: d.fathomSiteId ?? null,
+                event: d.fathomEvent ?? null,
+                state: d.fathomState ?? null,
+              },
+            ]),
+          ),
+        );
+      })
+      .catch(() => {
+        setMembers(new Map());
+        setFathom(new Map());
+      });
+  }, [me.domains, version]);
 
   return (
     <section class="stack" aria-labelledby="page-title">
@@ -121,6 +154,18 @@ export function Domains() {
           onSaved={async () => {
             await refresh();
             toast(`Saved the settings for ${selected.hostname}.`);
+          }}
+        />
+      ) : null}
+      {selected && isOwner && fathom ? (
+        <FathomSettings
+          key={`f${selected.id}`}
+          domain={selected}
+          info={fathom.get(selected.id) ?? null}
+          tokenSet={me.fathom === true}
+          onSaved={async (text) => {
+            setVersion((v) => v + 1);
+            toast(text);
           }}
         />
       ) : null}
@@ -205,11 +250,18 @@ function DomainSettings(props: {
   editable: boolean;
   onSaved: () => Promise<void>;
 }) {
-  const { me } = useApp();
+  const { me, setActive } = useApp();
   const d = props.domain;
-  const [rootMode, setRootMode] = useState<"redirect" | "not_found">(
-    d.rootMode === "redirect" ? "redirect" : "not_found",
-  );
+  const [rootMode, setRootMode] = useState<DomainInfo["rootMode"]>(d.rootMode);
+  // The link-in-bio page can be the root only when it is published (Q122). Null while it is
+  // read.
+  const [bioPublished, setBioPublished] = useState<boolean | null>(null);
+  useEffect(() => {
+    apiFetch<{ page: { published: boolean } | null }>(`/domains/${d.id}/bio`)
+      .then((a) => setBioPublished(a.page?.published === true))
+      .catch(() => setBioPublished(false));
+  }, [d.id]);
+  const bioOff = bioPublished !== true && d.rootMode !== "bio";
   const [rootUrl, setRootUrl] = useState(d.rootUrl ?? "");
   const [rootStatus, setRootStatus] = useState<301 | 302>(d.rootStatus);
   const [notFoundMode, setNotFoundMode] = useState(d.notFoundMode);
@@ -252,12 +304,14 @@ function DomainSettings(props: {
       });
       await props.onSaved();
     } catch (err) {
-      setProblems([
-        {
-          field: err instanceof ApiError && err.code === "invalid_root_url" ? "root-url" : null,
-          message: errorMessage(err),
-        },
-      ]);
+      const field =
+        err instanceof ApiError && err.code === "invalid_root_url"
+          ? "root-url"
+          : err instanceof ApiError && err.code === "bio_not_published"
+            ? "root-bio"
+            : null;
+      if (field === "root-bio") setBioPublished(false);
+      setProblems([{ field, message: errorMessage(err) }]);
     }
   };
 
@@ -282,12 +336,46 @@ function DomainSettings(props: {
             <input
               type="radio"
               name="root"
+              id="root-bio"
+              checked={rootMode === "bio"}
+              disabled={bioOff}
+              aria-describedby="root-bio-note"
+              onChange={() => setRootMode("bio")}
+            />
+            Link-in-bio page
+          </label>
+          <label class="choice">
+            <input
+              type="radio"
+              name="root"
               checked={rootMode === "not_found"}
               onChange={() => setRootMode("not_found")}
             />
             Not found (404)
           </label>
         </div>
+        <p id="root-bio-note" class="hint">
+          {bioPublished === null ? (
+            "Link-in-bio page: checking whether the domain has a published page…"
+          ) : bioOff ? (
+            <>
+              Link-in-bio page is off until {d.hostname} has a published page. Make and publish it
+              in{" "}
+              <a href="/admin/bio" onClick={() => setActive(d.id)}>
+                Link-in-bio page
+              </a>
+              .
+            </>
+          ) : (
+            <>
+              Link-in-bio page shows the published page of {d.hostname}. Change it in{" "}
+              <a href="/admin/bio" onClick={() => setActive(d.id)}>
+                Link-in-bio page
+              </a>
+              .
+            </>
+          )}
+        </p>
         {rootMode === "redirect" ? (
           <>
             <Field id="root-url" label="Redirect URL" error={urlError}>

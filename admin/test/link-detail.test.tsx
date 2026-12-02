@@ -360,6 +360,210 @@ describe("link analytics", () => {
   });
 });
 
+describe("link analytics: link rules (Task 6)", () => {
+  const RULED = {
+    ...LINK,
+    expires_at: "2027-01-31T23:59:00.000Z",
+    max_clicks: 100,
+    counted_clicks: 37,
+    has_password: true,
+    preview: false,
+    path_passthrough: false,
+    targeting: {
+      rules: [{ id: "de", countries: ["DE"], devices: [], destination: "https://example.com/de" }],
+      split: [
+        { id: "a", weight: 50, destination: null },
+        { id: "b", weight: 50, destination: "https://example.com/b" },
+      ],
+    },
+    active: true,
+    inactive_reason: null,
+  };
+  const VARIANTS = [
+    {
+      variant: "r:de",
+      kind: "rule",
+      id: "de",
+      name: "Rule de: DE",
+      destination: "https://example.com/de",
+      removed: false,
+      clicks: 6,
+    },
+    {
+      variant: "s:a",
+      kind: "split",
+      id: "a",
+      name: "Variant a: 50%",
+      destination: null,
+      removed: false,
+      clicks: 9,
+    },
+    {
+      variant: "s:b",
+      kind: "split",
+      id: "b",
+      name: "Variant b: 50%",
+      destination: "https://example.com/b",
+      removed: false,
+      clicks: 3,
+    },
+    {
+      variant: "r:old",
+      kind: "rule",
+      id: "old",
+      name: null,
+      destination: null,
+      removed: true,
+      clicks: 2,
+    },
+  ];
+  const LOCK = { locked_until: "2026-12-01T12:10:00.000Z", fails: 5, daily_limit: false };
+
+  function ruleRoutes(me: unknown, link: unknown, extra: Record<string, unknown> = {}) {
+    const report = (base: Record<string, unknown>) => ({
+      ...base,
+      link,
+      variants: VARIANTS,
+      password_lock: LOCK,
+      ...extra,
+    });
+    return {
+      "GET /me": () => ({ body: me }),
+      "GET /domains/1/links/7/stats": () => ({
+        body: report(dayReport({ from: "2026-11-02", to: "2026-12-01", days: 30 })),
+      }),
+      "GET /domains/1/links/7/stats?range=24h": () => ({ body: report(hourReport()) }),
+      "POST /domains/1/links/7/unlock": () => ({
+        body: { link, password_lock: { locked_until: null, fails: 0, daily_limit: false } },
+      }),
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    goTo("/admin/links/7/stats");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the state and the rules of the link in words", async () => {
+    mockApi(ruleRoutes(ME, RULED));
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
+    const badges = [...document.querySelectorAll(".page-header .tags .badge")].map(
+      (b) => b.textContent,
+    );
+    expect(badges).toEqual([
+      "Active",
+      "301 redirect",
+      "From EmDash",
+      "Expires Jan 31, 2027",
+      "37 of 100 clicks",
+      "Password protected",
+      "Targeting",
+      "A/B test",
+    ]);
+  });
+
+  it("says that an expired link and a used-up link no longer redirect", async () => {
+    const expired = { ...RULED, active: false, inactive_reason: "expired" };
+    mockApi(ruleRoutes(ME, expired));
+    render(<App />);
+    expect(
+      await screen.findByText(
+        /This link no longer redirects: it expired on Jan 31, 2027, 23:59 UTC\./,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText("Active")).toBeNull();
+    const badge = screen.getByText("Expired");
+    expect(badge.className).toBe("badge warn");
+    cleanup();
+    clearReportCache();
+    const used = { ...RULED, active: false, inactive_reason: "limit_reached", counted_clicks: 100 };
+    mockApi(ruleRoutes(ME, used));
+    render(<App />);
+    expect(
+      await screen.findByText(/This link no longer redirects: its click limit of 100 is reached\./),
+    ).toBeTruthy();
+    expect(screen.getByText("Click limit reached")).toBeTruthy();
+  });
+
+  it("lists the clicks of each rule and variant, with a CSV of the range", async () => {
+    mockApi(ruleRoutes(ME, RULED));
+    render(<App />);
+    const card = (await screen.findByRole("heading", { name: "Rules and variants" })).closest(
+      "section",
+    ) as HTMLElement;
+    const rows = within(card)
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => [...r.querySelectorAll("th, td")].map((c) => c.textContent));
+    expect(rows).toEqual([
+      ["Rule de: DE", "https://example.com/de", "6", "30%"],
+      ["Variant a: 50%", "The link's own destination", "9", "45%"],
+      ["Variant b: 50%", "https://example.com/b", "3", "15%"],
+      ["Rule old (removed)", "–", "2", "10%"],
+    ]);
+    // The destinations are text, never links.
+    expect(
+      within(card)
+        .getAllByRole("link")
+        .map((a) => a.textContent),
+    ).toEqual(["Export CSV of rules and variants"]);
+    expect(
+      within(card)
+        .getByRole("link", { name: "Export CSV of rules and variants" })
+        .getAttribute("href"),
+    ).toBe("/admin/api/domains/1/links/7/stats.csv?report=variants&from=2026-11-02&to=2026-12-01");
+    // Hours have no CSV.
+    fireEvent.click(screen.getByRole("button", { name: "24 h" }));
+    await screen.findByRole("heading", { name: "Clicks per hour" });
+    expect(screen.getByRole("heading", { name: "Rules and variants" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Export CSV of rules and variants" })).toBeNull();
+  });
+
+  it("has no card for a link without rules or variant clicks", async () => {
+    mockApi(ruleRoutes(ME, LINK, { variants: [], password_lock: null }));
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
+    expect(screen.queryByRole("heading", { name: "Rules and variants" })).toBeNull();
+    expect(screen.queryByText(/The password form is locked/)).toBeNull();
+  });
+
+  it("shows an editor the lock with Unlock now", async () => {
+    const { calls } = mockApi(ruleRoutes(memberMe({ 1: "editor" }), RULED));
+    render(<App />);
+    expect(await screen.findByText(/The password form is locked/)).toBeTruthy();
+    expect(screen.getByText(/until Dec 1, 12:10 UTC, after 5 wrong passwords/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Unlock now" }));
+    const done = await screen.findByText(
+      "The password form is unlocked. Visitors can type the password again.",
+    );
+    await waitFor(() => expect(document.activeElement).toBe(done));
+    expect(calls.some((c) => c.method === "POST" && c.path === "/domains/1/links/7/unlock")).toBe(
+      true,
+    );
+  });
+
+  it("shows a viewer the values and no controls", async () => {
+    const { calls } = mockApi(ruleRoutes(memberMe({ 1: "viewer" }), RULED));
+    render(<App />);
+    expect(await screen.findByText(/The password form is locked/)).toBeTruthy();
+    expect(screen.getByText("An editor of the domain can unlock it.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Unlock now" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Edit link" })).toBeNull();
+    expect(screen.getByText("Password protected")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Rules and variants" })).toBeTruthy();
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+  });
+});
+
 describe("date range rules", () => {
   it("makes the presets end today, in UTC", () => {
     expect(presetRange("7d", TODAY)).toEqual({ from: "2026-11-25", to: "2026-12-01" });
@@ -599,5 +803,304 @@ describe("channel links card (Q93)", () => {
     await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
     await screen.findByRole("region", { name: "Clicks per day" });
     expect(screen.queryByRole("region", { name: "Channel links" })).toBeNull();
+  });
+});
+
+describe("link analytics: destination checks (Task 10)", () => {
+  const AT = "2026-12-01T06:47:00.000Z";
+  const KEY_ME = { ...ME, linkHealth: true, safeBrowsing: true };
+  const CHECKED = {
+    ...LINK,
+    health: { status: "broken", code: 404, hops: 1, reason: null, checked_at: AT },
+    safety: {
+      status: "flagged",
+      threat: "UNWANTED_SOFTWARE",
+      checked_at: AT,
+      // Google's answer is still valid: the advisory may be shown.
+      valid_until: "2099-01-01T00:00:00.000Z",
+    },
+  };
+  const withLink = (me: unknown, link: unknown, extra = {}) => ({
+    "GET /me": () => ({ body: me }),
+    "GET /domains/1/links/7/stats": () => ({
+      body: dayReport({ link, from: "2026-11-02", to: "2026-12-01", days: 30 }),
+    }),
+    ...extra,
+  });
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    goTo("/admin/links/7/stats");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the health and Safe Browsing lines, the red warning, and queues a check", async () => {
+    const { calls } = mockApi(
+      withLink(KEY_ME, CHECKED, {
+        "POST /domains/1/links/7/check": () => ({
+          body: { queued: true, health: true, safety: true },
+        }),
+      }),
+    );
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Destination checks" });
+    expect([...card.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "Broken: 404 Not Found",
+      "Safe Browsing: may be unsafe (suspected unwanted software)",
+    ]);
+    expect(within(card).getByText(/Link health checked Dec 1, 06:47 UTC\./)).toBeTruthy();
+    // The red warning, with Google's line and the page on the threat.
+    expect(screen.getByText("This link may be unsafe.")).toBeTruthy();
+    expect(screen.getByText(/Visitors see a warning page before the destination/)).toBeTruthy();
+    expect(
+      screen.getByText(/Google allows the warning only for a time after each check/),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "Learn more about unwanted software" }).getAttribute("href"),
+    ).toBe("https://www.google.com/about/company/unwanted-software-policy.html");
+    expect(screen.getByRole("link", { name: "Advisory provided by Google" })).toBeTruthy();
+    fireEvent.click(within(card).getByRole("button", { name: "Check on the next run" }));
+    const status = card.querySelector('[role="status"]') as HTMLElement;
+    await waitFor(() => expect(status.textContent).toBe("Queued for the next run (06:47 UTC)."));
+    expect(calls.filter((c) => c.path === "/domains/1/links/7/check")).toHaveLength(1);
+  });
+
+  it("shows only the date of the last check once Google's answer is no longer valid, with no word of Google (follow-up 1)", async () => {
+    for (const validUntil of ["2026-12-01T07:00:00.000Z", null]) {
+      mockApi(
+        withLink(KEY_ME, {
+          ...CHECKED,
+          safety: { ...CHECKED.safety, valid_until: validUntil },
+        }),
+      );
+      render(<App />);
+      const card = await screen.findByRole("region", { name: "Destination checks" });
+      expect([...card.querySelectorAll("li")].map((li) => li.textContent)).toContain(
+        "Safe Browsing: flagged at the last check, a new check is due",
+      );
+      const note = screen.getByText("Flagged at the last check on Dec 1, 06:47 UTC.");
+      expect(note.closest(".note")?.className).toBe("note warn stack-sm");
+      expect(note.closest(".note")?.textContent).toContain(
+        "A new check is due. The next checks run (06:47 UTC) checks the link again.",
+      );
+      // Nothing of Google's advisory: no threat type, no "may be unsafe", no line, no link.
+      expect(screen.queryByText("This link may be unsafe.")).toBeNull();
+      expect(screen.queryByRole("link", { name: "Advisory provided by Google" })).toBeNull();
+      expect(screen.queryByRole("link", { name: /Learn more about/ })).toBeNull();
+      expect(document.body.textContent).not.toMatch(/unwanted software|suspected|may be unsafe/i);
+      cleanup();
+    }
+  });
+
+  it("shows a viewer the results and the warning, without the button", async () => {
+    mockApi(withLink({ ...memberMe({ 1: "viewer" }), safeBrowsing: true }, CHECKED));
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Destination checks" });
+    expect(within(card).queryByRole("button")).toBeNull();
+    expect(screen.getByText("This link may be unsafe.")).toBeTruthy();
+  });
+
+  it("says why a queue failed, in the status region", async () => {
+    mockApi(
+      withLink(KEY_ME, CHECKED, {
+        "POST /domains/1/links/7/check": () => ({
+          status: 409,
+          body: { error: { code: "health_off", message: "Link health is off on this install." } },
+        }),
+      }),
+    );
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Destination checks" });
+    fireEvent.click(within(card).getByRole("button", { name: "Check on the next run" }));
+    const status = card.querySelector('[role="status"]') as HTMLElement;
+    await waitFor(() =>
+      expect(status.textContent).toBe("Not queued. Link health is off on this install."),
+    );
+  });
+
+  it("has no checks card when both checks are off", async () => {
+    mockApi(withLink({ ...ME, linkHealth: false, safeBrowsing: false }, { ...LINK }));
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
+    expect(screen.queryByRole("region", { name: "Destination checks" })).toBeNull();
+    expect(screen.queryByText("This link may be unsafe.")).toBeNull();
+  });
+});
+
+describe("link analytics: Fathom (Task 12, Q118, Q120)", () => {
+  const FATHOM = {
+    event: "Newsletter signup",
+    through: "2026-11-30",
+    code: "ok",
+    from: "2026-11-02",
+    to: "2026-11-30",
+    days: 29,
+    clicks: 2914,
+    visits: 1980,
+    conversions: 64,
+    campaign: "spring",
+    source: null,
+    group: false,
+    by_source: [] as { source: string; visits: number; conversions: number }[],
+  };
+
+  function fathomRoutes(fathom: unknown, group: unknown = null) {
+    return {
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links/7/stats": () => ({
+        body: dayReport({ from: "2026-11-02", to: "2026-12-01", days: 30, fathom, group }),
+      }),
+      "GET /domains/1/links/7/stats?range=24h": () => ({
+        body: { ...hourReport(), fathom: null },
+      }),
+      "GET /domains/1/channels": () => ({ body: { channels: [] } }),
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    goTo("/admin/links/7/stats");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the funnel with its numbers as text, the two cards, the CSV, and Open in Fathom", async () => {
+    mockApi(fathomRoutes(FATHOM));
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Fathom funnel" });
+    const steps = within(card).getAllByRole("listitem");
+    expect(steps.map((s) => s.textContent?.replace(/\s+/g, " ").trim())).toEqual([
+      "Short-link clicks2,914Without bots, on the same days",
+      "Fathom visits1,98068% of clicks",
+      "Newsletter signup643.2% of visits",
+    ]);
+    // The bars repeat the numbers and are hidden from screen readers.
+    for (const bar of card.querySelectorAll(".breakdown-track")) {
+      expect(bar.getAttribute("aria-hidden")).toBe("true");
+    }
+    expect(within(card).getByText(/Matched by utm_campaign=spring, every source/)).toBeTruthy();
+    expect(within(card).getByText(/Fathom numbers update daily at 06:47 UTC/)).toBeTruthy();
+    expect(within(card).getByText(/Last day read: Nov 30, 2026/)).toBeTruthy();
+    expect(within(card).getByText(/Estimated\./)).toBeTruthy();
+    const open = within(card).getByRole("link", { name: "Open in Fathom" });
+    expect(open.getAttribute("href")).toBe("https://app.usefathom.com/");
+    expect(open.getAttribute("rel")).toBe("noopener noreferrer");
+    const csv = within(card).getByRole("link", { name: "Export CSV of the Fathom numbers" });
+    expect(csv.getAttribute("href")).toBe(
+      "/admin/api/domains/1/links/7/stats.csv?report=fathom&from=2026-11-02&to=2026-12-01",
+    );
+    const cards = within(document.querySelector(".stat-cards") as HTMLElement);
+    expect(cards.getByText("Fathom visits")).toBeTruthy();
+    expect(cards.getByText("1,980")).toBeTruthy();
+    expect(cards.getByText("68% of clicks, on 29 days with Fathom numbers")).toBeTruthy();
+    expect(cards.getByText("Conversions")).toBeTruthy();
+    expect(cards.getByText("Event: Newsletter signup")).toBeTruthy();
+  });
+
+  it("says how to get numbers for a link without a campaign, and has no card without a site", async () => {
+    mockApi(
+      fathomRoutes({
+        ...FATHOM,
+        campaign: null,
+        from: null,
+        to: null,
+        days: 0,
+        clicks: 0,
+        visits: 0,
+        conversions: 0,
+      }),
+    );
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Fathom funnel" });
+    expect(within(card).getByText(/has no/).textContent).toContain("utm_campaign");
+    expect(within(card).queryByRole("listitem")).toBeNull();
+    expect(screen.queryByText("Fathom visits")).toBeNull();
+    cleanup();
+    clearReportCache();
+    vi.unstubAllGlobals();
+    mockApi(fathomRoutes(null));
+    render(<App />);
+    await screen.findByRole("heading", { name: "Clicks per day" });
+    expect(screen.queryByRole("region", { name: "Fathom funnel" })).toBeNull();
+  });
+
+  it("names the group in the funnel of a main link, and adds Conversions to the channel table", async () => {
+    const group = {
+      id: 77,
+      total_clicks: 100,
+      deleted_channels: [],
+      links: [
+        {
+          id: 7,
+          slug: "spring",
+          short_url: "https://links.example.com/spring",
+          channel: null,
+          channel_name: null,
+          utm_source: null,
+          utm_medium: null,
+          clicks: 10,
+        },
+        {
+          id: 8,
+          slug: "spring-bs",
+          short_url: "https://links.example.com/spring-bs",
+          channel: "bluesky",
+          channel_name: "Bluesky",
+          utm_source: "bluesky",
+          utm_medium: "social",
+          clicks: 90,
+        },
+      ],
+    };
+    mockApi(
+      fathomRoutes(
+        {
+          ...FATHOM,
+          group: true,
+          by_source: [
+            { source: "", visits: 5, conversions: 2 },
+            { source: "(other)", visits: 9, conversions: 9 },
+            { source: "bluesky", visits: 50, conversions: 22 },
+          ],
+        },
+        group,
+      ),
+    );
+    render(<App />);
+    const funnel = await screen.findByRole("region", { name: "Fathom funnel" });
+    expect(within(funnel).getByText("Short-link clicks of the group")).toBeTruthy();
+    expect(within(funnel).getByText(/the clicks of the group/)).toBeTruthy();
+    const card = screen.getByRole("region", { name: "Channel links" });
+    expect(within(card).getByRole("columnheader", { name: "Conversions" })).toBeTruthy();
+    const rows = within(card)
+      .getAllByRole("row")
+      .map((r) => Array.from(r.querySelectorAll("td.num")).map((c) => c.textContent));
+    // Clicks, then conversions: the main link has the visits without a source.
+    expect(rows[1]).toEqual(["10", "2"]);
+    expect(rows[2]).toEqual(["90", "22"]);
+    expect(rows[3]).toEqual(["100", "24"]);
+    expect(within(card).getByText(/Sources that no link uses are not in the table/)).toBeTruthy();
+  });
+
+  it("has no Fathom numbers for the last 24 hours", async () => {
+    mockApi(fathomRoutes(FATHOM));
+    render(<App />);
+    await screen.findByRole("region", { name: "Fathom funnel" });
+    fireEvent.click(screen.getByRole("button", { name: "24 h" }));
+    await screen.findByRole("heading", { name: "Clicks per hour" });
+    expect(screen.queryByRole("region", { name: "Fathom funnel" })).toBeNull();
   });
 });

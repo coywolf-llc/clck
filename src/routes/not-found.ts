@@ -55,23 +55,33 @@ export function nearSlugs(requested: string, candidates: string[]): string[] {
 }
 
 /**
- * The not-found behavior of a domain (spec section 7) for a path that is not a link.
- * `requested` is the first path segment, or null when the path has none to suggest from.
+ * The not-found behavior of a domain (spec section 7) for a path that is not a link, or for a
+ * link that does not redirect (Phase 4: expired, at its click limit, and the other cases of
+ * src/links/resolve.ts, Q125). `requested` is the first path segment, or null when the path
+ * has none to suggest from. `now` is the time of the request: links that are expired or at
+ * their limit then are not suggested.
  */
 export async function notFound(
   db: D1Database,
   domain: DomainRow,
   requested: string | null,
+  now: number = Date.now(),
 ): Promise<Response> {
   if (domain.not_found_mode === "redirect_root") return redirect("/", 302);
-  return notFoundPage(db, domain, requested);
+  return notFoundPage(db, domain, requested, now);
 }
 
-/** The 404 page with up to 5 similar slugs. Never redirects (the root uses it too). */
+/**
+ * The 404 page with up to 5 similar slugs. Never redirects (the root uses it too). A slug that
+ * no longer redirects is not suggested (`slugsWithPrefix()`), and neither is the requested slug
+ * itself: a link that is there but does not redirect for this request (for example a limited
+ * link on a day when clicks are stopped) would point to itself.
+ */
 export async function notFoundPage(
   db: D1Database,
   domain: DomainRow,
   requested: string | null,
+  now: number = Date.now(),
 ): Promise<Response> {
   let suggestions: string[] = [];
   if (requested && requested.length >= SIMILAR_PREFIX && slugProblem(requested) === null) {
@@ -81,8 +91,12 @@ export async function notFoundPage(
       domain.id,
       slug.slice(0, SIMILAR_PREFIX),
       MAX_CANDIDATES,
+      now,
     );
-    suggestions = nearSlugs(slug, candidates);
+    suggestions = nearSlugs(
+      slug,
+      candidates.filter((c) => c !== slug),
+    );
   }
   let body = "<h1>Link not found</h1>\n<p>There is no link at this address.</p>";
   if (suggestions.length > 0) {

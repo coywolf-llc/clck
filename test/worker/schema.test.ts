@@ -354,6 +354,119 @@ describe("schema", () => {
     expect(fk.results).toEqual([]);
   });
 
+  it("has the Phase 4 domain tables in the domain list", () => {
+    for (const table of ["fathom_daily", "bio_pages", "bio_items"]) {
+      expect(DOMAIN_TABLES as readonly string[]).toContain(table);
+    }
+  });
+
+  it("the Phase 4 columns whose list of values can grow have no CHECK list", async () => {
+    for (const table of ["links", "clicks", "daily_dim_stats"]) {
+      const row = await env.DB.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+      )
+        .bind(table)
+        .first<{ sql: string }>();
+      expect(row?.sql).toBeTruthy();
+      expect(row?.sql).not.toMatch(
+        /CHECK\s*\(\s*(health_status|health_reason|safety_status|safety_threat|variant|dim)\b/i,
+      );
+    }
+  });
+
+  it("a bio item is a short link or a URL, never both and never neither", async () => {
+    const a = await seedDomain({ hostname: "a.example" });
+    const link = await seedLink(a, "x", "https://example.com/");
+    const now = Date.now();
+    await env.DB.prepare(
+      "INSERT INTO bio_pages (domain_id, title, created_at, updated_at) VALUES (?, 'T', ?, ?)",
+    )
+      .bind(a, now, now)
+      .run();
+    const item = (linkId: number | null, url: string | null) =>
+      env.DB.prepare(
+        "INSERT INTO bio_items (domain_id, position, label, link_id, url) VALUES (?, 0, 'L', ?, ?)",
+      )
+        .bind(a, linkId, url)
+        .run();
+    await expect(item(link, "https://example.com/")).rejects.toThrow(/CHECK constraint failed/);
+    await expect(item(null, null)).rejects.toThrow(/CHECK constraint failed/);
+    await item(link, null);
+    await item(null, "https://example.com/");
+    // An item needs its page, and a page needs its domain.
+    await expect(
+      env.DB.prepare(
+        "INSERT INTO bio_items (domain_id, position, label, url) VALUES (?, 0, 'L', 'https://example.com/')",
+      )
+        .bind(a + 100)
+        .run(),
+    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    await expect(
+      env.DB.prepare(
+        "INSERT INTO bio_pages (domain_id, title, created_at, updated_at) VALUES (?, 'T', 0, 0)",
+      )
+        .bind(a + 100)
+        .run(),
+    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+  });
+
+  it("the counts of broken and flagged links read their partial indexes only", async () => {
+    const plan = async (sql: string) =>
+      (await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(1).all<{ detail: string }>()).results
+        .map((r) => r.detail)
+        .join(" | ");
+    expect(
+      await plan("SELECT COUNT(*) FROM links WHERE domain_id = ? AND health_status = 'broken'"),
+    ).toMatch(/USING COVERING INDEX links_health_broken/);
+    expect(
+      await plan("SELECT COUNT(*) FROM links WHERE domain_id = ? AND safety_status = 'flagged'"),
+    ).toMatch(/USING COVERING INDEX links_safety_flagged/);
+    // The links of one channel are a range of links_channel, in the order of the list.
+    const channel = await plan(
+      "SELECT id FROM links WHERE domain_id = ? AND channel = 'bluesky' AND channel > '' ORDER BY created_at DESC, id DESC",
+    );
+    expect(channel).toMatch(/links_channel/);
+    expect(channel).not.toMatch(/TEMP B-TREE/);
+    // A statement of a group keeps the index of the group: links_channel is only for a
+    // statement that names its condition.
+    expect(
+      await plan(
+        "SELECT id FROM links l WHERE l.domain_id = ?1 AND l.group_id = 7 AND l.channel IS NOT NULL",
+      ),
+    ).toMatch(/links_group_channel/);
+  });
+
+  it("removes the bio page, its items, and the Fathom numbers of a domain with no links", async () => {
+    const a = await seedDomain({ hostname: "a.example" });
+    const keep = await seedDomain({ hostname: "b.example" });
+    const now = Date.now();
+    const rows = (domainId: number) => [
+      env.DB.prepare(
+        `INSERT INTO bio_pages (domain_id, title, published, created_at, updated_at)
+         VALUES (?, 'Page', 1, ?, ?)`,
+      ).bind(domainId, now, now),
+      env.DB.prepare(
+        `INSERT INTO bio_items (domain_id, position, label, url)
+         VALUES (?, 0, 'Shop', 'https://shop.example.com/')`,
+      ).bind(domainId),
+      env.DB.prepare(
+        `INSERT INTO fathom_daily (domain_id, day, campaign, source, visits, conversions)
+         VALUES (?, 20000, 'launch', '', 4, 1)`,
+      ).bind(domainId),
+    ];
+    await env.DB.batch([...rows(a), ...rows(keep)]);
+    await seedLink(keep, "x", "https://example.com/");
+    const actor = { userId: null, now, ua: null };
+    expect(await deleteDomainWithoutLinks(env.DB, a, actor)).toBe(true);
+    expect(await deleteDomainWithoutLinks(env.DB, keep, actor)).toBe(false);
+    for (const table of ["bio_pages", "bio_items", "fathom_daily"]) {
+      const left = await env.DB.prepare(`SELECT domain_id FROM ${table}`).all();
+      expect(left.results, table).toEqual([{ domain_id: keep }]);
+    }
+    const fk = await env.DB.prepare("PRAGMA foreign_key_check").all();
+    expect(fk.results).toEqual([]);
+  });
+
   it("a redirect root needs a URL", async () => {
     await expect(seedDomain({ hostname: "a.example", root_mode: "redirect" })).rejects.toThrow(
       /CHECK/,

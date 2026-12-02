@@ -8,7 +8,12 @@ import type { DomainRole, DomainRow, MemberRole } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { json, jsonError } from "../../http/errors";
 import { checkOrigin } from "../../http/origin";
-import { ItemsError, ServiceError } from "../../links/service";
+import {
+  ItemsError,
+  onlyKnownFields,
+  ServiceError,
+  UnsafeDestinationError,
+} from "../../links/service";
 
 export type AdminVars = {
   session: SessionWithUser;
@@ -42,7 +47,23 @@ export function errorResponse(err: unknown): Response {
   if (err instanceof ItemsError) {
     return json({ error: { code: err.code, message: err.message, items: err.items } }, err.status);
   }
+  if (err instanceof UnsafeDestinationError) {
+    // Safe Browsing (Q115): the field of the destination that matched and the threat type.
+    return json(
+      { error: { code: err.code, message: err.message, field: err.field, threat: err.threat } },
+      err.status,
+    );
+  }
   if (err instanceof ServiceError) {
+    // `field` names the place of the problem when there is one (for example
+    // `targeting.rules.2.countries`), so a client can show the message at its field.
+    if (err.field) {
+      return json(
+        { error: { code: err.code, message: err.message, field: err.field } },
+        err.status,
+        err.headers,
+      );
+    }
     return jsonError(err.status, err.code, err.message, err.headers);
   }
   if (err instanceof ConfigError) {
@@ -190,4 +211,13 @@ export async function jsonBody(request: Request, max?: number): Promise<Record<s
     throw new ServiceError(400, "invalid_json", "The request body must be a JSON object.");
   }
   return body as Record<string, unknown>;
+}
+
+/**
+ * For a route that takes no field: no body, or `{}`. Any field is `400 unknown_field`, as the
+ * strict schemas of the Phase 3 routes answer, so a value in the wrong place never saves
+ * something else.
+ */
+export async function noFields(request: Request): Promise<void> {
+  if ((await request.clone().text()).trim() !== "") onlyKnownFields(await jsonBody(request), []);
 }

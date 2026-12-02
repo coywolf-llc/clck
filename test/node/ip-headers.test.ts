@@ -94,6 +94,50 @@ function senderProblems(source: string): string[] {
   return problems;
 }
 
+/**
+ * The second file that may name `X-Real-IP` (AGENTS.md): src/outbound/fetch.ts, the one sender
+ * of the Phase 4 requests to other hosts. It writes the same constant, imported from the webhook
+ * sender, into the same header, and reads one header only: `Location` of an answer.
+ */
+const OUTBOUND_SENDER = join("src", "outbound", "fetch.ts");
+
+/** The lines of the outbound sender that may name the constant: its import and its one write. */
+const OUTBOUND_CONSTANT_LINES = [
+  'import { WORKERS_CLIENT_IP } from "../webhooks/deliver";',
+  '"X-Real-IP": WORKERS_CLIENT_IP,',
+];
+
+/** The one header that the outbound sender reads, from the answer of a redirect. */
+const OUTBOUND_READ = 'const location = redirect ? res.headers.get("Location") : null;';
+
+/** What is wrong with the source of the outbound sender. Empty when it follows the rules. */
+function outboundProblems(source: string): string[] {
+  const problems: string[] = [];
+  const code = withoutComments(source);
+  const lines = code.split("\n").map((l) => l.trim());
+  // 1. An IP header is named only in the one write of the constant.
+  const naming = lines.filter((l) => ipHeaderNames(l).length > 0);
+  if (naming.join("\n") !== '"X-Real-IP": WORKERS_CLIENT_IP,') {
+    problems.push(`IP header lines: ${JSON.stringify(naming)}`);
+  }
+  // 2. The constant comes from the webhook sender and is used only in that write.
+  const constant = lines.filter((l) => l.includes("WORKERS_CLIENT_IP"));
+  if (constant.join("\n") !== OUTBOUND_CONSTANT_LINES.join("\n")) {
+    problems.push(`WORKERS_CLIENT_IP lines: ${JSON.stringify(constant)}`);
+  }
+  // 3. No header is read but `Location` of the answer, and no request is in the file.
+  const reads = lines.filter((l) => /\.\s*headers\b|\bHeaders\b|\.\s*header\s*\(/.test(l));
+  if (reads.join("\n") !== OUTBOUND_READ) problems.push(`header reads: ${JSON.stringify(reads)}`);
+  if (/\bRequest\b(?!Init)|\.req\b|\.raw\b/.test(code)) problems.push("the sender has a Request");
+  const rest = lines.filter((l) => l !== OUTBOUND_READ).join("\n");
+  if (/\bheaders\s*(\.|\[|\?\.)/.test(rest)) problems.push("the sender reads its own headers");
+  // 4. No address is written in the file.
+  if (/\b\d{1,3}(\.\d{1,3}){3}\b|[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,}/i.test(code)) {
+    problems.push("an address in the code");
+  }
+  return problems;
+}
+
 /** The IP header names in a source text. `Forwarded` counts only as a quoted header name. */
 function ipHeaderNames(source: string): string[] {
   const found = new Set<string>();
@@ -136,8 +180,8 @@ describe("IP headers in the source", () => {
       for (const file of files(dir)) {
         const names = ipHeaderNames(readFileSync(file, "utf8"));
         if (file === READER) readerNames = names;
-        // The sender has its own, stricter test below.
-        else if (file === WEBHOOK_SENDER) continue;
+        // The two senders have their own, stricter tests below.
+        else if (file === WEBHOOK_SENDER || file === OUTBOUND_SENDER) continue;
         else if (names.length > 0) problems.push(`${file}: ${names.join(", ")}`);
       }
     }
@@ -145,8 +189,65 @@ describe("IP headers in the source", () => {
     expect(readerNames).toEqual(["cf-connecting-ip"]);
   });
 
+  it("only the uniques hash and the A/B bucket call readVisitor(), the one reader of the address (Q109)", () => {
+    const callers: string[] = [];
+    for (const dir of ["src", "shared", "admin/src"]) {
+      for (const file of files(dir)) {
+        if (file === READER) continue;
+        if (/\breadVisitor\b/.test(withoutComments(readFileSync(file, "utf8")))) callers.push(file);
+      }
+    }
+    expect(callers.sort()).toEqual(
+      [join("src", "clicks", "split.ts"), join("src", "clicks", "visitor-hash.ts")].sort(),
+    );
+    // Both pass the result straight to one HMAC in memory: neither file stores, logs, or sends.
+    for (const file of callers) {
+      const code = withoutComments(readFileSync(file, "utf8"));
+      expect(code, file).not.toMatch(/console\.|fetch\(|\.prepare\(|\.batch\(|env\.DB/);
+    }
+  });
+
   it("the webhook sender only writes the fixed address of Cloudflare's Workers into X-Real-IP, and never sets CF-Connecting-IP", () => {
     expect(senderProblems(readFileSync(WEBHOOK_SENDER, "utf8"))).toEqual([]);
+  });
+
+  it("the outbound sender only writes the same constant into X-Real-IP, and reads only Location of an answer", () => {
+    expect(outboundProblems(readFileSync(OUTBOUND_SENDER, "utf8"))).toEqual([]);
+  });
+
+  it("the guard of the outbound sender refuses a read, a second IP header, and another value", () => {
+    const source = readFileSync(OUTBOUND_SENDER, "utf8");
+    const write = '"X-Real-IP": WORKERS_CLIENT_IP,';
+    expect(source).toContain(write);
+    expect(source).toContain(OUTBOUND_READ);
+    const variants: Record<string, string> = {
+      "CF-Connecting-IP in place of X-Real-IP": source.replace(
+        write,
+        '"CF-Connecting-IP": WORKERS_CLIENT_IP,',
+      ),
+      "a second IP header": source.replace(
+        write,
+        `${write}\n  "X-Forwarded-For": WORKERS_CLIENT_IP,`,
+      ),
+      "another value": source.replace(write, '"X-Real-IP": "203.0.113.7",'),
+      "a header that is not written": source.replace(write, ""),
+      "another header of the answer": source.replace(
+        OUTBOUND_READ,
+        `${OUTBOUND_READ} const cookie = res.headers.get("Set-Cookie");`,
+      ),
+      "a header of a request": source.replace(
+        "const status = res.status;",
+        'const status = res.status; const ua = incoming.headers.get("User-Agent");',
+      ),
+      "a Request": source.replace(
+        "const status = res.status;",
+        "const status = res.status; const r = new Request(request.url);",
+      ),
+    };
+    for (const [name, text] of Object.entries(variants)) {
+      expect(text, name).not.toBe(source);
+      expect(outboundProblems(text), name).not.toEqual([]);
+    }
   });
 
   it("the guard of the webhook sender refuses a header that is read, a second IP header (also CF-Connecting-IP), and another value", () => {

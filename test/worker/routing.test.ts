@@ -35,7 +35,14 @@ describe("routing", () => {
   });
 
   describe("sign-in and admin on other domains (spec section 17)", () => {
-    for (const path of ["/login", "/admin", "/admin/x?y=1", "/admin/api/me", "/admin/templates"]) {
+    for (const path of [
+      "/login",
+      "/admin",
+      "/admin/x?y=1",
+      "/admin/api/me",
+      "/admin/templates",
+      "/admin/bio",
+    ]) {
       it(`redirects ${path} to the primary domain`, async () => {
         const res = await get(`${OTHER}${path}`);
         expect(res.status).toBe(302);
@@ -52,6 +59,7 @@ describe("routing", () => {
         "/admin/links/new",
         "/admin/import",
         "/admin/templates",
+        "/admin/bio",
       ]) {
         const res = await get(`${PRIMARY}${path}`);
         expect(res.status).toBe(200);
@@ -145,6 +153,43 @@ describe("routing", () => {
       const res = await get(`${OTHER}/`);
       expect(res.status).toBe(404);
     });
+
+    it("follows each root mode: redirect, bio, and not_found (Phase 4)", async () => {
+      await resetDb();
+      const id = await seedDomain({
+        hostname: "two.example.net",
+        root_url: "https://example.com/home",
+        root_status: 302,
+        not_found_mode: "redirect_root",
+      });
+      await env.DB.prepare(
+        `INSERT INTO bio_pages (domain_id, title, published, created_at, updated_at)
+         VALUES (?, 'Our links', 1, 1, 1)`,
+      )
+        .bind(id)
+        .run();
+      const mode = (m: string) =>
+        env.DB.prepare("UPDATE domains SET root_mode = ? WHERE id = ?").bind(m, id).run();
+      await mode("redirect");
+      const redirect = await get(`${OTHER}/`);
+      expect(redirect.status).toBe(302);
+      expect(redirect.headers.get("Location")).toBe("https://example.com/home");
+      await mode("bio");
+      const bio = await get(`${OTHER}/`);
+      expect(bio.status).toBe(200);
+      expect(bio.headers.get("Cache-Control")).toBe("public, max-age=60");
+      expect(await bio.text()).toContain('<h1 dir="auto">Our links</h1>');
+      await mode("not_found");
+      const notFound = await get(`${OTHER}/`);
+      expect(notFound.status).toBe(404);
+      expect(notFound.headers.get("Location")).toBeNull();
+      // Without a published page, bio is the 404 page too, never the redirect to the root.
+      await mode("bio");
+      await env.DB.prepare("UPDATE bio_pages SET published = 0 WHERE domain_id = ?").bind(id).run();
+      const unpublished = await get(`${OTHER}/`);
+      expect(unpublished.status).toBe(404);
+      expect(unpublished.headers.get("Location")).toBeNull();
+    });
   });
 
   describe("not found", () => {
@@ -171,6 +216,34 @@ describe("routing", () => {
       expect(html).not.toContain("launhc");
       expect(html).not.toContain("launcx");
       expect(res.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+    });
+
+    it("does not suggest a link that no longer redirects, or the requested slug itself (Q125)", async () => {
+      const { domainId } = await domainIds();
+      const now = Date.now();
+      await seedLink(domainId, "launch", "https://example.com/a", { expires_at: now - 1 });
+      await seedLink(domainId, "launcj", "https://example.com/b", {
+        max_clicks: 5,
+        counted_clicks: 5,
+      });
+      await seedLink(domainId, "launck", "https://example.com/c", { expires_at: now + 3_600_000 });
+      await seedLink(domainId, "launcl", "https://example.com/d", {
+        max_clicks: 5,
+        counted_clicks: 4,
+      });
+      // The expired link itself gets the not-found behavior, and is not suggested.
+      const html = await (await get(`${OTHER}/launch`)).text();
+      expect(html).toContain('<a href="/launck">/launck</a>');
+      expect(html).toContain('<a href="/launcl">/launcl</a>');
+      expect(html).not.toContain('href="/launch"');
+      expect(html).not.toContain("launcj");
+      // A link that is there but does not redirect for this request does not point to itself:
+      // a bot gets the not-found behavior for a limited link.
+      const bot = await get(`${OTHER}/launcl`, { headers: { "User-Agent": "curl/8.7.1" } });
+      expect(bot.status).toBe(404);
+      const page = await bot.text();
+      expect(page).toContain('<a href="/launck">/launck</a>');
+      expect(page).not.toContain('href="/launcl"');
     });
 
     it("does not list slugs that only share a prefix", async () => {
@@ -230,8 +303,33 @@ describe("routing", () => {
       expect(res.headers.get("Location")).toBe("/");
     });
 
-    it("refuses methods other than GET and HEAD on link paths", async () => {
-      expect((await get(`${OTHER}/abc`, { method: "POST" })).status).toBe(405);
+    it("refuses methods other than GET, HEAD, and POST on link paths", async () => {
+      const { domainId } = await domainIds();
+      await seedLink(domainId, "abc", "https://example.com/abc");
+      for (const method of ["PUT", "DELETE", "PATCH"]) {
+        const res = await get(`${OTHER}/abc`, { method });
+        expect(res.status, method).toBe(405);
+        expect(res.headers.get("Allow")).toBe("GET, HEAD");
+      }
+      // POST is the password form (Phase 4): a link without a password gets 405 as before, and
+      // a path that is not a link gets the not-found behavior of the domain.
+      const post = await get(`${OTHER}/abc`, {
+        method: "POST",
+        headers: { Origin: OTHER, "Content-Type": "application/x-www-form-urlencoded" },
+        body: "password=a-long-password",
+      });
+      expect(post.status).toBe(405);
+      expect(post.headers.get("Allow")).toBe("GET, HEAD");
+      expect((await get(`${OTHER}/nothing-here`, { method: "POST" })).status).toBe(404);
+      expect((await get("https://unknown.example.org/abc", { method: "POST" })).status).toBe(404);
+    });
+
+    it("never looks up /login~ and /admin~ as links (Phase 4)", async () => {
+      for (const path of ["/login~", "/admin~", "/LOGIN~", "/api~", "/_health~"]) {
+        const res = await get(`${OTHER}${path}`);
+        expect(res.status, path).toBe(404);
+        expect(await res.text()).toContain("Link not found");
+      }
     });
   });
 

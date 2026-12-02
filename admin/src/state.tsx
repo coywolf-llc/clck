@@ -29,6 +29,17 @@ export interface Me {
   session: { fresh: boolean; createdAt: string };
   /** Whether the optional Cloudflare admin token (CF_API_TOKEN) is set. Owner only. */
   cloudflare?: { configured: boolean };
+  /**
+   * The Free plan values: `D1_WRITE_BUDGET` is not 0 (docs/setup.md, "Plan limits"). The link
+   * form then shows the note on the CPU time of a link password. Missing means true.
+   */
+  freePlanValues?: boolean;
+  /** `LINK_HEALTH` is on: the checks run sends health checks. Missing means on. */
+  linkHealth?: boolean;
+  /** A Safe Browsing key is set (never the key). Missing means no key. */
+  safeBrowsing?: boolean;
+  /** A Fathom token is set (never the token). Missing means no token. */
+  fathom?: boolean;
 }
 
 /** The active domain: a domain ID, or "all" for the read-only "All domains" view. */

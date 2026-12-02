@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RESERVED_PATHS } from "../../shared/reserved";
 import { App } from "../src/app";
-import { goTo, liveRegionText, ME, mockApi } from "./helpers";
+import { goTo, liveRegionText, ME, memberMe, mockApi } from "./helpers";
 
 const TOKENS = {
   tokens: [
@@ -39,6 +39,79 @@ describe("Domains and API", () => {
     expect(await screen.findByText("There is a problem")).toBeTruthy();
     expect(screen.getByLabelText("Redirect URL").getAttribute("aria-invalid")).toBe("true");
     expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
+  it("offers the link-in-bio page as the root only when the domain has a published page", async () => {
+    let published = false;
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /domains/1/bio": () => ({
+        body: {
+          page: { title: "Links", intro: null, published, updated_at: "x", items: [] },
+          is_root: false,
+        },
+      }),
+      "PATCH /domains/1": (body) => ({
+        body: { domain: { ...ME.domains[0], ...(body as object) } },
+      }),
+    });
+    render(<App />);
+    const bio = (await screen.findByLabelText("Link-in-bio page")) as HTMLInputElement;
+    // Off, with its note, until the page is published (Q122).
+    await waitFor(() => expect(bio.disabled).toBe(true));
+    const note = document.getElementById(bio.getAttribute("aria-describedby") ?? "");
+    await waitFor(() =>
+      expect(note?.textContent).toMatch(
+        /Link-in-bio page is off until links\.example\.com has a published page/,
+      ),
+    );
+    expect(
+      within(note as HTMLElement)
+        .getByRole("link")
+        .getAttribute("href"),
+    ).toBe("/admin/bio");
+    cleanup();
+
+    published = true;
+    render(<App />);
+    const on = (await screen.findByLabelText("Link-in-bio page")) as HTMLInputElement;
+    await waitFor(() => expect(on.disabled).toBe(false));
+    fireEvent.click(on);
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+    expect(calls.find((c) => c.method === "PATCH")?.body).toMatchObject({ rootMode: "bio" });
+  });
+
+  it("shows the answer of the server when the page is no longer published", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /domains/1/bio": () => ({
+        body: {
+          page: { title: "Links", intro: null, published: true, updated_at: "x", items: [] },
+          is_root: false,
+        },
+      }),
+      "PATCH /domains/1": () => ({
+        status: 409,
+        body: {
+          error: {
+            code: "bio_not_published",
+            message: "Publish the link-in-bio page of this domain first. Then it can be the root.",
+            field: "rootMode",
+          },
+        },
+      }),
+    });
+    render(<App />);
+    const bio = (await screen.findByLabelText("Link-in-bio page")) as HTMLInputElement;
+    await waitFor(() => expect(bio.disabled).toBe(false));
+    fireEvent.click(bio);
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+    expect(await screen.findByText("There is a problem")).toBeTruthy();
+    const link = screen.getByRole("link", { name: /Publish the link-in-bio page/ });
+    expect(link.getAttribute("href")).toBe("#root-bio");
   });
 
   it("follows the domain switcher in the sidebar", async () => {
@@ -153,6 +226,196 @@ describe("Domains and API", () => {
         true,
       ),
     );
+  });
+});
+
+describe("Domains and API: Fathom site (Task 12, Q121)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    goTo("/admin/domains");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  const domains = (fathom: Record<string, unknown> = {}) => ({
+    body: {
+      domains: [
+        { id: 1, hostname: "links.example.com", members: 1, fathomSiteId: null, ...fathom },
+        { id: 2, hostname: "two.example.net", members: 1, fathomSiteId: null },
+      ],
+    },
+  });
+
+  it("shows the command for the token when it is not set, and still takes a typed site ID", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...ME, fathom: false } }),
+      "GET /domains": () => domains(),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "PATCH /domains/1": () => ({ body: { domain: {} } }),
+    });
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Fathom for links.example.com" });
+    expect(within(card).getByText("npm run cf -- secrets set FATHOM_API_TOKEN")).toBeTruthy();
+    expect(within(card).getByText("Not connected")).toBeTruthy();
+    fireEvent.click(within(card).getByRole("button", { name: "Connect a Fathom site" }));
+    // No list is read without a token.
+    expect(calls.some((c) => c.path.startsWith("/fathom"))).toBe(false);
+    const input = within(card).getByLabelText("Fathom site ID");
+    fireEvent.input(input, { target: { value: "a/b" } });
+    fireEvent.click(within(card).getByRole("button", { name: "Save Fathom site" }));
+    expect(await within(card).findByText("There is a problem")).toBeTruthy();
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    fireEvent.input(input, { target: { value: "CDBUGS" } });
+    fireEvent.click(within(card).getByRole("button", { name: "Save Fathom site" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "PATCH")?.body).toEqual({
+        fathomSiteId: "CDBUGS",
+        fathomEvent: null,
+      }),
+    );
+  });
+
+  it("moves the focus back to the card after a save and after Cancel, and keeps its buttons in the Tab order (review F4)", async () => {
+    let release: () => void = () => {};
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...ME, fathom: true } }),
+      "GET /domains": () => domains(),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /fathom/sites": () => ({ body: { sites: [], more: false } }),
+      "GET /fathom/sites/CDBUGS/events": () => ({ body: { events: [], more: false } }),
+      "PATCH /domains/1": async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return { body: { domain: {} } };
+      },
+    });
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Fathom for links.example.com" });
+    const opener = () => within(card).getByRole("button", { name: "Connect a Fathom site" });
+    // Cancel: the form and its buttons are gone, and the focus is on the button that opens it.
+    fireEvent.click(opener());
+    fireEvent.click(within(card).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(document.activeElement).toBe(opener()));
+    // No button of the form is `disabled`: a press without a valid site ID says why.
+    fireEvent.click(opener());
+    const read = within(card).getByRole("button", { name: "Read the events of this site" });
+    expect(read.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(read);
+    expect(await within(card).findByText(/A Fathom site ID has 1 to 32 letters/)).toBeTruthy();
+    expect(calls.some((c) => c.path.includes("/events"))).toBe(false);
+    fireEvent.input(within(card).getByLabelText("Fathom site ID"), { target: { value: "CDBUGS" } });
+    fireEvent.click(read);
+    await waitFor(() =>
+      expect(calls.filter((c) => c.path === "/fathom/sites/CDBUGS/events")).toHaveLength(1),
+    );
+    // Save: while it runs, the button is off for assistive technology but still focusable, and
+    // a second press sends nothing.
+    const saveButton = within(card).getByRole("button", { name: "Save Fathom site" });
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(saveButton.getAttribute("aria-disabled")).toBe("true"));
+    expect(saveButton.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(saveButton);
+    release();
+    await waitFor(() => expect(within(card).queryByRole("button", { name: "Cancel" })).toBeNull());
+    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(1);
+    await waitFor(() => {
+      const active = document.activeElement as HTMLElement | null;
+      expect(active?.id === "fathom-open" || active?.id === "fathom-title").toBe(true);
+    });
+  });
+
+  it("picks the site and the event from the lists of the Fathom API", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...ME, fathom: true } }),
+      "GET /domains": () => domains(),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /fathom/sites": () => ({
+        body: { sites: [{ id: "CDBUGS", name: "coywolf.com" }], more: false },
+      }),
+      "GET /fathom/sites/CDBUGS/events": () => ({
+        body: { events: ["Newsletter signup", "Purchase"], more: false },
+      }),
+      "PATCH /domains/1": () => ({ body: { domain: {} } }),
+    });
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Fathom for links.example.com" });
+    fireEvent.click(within(card).getByRole("button", { name: "Connect a Fathom site" }));
+    const site = await within(card).findByRole("combobox", { name: "Fathom site" });
+    expect(within(site).getByRole("option", { name: "coywolf.com (CDBUGS)" })).toBeTruthy();
+    fireEvent.change(site, { target: { value: "CDBUGS" } });
+    const event = await within(card).findByRole("combobox", { name: "Conversion event" });
+    fireEvent.change(event, { target: { value: "Newsletter signup" } });
+    fireEvent.click(within(card).getByRole("button", { name: "Save Fathom site" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "PATCH")?.body).toEqual({
+        fathomSiteId: "CDBUGS",
+        fathomEvent: "Newsletter signup",
+      }),
+    );
+    // Each list was read one time.
+    expect(calls.filter((c) => c.path === "/fathom/sites")).toHaveLength(1);
+    expect(calls.filter((c) => c.path === "/fathom/sites/CDBUGS/events")).toHaveLength(1);
+  });
+
+  it("asks for the ID when the token cannot list sites, and asks before it changes a site", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...ME, fathom: true } }),
+      "GET /domains": () =>
+        domains({
+          fathomSiteId: "OLDSITE",
+          fathomEvent: null,
+          fathomState: {
+            through: "2026-11-30",
+            from: "2026-11-01",
+            code: "auth",
+            at: "2026-12-01T06:47:03.000Z",
+          },
+        }),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /fathom/sites": () => ({
+        status: 409,
+        body: { error: { code: "fathom_cannot_list", message: "This token cannot list." } },
+      }),
+      "GET /fathom/sites/OLDSITE/events": () => ({ body: { events: [], more: false } }),
+      "PATCH /domains/1": () => ({ body: { domain: {} } }),
+    });
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Fathom for links.example.com" });
+    expect(within(card).getByText("OLDSITE")).toBeTruthy();
+    expect(within(card).getByText(/Numbers from Nov 1, 2026 to Nov 30, 2026/)).toBeTruthy();
+    expect(within(card).getByText(/Fathom refused the token/)).toBeTruthy();
+    fireEvent.click(within(card).getByRole("button", { name: "Change Fathom site" }));
+    expect(await within(card).findByText(/a token with Read some sites cannot/)).toBeTruthy();
+    const input = within(card).getByLabelText("Fathom site ID");
+    fireEvent.input(input, { target: { value: "NEWSITE" } });
+    fireEvent.click(within(card).getByRole("button", { name: "Save Fathom site" }));
+    const dialog = await screen.findByRole("dialog", { name: "Change the Fathom site?" });
+    expect(within(dialog).getByText(/are deleted, and cannot be restored/)).toBeTruthy();
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Change site" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "PATCH")?.body).toEqual({
+        fathomSiteId: "NEWSITE",
+        fathomEvent: null,
+      }),
+    );
+  });
+
+  it("is not shown to a user who is not the owner, and reads nothing from Fathom", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...memberMe({ 1: "editor" }), fathom: true } }),
+      "GET /domains": () => domains(),
+    });
+    render(<App />);
+    // The whole screen is for the owner only.
+    await waitFor(() => expect(calls.some((c) => c.path === "/me")).toBe(true));
+    await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
+    expect(screen.queryByRole("region", { name: /Fathom for/ })).toBeNull();
+    expect(calls.some((c) => c.path.startsWith("/fathom"))).toBe(false);
   });
 });
 
