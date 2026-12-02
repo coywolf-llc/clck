@@ -1,12 +1,17 @@
 import {
   appNameProblem,
   MAX_REDIRECT_URIS,
+  OAUTH_SCOPES,
+  type OAuthScope,
   REDIRECT_URI_TEXT,
   redirectHost,
   redirectUriProblem,
+  scopeLabel,
+  scopeText,
 } from "../../../shared/oauth";
 import { normalizeHost } from "../../../shared/public-host";
 import { logEvent } from "../../auth/events";
+import { isFresh } from "../../auth/sessions";
 import { readConfig } from "../../config";
 import {
   type AppAudit,
@@ -20,18 +25,34 @@ import {
   type OAuthClientListRow,
   updateClientStatement,
 } from "../../db/oauth-clients";
-import { grantCountsByClient } from "../../db/oauth-grants";
+import { approveGrant, grantCountsByClient } from "../../db/oauth-grants";
 import { readSwitches, writeSwitch } from "../../db/oauth-settings";
 import type { OAuthClientRow } from "../../db/types";
 import { installHostsStatement } from "../../db/webhook-deliveries";
 import type { AppEnv } from "../../env";
 import { json, jsonError } from "../../http/errors";
+import { isLocalMode, issuerOrigin } from "../../http/host";
 import { onlyKnownFields, ServiceError } from "../../links/service";
 import { CLIENT_ID_URL_TEXT, clientIdUrlProblem } from "../../oauth/clients";
 import { readClientDocument } from "../../oauth/document";
+import { authorizationRedirect } from "../../oauth/errors";
 import { type AppChange, changeAppStep, removeAppStep } from "../../oauth/grants";
+import {
+  type AuthorizationCheck,
+  allowedFor,
+  type CheckedRequest,
+  checkAuthorizationRequest,
+  deniedRedirect,
+  screenView,
+} from "../../oauth/request";
 import { isSwitchKey, SWITCHES } from "../../oauth/settings";
-import { makeClientId, makeClientSecret } from "../../oauth/tokens";
+import {
+  CODE_TTL_MS,
+  GRANT_TTL_MS,
+  makeClientId,
+  makeClientSecret,
+  makeCode,
+} from "../../oauth/tokens";
 import { installHosts } from "../../webhooks/url";
 import type { AdminApp } from "./index";
 import { jsonBody, noFields, requireFresh, requireSession } from "./index";
@@ -196,10 +217,170 @@ async function viewOf(db: D1Database, appId: number) {
   return appView(row, (await grantCountsByClient(db)).get(appId) ?? 0);
 }
 
+/** The answer of a request that did not pass `checkAuthorizationRequest()`. */
+function checkAnswer(check: Exclude<AuthorizationCheck, { kind: "ok" }>): Response {
+  switch (check.kind) {
+    // Rows 1 to 4: the screen shows the text. No redirect, no link, no client ID.
+    case "screen":
+      return jsonError(check.code === "oauth_off" ? 404 : 400, check.code, check.message);
+    // Rows 5 to 8: back to the app with the OAuth error.
+    case "redirect":
+      return json(
+        { error: { code: check.error, message: check.message }, redirect_to: check.redirectTo },
+        400,
+      );
+    // Rows 9 to 11: the only way is back to the app with `access_denied`.
+    case "deny":
+      return json(
+        { error: { code: check.code, message: check.message }, redirect_to: check.redirectTo },
+        403,
+      );
+  }
+}
+
+/** The query of an authorization request in a body: the raw text, as the screen read it. */
+function bodyQuery(value: unknown): string {
+  if (typeof value !== "string") {
+    throw new ServiceError(400, "invalid_request", "Send the query of the request.", "query");
+  }
+  return value.startsWith("?") ? value.slice(1) : value;
+}
+
+/**
+ * The scopes that the user checked on the approval screen: 1 to 3 known scopes, each one time,
+ * each asked for by the app (400), and each allowed by the user's role now (403). A scope over
+ * the role fails the request; it is never cut without a word.
+ */
+function checkedScopes(value: unknown, request: CheckedRequest): OAuthScope[] {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    new Set(value).size !== value.length ||
+    !value.every((s) => (OAUTH_SCOPES as readonly unknown[]).includes(s))
+  ) {
+    throw new ServiceError(
+      400,
+      "invalid_scopes",
+      "Check at least one scope that the app asked for.",
+      "scopes",
+    );
+  }
+  const scopes = value as OAuthScope[];
+  if (!scopes.every((s) => request.scopes.includes(s))) {
+    throw new ServiceError(
+      400,
+      "invalid_scopes",
+      "Approve only scopes that the app asked for.",
+      "scopes",
+    );
+  }
+  const over = scopes.find((s) => !allowedFor(request.role, s));
+  if (over !== undefined) {
+    throw new ServiceError(
+      403,
+      "scope_not_allowed",
+      `Your role on this domain cannot give ${over}.`,
+      "scopes",
+    );
+  }
+  return scopes;
+}
+
 export function oauthRoutes(app: AdminApp): void {
   for (const path of ["/oauth/apps", "/oauth/apps/*", "/oauth/settings"]) {
     app.use(path, requireSession("owner"));
   }
+
+  // The consent routes of the approval screen (docs/plan-phase-6.md, "The authorization
+  // request", Task 6). Every user with a session. Each runs `checkAuthorizationRequest()` on
+  // the query of the request: the approve trusts nothing of the read.
+  app.use("/oauth/authorization", requireSession());
+  app.use("/oauth/authorization/*", requireSession());
+
+  const checkOptions = (c: { env: AppEnv; req: { url: string } }) => ({
+    issuer: issuerOrigin(c.env, new URL(c.req.url)),
+    local: isLocalMode(c.env),
+  });
+
+  // What the approval screen shows. Writes nothing.
+  app.get("/oauth/authorization", async (c) => {
+    const session = c.get("session");
+    const query = new URL(c.req.url).search.slice(1);
+    const check = await checkAuthorizationRequest(c.env.DB, query, session.user, checkOptions(c));
+    if (check.kind !== "ok") return checkAnswer(check);
+    const { request } = check;
+    return json({
+      ...screenView(request, (s) => scopeLabel(s, request.resource)),
+      user: { email: session.user.email },
+      // False: the screen shows "Sign in again to approve" in place of "Approve" (Q162).
+      fresh: isFresh(session),
+      grantDays: GRANT_TTL_MS / 86_400_000,
+    });
+  });
+
+  // Approve: `{ "query", "scopes" }`. A fresh session (Q162). The request is checked again,
+  // and the scopes against the role that is read from D1 now. One batch makes the grant with
+  // its code (and the usage row), ends the oldest of five grants of the app, and writes
+  // `oauth_grant_approved`. The code is only in the answer, in `redirect_to`.
+  app.post("/oauth/authorization/approve", requireFresh, async (c) => {
+    const body = await jsonBody(c.req.raw, 16 * 1024);
+    onlyKnownFields(body, ["query", "scopes"]);
+    const query = bodyQuery(body.query);
+    const options = checkOptions(c);
+    const session = c.get("session");
+    const check = await checkAuthorizationRequest(c.env.DB, query, session.user, options);
+    if (check.kind !== "ok") return checkAnswer(check);
+    const { request } = check;
+    const scopes = checkedScopes(body.scopes, request);
+    const code = await makeCode();
+    const now = Date.now();
+    const made = await approveGrant(c.env.DB, {
+      domainId: request.domain.id,
+      userId: session.user.id,
+      clientId: request.client.id,
+      resource: request.resource,
+      scopes: scopeText(scopes),
+      redirectUri: request.redirectUri,
+      codeHash: code.hash,
+      codeChallenge: request.codeChallenge,
+      codeExpiresAt: now + CODE_TTL_MS,
+      expiresAt: now + GRANT_TTL_MS,
+      now,
+      ua: c.get("ua"),
+    });
+    if (!made) {
+      // A check changed between the read and the batch (the app, a switch, the role, a cap).
+      throw new ServiceError(
+        409,
+        "request_changed",
+        "Something changed while you approved. Start again in the app.",
+      );
+    }
+    return json({
+      redirect_to: authorizationRedirect(request.redirectUri, {
+        code: code.code,
+        state: request.state,
+        iss: options.issuer,
+      }),
+    });
+  });
+
+  // Deny: `{ "query" }`. Back to the app with `access_denied`. Writes nothing.
+  app.post("/oauth/authorization/deny", async (c) => {
+    const body = await jsonBody(c.req.raw, 16 * 1024);
+    onlyKnownFields(body, ["query"]);
+    const options = checkOptions(c);
+    const check = await checkAuthorizationRequest(
+      c.env.DB,
+      bodyQuery(body.query),
+      c.get("session").user,
+      options,
+    );
+    if (check.kind === "ok")
+      return json({ redirect_to: deniedRedirect(check.request, options.issuer) });
+    if (check.kind === "deny") return json({ redirect_to: check.redirectTo });
+    return checkAnswer(check);
+  });
 
   // The registry. Never a secret or its hash.
   app.get("/oauth/apps", async (c) => {

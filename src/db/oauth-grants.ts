@@ -1,7 +1,14 @@
 import type { SwitchKey } from "../../shared/oauth";
 import type { AuthEventType } from "../auth/events";
 import { all, first, type Param } from "./query";
-import type { MemberRole, OAuthClientKind, OAuthGrantRow, OAuthResource, Role } from "./types";
+import type {
+  MemberRole,
+  OAuthClientKind,
+  OAuthClientRow,
+  OAuthGrantRow,
+  OAuthResource,
+  Role,
+} from "./types";
 import { addApiRows, apiBudgetGate } from "./write-usage";
 
 /*
@@ -184,6 +191,55 @@ export async function approveGrant(
   const id = inserted?.results[0]?.id;
   if (id === undefined) return null;
   return { id, replaced: (ended?.meta.changes ?? 0) > 0 };
+}
+
+/** The domain of an authorization request, with the user's role on it and its `mcp` switch. */
+export interface ApprovalDomain {
+  id: number;
+  hostname: string;
+  /** The user's role on the domain, or null (the owner has none). */
+  member_role: MemberRole | null;
+  mcp_on: 0 | 1;
+}
+
+/** What `checkAuthorizationRequest()` reads (src/oauth/request.ts), in one D1 call. */
+export interface AuthorizationReads {
+  oauthOn: boolean;
+  /** The app of `client_id`, with `secret_hash`: never shown, only whether it is null. */
+  client: OAuthClientRow | null;
+  domain: ApprovalDomain | null;
+}
+
+/**
+ * The reads of an authorization request, in one batch: the install's `oauth` switch, the app of
+ * the client ID text, and the domain of the resource's hostname with the user's role on it and
+ * the domain's `mcp` switch. A null `clientId` or `hostname` reads no such row.
+ */
+export async function authorizationReads(
+  db: D1Database,
+  r: { clientId: string | null; hostname: string | null; userId: number },
+): Promise<AuthorizationReads> {
+  const [switchRow, clientRow, domainRow] = await db.batch([
+    db.prepare(`SELECT ${switchOnSql("0", "oauth")} AS oauth_on`),
+    db.prepare("SELECT * FROM oauth_clients WHERE client_id = ?1").bind(r.clientId ?? ""),
+    db
+      .prepare(
+        `SELECT d.id, d.hostname,
+           (SELECT ud.role FROM user_domains ud
+            WHERE ud.user_id = ?2 AND ud.domain_id = d.id) AS member_role,
+           ${switchOnSql("d.id", "mcp")} AS mcp_on
+         FROM domains d WHERE d.hostname = ?1`,
+      )
+      .bind(r.hostname ?? "", r.userId),
+  ]);
+  const oauthOn = (switchRow?.results[0] as { oauth_on?: number } | undefined)?.oauth_on === 1;
+  return {
+    oauthOn,
+    client:
+      r.clientId === null ? null : ((clientRow?.results[0] as OAuthClientRow | undefined) ?? null),
+    domain:
+      r.hostname === null ? null : ((domainRow?.results[0] as ApprovalDomain | undefined) ?? null),
+  };
 }
 
 /** The numbers that the approval screen shows before an approval (Q176). */

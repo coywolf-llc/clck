@@ -156,3 +156,29 @@ export async function oauthSnapshot(): Promise<string> {
   }
   return JSON.stringify(out);
 }
+
+/** The S256 example of RFC 7636 appendix B. */
+export const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+export const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+/**
+ * The query of an authorization request: `base` with `over` on top. A null value leaves the
+ * parameter out; a list sends it one time for each value.
+ */
+export function authorizeQuery(
+  base: Record<string, string>,
+  over: Record<string, string | null | string[]> = {},
+): string {
+  const q = new URLSearchParams();
+  const merged: Record<string, string | null | string[]> = { ...base, ...over };
+  for (const [key, value] of Object.entries(merged)) {
+    if (value === null) continue;
+    for (const v of Array.isArray(value) ? value : [value]) q.append(key, v);
+  }
+  return q.toString();
+}
+
+/** The parameters of a `redirect_to` answer. */
+export function redirectParams(redirectTo: string): Record<string, string> {
+  return Object.fromEntries(new URL(redirectTo).searchParams);
+}

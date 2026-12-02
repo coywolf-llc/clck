@@ -1223,3 +1223,23 @@ Choices that the plan left open (each the most secure one):
 - `src/oauth/metadata.ts` has the two documents as pure functions (`authorizationServerMetadata()`, `protectedResourceMetadata()`, `resourceScopes()`) and the paths (`AUTHORIZE_PATH`, `TOKEN_PATH`, `REVOKE_PATH`, `ISSUER_METADATA_PATH`, `RESOURCE_METADATA_PATHS`). `resourceScopes("mcp", writeOn)` is also the `scope` of the MCP `401` (Task 10).
 - The one D1 read is `hostSwitches()` in `src/db/oauth-settings.ts`: the domain of the host with `oauth`, `mcp`, `mcp_create`, and `mcp_update`. The issuer is `issuerOrigin()` in `src/http/host.ts` (`https://<PRIMARY_DOMAIN>`, or the request's protocol and port in local mode); every OAuth answer that names the issuer (`iss`, the documents) uses it.
 - Most secure details: a well-known path with a query is `404` (no issuer or resource of the install has a query, RFC 8414 section 3, RFC 9728 section 3.1). A path is compared exactly (no slash at the end, no other case). A method other than `GET` or `HEAD` on a known host is still `405` while `oauth` is off, as in Task 1. The REST resource's `resource_name` is "CLCK links of <domain> (REST API)".
+
+### Task 6
+
+`checkAuthorizationRequest(db, query, user, { issuer, local })` in `src/oauth/request.ts` runs for the read, the approve, and the deny. It reads in one batch (`authorizationReads()` in `src/db/oauth-grants.ts`: the `oauth` switch, the app, and the domain of the resource with the user's role and its `mcp` switch) and then `approvalCounts()`, and writes nothing. Its result is `screen` (rows 1 to 4, no redirect), `redirect` (rows 5 to 8, back to the app with the error), `deny` (rows 9 to 11, back with `access_denied` only), or `ok` with the checked request. The routes, for Task 12 (all need a session; the two `POST` routes have the `Origin` and JSON checks):
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /oauth/authorization?<query>` | — | `200 { app: { name, kind, public, documentHost }, domain: { id, hostname }, resource, scopes: [{ scope, label, allowed }], redirectHost, loopback, approvals, replaces: { approvedAt } \| null, user: { email }, fresh, grantDays }` |
+| `POST /oauth/authorization/approve` | `{ query, scopes }`, fresh session | `200 { redirect_to }` (`code`, `state`, `iss`). `400 invalid_scopes` (none, unknown, or not asked), `403 scope_not_allowed` (over the role), `403 reauth_required`, `409 request_changed` (a check changed inside the batch). |
+| `POST /oauth/authorization/deny` | `{ query }` | `200 { redirect_to }` with `access_denied`, also for rows 9 to 11 |
+
+A request that does not pass answers, on all three routes: rows 1 to 4 `{ error: { code, message } }` with `404` (`oauth_off`) or `400` (`request_too_long`, `app_not_allowed`, `redirect_not_registered`), and no `redirect_to`; rows 5 to 8 `400 { error: { code: <OAuth error>, message }, redirect_to }`; rows 9 to 11 `403 { error: { code: no_access | owner_only | too_many_grants, message }, redirect_to }` (`access_denied`). `query` is the raw query of `/admin/oauth/authorize` (a `?` in front is allowed). `scopes` must be a part of the scopes in the query.
+
+Choices that the plan left open (each the most secure one):
+
+- **Rows 7 and 9 for a member.** A resource whose hostname is not a domain of the install gets the `deny` of row 9 (`no_access`), the same answer as a domain without a role, and a domain's `mcp` switch is read only after the role. So a member cannot learn which domains the install has (the test of Task 6). For the owner, who has every domain, an unknown hostname is `invalid_target`, as the plan says. The form of `resource` and of `scope` are checked before the domain, for everybody.
+- **Row 5.** A known parameter given two times is `invalid_request`; `resource` given two times is `invalid_target` (RFC 8707 section 2); a `state` given two times is not sent back. An unknown parameter is ignored and an empty value counts as missing (RFC 6749 section 3.1). `request` and `request_uri` are `invalid_request`, as the plan says.
+- **Row 2.** The query is counted as the URL parser gives it; `state` is counted after decoding.
+- **The approve's scopes** must be a part of the scopes that the app asked for (`400` otherwise): the screen cannot add a scope that the app did not ask.
+- **Not built here:** the "Connected apps" routes. The plan's Task 6 has only the consent routes, so they stay for Task 13, which has no server file in its list: Task 13 adds `GET /domains/:domainId/oauth/grants` (with `mine=1`) and `DELETE /domains/:domainId/oauth/grants/:id` to `src/routes/admin-api/oauth.ts`, with `listUserGrants()`, `listDomainGrants()`, and `revokeGrant()`.
