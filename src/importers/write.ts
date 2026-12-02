@@ -204,7 +204,7 @@ export async function writeLinkBatch(
       status: "running",
     }),
     linkStateStatement(ctx.domainId, slugsJson),
-    ...linkWriteStatements(ctx.domainId, linksJson, createdBy, ctx.now),
+    ...linkWriteStatements(ctx.domainId, links, createdBy, ctx.now),
     holderStatement(ctx.domainId, ctx.runId),
     stopOtherRunsStatement(ctx.domainId, ctx.runId, ctx.now),
     linkStateStatement(ctx.domainId, slugsJson),
