@@ -10,10 +10,13 @@ import {
   clearRunsPlanStatement,
   clearStartStatements,
   clearStepStatements,
+  type DayNumbers,
   doneStatement,
   eventStatement,
   FINISH_LINKS_PER_STEP,
-  finishDomainPlanStatement,
+  finishDomainChanges,
+  finishDomainReadStatements,
+  finishDomainRows,
   finishDomainStatements,
   finishLinksStatement,
   finishPlanStatement,
@@ -316,19 +319,29 @@ export async function finishStep(
     return { done: false, cursor: finishCursorText(next) };
   }
 
-  const [stateResult, planResult] = await ctx.db.batch([
+  // The day totals are read one time, here. Only an open run of the import that the domain
+  // holds writes imported numbers (the gate), and its totals are written before `finish`.
+  const [stateResult, sumsResult, currentResult] = await ctx.db.batch([
     prep(ctx.db, runStateStatement(scopeOf(ctx))),
-    prep(ctx.db, finishDomainPlanStatement(ctx.domainId)),
+    ...finishDomainReadStatements(ctx.domainId).map((s) => prep(ctx.db, s)),
   ]);
   const state = stateResult?.results[0] as RunStateRow | undefined;
-  const plan = planResult?.results[0] as { rows: number } | undefined;
-  if (!state || !plan) throw new Error("The import state was not read.");
+  if (!state || !sumsResult || !currentResult) throw new Error("The import state was not read.");
+  const changes = finishDomainChanges(
+    sumsResult.results as DayNumbers[],
+    currentResult.results as DayNumbers[],
+  );
   // The run row is written two times in this batch: its counters, and `done`.
-  const rows = plan.rows + ROWS.event + ROWS.call + 1 + (state.holder !== null ? 0 : ROWS.setting);
+  const rows =
+    finishDomainRows(changes) +
+    ROWS.event +
+    ROWS.call +
+    1 +
+    (state.holder !== null ? 0 : ROWS.setting);
   check(ctx, state, rows, "write");
   await guardedBatch(ctx, rows, "write", [
     progressStatement(ctx.domainId, ctx.runId, { rows, now: ctx.now }),
-    ...finishDomainStatements(ctx.domainId),
+    ...finishDomainStatements(ctx.domainId, changes),
     holderStatement(ctx.domainId, ctx.runId),
     eventStatement(ctx.domainId, "import_finished", event.userId, event.ua, ctx.now),
     doneStatement(ctx.domainId, ctx.runId, ctx.now),

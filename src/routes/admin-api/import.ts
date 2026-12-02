@@ -47,8 +47,8 @@ import { requireFresh, requireOwner } from "./index";
 
 const LINKS_MAX = 100;
 const TOTALS_MAX = 1000;
-/** The largest request body of a batch. A batch of the browser is far below it. */
-const BODY_MAX = 1_000_000;
+/** The largest request body of a batch, in bytes. A batch of the browser is far below it. */
+const BODY_MAX = 2_000_000;
 /** The largest settings of a run, as JSON. */
 const SETTINGS_MAX = 1_000_000;
 const COLLISIONS_MAX = 20_000;
@@ -95,10 +95,39 @@ function list(value: unknown, field: string, max: number): unknown[] {
   return value;
 }
 
-/** The body of a batch: JSON, at most 1 MB. */
+/**
+ * The body of a batch: JSON, at most `BODY_MAX` bytes. A `Content-Length` over the limit is
+ * refused before any byte is read, and the read stops at the limit, so a body is never held
+ * in memory beyond it.
+ */
 async function body(request: Request): Promise<Record<string, unknown>> {
-  const raw = await request.text();
-  if (raw.length > BODY_MAX) throw new ServiceError(413, "too_large", "The request is too large.");
+  const tooLarge = () => new ServiceError(413, "too_large", "The request is too large.");
+  const declared = request.headers.get("content-length");
+  if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared) > BODY_MAX) {
+    throw tooLarge();
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = request.body?.getReader();
+  if (reader) {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > BODY_MAX) {
+        await reader.cancel();
+        throw tooLarge();
+      }
+      chunks.push(value);
+    }
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const raw = new TextDecoder().decode(bytes);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);

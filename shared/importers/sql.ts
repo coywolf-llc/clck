@@ -30,6 +30,8 @@ import { dayStart } from "../day.ts";
  *   `uniques`, or `bots`.
  * - `finish` sets `link_totals` (with `sort_clicks` = offset + `clicks` + `imported`) and
  *   `daily_domain_stats` from `daily_link_stats`. It sets values; it does not add to them.
+ *   Its last step reads the day totals one time and sends the changed days as JSON, so the
+ *   domain's `daily_link_stats` is read once in that step, not for each statement.
  * - `clear` sets the `imported` numbers of the domain to 0 (and takes `imported` out of
  *   `sort_clicks`), in steps, inside the budget. A row that then holds no number at all is
  *   deleted. It also sets the `imported_click_offset` of the `yourls-import` links to 0 (the
@@ -721,61 +723,106 @@ export function finishLinksStatement(domainId: number, after: number, upTo: numb
   };
 }
 
-/** The imported totals of each day of the domain, from its `yourls-import` links. */
-const DOMAIN_DAYS = `SELECT x.day, SUM(x.imported) AS imported, SUM(x.imported_bots) AS imported_bots
-    FROM daily_link_stats x
-    WHERE x.domain_id = ?1 AND x.link_id IN (
-      SELECT l.id FROM links l WHERE l.domain_id = ?1 AND l.source = 'yourls-import')
-    GROUP BY x.day`;
-
-/** Days with imported numbers in `daily_link_stats`. */
-const DAYS_WITH_IMPORTS = `SELECT x.day FROM daily_link_stats x
-    WHERE x.domain_id = ?1 AND (x.imported <> 0 OR x.imported_bots <> 0)
-      AND x.link_id IN (
-        SELECT l.id FROM links l WHERE l.domain_id = ?1 AND l.source = 'yourls-import')`;
-
-/** The rows of `daily_domain_stats` that the last `finish` step changes. */
-export function finishDomainPlanStatement(domainId: number): SqlStatement {
-  return {
-    sql: `SELECT
-        (SELECT COUNT(*) FROM (${DOMAIN_DAYS}) n
-          LEFT JOIN daily_domain_stats d ON d.domain_id = ?1 AND d.day = n.day
-          WHERE (n.imported <> 0 OR n.imported_bots <> 0)
-            AND (d.day IS NULL OR d.imported <> n.imported OR d.imported_bots <> n.imported_bots))
-        + (SELECT COUNT(*) FROM daily_domain_stats d
-          WHERE d.domain_id = ?1 AND (d.imported <> 0 OR d.imported_bots <> 0)
-            AND d.day NOT IN (${DAYS_WITH_IMPORTS})) AS rows`,
-    params: [domainId],
-  };
+/** The imported numbers of one day of a domain. */
+export interface DayNumbers {
+  day: number;
+  imported: number;
+  imported_bots: number;
 }
 
 /**
- * Sets the `imported` numbers of `daily_domain_stats` from `daily_link_stats`: each day
- * with imported numbers gets their sums, and every other day 0. A row that then holds no
- * number is deleted.
+ * The reads of the last `finish` step. Each table is read one time, so the step stays inside
+ * the row limit of a D1 query on the Free plan, also for a large import:
+ * 1. The imported totals of each day of the domain, from the rows of `daily_link_stats` of
+ *    its `yourls-import` links that have an imported number.
+ * 2. The days of `daily_domain_stats` that have an imported number now.
+ * `finishDomainChanges` compares the two lists.
  */
-export function finishDomainStatements(domainId: number): SqlStatement[] {
+export function finishDomainReadStatements(domainId: number): SqlStatement[] {
+  return [
+    {
+      sql: `SELECT x.day, SUM(x.imported) AS imported, SUM(x.imported_bots) AS imported_bots
+        FROM daily_link_stats x
+        WHERE x.domain_id = ?1 AND (x.imported <> 0 OR x.imported_bots <> 0)
+          AND x.link_id IN (
+            SELECT l.id FROM links l WHERE l.domain_id = ?1 AND l.source = 'yourls-import')
+        GROUP BY x.day`,
+      params: [domainId],
+    },
+    {
+      sql: `SELECT day, imported, imported_bots FROM daily_domain_stats
+        WHERE domain_id = ?1 AND (imported <> 0 OR imported_bots <> 0)`,
+      params: [domainId],
+    },
+  ];
+}
+
+/** What the last `finish` step changes in `daily_domain_stats`. */
+export interface DomainDayChanges {
+  /** Days that get these numbers: a new row, or other numbers. */
+  set: DayNumbers[];
+  /** Days that have imported numbers and no imported clicks any more: they become 0. */
+  zero: number[];
+}
+
+/** Compares the totals of `daily_link_stats` (`sums`) with `daily_domain_stats` (`current`). */
+export function finishDomainChanges(
+  sums: readonly DayNumbers[],
+  current: readonly DayNumbers[],
+): DomainDayChanges {
+  const now = new Map(current.map((d) => [d.day, d]));
+  const wanted = new Set(sums.map((d) => d.day));
+  return {
+    set: sums
+      .filter((d) => {
+        const row = now.get(d.day);
+        return !row || row.imported !== d.imported || row.imported_bots !== d.imported_bots;
+      })
+      .map((d) => ({ day: d.day, imported: d.imported, imported_bots: d.imported_bots })),
+    zero: current.filter((d) => !wanted.has(d.day)).map((d) => d.day),
+  };
+}
+
+/** The rows of `daily_domain_stats` that `finishDomainStatements` writes. */
+export function finishDomainRows(changes: DomainDayChanges): number {
+  return changes.set.length + changes.zero.length;
+}
+
+/**
+ * Sets the `imported` numbers of `daily_domain_stats`: each day of `changes.set` gets its
+ * numbers, and each day of `changes.zero` gets 0. A row that then holds no number is deleted.
+ * A row that already has its numbers is not written, so the statements can run two times.
+ */
+export function finishDomainStatements(
+  domainId: number,
+  changes: DomainDayChanges,
+): SqlStatement[] {
   const live0 = "clicks = 0 AND uniques = 0 AND bots = 0";
-  const stale = `(imported <> 0 OR imported_bots <> 0) AND day NOT IN (${DAYS_WITH_IMPORTS})`;
+  const stale = `(imported <> 0 OR imported_bots <> 0)
+          AND day IN (SELECT CAST(j.value AS INTEGER) FROM json_each(?2) j)`;
+  const zero = JSON.stringify(changes.zero);
   return [
     {
       sql: `INSERT INTO daily_domain_stats (domain_id, day, imported, imported_bots)
-        SELECT ?1, n.day, n.imported, n.imported_bots FROM (${DOMAIN_DAYS}) n
-        WHERE n.imported <> 0 OR n.imported_bots <> 0
+        SELECT ?1, CAST(json_extract(j.value, '$.day') AS INTEGER),
+          CAST(json_extract(j.value, '$.imported') AS INTEGER),
+          CAST(json_extract(j.value, '$.imported_bots') AS INTEGER)
+        FROM json_each(?2) j
+        WHERE true
         ON CONFLICT (domain_id, day) DO UPDATE SET imported = excluded.imported,
           imported_bots = excluded.imported_bots
         WHERE daily_domain_stats.imported <> excluded.imported
           OR daily_domain_stats.imported_bots <> excluded.imported_bots`,
-      params: [domainId],
+      params: [domainId, JSON.stringify(changes.set)],
     },
     {
       sql: `DELETE FROM daily_domain_stats WHERE domain_id = ?1 AND ${stale} AND ${live0}`,
-      params: [domainId],
+      params: [domainId, zero],
     },
     {
       sql: `UPDATE daily_domain_stats SET imported = 0, imported_bots = 0
         WHERE domain_id = ?1 AND ${stale}`,
-      params: [domainId],
+      params: [domainId, zero],
     },
   ];
 }

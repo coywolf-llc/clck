@@ -1,4 +1,4 @@
-import { env } from "cloudflare:test";
+import { createExecutionContext, env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { dayOf, dayStart } from "../../shared/day";
 import { fingerprint } from "../../shared/importers/fingerprint";
@@ -20,6 +20,7 @@ import {
   type YourlsSettings,
 } from "../../shared/importers/yourls/index";
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
+import { handleRequest } from "../../src/app";
 import { createSession } from "../../src/auth/sessions";
 import { ADMIN_RESERVE_ROWS, ROLLUP_ROWS_PER_CLICK } from "../../src/budget";
 import { runDailyJob } from "../../src/cron/index";
@@ -1472,6 +1473,146 @@ describe("YOURLS import through the admin API", () => {
     expect(counted.rows_written).toBeGreaterThan(0);
   });
 
+  it("reads the daily totals of the domain one time in the last finish step", async () => {
+    // 3 links with 400 days each: 1,200 rows in daily_link_stats.
+    const url: string[] = [];
+    const log: string[] = [];
+    let id = 1;
+    for (const k of ["aaa", "bbb", "ccc"]) {
+      url.push(`('${k}','https://${k}.example/','${k}','2020-01-01 00:00:00','192.0.2.1',400)`);
+      for (let d = 0; d < 400; d++) {
+        const day = new Date(Date.UTC(2020, 0, 1 + d)).toISOString().slice(0, 10);
+        log.push(
+          `(${id++},'${day} 10:00:00','${k}','direct','Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36','192.0.2.2','US')`,
+        );
+      }
+    }
+    const dump =
+      "CREATE TABLE `yourls_url` (`keyword` varchar(100),`url` text,`title` text,`timestamp` timestamp,`ip` varchar(41),`clicks` int);\n" +
+      "CREATE TABLE `yourls_log` (`click_id` int,`click_time` datetime,`shorturl` varchar(100),`referrer` varchar(200),`user_agent` varchar(255),`ip_address` varchar(41),`country_code` char(2));\n" +
+      `INSERT INTO \`yourls_url\` VALUES ${url.join(",")};\nINSERT INTO \`yourls_log\` VALUES ${log.join(",")};\n`;
+    const meter = writeMeter(env.DB);
+    const client = new Client(owner.cookie, primaryId, { DB: meter.db });
+    const s = settings();
+    const { dry, fp } = await client.dryRun(dump, s);
+    const { run } = (await (await client.start(dry, fp, s)).json()) as { run: RunView };
+    await writeImport(dry, client.writer(run.id));
+    const links = await client.ok<{ done: boolean; cursor: string }>(
+      "POST",
+      `/runs/${run.id}/finish`,
+      { cursor: null },
+    );
+    expect(links).toEqual({ done: false, cursor: "d" });
+    const linkDays = (
+      await one<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM daily_link_stats WHERE domain_id = ?",
+        primaryId,
+      )
+    ).n;
+    expect(linkDays).toBe(1200);
+    const lastStep = async () => {
+      const before = { read: meter.read, written: meter.written };
+      const res = await client.ok<{ done: boolean }>("POST", `/runs/${run.id}/finish`, {
+        cursor: "d",
+      });
+      expect(res.done).toBe(true);
+      return { read: meter.read - before.read, written: meter.written - before.written };
+    };
+    const last = await lastStep();
+    // One read of the 1,200 rows (with their links), not five. 400 days are written.
+    expect(last.read).toBeGreaterThanOrEqual(linkDays);
+    expect(last.read).toBeLessThan(3 * linkDays);
+    expect(last.written).toBeGreaterThanOrEqual(400);
+    const total = await sums(primaryId);
+    expect(total).toMatchObject({ days: 1200, totals: 1200, domain: 1200 });
+    expect(
+      await one("SELECT COUNT(*) AS n FROM daily_domain_stats WHERE domain_id = ?", primaryId),
+    ).toEqual({ n: 400 });
+
+    // A day that lost its imported clicks becomes 0 (and its row goes, when it holds no other
+    // number), a day with other numbers gets them, and a day with live clicks keeps its row.
+    const day0 = dayOf(Date.UTC(2020, 0, 1));
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM daily_link_stats WHERE domain_id = ?1 AND day IN (?2, ?3)").bind(
+        primaryId,
+        day0,
+        day0 + 1,
+      ),
+      env.DB.prepare(
+        "UPDATE daily_link_stats SET imported = 5 WHERE domain_id = ?1 AND day = ?2",
+      ).bind(primaryId, day0 + 2),
+      env.DB.prepare(
+        "UPDATE daily_domain_stats SET clicks = 9 WHERE domain_id = ?1 AND day = ?2",
+      ).bind(primaryId, day0 + 1),
+      env.DB.prepare("UPDATE import_runs SET status = 'running' WHERE id = ?").bind(run.id),
+    ]);
+    const again = await lastStep();
+    expect(again.read).toBeLessThan(3 * linkDays);
+    expect(
+      await rows(
+        "SELECT day - ?2 AS d, clicks, imported FROM daily_domain_stats WHERE domain_id = ?1 AND day <= ?2 + 3 ORDER BY day",
+        primaryId,
+        day0,
+      ),
+    ).toEqual([
+      { d: 1, clicks: 9, imported: 0 },
+      { d: 2, clicks: 0, imported: 15 },
+      { d: 3, clicks: 0, imported: 3 },
+    ]);
+    expect((await sums(primaryId)).domain).toBe((await sums(primaryId)).days);
+  });
+
+  it("reads a request body only up to its size limit", async () => {
+    const client = new Client(owner.cookie, primaryId);
+    const run = (
+      (await (await client.call("POST", "/runs", minimalStart("a".repeat(64)))).json()) as {
+        run: RunView;
+      }
+    ).run;
+    // A body that never ends: 64 KB pieces, as long as someone reads.
+    const post = async (headers: Record<string, string>) => {
+      let pulled = 0;
+      const piece = new TextEncoder().encode(" ".repeat(64 * 1024));
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += piece.byteLength;
+          if (pulled > 64 * 1024 * 1024) controller.close();
+          else controller.enqueue(piece);
+        },
+      });
+      const res = await handleRequest(
+        new Request(
+          `https://${PRIMARY}/admin/api/domains/${primaryId}/import/runs/${run.id}/finish`,
+          {
+            method: "POST",
+            headers: {
+              Origin: `https://${PRIMARY}`,
+              Cookie: owner.cookie,
+              "Content-Type": "application/json",
+              ...headers,
+            },
+            body,
+            duplex: "half",
+          } as RequestInit,
+        ),
+        env as AppEnv,
+        createExecutionContext(),
+      );
+      return { res, pulled };
+    };
+    // No Content-Length: the read stops soon after the limit.
+    const streamed = await post({});
+    expect(streamed.res.status).toBe(413);
+    expect(await streamed.res.json()).toMatchObject({ error: { code: "too_large" } });
+    expect(streamed.pulled).toBeLessThan(4 * 1024 * 1024);
+    // A Content-Length over the limit: the body is not read.
+    const declared = await post({ "Content-Length": "50000000" });
+    expect(declared.res.status).toBe(413);
+    expect(declared.pulled).toBeLessThanOrEqual(2 * 64 * 1024);
+    // A normal body still works.
+    expect((await client.call("POST", `/runs/${run.id}/finish`, { cursor: "x" })).status).toBe(400);
+  });
+
   it("keeps the build rules: worker-src 'self' in the admin CSP, the daily job's rows", () => {
     expect(ADMIN_CSP).toContain("worker-src 'self'");
     expect(ADMIN_CSP).not.toMatch(/worker-src[^;]*blob:/);
@@ -1499,7 +1640,7 @@ describe("YOURLS import through the admin API", () => {
 function writeMeter(db: D1Database) {
   const sqlOf = new WeakMap<object, string>();
   const real = new WeakMap<object, D1PreparedStatement>();
-  const meter = { db, written: 0, batches: 0 };
+  const meter = { db, written: 0, batches: 0, read: 0 };
   const wrap = (s: D1PreparedStatement, sql: string): D1PreparedStatement => {
     const proxy = new Proxy(s, {
       get(target, prop) {
@@ -1518,6 +1659,7 @@ function writeMeter(db: D1Database) {
       if (prop === "batch") {
         return async (statements: D1PreparedStatement[]) => {
           const results = await target.batch(statements.map((s) => real.get(s) ?? s));
+          for (const r of results) meter.read += r.meta.rows_read ?? 0;
           const firstSql = sqlOf.get(statements[0] as object) ?? "";
           if (/INSERT INTO write_usage \(day, clicks_stopped\)/.test(firstSql)) {
             meter.batches += 1;
