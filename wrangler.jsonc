@@ -3,6 +3,10 @@
   "name": "clck",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-15",
+  // A webhook request (`fetch()`) goes out as if from the public Internet. Without this
+  // flag, a request to a host of the Worker's own zone goes straight to the zone's origin
+  // server and skips the zone's security settings (WAF, Access). Keep it.
+  "compatibility_flags": ["global_fetch_strictly_public"],
 
   // Admin interface files. The build writes them to ./dist/admin.
   // The Worker runs first for every path except /admin/assets/*, so host checks,

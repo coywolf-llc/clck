@@ -6,7 +6,7 @@ import type { ApiTokenRow, DomainRow } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { domainBaseUrl, requestDomain } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
-import { createBulk, createLinks, type ManyResult } from "../../links/create-many";
+import { createBulk, createLinks, type ItemResult } from "../../links/create-many";
 import {
   type Actor,
   type BaseUrl,
@@ -17,6 +17,7 @@ import {
   toView,
 } from "../../links/service";
 import { templatesAndChannels } from "../../links/templates";
+import { deliverAfterResponse } from "../../webhooks/deliver";
 import { errorResponse, jsonBody } from "../admin-api/index";
 import { openApiDocument } from "./openapi";
 import { statsRoutes } from "./stats";
@@ -47,7 +48,7 @@ const requireScope = (scope: Scope) =>
  * `created`, and the channels that were skipped (a deleted channel link, Q76). `201` when
  * at least one link was made, else `200`.
  */
-export function createdAnswer(result: ManyResult, base: BaseUrl) {
+export function createdAnswer(result: ItemResult, base: BaseUrl) {
   return {
     status: result.links.some((l) => l.created) ? 201 : 200,
     body: {
@@ -112,6 +113,7 @@ export function createApiV1(): Hono<ApiEnv> {
     const result = await createLinks(c.env.DB, c.get("domain"), body, apiActor(key), {
       config: readConfig(c.env),
     });
+    deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, result.outbox);
     const answer = createdAnswer(result, base(c));
     return json(answer.body, answer.status);
   });
@@ -123,6 +125,7 @@ export function createApiV1(): Hono<ApiEnv> {
     const result = await createBulk(c.env.DB, c.get("domain"), body, apiActor, {
       config: readConfig(c.env),
     });
+    deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, result.outbox);
     const b = base(c);
     const answers = result.items.map((item) => createdAnswer(item, b));
     return json(
@@ -143,11 +146,13 @@ export function createApiV1(): Hono<ApiEnv> {
       userId: null,
       source: "api",
     });
+    deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, changed.outbox);
     return json({ link: toView(changed.link, changed.tags, base(c)) });
   });
 
   app.delete("/links/:id", requireScope("links:write"), async (c) => {
-    await removeLink(c.env.DB, c.get("domain").id, linkId(c.req.param("id")));
+    const removed = await removeLink(c.env.DB, c.get("domain").id, linkId(c.req.param("id")));
+    deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, removed.outbox);
     return new Response(null, { status: 204 });
   });
 

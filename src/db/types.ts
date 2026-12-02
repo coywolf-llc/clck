@@ -316,3 +316,56 @@ export interface DestinationGroupRow {
   created_at: number;
   updated_at: number;
 }
+
+/* Row types for webhooks (migrations/0009_webhooks.sql). */
+
+/** Why a webhook is off: the owner turned it off, it failed too long, or it answered 410. */
+export type WebhookDisabledReason = "owner" | "failures" | "gone";
+
+/**
+ * A webhook of a domain. `id` is a random 53-bit number. The URL and the secret are
+ * encrypted (contexts `webhook-url:<id>` and `webhook-secret:<id>`). `host` is in clear text
+ * for lists, audit rows, and the typed confirm of a delete.
+ */
+export interface WebhookRow {
+  id: number;
+  domain_id: number;
+  name: string;
+  url_encrypted: string;
+  host: string;
+  /** Space-separated event names. */
+  events: string;
+  secret_encrypted: string;
+  active: 0 | 1;
+  disabled_reason: WebhookDisabledReason | null;
+  failures: number;
+  failing_since: number | null;
+  /** An HTTP status or a fixed code. Never a response body. */
+  last_code: string | null;
+  last_attempt_at: number | null;
+  last_success_at: number | null;
+  created_by: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export type DeliveryStatus = "pending" | "delivered" | "failed";
+
+/**
+ * One event for one webhook (the outbox, Q84). `id` is the same for every webhook of one
+ * event: the `webhook-id` of the request. `subject` is JSON: link IDs, field names, numbers.
+ */
+export interface WebhookDeliveryRow {
+  domain_id: number;
+  webhook_id: number;
+  id: number;
+  event_type: string;
+  subject: string;
+  status: DeliveryStatus;
+  attempts: number;
+  next_attempt_at: number;
+  last_code: string | null;
+  created_at: number;
+  first_attempt_at: number | null;
+  finished_at: number | null;
+}

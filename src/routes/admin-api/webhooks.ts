@@ -1,0 +1,124 @@
+import { isFresh } from "../../auth/sessions";
+import { json, jsonError } from "../../http/errors";
+import {
+  changeNeedsFresh,
+  changeWebhook,
+  createWebhook,
+  getWebhookWithUrl,
+  listDeliveryViews,
+  listWebhookViews,
+  newWebhookSecret,
+  removeWebhook,
+  sendTestEvent,
+} from "../../webhooks/service";
+import type { AdminApp } from "./index";
+import { jsonBody, requireFresh, requireOwner } from "./index";
+
+/**
+ * Webhooks of a domain (docs/plan-phase-3.md, section 3, "Admin API", Q88, Q95). Only the
+ * owner. The session and the domain access are checked by the middleware of manageRoutes(),
+ * so register these after it.
+ *
+ * - A fresh session (15 minutes) to make a webhook, to see its full URL, to make a new
+ *   secret, and for a change of the URL or the events or turning it on.
+ * - Turning a webhook off and deleting it need no fresh session: they only take access
+ *   away. A delete needs the typed host, checked here on the server.
+ * - The list and the deliveries have no secret and no full URL.
+ */
+export function webhookRoutes(app: AdminApp): void {
+  const id = (value: string): number => {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? n : -1;
+  };
+  const audit = (c: { get(k: "session"): { user_id: number }; get(k: "ua"): string | null }) => ({
+    userId: c.get("session").user_id,
+    ua: c.get("ua"),
+    now: Date.now(),
+  });
+
+  app.get("/domains/:domainId/webhooks", requireOwner, async (c) => {
+    return json({ webhooks: await listWebhookViews(c.env.DB, c.get("domain").id) });
+  });
+
+  app.post("/domains/:domainId/webhooks", requireOwner, requireFresh, async (c) => {
+    const made = await createWebhook(
+      c.env,
+      c.get("domain").id,
+      await jsonBody(c.req.raw),
+      audit(c),
+    );
+    return json(made, 201);
+  });
+
+  // One webhook with its full URL (decrypted). Never the secret.
+  app.get("/domains/:domainId/webhooks/:webhookId", requireOwner, requireFresh, async (c) => {
+    return json({
+      webhook: await getWebhookWithUrl(c.env, c.get("domain").id, id(c.req.param("webhookId"))),
+    });
+  });
+
+  app.patch("/domains/:domainId/webhooks/:webhookId", requireOwner, async (c) => {
+    const body = await jsonBody(c.req.raw);
+    if (changeNeedsFresh(body) && !isFresh(c.get("session"))) {
+      return jsonError(
+        403,
+        "reauth_required",
+        "For your security, sign in again to make this change.",
+      );
+    }
+    const webhook = await changeWebhook(
+      c.env,
+      c.get("domain").id,
+      id(c.req.param("webhookId")),
+      body,
+      audit(c),
+    );
+    return json({ webhook });
+  });
+
+  // A new secret. It is in the answer this one time. The old one stops at once.
+  app.post(
+    "/domains/:domainId/webhooks/:webhookId/secret",
+    requireOwner,
+    requireFresh,
+    async (c) => {
+      const made = await newWebhookSecret(
+        c.env,
+        c.get("domain").id,
+        id(c.req.param("webhookId")),
+        audit(c),
+      );
+      return json(made);
+    },
+  );
+
+  // "Send test event": sent now, through the outbox. The answer has the status or the code.
+  app.post("/domains/:domainId/webhooks/:webhookId/test", requireOwner, async (c) => {
+    const result = await sendTestEvent(c.env, c.get("domain").id, id(c.req.param("webhookId")));
+    return json({ result });
+  });
+
+  // The last 20 deliveries: event, time, attempts, status, code. No body.
+  app.get("/domains/:domainId/webhooks/:webhookId/deliveries", requireOwner, async (c) => {
+    return json({
+      deliveries: await listDeliveryViews(
+        c.env.DB,
+        c.get("domain").id,
+        id(c.req.param("webhookId")),
+      ),
+    });
+  });
+
+  // Delete: `{ "confirm": "<host of the webhook>" }`. The audit row is written first (Q95).
+  app.delete("/domains/:domainId/webhooks/:webhookId", requireOwner, async (c) => {
+    const body = await jsonBody(c.req.raw);
+    await removeWebhook(
+      c.env.DB,
+      c.get("domain").id,
+      id(c.req.param("webhookId")),
+      body.confirm,
+      audit(c),
+    );
+    return new Response(null, { status: 204 });
+  });
+}

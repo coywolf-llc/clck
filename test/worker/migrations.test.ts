@@ -549,6 +549,78 @@ const SEED: Record<string, Row[]> = {
       updated_at: T + 14,
     },
   ],
+
+  // migrations/0009_webhooks.sql
+  webhooks: [
+    {
+      id: 900_719_925_474,
+      domain_id: 1,
+      name: "Zapier",
+      url_encrypted: "v1.aXY.Y3Q",
+      host: "hooks.example.org",
+      events: "links.created links.deleted",
+      secret_encrypted: "v1.aXY.c2VjcmV0",
+      active: 1,
+      disabled_reason: null,
+      failures: 0,
+      failing_since: null,
+      last_code: "200",
+      last_attempt_at: T + 15,
+      last_success_at: T + 15,
+      created_by: 1,
+      created_at: T + 14,
+      updated_at: T + 14,
+    },
+    {
+      id: 7,
+      domain_id: 2,
+      name: "Off",
+      url_encrypted: "v1.aXY.Y3Q",
+      host: "receiver.example.net",
+      events: "link.click_threshold",
+      secret_encrypted: "v1.aXY.c2VjcmV0",
+      active: 0,
+      disabled_reason: "gone",
+      failures: 6,
+      failing_since: T + 10,
+      last_code: "410",
+      last_attempt_at: T + 16,
+      last_success_at: null,
+      created_by: null,
+      created_at: T + 9,
+      updated_at: T + 16,
+    },
+  ],
+  webhook_deliveries: [
+    {
+      domain_id: 1,
+      webhook_id: 900_719_925_474,
+      id: 41,
+      event_type: "links.created",
+      subject: '{"ids":[10]}',
+      status: "delivered",
+      attempts: 1,
+      next_attempt_at: T + 60_015,
+      last_code: "200",
+      created_at: T + 15,
+      first_attempt_at: T + 15,
+      finished_at: T + 15,
+    },
+    {
+      domain_id: 2,
+      webhook_id: 7,
+      id: -5,
+      event_type: "link.click_threshold",
+      subject: '{"link_id":12,"threshold":100,"clicks":104,"day":20000}',
+      status: "pending",
+      attempts: 0,
+      next_attempt_at: T + 16,
+      last_code: null,
+      created_at: T + 16,
+      first_attempt_at: null,
+      finished_at: null,
+    },
+  ],
 };
 
 /**
@@ -766,6 +838,19 @@ describe("migrations over a database with data", () => {
     const usage = await env.DB.prepare("SELECT day, api_rows FROM write_usage ORDER BY day").all();
     expect(usage.results.length).toBeGreaterThan(0);
     for (const row of usage.results) expect(row).toMatchObject({ api_rows: 0 });
+
+    // 0009: a delivery needs its webhook, and deleting a webhook deletes its deliveries.
+    await expect(
+      env.DB.prepare(
+        `INSERT INTO webhook_deliveries (domain_id, webhook_id, id, event_type, subject,
+           next_attempt_at, created_at) VALUES (1, 12345, 1, 'webhook.test', '{}', 0, 0)`,
+      ).run(),
+    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    await env.DB.prepare("DELETE FROM webhooks WHERE id = 7").run();
+    const deliveries = await env.DB.prepare(
+      "SELECT webhook_id FROM webhook_deliveries ORDER BY webhook_id",
+    ).all();
+    expect(deliveries.results).toEqual([{ webhook_id: 900_719_925_474 }]);
   });
 
   it("the orphan check finds rows without a link on their own domain", async () => {

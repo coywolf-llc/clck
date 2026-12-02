@@ -59,7 +59,7 @@ Secrets:
 |---|---|---|
 | `SETUP_TOKEN` | First run only | Makes the owner account at `/admin/setup` |
 | `SESSION_SECRET` | Yes | Signs session cookies |
-| `ENCRYPTION_KEY` | Yes | Encrypts TOTP secrets and stored third-party tokens (AES-GCM) |
+| `ENCRYPTION_KEY` | Yes | Encrypts TOTP secrets, stored third-party tokens, and the secret and URL of each webhook (AES-GCM) |
 | `FATHOM_API_TOKEN` | No | Fathom reports |
 | `SAFE_BROWSING_API_KEY` | No | Destination checks |
 | `CF_API_TOKEN` | No | The one optional token for Cloudflare management in the admin (the admin token) |
@@ -71,6 +71,8 @@ The D1 daily limits are for the whole Cloudflare account, and at a limit no quer
 The defaults fit the Workers Free plan, and a missing var uses its default. On the Workers Paid plan, D1 has no daily limit: set `D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY` to `0` (no limit) and `STORAGE_GUARD_MB` to `8000` (a database can have 10 GB). `npm run setup` asks for the plan and sets the three vars. `docs/setup.md` gives the commands for both plans.
 
 `observability.enabled` is `false`. Do not change it.
+
+`compatibility_flags` has `global_fetch_strictly_public`. With it, a `fetch()` of the Worker (a webhook request) goes out as if from the public Internet. Without it, a request to a host of the Worker's own zone goes straight to the zone's origin server and skips the zone's security settings. Do not remove it.
 
 Cloudflare tokens:
 
@@ -139,7 +141,8 @@ No table has a column for an IP address. A test checks this.
 | `api_tokens` | `id`, `domain_id`, `name`, `prefix`, `token_hash`, `scopes`, `expires_at`, `last_used_at`, `created_by`, `created_at` |
 | `fathom_daily` | `domain_id`, `campaign`, `source`, `day`, `visits`, `conversions` |
 | `bio_pages`, `bio_items` | Link-in-bio page for a domain |
-| `webhooks` | `id`, `domain_id`, `url`, `events`, `secret_encrypted` |
+| `webhooks` | `id` (random 53-bit number), `domain_id`, `name`, `url_encrypted` (the full URL, encrypted with `ENCRYPTION_KEY`, because a URL can hold a token), `host` (the host of the URL in clear text, for lists, audit rows, and the typed confirm of a delete), `events` (space-separated), `secret_encrypted`, `active`, `disabled_reason` (`owner`, `failures`, `gone`), `failures`, `failing_since`, `last_code`, `last_attempt_at`, `last_success_at`, `created_by`, `created_at`, `updated_at`. At most 5 for a domain. |
+| `webhook_deliveries` | `domain_id`, `webhook_id`, `id` (the same for every webhook of one event: the `webhook-id` of the request), `event_type`, `subject` (JSON: link IDs, field names, numbers), `status` (`pending`, `delivered`, `failed`), `attempts`, `next_attempt_at`, `last_code`, `created_at`, `first_attempt_at`, `finished_at`. The outbox: a change writes its rows in the same batch. The body is made from the link rows when it is sent. |
 | `import_runs` | `id`, `domain_id`, `kind`, `source`, `status`, `fingerprint`, `settings` (JSON), `report` (JSON), `links_total`, `links_done`, `totals_total`, `totals_done`, `rows_written`, `created_by`, `created_at`, `updated_at` |
 | `settings` | `domain_id` (`0` = the whole install), `key`, `value`. Keys include `rollup_day`, `import_fingerprint`, `yourls_next_id`, and `yourls_convert` for a domain, and `cron_status` and `storage_warning` for the install. |
 
@@ -209,6 +212,8 @@ If the click write fails, the redirect still works. At a D1 daily limit no query
 ## 9. Privacy rules
 
 - Never write an IP address to D1, to logs, to `console.log`, to webhooks, or to third parties.
+- A webhook body has link data and numbers only: never an IP address, a user agent, a referrer, a country, a value of one click, or the private note of a link. A webhook request has a fixed set of headers, and never a header of the request that started it. It sets `X-Real-IP` to the address of Cloudflare's Workers (`2a06:98c0:3600::103`), so a receiver in the Worker's own zone does not get the address of the person whose request started the send.
+- A webhook request goes only to a URL that passes `shared/webhook-url.ts`: `https` on port 443, a DNS name (not an IP address, not a local or internal name, not a hostname of this install), with no redirect followed, a time limit of 5 seconds, and the answer's body never read.
 - `salts` keeps only today's salt. The cron job deletes older salts. So hashes from different days cannot be joined.
 - `UNIQUE_VISITORS=off` removes all IP use, also in memory.
 - Keep the referrer for reports. A raw click keeps it cut to 1,024 characters (section 8). The daily totals keep referrer hosts only (section 13), and an imported YOURLS click log too (section 15).

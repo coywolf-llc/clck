@@ -42,6 +42,7 @@ import {
 import { seedChannels } from "./helpers/groups";
 import { addClicks } from "./helpers/reports";
 import { api, memberSession, type Owner, setupOwner } from "./helpers/request";
+import { deliveryRows, makeWebhook } from "./helpers/webhooks";
 
 /**
  * YOURLS import through the admin API (docs/plan-phase-2.md, Task 12). The tests drive the
@@ -368,6 +369,16 @@ describe("YOURLS import through the admin API", () => {
       { type: "import_started", target: PRIMARY },
       { type: "import_finished", target: PRIMARY },
     ]);
+  });
+
+  it("makes no webhook event (Q81)", async () => {
+    await makeWebhook(primaryId, {
+      events: ["links.created", "links.updated", "links.deleted", "link.click_threshold"],
+    });
+    const client = new Client(owner.cookie, primaryId);
+    const first = await client.importAll(BASIC, settings());
+    expect(first.summary.links.created).toBeGreaterThan(0);
+    expect(await deliveryRows()).toEqual([]);
   });
 
   it("never sets a group or a channel, and changes only the offset of a matched link in a group", async () => {

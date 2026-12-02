@@ -15,4 +15,7 @@ export const DOMAIN_TABLES = [
   "utm_templates",
   "channels",
   "destination_groups",
+  // Phase 3 (migrations/0009_webhooks.sql).
+  "webhooks",
+  "webhook_deliveries",
 ] as const;

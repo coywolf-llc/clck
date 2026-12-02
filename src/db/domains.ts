@@ -224,6 +224,16 @@ export function deleteDomainStatements(
       domainId,
       domainId,
     ),
+    // Webhooks and their deliveries. A domain without links has no link event, but it can
+    // have webhooks and test events.
+    stmt(
+      db,
+      `DELETE FROM webhook_deliveries WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(db, `DELETE FROM webhooks WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
     stmt(
       db,
       `DELETE FROM domains WHERE id = ? AND is_primary = 0
@@ -237,7 +247,7 @@ export function deleteDomainStatements(
 /**
  * Deletes a domain that has no links (deleted links count too): its API tokens, its
  * settings, its memberships and invite roles, its import runs, its UTM templates, channels,
- * and groups, and the domain row. An open
+ * groups, webhooks, and webhook deliveries, and the domain row. An open
  * invite that has no other domain is revoked. Returns false when the domain has links or is
  * primary.
  */

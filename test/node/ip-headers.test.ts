@@ -23,6 +23,14 @@ const IP_HEADERS = [
 /** The only file that may read CF-Connecting-IP. */
 const READER = join("src", "clicks", "input.ts");
 
+/**
+ * The webhook sender sets `X-Real-IP` to a fixed address of Cloudflare's Workers, so a
+ * receiver in the Worker's own zone never gets the address of the person whose request
+ * started the send (src/webhooks/deliver.ts). It may name that header only, and only to
+ * write the constant.
+ */
+const WEBHOOK_SENDER = join("src", "webhooks", "deliver.ts");
+
 /** The IP header names in a source text. `Forwarded` counts only as a quoted header name. */
 function ipHeaderNames(source: string): string[] {
   const found = new Set<string>();
@@ -65,10 +73,21 @@ describe("IP headers in the source", () => {
       for (const file of files(dir)) {
         const names = ipHeaderNames(readFileSync(file, "utf8"));
         if (file === READER) readerNames = names;
+        else if (file === WEBHOOK_SENDER && names.join() === "x-real-ip") continue;
         else if (names.length > 0) problems.push(`${file}: ${names.join(", ")}`);
       }
     }
     expect(problems).toEqual([]);
     expect(readerNames).toEqual(["cf-connecting-ip"]);
+  });
+
+  it("the webhook sender only writes a fixed X-Real-IP, the address of Cloudflare's Workers", () => {
+    const source = readFileSync(WEBHOOK_SENDER, "utf8");
+    // The header is written once, with the constant, and never read.
+    expect(source.match(/x-real-ip/gi)?.length).toBeGreaterThan(0);
+    expect(source).toContain('"X-Real-IP": WORKERS_CLIENT_IP,');
+    expect(source).toContain('export const WORKERS_CLIENT_IP = "2a06:98c0:3600::103";');
+    // The sender never reads a header: not of the request that started it, not of the answer.
+    expect(source).not.toMatch(/\.headers\.get\(|request\.headers|\.headers\.entries\(/);
   });
 });

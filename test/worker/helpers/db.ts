@@ -10,6 +10,9 @@ export const TABLES = [
   "daily_domain_stats",
   "link_totals",
   "write_usage",
+  // Phase 3 webhooks: the deliveries refer to the webhooks, the webhooks to users and domains.
+  "webhook_deliveries",
+  "webhooks",
   // Phase 3 templates, channels, and groups. They refer to users and domains. No table
   // refers to them.
   "utm_templates",

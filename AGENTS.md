@@ -9,6 +9,7 @@ If the user asks to install, deploy, update, or add a domain, follow `.claude/sk
 ## Rules for all changes
 
 - Never store, log, or send IP addresses. This includes the D1 database, `console.log`, queues, and calls to Fathom or other services.
+- A webhook body has link data and numbers only. Never an IP address, a user agent, or a referrer. A webhook request goes only to a URL that passes `shared/webhook-url.ts`, with no redirect followed. The secret and the URL of a webhook are stored encrypted, and neither is logged or returned except as the webhook routes allow.
 - Do not remove or change referrer data. Reports use it. Three exceptions only: a raw click keeps the `Referer` header cut to 1,024 characters. The daily totals keep the 20 referrer hosts with the most clicks for each link and day, and `(other)` for the rest. An imported YOURLS click log keeps referrer hosts only, in the daily totals.
 - Keep `observability.enabled` set to `false` in `wrangler.jsonc`.
 - Every table that holds links, clicks, tokens, or settings has a `domain_id` column. Every query must filter by `domain_id`.
@@ -19,7 +20,7 @@ If the user asks to install, deploy, update, or add a domain, follow `.claude/sk
 - Before every change to Cloudflare, the admin checks the token for that request: it verifies the token, reads the token's own policies, and compares every permission group and resource with the allow-list (`inspectAdminToken`). The check only reads. Never check a permission with a write request, and never change state on a `GET`. An extra permission, an unknown permission name, or a check that fails for any reason means no change. Do not store the result of the check. `npm run cf` and `npm run setup` use the same function before they store `CF_API_TOKEN`.
 - A Cloudflare API answer is a permission error only when it is a JSON envelope with a known permission code. Every other failure is `unknown`, and callers treat it as unsafe.
 - Never replace a whole ruleset entry point (no `PUT` of an entry point). Add, change, and delete one rule at a time. Create a missing entry point with `POST /zones/{zone_id}/rulesets`.
-- A destructive change needs a typed name that the server (or the command) checks. `--yes` never satisfies it, and an empty name can never be confirmed. Write the `auth_events` row before the Cloudflare write.
+- A destructive change needs a typed name that the server (or the command) checks. `--yes` never satisfies it, and an empty name can never be confirmed. Write the `auth_events` row before the Cloudflare write. Deleting a webhook is a destructive change: the owner types the host of the webhook, and the `webhook_removed` row is written first.
 - Schema changes go in a new file in `migrations/`. Never edit a migration that is already released.
 - Reserved paths on every domain: `/`, `/login`, `/admin/*`, `/api/*`, `/yourls-api.php`, `/_health`, `/robots.txt`, `/favicon.ico`. Compare them without case. Refuse them as slugs, in the UI, the API, and the importers. The list is in `shared/reserved.ts`.
 - The root (`/`) of each domain follows that domain's root setting: redirect (301 or 302), link-in-bio page, or 404.

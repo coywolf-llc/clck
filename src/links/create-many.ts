@@ -46,6 +46,7 @@ import {
 import { stmt } from "../db/query";
 import { templatesByIdStatement, templateUtm } from "../db/templates";
 import type { ChannelRow, DomainRow, LinkRow, UtmTemplateRow } from "../db/types";
+import { activeWithEventStatement } from "../db/webhooks";
 import {
   type ApiBudget,
   type ApiRows,
@@ -53,6 +54,13 @@ import {
   apiBudgetGate,
   readUsage,
 } from "../db/write-usage";
+import { newEventId } from "../webhooks/deliver";
+import {
+  createdEvents,
+  linksCreatedStatement,
+  linkTextSize,
+  type NewLinkText,
+} from "../webhooks/events";
 import {
   type Actor,
   applyUtm,
@@ -95,7 +103,8 @@ import {
  * 4. Plan the slugs of every new link, with one read for all of them. A random slug that is
  *    taken is made again. Every slug of the request is there one time.
  * 5. Write one batch: the budget gate (Q79), the row count, the groups, the links, their
- *    `link_totals` rows, and their tags. The statements take lists, so the batch has the
+ *    `link_totals` rows, their tags, and the outbox rows of their `links.created` events
+ *    (Q84, at most 25 links and 64 KB of link text in one event). The statements take lists, so the batch has the
  *    same few statements for 1 or 100 links. The group statements of src/db/groups.ts find
  *    the group inside SQL and have gate statements, so two requests at the same time cannot
  *    split a group.
@@ -132,6 +141,8 @@ export const API_ROWS = {
   joinGroup: 2,
   /** The `write_usage` row of the count. */
   usage: 1,
+  /** A webhook outbox row and its two index rows, for each event and webhook (Q84). */
+  outbox: 3,
 } as const;
 
 /** The random values of a request. Tests replace them. */
@@ -169,15 +180,23 @@ export interface SkippedChannel {
   reason: "deleted";
 }
 
-export interface ManyResult {
+/** The links of one item: a main link and its channel links. */
+export interface ItemResult {
   /** The main link first, then the channel links in the order of the request. */
   links: CreateResult[];
   skipped: SkippedChannel[];
 }
 
+export interface ManyResult extends ItemResult {
+  /** Webhook outbox rows that the request wrote (Q84). The route starts their delivery. */
+  outbox: number;
+}
+
 /** The answer of a bulk request: one result for each item, in the order of the request. */
 export interface BulkResult {
-  items: ManyResult[];
+  items: ItemResult[];
+  /** Webhook outbox rows that the request wrote, for all items. */
+  outbox: number;
 }
 
 /**
@@ -216,17 +235,18 @@ export async function createLinks(
   const input = parseInput(LinkCreateSchema, rawInput);
   const keys = channelKeys(input.channels);
   if (keys.length === 0) {
-    return { links: [await createParsedLink(db, domain, input, actor)], skipped: [] };
+    const { outbox, ...link } = await createParsedLink(db, domain, input, actor);
+    return { links: [link], skipped: [], outbox };
   }
   const item = itemOf(0, input, keys, actor);
-  const [result] = await run(
+  const { items, outbox } = await run(
     db,
     domain,
     { items: [item], bulk: false },
     fullBudget(options),
     options,
   );
-  return result as ManyResult;
+  return { ...(items[0] as ItemResult), outbox };
 }
 
 /**
@@ -245,14 +265,14 @@ export async function addChannels(
   const keys = channelKeys(input.channels);
   if (!Number.isSafeInteger(mainId) || mainId < 1) throw notFound();
   const item: Item = { index: 0, ref: { id: mainId }, input: null, keys, template: null, actor };
-  const [result] = await run(
+  const { items, outbox } = await run(
     db,
     domain,
     { items: [item], bulk: false },
     fullBudget(options),
     options,
   );
-  return result as ManyResult;
+  return { ...(items[0] as ItemResult), outbox };
 }
 
 /**
@@ -309,7 +329,7 @@ export async function createBulk(
   if (items.every((item) => errors.has(item.index))) errors.throwIfAny();
   const budget: ApiBudget = { kind: "import", limits: clickLimits(options.config) };
   const req: Request = { items, bulk: true, failed: errors.list };
-  return { items: await run(db, domain, req, budget, options) };
+  return run(db, domain, req, budget, options);
 }
 
 /** The 400 answer for a bulk request with too many links. */
@@ -370,6 +390,8 @@ interface State {
   /** The rows that the budget of an import allows today, for bulk create. */
   allowed: number | null;
   reservation: YourlsReservation | null;
+  /** Webhooks of the domain that are on and have `links.created`: each gets the events. */
+  createdHooks: number;
 }
 
 interface Decision {
@@ -532,7 +554,7 @@ async function run(
   req: Request,
   budget: ApiBudget,
   options: ManyOptions,
-): Promise<ManyResult[]> {
+): Promise<BulkResult> {
   const clock = options.now ?? Date.now;
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const now = clock();
@@ -560,14 +582,17 @@ async function run(
     const tags = (
       await tagsBySlugStatement(db, domain.id, slugs).all<{ link_id: number; tag: string }>()
     ).results;
-    return answers.map((a) => ({
-      links: a.links.map((link) => ({
-        link,
-        tags: tags.filter((t) => t.link_id === link.id).map((t) => t.tag),
-        created: false,
+    return {
+      items: answers.map((a) => ({
+        links: a.links.map((link) => ({
+          link,
+          tags: tags.filter((t) => t.link_id === link.id).map((t) => t.tag),
+          created: false,
+        })),
+        skipped: a.skipped,
       })),
-      skipped: a.skipped,
-    }));
+      outbox: 0,
+    };
   }
   // Random values or a race that did not end in time: the client sends the request again.
   throw new ServiceError(503, "try_again", "The links changed at the same time. Try again.");
@@ -594,6 +619,7 @@ async function readState(
     budgetRead,
     yourlsReservationStatement(db, d),
     templatesByIdStatement(db, d, [...new Set(req.items.flatMap((i) => i.template ?? []))]),
+    activeWithEventStatement(db, d, "links.created"),
   ];
   const refs = mainRefs(req.items);
   if (refs) {
@@ -624,10 +650,11 @@ async function readState(
     allowed: budget.kind === "import" ? (rows<RunStateRow>(1)[0]?.allowed ?? 0) : null,
     reservation: parseReservation(rows<ReservationRow>(2)),
     templates: new Map(rows<UtmTemplateRow>(3).map((t) => [t.id, t])),
-    mains: refs ? rows<LinkRow>(4) : [],
-    groupLinks: refs ? rows<LinkRow>(5) : [],
-    keyLinks: refs ? rows<LinkRow>(6) : [],
-    mainTags: new Map(refs ? rows<{ id: number; n: number }>(7).map((r) => [r.id, r.n]) : []),
+    createdHooks: rows<{ n: number }>(4)[0]?.n ?? 0,
+    mains: refs ? rows<LinkRow>(5) : [],
+    groupLinks: refs ? rows<LinkRow>(6) : [],
+    keyLinks: refs ? rows<LinkRow>(7) : [],
+    mainTags: new Map(refs ? rows<{ id: number; n: number }>(8).map((r) => [r.id, r.n]) : []),
   };
 }
 
@@ -918,7 +945,7 @@ async function makeRound(
   budget: ApiBudget,
   options: ManyOptions,
   now: number,
-): Promise<ManyResult[] | null> {
+): Promise<BulkResult | null> {
   const d = domain.id;
   const random = options.random ?? randomValues;
 
@@ -948,6 +975,32 @@ async function makeRound(
   };
   const count: ApiRows = { rows: API_ROWS.usage, copies: [], domainId: d };
   let copied = 0;
+  // The new links in the order of the answer, with the size of their text in a webhook body,
+  // for the `links.created` events (Q81).
+  const texts: NewLinkText[] = [];
+  const channelText = (
+    base: Partial<LinkRow>,
+    l: NewChannelLink,
+    extraTags: number,
+    tags: string[],
+  ) =>
+    texts.push({
+      slug: l.slug,
+      size: linkTextSize(
+        {
+          ...base,
+          slug: l.slug,
+          utm_source: l.source,
+          utm_medium: l.medium ?? base.utm_medium ?? null,
+          external_key: l.external_key,
+          channel: l.channel,
+          source: l.link_source,
+        },
+        tags,
+        domain.hostname,
+        extraTags,
+      ),
+    });
   for (const p of planned) {
     if (errors.has(p.item.index)) continue;
     const main = p.decision.main;
@@ -957,6 +1010,18 @@ async function makeRound(
       const utm = errors.value(p.item.index, () => applyUtm(p.template, input.utm, p.mainSlug));
       if (!utm) continue;
       const groupId = p.channelLinks.length > 0 ? newGroupId() : null;
+      const fields = {
+        slug: p.mainSlug,
+        destination: p.destination,
+        title: input.title || null,
+        status_code: input.status_code ?? domain.default_status,
+        query_mode: input.query_mode ?? "pass",
+        ...utmColumns(utm),
+        source: p.item.actor.source,
+        external_key: p.decision.mainKey,
+      };
+      texts.push({ slug: p.mainSlug, size: linkTextSize(fields, p.tags, domain.hostname) });
+      for (const l of p.channelLinks) channelText(fields, l, 0, p.tags);
       mains.push({
         slug: p.mainSlug,
         destination: p.destination,
@@ -984,6 +1049,7 @@ async function makeRound(
       }
       copyTo.push(...p.channelLinks);
       count.rows += p.channelLinks.length * API_ROWS.link;
+      for (const l of p.channelLinks) channelText(main, l, state.mainTags.get(main.id) ?? 0, []);
       // The tags of the main link are copied inside SQL, and counted there too.
       const perTag = API_ROWS.tag * p.channelLinks.length;
       count.copies.push({ slug: main.slug, rows: perTag });
@@ -993,8 +1059,14 @@ async function makeRound(
   }
   errors.throwIfAny();
 
+  // The `links.created` events (Q81): one outbox row for each event and webhook, written in
+  // this batch. Their rows count too: inside SQL by the webhooks of the domain, and here by
+  // the webhooks that the read found.
+  const events = createdEvents(texts, newEventId());
+  count.outbox = API_ROWS.outbox * events.length;
+
   // The count, checked before the write and again by the gate inside the batch.
-  const rows = count.rows + copied;
+  const rows = count.rows + copied + count.outbox * state.createdHooks;
   const fits =
     budget.kind === "full"
       ? apiRowsFit(options.config, state.usage, rows)
@@ -1019,7 +1091,8 @@ async function makeRound(
   statements.push(insertTotalsBySlugStatement(db, d, newSlugs));
   if (tagSets.length > 0) statements.push(insertTagsBySlugStatement(db, d, tagSets));
   if (copyTo.length > 0) statements.push(copyMainTagsStatement(db, d, copyTo));
-  // Task 9 adds the `links.created` outbox statement here, in the same batch.
+  const outboxAt = statements.length;
+  if (events.length > 0) statements.push(linksCreatedStatement(db, d, events, now));
 
   // The links of the answer, as they are after the write: every item, in order.
   const plannedOf = new Map(planned.map((p) => [p.item, p]));
@@ -1049,18 +1122,21 @@ async function makeRound(
   const tagRows = (results[readAt + 1]?.results ?? []) as { link_id: number; tag: string }[];
   const bySlug = new Map(linkRows.map((r) => [r.slug, r]));
   const made = new Set(newSlugs);
-  return answers.map((slugs, i) => ({
-    links: slugs.map((slug) => {
-      const link = bySlug.get(slug);
-      if (!link) throw new Error("A link of the answer was not read.");
-      return {
-        link,
-        tags: tagRows.filter((t) => t.link_id === link.id).map((t) => t.tag),
-        created: made.has(slug),
-      };
-    }),
-    skipped: decided[i]?.decision.skipped ?? [],
-  }));
+  return {
+    items: answers.map((slugs, i) => ({
+      links: slugs.map((slug) => {
+        const link = bySlug.get(slug);
+        if (!link) throw new Error("A link of the answer was not read.");
+        return {
+          link,
+          tags: tagRows.filter((t) => t.link_id === link.id).map((t) => t.tag),
+          created: made.has(slug),
+        };
+      }),
+      skipped: decided[i]?.decision.skipped ?? [],
+    })),
+    outbox: events.length > 0 ? (results[outboxAt]?.meta.changes ?? 0) : 0,
+  };
 }
 
 /** True when a D1 error is a constraint failure: a UNIQUE index or a gate statement. */

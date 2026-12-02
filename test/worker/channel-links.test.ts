@@ -524,10 +524,10 @@ describe("channel links and groups", () => {
       LinkRow,
     ];
     // Deleting a channel link deletes only that link.
-    expect((await removeLink(env.DB, a.id, ma.id)).map((l) => l.id)).toEqual([ma.id]);
+    expect((await removeLink(env.DB, a.id, ma.id)).links.map((l) => l.id)).toEqual([ma.id]);
     expect(await getLink(env.DB, a.id, bs.id)).not.toBeNull();
     const deleted = await removeLink(env.DB, a.id, main.id);
-    expect(deleted.map((l) => l.id)).toEqual([main.id, bs.id, qr.id]);
+    expect(deleted.links.map((l) => l.id)).toEqual([main.id, bs.id, qr.id]);
     const rows = await env.DB.prepare(
       "SELECT id, deleted_at FROM links WHERE domain_id = ? ORDER BY id",
     )

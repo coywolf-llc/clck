@@ -36,11 +36,13 @@ import {
   listLinksByClicks,
   softDeleteLink,
   tagsForLinks,
-  updateLink,
+  updateLinkWithEvent,
 } from "../db/links";
 import { isUniqueViolation } from "../db/query";
 import { findTemplate, templateUtm } from "../db/templates";
 import type { DomainRow, LinkRow, LinkSource, QueryMode, StatusCode } from "../db/types";
+import { newEventId } from "../webhooks/deliver";
+import type { EventField } from "../webhooks/events";
 
 /**
  * One service for links. The admin API, the REST API, and the YOURLS API all use it,
@@ -300,6 +302,14 @@ export interface CreateResult {
 }
 
 /**
+ * A result with the number of webhook outbox rows that the write made (Q84). The route
+ * starts their delivery after the response (`deliverAfterResponse()`).
+ */
+export interface WithOutbox {
+  outbox: number;
+}
+
+/**
  * Makes a link. With an external key, the same key returns the existing link and
  * changes nothing. The key of a deleted link is refused (409), and so is the key of a
  * channel link (409, Q76). This is the single-link path of Phase 1: a request with channels
@@ -310,7 +320,7 @@ export async function createLink(
   domain: DomainRow,
   rawInput: unknown,
   actor: Actor,
-): Promise<CreateResult> {
+): Promise<CreateResult & WithOutbox> {
   return createParsedLink(db, domain, parseInput(LinkCreateSchema, rawInput), actor);
 }
 
@@ -334,10 +344,10 @@ export async function createParsedLink(
   domain: DomainRow,
   input: LinkCreateInput,
   actor: Actor,
-): Promise<CreateResult> {
+): Promise<CreateResult & WithOutbox> {
   if (input.external_key) {
     const existing = await existingForKey(db, domain.id, input.external_key);
-    if (existing) return existing;
+    if (existing) return { ...existing, outbox: 0 };
   }
 
   const destination = checkDestination(input.destination);
@@ -393,20 +403,21 @@ export async function createParsedLink(
     // `{slug}` in a template value becomes this slug (Q75). `utm` wins over the template.
     const utm = applyUtm(template, input.utm, slug);
     try {
-      const link = await insertLink(
+      const { link, outbox } = await insertLink(
         db,
         domain.id,
         { ...base, ...utmColumns(utm), slug },
         tags,
         Date.now(),
+        newEventId(),
       );
-      return { link, tags, created: true };
+      return { link, tags, created: true, outbox };
     } catch (e) {
       if (!isUniqueViolation(e)) throw e;
       // Another request used the same external key at the same time.
       if (input.external_key) {
         const existing = await existingForKey(db, domain.id, input.external_key);
-        if (existing) return existing;
+        if (existing) return { ...existing, outbox: 0 };
       }
       if (wanted !== null) throw new ServiceError(409, "slug_taken", "This slug is taken.", "slug");
       // A random slug was taken: try another one.
@@ -517,7 +528,7 @@ export async function changeLink(
   id: number,
   rawPatch: unknown,
   actor: Actor,
-): Promise<{ link: LinkRow; tags: string[] }> {
+): Promise<{ link: LinkRow; tags: string[] } & WithOutbox> {
   for (const key of FIXED_KEYS) {
     if (typeof rawPatch === "object" && rawPatch !== null && key in rawPatch) {
       throw new ServiceError(400, "field_not_changeable", FIXED_TEXT[key], key);
@@ -537,8 +548,10 @@ export async function changeLink(
     Object.assign(changes, utmColumns(mergeUtm(utmOf(before), patch.utm)));
   }
   const tags = normalizeTags(patch.tags);
+  const beforeTags =
+    tags === undefined ? [] : ((await tagsForLinks(db, domain.id, [id])).get(id) ?? []);
 
-  const link = await updateLink(
+  const { link, outbox } = await updateLinkWithEvent(
     db,
     domain.id,
     { id: before.id },
@@ -547,23 +560,62 @@ export async function changeLink(
     actor.userId,
     actor.source,
     Date.now(),
+    { id: newEventId(), others: changedFields(before, changes, beforeTags, tags) },
   );
   if (!link) throw new ServiceError(404, "not_found", "There is no such link on this domain.");
   const finalTags = tags ?? (await tagsForLinks(db, domain.id, [id])).get(id) ?? [];
-  return { link, tags: finalTags };
+  return { link, tags: finalTags, outbox };
+}
+
+/**
+ * The fields of a change that a `links.updated` event names, other than the destination
+ * (the outbox statement checks the destination inside SQL): the fields whose new value is
+ * not the value that was read. `note` is private, so a change of the note alone makes no
+ * event.
+ */
+function changedFields(
+  before: LinkRow,
+  changes: LinkChanges,
+  beforeTags: string[],
+  tags: string[] | undefined,
+): EventField[] {
+  const out: EventField[] = [];
+  if (changes.title !== undefined && changes.title !== before.title) out.push("title");
+  if (changes.status_code !== undefined && changes.status_code !== before.status_code) {
+    out.push("status_code");
+  }
+  if (changes.query_mode !== undefined && changes.query_mode !== before.query_mode) {
+    out.push("query_mode");
+  }
+  const utmKeys = [
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_extra",
+  ] as const;
+  if (utmKeys.some((k) => changes[k] !== undefined && changes[k] !== before[k])) out.push("utm");
+  if (tags !== undefined) {
+    const a = [...new Set(beforeTags)].sort().join("\n");
+    const b = [...new Set(tags)].sort().join("\n");
+    if (a !== b) out.push("tags");
+  }
+  return out;
 }
 
 /**
  * Deletes a link (soft delete). Deleting a main link also deletes its channel links in the
- * same batch (Q98). Returns the deleted links, the link first.
+ * same batch (Q98), with one `links.deleted` event that names them all. Returns the deleted
+ * links, the link first, and the number of outbox rows.
  */
 export async function removeLink(
   db: D1Database,
   domainId: number,
   id: number,
-): Promise<DeletedLink[]> {
-  const deleted = await softDeleteLink(db, domainId, id, Date.now());
-  if (deleted.length === 0) {
+): Promise<{ links: DeletedLink[] } & WithOutbox> {
+  const deleted = await softDeleteLink(db, domainId, id, Date.now(), newEventId());
+  if (deleted.links.length === 0) {
     throw new ServiceError(404, "not_found", "There is no such link on this domain.");
   }
   return deleted;

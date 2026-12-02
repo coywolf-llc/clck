@@ -11,6 +11,7 @@ import { reportRoutes } from "./reports";
 import { setupRoutes } from "./setup";
 import { templateRoutes } from "./templates";
 import { userRoutes } from "./users";
+import { webhookRoutes } from "./webhooks";
 
 /** The admin API with all of its routes. */
 export const adminApi = createAdminApi();
@@ -30,3 +31,5 @@ userRoutes(adminApi);
 importRoutes(adminApi);
 // After manageRoutes(): UTM templates and channels are under /domains/:domainId.
 templateRoutes(adminApi);
+// After manageRoutes(): webhooks are under /domains/:domainId (owner only).
+webhookRoutes(adminApi);

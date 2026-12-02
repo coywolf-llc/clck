@@ -1,3 +1,9 @@
+import {
+  type EventField,
+  linksCreatedStatement,
+  linksDeletedStatement,
+  linksUpdatedStatement,
+} from "../webhooks/events";
 import { all, first, type Param, stmt } from "./query";
 import type { LinkRow, LinkSource, QueryMode, StatusCode } from "./types";
 
@@ -95,8 +101,10 @@ export function insertLinkStatement(
 }
 
 /**
- * Inserts a link, its `link_totals` row, and its tags in one batch (one transaction).
- * Throws a UNIQUE error when the slug or the external key is taken.
+ * Inserts a link, its `link_totals` row, its tags, and the outbox rows of its `links.created`
+ * event (one for each webhook with the event, Q84) in one batch (one transaction). Throws a
+ * UNIQUE error when the slug or the external key is taken. `outbox` is the number of outbox
+ * rows: the caller starts their delivery after the response.
  */
 export async function insertLink(
   db: D1Database,
@@ -104,7 +112,8 @@ export async function insertLink(
   link: NewLink,
   tags: string[],
   now: number,
-): Promise<LinkRow> {
+  eventId: number,
+): Promise<{ link: LinkRow; outbox: number }> {
   const insert = insertLinkStatement(db, domainId, link, now);
   const tagInserts = tags.map((tag) =>
     stmt(
@@ -128,10 +137,11 @@ export async function insertLink(
     domainId,
     link.slug,
   );
-  const [result] = await db.batch<LinkRow>([insert, totals, ...tagInserts]);
-  const row = result?.results[0];
+  const outbox = linksCreatedStatement(db, domainId, [{ id: eventId, slugs: [link.slug] }], now);
+  const results = await db.batch<LinkRow>([insert, totals, ...tagInserts, outbox]);
+  const row = results[0]?.results[0];
   if (!row) throw new Error("The link was not saved.");
-  return row;
+  return { link: row, outbox: results[results.length - 1]?.meta.changes ?? 0 };
 }
 
 export interface LinkChanges {
@@ -180,10 +190,12 @@ const CHANGE_COLUMNS = [
  * 3. The new destination on the group row. No row for a link without a group.
  * 4. The other fields on the one link.
  *
- * Task 9 adds the `links.updated` outbox statement to this batch: one event for every link
- * of the group.
+ * The `links.updated` outbox statement (Q84) runs first, so it reads the link before the
+ * change: one event for every link of the group when the destination moves (`event.others`
+ * names the other fields that change). Returns the link after the change, or null, and the
+ * number of outbox rows.
  */
-export async function updateLink(
+export async function updateLinkWithEvent(
   db: D1Database,
   domainId: number,
   link: Pick<LinkRow, "id">,
@@ -192,7 +204,8 @@ export async function updateLink(
   changedBy: number | null,
   source: LinkSource,
   now: number,
-): Promise<LinkRow | null> {
+  event: { id: number; others: EventField[] } | null,
+): Promise<{ link: LinkRow | null; outbox: number }> {
   const sets: string[] = [];
   const params: Param[] = [];
   for (const col of CHANGE_COLUMNS) {
@@ -205,6 +218,19 @@ export async function updateLink(
   sets.push("updated_at = ?");
   params.push(now);
   const statements: D1PreparedStatement[] = [];
+  if (event) {
+    statements.push(
+      linksUpdatedStatement(
+        db,
+        domainId,
+        event.id,
+        link.id,
+        changes.destination ?? null,
+        event.others,
+        now,
+      ),
+    );
+  }
   if (changes.destination !== undefined) {
     // Runs before the UPDATE and records the destination that each row has now, so two
     // changes at the same time do not both record the same old destination.
@@ -289,7 +315,35 @@ export async function updateLink(
     }
   }
   const results = await db.batch<LinkRow>(statements);
-  return results[updateIndex]?.results[0] ?? null;
+  return {
+    link: results[updateIndex]?.results[0] ?? null,
+    outbox: event ? (results[0]?.meta.changes ?? 0) : 0,
+  };
+}
+
+/** `updateLinkWithEvent()` without an event. Returns the link after the change, or null. */
+export async function updateLink(
+  db: D1Database,
+  domainId: number,
+  link: Pick<LinkRow, "id">,
+  changes: LinkChanges,
+  tags: string[] | undefined,
+  changedBy: number | null,
+  source: LinkSource,
+  now: number,
+): Promise<LinkRow | null> {
+  const result = await updateLinkWithEvent(
+    db,
+    domainId,
+    link,
+    changes,
+    tags,
+    changedBy,
+    source,
+    now,
+    null,
+  );
+  return result.link;
 }
 
 /** A link that a delete changed. */
@@ -303,17 +357,22 @@ export type DeletedLink = Pick<LinkRow, "id" | "slug" | "channel">;
  *    the answer does not depend on the order in which SQLite visits the rows.
  * 2. The link itself.
  *
+ * The `links.deleted` outbox statement (Q84) runs first, so it reads the links before the
+ * delete: one event that names every link that this batch deletes.
+ *
  * Deleting a channel link deletes only that link. Returns the deleted links, the link
- * first. An empty list when there is no such link on the domain. Task 9 adds the
- * `links.deleted` outbox statement to this batch: one event that names every deleted link.
+ * first (an empty list when there is no such link on the domain), and the number of outbox
+ * rows.
  */
 export async function softDeleteLink(
   db: D1Database,
   domainId: number,
   id: number,
   now: number,
-): Promise<DeletedLink[]> {
-  const [channels, link] = await db.batch<DeletedLink>([
+  eventId: number,
+): Promise<{ links: DeletedLink[]; outbox: number }> {
+  const [outbox, channels, link] = await db.batch<DeletedLink>([
+    linksDeletedStatement(db, domainId, eventId, id, now),
     stmt(
       db,
       `UPDATE links SET deleted_at = ?3, updated_at = ?3
@@ -337,11 +396,11 @@ export async function softDeleteLink(
     ),
   ]);
   const self = link?.results ?? [];
-  if (self.length === 0) return [];
+  if (self.length === 0) return { links: [], outbox: 0 };
   const others = [...(channels?.results ?? [])].sort((x, y) =>
     (x.channel ?? "").localeCompare(y.channel ?? ""),
   );
-  return [...self, ...others];
+  return { links: [...self, ...others], outbox: outbox?.meta.changes ?? 0 };
 }
 
 /**

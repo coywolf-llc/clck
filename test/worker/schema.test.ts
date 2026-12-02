@@ -171,6 +171,18 @@ describe("schema", () => {
         .first<{ sql: string }>();
       expect(row?.sql).not.toMatch(/CHECK\s*\(\s*(device|browser|os|dim)\b/i);
     }
+    // Webhook events, delivery status, and codes (docs/plan-phase-3.md, section 1).
+    for (const table of ["webhooks", "webhook_deliveries"]) {
+      const row = await env.DB.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+      )
+        .bind(table)
+        .first<{ sql: string }>();
+      expect(row?.sql).toBeTruthy();
+      expect(row?.sql).not.toMatch(
+        /CHECK\s*\(\s*(events|event_type|status|last_code|disabled_reason)\b/i,
+      );
+    }
   });
 
   it("a slug is unique on its own domain only", async () => {
@@ -200,7 +212,13 @@ describe("schema", () => {
   });
 
   it("has the Phase 3 domain tables in the domain list", () => {
-    for (const table of ["utm_templates", "channels", "destination_groups"]) {
+    for (const table of [
+      "utm_templates",
+      "channels",
+      "destination_groups",
+      "webhooks",
+      "webhook_deliveries",
+    ]) {
       expect(DOMAIN_TABLES as readonly string[]).toContain(table);
     }
   });
@@ -287,7 +305,7 @@ describe("schema", () => {
     expect(row).toEqual({ channels: "[]", extra: null });
   });
 
-  it("removes a domain with templates, channels, and groups and no links", async () => {
+  it("removes a domain with templates, channels, groups, and webhooks and no links", async () => {
     const a = await seedDomain({ hostname: "a.example" });
     const keep = await seedDomain({ hostname: "b.example" });
     const now = Date.now();
@@ -304,6 +322,17 @@ describe("schema", () => {
         `INSERT INTO destination_groups (id, domain_id, name, destination, created_at, updated_at)
          VALUES (?, ?, 'old', 'https://example.com/', ?, ?)`,
       ).bind(domainId * 1000, domainId, now, now),
+      // A webhook and a test event: a domain without links can have both.
+      env.DB.prepare(
+        `INSERT INTO webhooks (id, domain_id, name, url_encrypted, host, events, secret_encrypted,
+           created_at, updated_at)
+         VALUES (?, ?, 'Hook', 'v1.a.b', 'hooks.example.org', 'links.created', 'v1.a.b', ?, ?)`,
+      ).bind(domainId * 1000, domainId, now, now),
+      env.DB.prepare(
+        `INSERT INTO webhook_deliveries (domain_id, webhook_id, id, event_type, subject,
+           next_attempt_at, created_at)
+         VALUES (?, ?, 1, 'webhook.test', '{}', ?, ?)`,
+      ).bind(domainId, domainId * 1000, now, now),
     ];
     await env.DB.batch([...rows(a), ...rows(keep)]);
     await seedLink(keep, "x", "https://example.com/");
@@ -311,7 +340,13 @@ describe("schema", () => {
     expect(await deleteDomainWithoutLinks(env.DB, a, actor)).toBe(true);
     // The domain with a link keeps everything.
     expect(await deleteDomainWithoutLinks(env.DB, keep, actor)).toBe(false);
-    for (const table of ["channels", "utm_templates", "destination_groups"]) {
+    for (const table of [
+      "channels",
+      "utm_templates",
+      "destination_groups",
+      "webhooks",
+      "webhook_deliveries",
+    ]) {
       const left = await env.DB.prepare(`SELECT domain_id FROM ${table}`).all();
       expect(left.results, table).toEqual([{ domain_id: keep }]);
     }

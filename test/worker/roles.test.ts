@@ -84,7 +84,25 @@ const OWNER_ONLY = new Set([
   "POST /domains/:domainId/import/runs/:runId/totals",
   "POST /domains/:domainId/import/runs/:runId/finish",
   "POST /domains/:domainId/import/runs/:runId/clear",
+  // Webhooks (Phase 3, Task 9, Q88).
+  "POST /domains/:domainId/webhooks",
+  "PATCH /domains/:domainId/webhooks/:webhookId",
+  "DELETE /domains/:domainId/webhooks/:webhookId",
+  "POST /domains/:domainId/webhooks/:webhookId/secret",
+  "POST /domains/:domainId/webhooks/:webhookId/test",
 ]);
+
+/** Every webhook route, reads too, is for the owner only (Q88). */
+const WEBHOOK_ROUTES = [
+  "GET /domains/:domainId/webhooks",
+  "POST /domains/:domainId/webhooks",
+  "GET /domains/:domainId/webhooks/:webhookId",
+  "PATCH /domains/:domainId/webhooks/:webhookId",
+  "DELETE /domains/:domainId/webhooks/:webhookId",
+  "POST /domains/:domainId/webhooks/:webhookId/secret",
+  "POST /domains/:domainId/webhooks/:webhookId/test",
+  "GET /domains/:domainId/webhooks/:webhookId/deliveries",
+];
 
 /** Bodies that make the routes for editors work. */
 const BODIES: Record<string, unknown> = {
@@ -165,6 +183,7 @@ describe("roles for each domain", () => {
       "PATCH /domains/:domainId/utm-templates/:templateId",
       "DELETE /domains/:domainId/utm-templates/:templateId",
       ...OWNER_ONLY,
+      ...WEBHOOK_ROUTES,
     ]) {
       expect(keys).toContain(k);
     }
@@ -223,6 +242,45 @@ describe("roles for each domain", () => {
     }
     expect(await sortClicksErrors()).toEqual([]);
     expect(await groupErrors()).toEqual([]);
+  });
+
+  it("gives 403 on every webhook route to an editor and a viewer, reads too (Q88)", async () => {
+    const user = await memberSession("hooks@example.com", { [a]: "editor", [b]: "viewer" });
+    const now = Date.now();
+    const seeded: Record<number, string> = {};
+    for (const d of [a, b]) {
+      const id = 4_000_000 + d;
+      await env.DB.prepare(
+        `INSERT INTO webhooks (id, domain_id, name, url_encrypted, host, events, secret_encrypted,
+           created_at, updated_at)
+         VALUES (?, ?, 'Seeded', 'v1.x.y', 'hooks.example.org', 'links.created', 'v1.x.y', ?, ?)`,
+      )
+        .bind(id, d, now, now)
+        .run();
+      seeded[d] = String(id);
+    }
+    for (const route of WEBHOOK_ROUTES) {
+      const [method, path] = route.split(" ") as [string, string];
+      for (const d of [a, b]) {
+        const res = await call(
+          method,
+          fill(path, d, d === a ? linkA : linkB, { webhookId: seeded[d] as string }),
+          user.cookie,
+          {
+            name: "x",
+            url: "https://hooks.example.org/x",
+            events: ["links.created"],
+            confirm: "hooks.example.org",
+          },
+        );
+        expect(res.status, `${route} on domain ${d}`).toBe(403);
+      }
+    }
+    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM webhooks").first<number>("n");
+    expect(left).toBe(2);
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM webhook_deliveries").first<number>("n"),
+    ).toBe(0);
   });
 
   it("lets a viewer read the domain", async () => {

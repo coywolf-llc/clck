@@ -37,6 +37,7 @@ import {
   toView,
 } from "../../links/service";
 import { listStatsPart, runParts } from "../../reports/service";
+import { deliverAfterResponse } from "../../webhooks/deliver";
 import type { AdminApp } from "./index";
 import {
   isOwner,
@@ -349,6 +350,7 @@ export function manageRoutes(app: AdminApp): void {
       { userId: c.get("session").user_id, source: "admin" },
       { config: readConfig(c.env) },
     );
+    deliverAfterResponse(c.executionCtx, c.env, domain.id, result.outbox);
     return madeLinks(result, base(c, domain));
   });
 
@@ -364,6 +366,7 @@ export function manageRoutes(app: AdminApp): void {
       { userId: c.get("session").user_id, source: "admin" },
       { config: readConfig(c.env) },
     );
+    deliverAfterResponse(c.executionCtx, c.env, domain.id, result.outbox);
     return madeLinks(result, base(c, domain));
   });
 
@@ -403,12 +406,14 @@ export function manageRoutes(app: AdminApp): void {
         source: "admin",
       },
     );
+    deliverAfterResponse(c.executionCtx, c.env, domain.id, changed.outbox);
     return json({ link: toView(changed.link, changed.tags, base(c, domain)) });
   });
 
   app.delete("/domains/:domainId/links/:id", requireDomainRole("editor"), async (c) => {
     const domain = c.get("domain");
-    await removeLink(c.env.DB, domain.id, Number(c.req.param("id")));
+    const removed = await removeLink(c.env.DB, domain.id, Number(c.req.param("id")));
+    deliverAfterResponse(c.executionCtx, c.env, domain.id, removed.outbox);
     return new Response(null, { status: 204 });
   });
 

@@ -100,7 +100,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 ## Update
 
 1. Run `git status`. If there are uncommitted changes, ask the user what to do. For a changed `wrangler.jsonc` (the user's settings), offer to commit it: `git commit -am "My settings"`. Without a commit, `git pull` stops.
-2. Run `git pull`, then `npm install`.
+2. Run `git pull`, then `npm install`. Check that `wrangler.jsonc` still has `"compatibility_flags": ["global_fetch_strictly_public"]`. If a merge removed it, put it back: webhook requests need it.
 3. Check the daily limits. Do this on every update, after the pull: `git pull` can add `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to `wrangler.jsonc` with the Free plan values, also on an install that is on the Workers Paid plan. Read the three vars in `wrangler.jsonc`. If they are missing, or have the Free plan values (`D1_WRITE_BUDGET` `90000`, `MAX_CLICKS_PER_DAY` `7500`, `STORAGE_GUARD_MB` `400`), the app records at most 7,500 clicks each day. Ask the user which Workers plan the account has. Never guess the plan.
    - Paid plan: set the values of "With a Cloudflare API token", step 6, after the user approves. Tell the user to commit `wrangler.jsonc`.
    - Free plan: keep the values. Never set a limit to `0` on the Free plan: at a D1 daily limit, every redirect fails.

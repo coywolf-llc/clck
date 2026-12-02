@@ -1,6 +1,7 @@
 import { type BudgetNumbers, importAllowance } from "../../shared/importers/sql";
 import type { ClickLimits } from "../budget";
 import { run, stmt } from "./query";
+import { outboxRowsSql } from "./webhooks";
 
 /*
  * write_usage: what this app wrote to D1 on one UTC day (src/budget.ts). Not a domain
@@ -112,6 +113,11 @@ export interface ApiRows {
   /** The main links that exist and get new channel links: their slugs, and the rows for each tag. */
   copies: { slug: string; rows: number }[];
   domainId: number;
+  /**
+   * The rows of the `links.created` outbox for each webhook of the domain that is on and has
+   * the event (3 for each event, Q84). The statements count the webhooks inside SQL.
+   */
+  outbox?: number;
 }
 
 /**
@@ -164,7 +170,8 @@ export function apiBudgetGate(
       db,
       `INSERT INTO write_usage (day, clicks_stopped)
        SELECT ?4, 2
-       WHERE ?3 + ${copiedRows(1, 10)} > ${a.allowed}`,
+       WHERE ?3 + ${copiedRows(1, 10)} + ${outboxRowsSql(1, count.outbox ?? 0, "links.created")}
+         > ${a.allowed}`,
       ...a.params,
       copies,
     );
@@ -176,7 +183,7 @@ export function apiBudgetGate(
      WHERE ?2 > 0
        AND COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
                      FROM write_usage u WHERE u.day = ?1), 0)
-         + ?3 + ${copiedRows(4, 5)} > ?2`,
+         + ?3 + ${copiedRows(4, 5)} + ${outboxRowsSql(4, count.outbox ?? 0, "links.created")} > ?2`,
     day,
     budget.budget,
     count.rows,
@@ -190,7 +197,8 @@ export function addApiRows(db: D1Database, day: number, count: ApiRows): D1Prepa
   return stmt(
     db,
     `INSERT INTO write_usage (day, api_rows)
-     VALUES (?1, CAST(?2 + ${copiedRows(3, 4)} AS INTEGER))
+     VALUES (?1, CAST(?2 + ${copiedRows(3, 4)}
+                      + ${outboxRowsSql(3, count.outbox ?? 0, "links.created")} AS INTEGER))
      ON CONFLICT (day) DO UPDATE SET api_rows = api_rows + excluded.api_rows`,
     day,
     count.rows,
