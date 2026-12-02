@@ -168,6 +168,9 @@ describe("Import screen", () => {
 
     expect(screen.getByText(/slugs are reserved paths/)).toBeTruthy();
     expect(screen.getByText(/destinations are not http or https/)).toBeTruthy();
+    // A count of one has the singular form.
+    expect(screen.getByText("1 slug has characters that CLCK does not allow")).toBeTruthy();
+    expect(screen.getByText("1 log row belongs to no link of the dump")).toBeTruthy();
     expect(screen.getByRole("table", { name: "Links (timestamp)" })).toBeTruthy();
     expect(screen.getByText(/nothing written yet/)).toBeTruthy();
     expect(importButton().disabled).toBe(false);

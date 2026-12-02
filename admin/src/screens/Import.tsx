@@ -80,6 +80,10 @@ const OPEN = new Set(["running", "paused"]);
 
 const n = (value: number) => value.toLocaleString("en-US");
 
+/** A number with the singular or the plural form of a word: "1 link", "2 links". */
+const count = (value: number, one: string, many: string) =>
+  `${n(value)} ${value === 1 ? one : many}`;
+
 function size(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   if (bytes >= 1024) return `${Math.ceil(bytes / 1024)} KB`;
@@ -747,9 +751,9 @@ export function Import() {
             </p>
             {report ? (
               <p class="muted small">
-                About {n(report.writes.rows)} rows to write.
+                About {count(report.writes.rows, "row", "rows")} to write.
                 {state?.budget.allowed !== null && state?.budget.allowed !== undefined
-                  ? ` Today the import can write ${n(state.budget.allowed)} rows; the limit resets at ${time(state.budget.resetsAt)} UTC.`
+                  ? ` Today the import can write ${count(state.budget.allowed, "row", "rows")}; the limit resets at ${time(state.budget.resetsAt)} UTC.`
                   : " The write budget is off, so there is no daily limit."}
               </p>
             ) : null}
@@ -762,7 +766,7 @@ export function Import() {
               {report
                 ? resumable
                   ? "Resume the import"
-                  : `Import ${n(dry?.linksTotal ?? 0)} links and click totals for ${n(report.span.days)} days`
+                  : `Import ${count(dry?.linksTotal ?? 0, "link", "links")} and click totals for ${count(report.span.days, "day", "days")}`
                 : "Import"}
             </button>
             {dry && !current ? (
@@ -828,7 +832,8 @@ function OutcomeNote(props: { outcome: Outcome | null }) {
     return (
       <div class="note ok stack-sm" role="status">
         <p>
-          <strong>The import is done.</strong> {n(o.links)} links have their clicks.
+          <strong>The import is done.</strong>{" "}
+          {o.links === 1 ? "1 link has its clicks." : `${n(o.links)} links have their clicks.`}
         </p>
         <p>
           Verify a few links in the <a href="/admin/links">links list</a> and their reports. Then
@@ -1028,14 +1033,19 @@ function DryRunResult(props: {
           <Count label="Issues" value={issueCount} />
         </dl>
         <ul class="import-counts">
-          <li>{n(c.create)} new links</li>
-          <li>{n(c.rename)} new links with a new slug</li>
-          <li>{n(c.match)} links that are already imported</li>
-          <li>{n(c.keep)} slugs that are CLCK links already (kept)</li>
-          <li>{n(c.skip)} links skipped</li>
+          <li>{count(c.create, "new link", "new links")}</li>
+          <li>{count(c.rename, "new link with a new slug", "new links with a new slug")}</li>
           <li>
-            {n(c.logRowsImported)} log rows imported ({n(c.logRowsBots)} of them bots), as daily
-            totals for {n(r.span.days)} days
+            {count(c.match, "link that is already imported", "links that are already imported")}
+          </li>
+          <li>
+            {count(c.keep, "slug that is a CLCK link already", "slugs that are CLCK links already")}{" "}
+            (kept)
+          </li>
+          <li>{count(c.skip, "link skipped", "links skipped")}</li>
+          <li>
+            {count(c.logRowsImported, "log row", "log rows")} imported ({n(c.logRowsBots)} of them
+            bots), as daily totals for {count(r.span.days, "day", "days")}
             {r.span.first ? ` from ${r.span.first} to ${r.span.last}` : ""} (UTC)
           </li>
         </ul>
@@ -1062,7 +1072,7 @@ function DryRunResult(props: {
           {i.reservedSlugs.total > 0 ? (
             <Issue
               level="Conflict"
-              title={`${n(i.reservedSlugs.total)} slugs are reserved paths`}
+              title={`${count(i.reservedSlugs.total, "slug is a reserved path", "slugs are reserved paths")}`}
               detail="For example admin, api, or login. CLCK never uses them as slugs."
               items={i.reservedSlugs.items.map((x) =>
                 x.slug ? `${x.keyword} → ${x.slug}` : x.keyword,
@@ -1081,7 +1091,7 @@ function DryRunResult(props: {
           {i.invalidSlugs.total > 0 ? (
             <Issue
               level="Conflict"
-              title={`${n(i.invalidSlugs.total)} slugs have characters that CLCK does not allow`}
+              title={`${count(i.invalidSlugs.total, "slug has", "slugs have")} characters that CLCK does not allow`}
               detail={REASON_TEXT.invalid_slug}
               items={i.invalidSlugs.items.map((x) =>
                 x.slug ? `${x.keyword} → ${x.slug}` : x.keyword,
@@ -1100,7 +1110,7 @@ function DryRunResult(props: {
           {dry.collisions.length > 0 ? (
             <Issue
               level="Conflict"
-              title={`${n(dry.collisions.length)} slugs collide in lowercase`}
+              title={`${count(dry.collisions.length, "slug collides", "slugs collide")} in lowercase`}
               detail="This domain is not case-sensitive, so Abc and abc are one slug. Choose the keyword that keeps each slug. To import both, make the domain case-sensitive while it has no links (Domains and API)."
             >
               <SkipOrRename
@@ -1115,7 +1125,7 @@ function DryRunResult(props: {
           {i.invalidDestinations.total > 0 ? (
             <Issue
               level="Check"
-              title={`${n(i.invalidDestinations.total)} destinations are not http or https`}
+              title={`${count(i.invalidDestinations.total, "destination is", "destinations are")} not http or https`}
               detail="They are skipped. A CLCK link goes to an http or https URL only."
               items={i.invalidDestinations.items.map((x) => `${x.keyword}: ${x.url}`)}
               more={more(i.invalidDestinations)}
@@ -1124,7 +1134,7 @@ function DryRunResult(props: {
           {i.existing.total > 0 ? (
             <Issue
               level="Check"
-              title={`${n(i.existing.total)} slugs are CLCK links already`}
+              title={`${count(i.existing.total, "slug is a CLCK link", "slugs are CLCK links")} already`}
               detail="The CLCK link stays as it is, and it gets no imported clicks."
               items={i.existing.items.map((x) => `${x.slug}: ${REASON_TEXT[x.reason]}`)}
               more={more(i.existing)}
@@ -1133,7 +1143,7 @@ function DryRunResult(props: {
           {i.counterMismatches.total > 0 ? (
             <Issue
               level="Check"
-              title={`${n(i.counterMismatches.total)} links: the click counter is not the number of log rows`}
+              title={`${count(i.counterMismatches.total, "link", "links")}: the click counter is not the number of log rows`}
               detail="The counter minus the log rows is kept as a starting number, so the all-time clicks stay the same."
               items={i.counterMismatches.items.map(
                 (x) => `${x.keyword}: counter ${n(x.counter)}, log rows ${n(x.logRows)}`,
@@ -1144,7 +1154,7 @@ function DryRunResult(props: {
           {i.orphanKeywords.total > 0 ? (
             <Issue
               level="Info"
-              title={`${n(c.logRowsOrphan)} log rows belong to no link of the dump`}
+              title={`${count(c.logRowsOrphan, "log row belongs", "log rows belong")} to no link of the dump`}
               detail="They are not imported."
               items={i.orphanKeywords.items.map((x) => `${x.keyword}: ${n(x.rows)} rows`)}
               more={more(i.orphanKeywords)}
@@ -1153,7 +1163,7 @@ function DryRunResult(props: {
           {i.duplicates.total > 0 ? (
             <Issue
               level="Info"
-              title={`${n(i.duplicates.total)} keywords are in the dump more than once`}
+              title={`${count(i.duplicates.total, "keyword is", "keywords are")} in the dump more than once`}
               detail="Only the first one is imported."
               items={i.duplicates.items}
               more={more(i.duplicates)}
@@ -1162,7 +1172,7 @@ function DryRunResult(props: {
           {r.problems.total > 0 ? (
             <Issue
               level="Check"
-              title={`${n(r.problems.total)} parts of the dump could not be read`}
+              title={`${count(r.problems.total, "part", "parts")} of the dump could not be read`}
               detail="See the lines in the list."
               items={r.problems.items.map((p) => `Line ${p.line}: ${p.message}`)}
               more={more(r.problems)}
@@ -1171,7 +1181,11 @@ function DryRunResult(props: {
           {r.sequential.reservedWithoutLink && r.sequential.reservedWithoutLink !== "0" ? (
             <Issue
               level="Info"
-              title={`${r.sequential.reservedWithoutLink} YOURLS keywords were deleted in YOURLS`}
+              title={
+                r.sequential.reservedWithoutLink === "1"
+                  ? "1 YOURLS keyword was deleted in YOURLS"
+                  : `${r.sequential.reservedWithoutLink} YOURLS keywords were deleted in YOURLS`
+              }
               detail="CLCK never gives these keywords to a new link, so an old short link never points to a new place."
             />
           ) : null}
@@ -1196,8 +1210,10 @@ function DryRunResult(props: {
         </p>
         {r.time.linksNewerThanFirstClick > 0 ? (
           <p class="note warn">
-            {n(r.time.linksNewerThanFirstClick)} links are newer than their first click. Check the
-            MySQL time zone.
+            {r.time.linksNewerThanFirstClick === 1
+              ? "1 link is newer than its first click."
+              : `${n(r.time.linksNewerThanFirstClick)} links are newer than their first click.`}{" "}
+            Check the MySQL time zone.
           </p>
         ) : null}
         <SampleTable title="Links (timestamp)" samples={r.time.samples.url} />
@@ -1232,7 +1248,8 @@ function DryRunResult(props: {
             </table>
           </div>
           <p class="muted small">
-            {n(mapped.length)} of {n(r.plugins.items.length)} plugins have a match in CLCK.
+            {n(mapped.length)} of {count(r.plugins.items.length, "plugin", "plugins")}{" "}
+            {mapped.length === 1 ? "has" : "have"} a match in CLCK.
           </p>
         </section>
       ) : null}
@@ -1337,8 +1354,10 @@ function CollisionTable(props: {
       </div>
       {rest > 0 ? (
         <p class="muted small">
-          The other {n(rest)} groups keep their first keyword in the dump. The CSV report lists
-          them.
+          {rest === 1
+            ? "The other group keeps its first keyword in the dump."
+            : `The other ${n(rest)} groups keep their first keyword in the dump.`}{" "}
+          The CSV report lists them.
         </p>
       ) : null}
     </div>
