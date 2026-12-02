@@ -237,12 +237,14 @@ describe("the token", () => {
         createdBy: null,
       })
     ).token;
+    const wrong = `${owner.accessToken.slice(0, -1)}${owner.accessToken.endsWith("x") ? "y" : "x"}`;
+    expect(wrong).not.toBe(owner.accessToken);
     for (const [token, label] of [
       [two.accessToken, "another domain"],
       [restGrant.accessToken, "the REST resource"],
       [apiToken, "an API token"],
       [owner.refreshToken, "a refresh token"],
-      [`${owner.accessToken.slice(0, -1)}x`, "a wrong secret"],
+      [wrong, "a wrong secret"],
       ["clck_at_nope", "a broken token"],
     ] as const) {
       const before = await oauthSnapshot();
@@ -501,10 +503,10 @@ describe("what a request that is not counted costs", () => {
   });
 
   it("a refused request writes nothing", async () => {
+    const wrong = `${owner.accessToken.slice(0, -1)}${owner.accessToken.endsWith("y") ? "x" : "y"}`;
+    expect(wrong).not.toBe(owner.accessToken);
     const before = await oauthSnapshot();
-    const { meter } = await metered(modern(1, "tools/list"), {
-      token: `${owner.accessToken.slice(0, -1)}y`,
-    });
+    const { meter } = await metered(modern(1, "tools/list"), { token: wrong });
     expect(meter.rowsWritten).toBe(0);
     expect(await oauthSnapshot()).toBe(before);
   });
