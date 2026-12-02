@@ -72,6 +72,7 @@ export type Blocker =
   | "php_time_zone"
   | "mysql_time_zone"
   | "case_collisions"
+  | "two_databases"
   | "dump_incomplete";
 
 export type ReportProblemCode = DumpProblemCode | "too_many_links" | "too_much_data";
@@ -225,6 +226,8 @@ export const PROBLEM_TEXT: Record<ReportProblemCode, string> = {
     "The dump has no CREATE TABLE for this table and no column list. Make the dump again with mysqldump and its default options.",
   name_too_long: "A table name is longer than 64 characters. The statement was skipped.",
   too_many_rows: "The dump has too many rows. Reading stopped here.",
+  two_databases:
+    "This table is in more than one database of the dump. Its rows in the second database were not read.",
   unexpected_end: "The dump ends inside a statement. The file may be cut off.",
   too_many_links: "The dump has too many links for one import. Reading stopped here.",
   too_much_data: "The click log is too large to read in one import. Reading stopped here.",
@@ -237,6 +240,8 @@ export const BLOCKER_TEXT: Record<Blocker, string> = {
     "Set the MySQL time zone. The dump has SET TIME_ZONE, so the link dates depend on it. Find it with: SELECT @@global.time_zone, @@system_time_zone;",
   case_collisions:
     "Some keywords are the same in lowercase, and this domain is not case-sensitive. Choose which keyword keeps each slug, or make the domain case-sensitive while it has no links.",
+  two_databases:
+    "The dump has the YOURLS tables of more than one database. Make a dump of one database only.",
   dump_incomplete: "The dump could not be read to the end. Fix the file and run the dry run again.",
 };
 

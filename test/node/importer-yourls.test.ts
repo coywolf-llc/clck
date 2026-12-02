@@ -566,6 +566,45 @@ describe("YOURLS importer: links", () => {
     expect(cut.report.problems.items.map((p) => p.code)).toEqual(["unexpected_end"]);
   });
 
+  it("blocks a dump that is cut off right after a row, and a dump with two databases", async () => {
+    const whole = makeDump({
+      url: [["aaa", "https://a.example/", "A", "2024-01-01 00:00:00", "192.0.2.1", 1]],
+    });
+    const cut = await dryRun(
+      input(whole.slice(0, whole.lastIndexOf(";\n/*!40103"))),
+      settings(),
+      context(),
+    );
+    expect(cut.links).toHaveLength(1);
+    expect(cut.report.blockers).toEqual(["dump_incomplete"]);
+    expect(cut.report.problems.items.map((p) => p.code)).toEqual(["unexpected_end"]);
+
+    const two = await dryRun(
+      input(`USE \`one\`;\n${whole}USE \`two\`;\n${whole}`),
+      settings(),
+      context(),
+    );
+    expect(two.report.blockers).toEqual(["two_databases"]);
+    expect(two.report.problems.items.map((p) => p.code)).toContain("two_databases");
+    // The rows of the second database are not read into the first.
+    expect(two.links).toHaveLength(1);
+    await expect(writeImport(two, fakeWriter().writer)).rejects.toBeInstanceOf(ImportBlockedError);
+  });
+
+  it("reads the time zone of a MariaDB dump with the sandbox line", async () => {
+    const dump = `/*!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19\n${makeDump({
+      url: [["aaa", "https://a.example/", "A", "2024-01-01 18:00:00", "192.0.2.1", 1]],
+    })}`;
+    const dry = await dryRun(
+      input(dump),
+      settings({ mysqlTimeZone: "America/Chicago" }),
+      context(),
+    );
+    expect(dry.report.time.dumpTimeZone).toBe("+00:00");
+    expect(dry.report.blockers).toEqual([]);
+    expect(new Date(planned(dry, "aaa").createdAt).toISOString()).toBe("2024-01-01T12:00:00.000Z");
+  });
+
   it("keeps the first 200 problems and counts the others", async () => {
     const broken = Array.from(
       { length: 300 },

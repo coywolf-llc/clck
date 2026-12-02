@@ -233,6 +233,7 @@ export async function dryRun(
   const addProblem = (code: ReportProblemCode, line: number, table: string | null) => {
     problemCount += 1;
     if (code === "too_many_rows" || code === "unexpected_end") incomplete = true;
+    if (code === "two_databases") blockers.add("two_databases");
     if (problems.length < REPORT_LIST_MAX) {
       problems.push({ code, line, table, message: PROBLEM_TEXT[code] });
     }

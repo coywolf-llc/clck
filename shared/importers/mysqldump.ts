@@ -12,8 +12,12 @@
  *   and doubled quotes, `NULL`, numbers, `TRUE` and `FALSE`, hex values (`0x…`, `X'…'`),
  *   bit values (`b'…'`), and character set introducers (`_binary '…'`).
  * - Comments (`-- `, `#`, `/* … *\/`), and `/*! … *\/`, whose text MySQL runs. MariaDB's
- *   `/*M! … *\/` is a comment.
+ *   `/*M! … *\/` is a comment, and so is `/*!999999 … *\/` (the sandbox line at the top of a
+ *   MariaDB dump, which no server runs).
  * - `SET TIME_ZONE = …`, because it changes what a `TIMESTAMP` value in the dump means.
+ * - `USE` and names with a database in front (`db`.`table`). A table that is read may be in
+ *   one database only: in a second database, its rows are not read and a `two_databases`
+ *   problem is given, so two tables with the same name are never read as one.
  *
  * Privacy: the caller names the columns to read for each table, and the columns to skip
  * (the IP columns). The reader moves over every other value and does not copy it into a
@@ -75,6 +79,7 @@ export type DumpProblemCode =
   | "columns_unknown"
   | "name_too_long"
   | "too_many_rows"
+  | "two_databases"
   | "unexpected_end";
 
 export type DumpEvent =
@@ -240,16 +245,22 @@ function readName(text: string, pos: number): { name: string; end: number } | nu
   return m ? { name: m[0], end: pos + m[0].length } : null;
 }
 
-/** A name that may have a database in front (`db`.`table`). The last part is the name. */
-function readQualifiedName(text: string, pos: number): { name: string; end: number } | null {
-  let part = readName(text, pos);
+/**
+ * A name that may have a database in front (`db`.`table`). The last part is the name, and
+ * `database` is the part in front of it, or null.
+ */
+function readQualifiedName(
+  text: string,
+  pos: number,
+): { name: string; end: number; database: string | null } | null {
+  const part = readName(text, pos);
   if (!part) return null;
   const dot = /^\s*\.\s*/.exec(text.slice(part.end, part.end + 8));
   if (dot) {
     const next = readName(text, part.end + dot[0].length);
-    if (next) part = next;
+    if (next) return { ...next, database: part.name };
   }
-  return part;
+  return { ...part, database: null };
 }
 
 /** The column names of a list such as `(`a`, `b`)`, in lowercase, or null. */
@@ -295,6 +306,13 @@ function splitTopLevel(text: string): string[] {
 
 /** The table and its columns from a `CREATE TABLE` statement, or null. */
 export function parseCreateTable(sql: string): { table: string; columns: string[] } | null {
+  const parsed = parseCreate(sql);
+  return parsed ? { table: parsed.table, columns: parsed.columns } : null;
+}
+
+function parseCreate(
+  sql: string,
+): { table: string; columns: string[]; database: string | null } | null {
   const head =
     /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?/i.exec(
       sql,
@@ -337,7 +355,7 @@ export function parseCreateTable(sql: string): { table: string; columns: string[
     if (!col) return null;
     columns.push(col.name.toLowerCase());
   }
-  return columns.length > 0 ? { table: name.name, columns } : null;
+  return columns.length > 0 ? { table: name.name, columns, database: name.database } : null;
 }
 
 /** The value of `SET TIME_ZONE = …`, or undefined when the statement is not one. */
@@ -357,7 +375,7 @@ const INSERT_HEAD =
 /** The table and the column list of an INSERT head (the text before VALUES), or null. */
 export function parseInsertHead(
   head: string,
-): { table: string; columns: string[] | null; tooLong: boolean } | null {
+): { table: string; columns: string[] | null; tooLong: boolean; database: string | null } | null {
   const m = INSERT_HEAD.exec(head);
   if (!m) return null;
   const name = readQualifiedName(head, m[0].length);
@@ -370,7 +388,12 @@ export function parseInsertHead(
     columns = readNameList(tail[1]);
     if (!columns) return null;
   }
-  return { table: name.name, columns, tooLong: name.name.length > NAME_MAX };
+  return {
+    table: name.name,
+    columns,
+    tooLong: name.name.length > NAME_MAX,
+    database: name.database,
+  };
 }
 
 export class DumpReader {
@@ -378,6 +401,11 @@ export class DumpReader {
   private readonly limits: DumpLimits;
   private readonly emit: (event: DumpEvent) => void;
   private readonly created = new Map<string, string[]>();
+  /** The database of the last `USE`. '' before the first one. */
+  private database = "";
+  /** The database in which each table that is read was seen first. */
+  private readonly databaseOf = new Map<string, string>();
+  private readonly twoReported = new Set<string>();
 
   private carry = "";
   private mode = TOP;
@@ -460,8 +488,9 @@ export class DumpReader {
         else this.problem("unexpected_end", this.stmtLine);
         break;
       case VALUES:
-        // Every row before the missing `;` was given out already.
-        if (this.vs !== AFTER_TUPLE) this.problem("unexpected_end", this.rowLine || this.stmtLine);
+        // mysqldump ends every INSERT with `;`. Without it, the file is cut off, also when it
+        // ends right after a row: more rows may be missing.
+        this.problem("unexpected_end", this.rowLine || this.stmtLine);
         break;
       default:
         this.problem("unexpected_end", this.stmtLine || this.line);
@@ -472,6 +501,28 @@ export class DumpReader {
 
   private problem(code: DumpProblemCode, line: number): void {
     this.emit({ type: "problem", code, line, table: this.spec ? this.table : null });
+  }
+
+  /**
+   * False when a table that is read was seen in another database before. The problem is
+   * given one time for each table. A name without a database, before the first `USE`, is in
+   * a database that the dump does not name: it fits any one database.
+   */
+  private oneDatabase(table: string, database: string | null, line: number): boolean {
+    if (!this.specs.has(table)) return true;
+    const now = database ?? this.database;
+    if (now === "") return true;
+    const first = this.databaseOf.get(table);
+    if (first === undefined) {
+      this.databaseOf.set(table, now);
+      return true;
+    }
+    if (first === now) return true;
+    if (!this.twoReported.has(table)) {
+      this.twoReported.add(table);
+      this.emit({ type: "problem", code: "two_databases", line, table });
+    }
+    return false;
   }
 
   /** Counts one character that was read. */
@@ -630,6 +681,13 @@ export class DumpReader {
         while (j < n && j < i + 9 && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) j++;
         if (j === n && !final && j < i + 9) return -1;
         for (let k = i; k < j; k++) this.count(text.charCodeAt(k));
+        if (j === i + 9 && text.slice(i + 3, j) === "999999") {
+          // No server has this version, so no server runs the text: a comment. MariaDB starts
+          // a dump with `/*!999999\- enable the sandbox mode *\/`, which has no `;`.
+          this.commentReturn = back;
+          this.mode = BLOCK_COMMENT;
+          return j - i;
+        }
         this.execDepth += 1;
         return j - i;
       }
@@ -718,7 +776,7 @@ export class DumpReader {
       word === "CREATE" &&
       /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+)?TABLE\b/i.test(sql)
     ) {
-      const table = parseCreateTable(sql);
+      const table = parseCreate(sql);
       if (!table) {
         this.problem("syntax", this.stmtLine);
         return;
@@ -727,6 +785,7 @@ export class DumpReader {
         this.problem("name_too_long", this.stmtLine);
         return;
       }
+      if (!this.oneDatabase(table.table, table.database, this.stmtLine)) return;
       this.created.set(table.table, table.columns);
       this.emit({
         type: "create",
@@ -737,6 +796,10 @@ export class DumpReader {
     } else if (word === "SET") {
       const zone = parseSetTimeZone(sql);
       if (zone !== undefined) this.emit({ type: "time_zone", value: zone, line: this.stmtLine });
+    } else if (word === "USE") {
+      const head = /^\s*USE\s+/i.exec(sql);
+      const name = head ? readName(sql, head[0].length) : null;
+      if (name) this.database = name.name;
     } else if (word === "INSERT" || word === "REPLACE") {
       // An INSERT without VALUES (for example INSERT … SELECT) is not a dump row.
       this.problem("syntax", this.stmtLine);
@@ -766,6 +829,8 @@ export class DumpReader {
       this.problem("name_too_long", this.stmtLine);
       return;
     }
+    // A second database with a table of the same name: its rows are not read.
+    if (!this.oneDatabase(head.table, head.database, this.stmtLine)) return;
     this.emit({ type: "insert", table: head.table, line: this.stmtLine });
     const spec = this.specs.get(head.table);
     if (!spec) return;

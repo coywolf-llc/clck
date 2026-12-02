@@ -297,6 +297,69 @@ INSERT INTO notes VALUES (4,'d','192.0.2.4',NULL);`;
     ]);
   });
 
+  it("reports a dump that ends inside VALUES, also right after a row", () => {
+    const create = "CREATE TABLE `notes` (`id` int, `ip` text, `body` text);\n";
+    const afterRow = read([
+      `${create}INSERT INTO \`notes\` VALUES (1,'192.0.2.1','x'),(2,'192.0.2.2','y')`,
+    ]);
+    // The rows before the cut are given out, and the cut is reported.
+    expect(rows(afterRow)).toHaveLength(2);
+    expect(problems(afterRow)).toEqual(["2:unexpected_end"]);
+    const afterComma = read([`${create}INSERT INTO \`notes\` VALUES (1,'192.0.2.1','x'),`]);
+    expect(problems(afterComma)).toEqual(["2:unexpected_end"]);
+    // A complete statement is not a cut, with or without a last line end.
+    for (const end of [";", ";\n", "; -- done"]) {
+      expect(
+        problems(read([`${create}INSERT INTO \`notes\` VALUES (1,'192.0.2.1','x')${end}`])),
+      ).toEqual([]);
+    }
+  });
+
+  it("treats the MariaDB sandbox line as a comment, so the next statement is read", () => {
+    const head = "/*!999999\\- enable the sandbox mode */ \n-- MariaDB dump 10.19\n";
+    const body =
+      "/*!40103 SET TIME_ZONE='+00:00' */;\nCREATE TABLE `notes` (`id` int, `ip` text, `body` text);\nINSERT INTO `notes` VALUES (1,'192.0.2.1','x');\n";
+    for (const start of [head, head.replace("/*!", "/*M!")]) {
+      const text = start + body;
+      const whole = read([text]);
+      expect(whole.filter((e) => e.type === "time_zone")).toEqual([
+        { type: "time_zone", value: "+00:00", line: 3 },
+      ]);
+      expect(rows(whole)).toEqual([{ id: "1", body: "x" }]);
+      expect(problems(whole)).toEqual([]);
+      // The same events for one character at a time.
+      expect(read([...text])).toEqual(whole);
+    }
+    // Another version number still runs its text.
+    expect(read(["/*!99999 SET TIME_ZONE='+01:00' */;"]).map((e) => e.type)).toEqual(["time_zone"]);
+  });
+
+  it("refuses a table that is in two databases of one dump", () => {
+    const create = "CREATE TABLE `notes` (`id` int, `ip` text, `body` text);\n";
+    const two =
+      `USE \`one\`;\n${create}INSERT INTO \`notes\` VALUES (1,'192.0.2.1','x');\n` +
+      "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `two`;\nUSE `two`;\n" +
+      "CREATE TABLE `notes` (`body` text, `id` int, `ip` text);\nINSERT INTO `notes` VALUES ('192.0.2.9',2,'y');\n";
+    const events = read([two]);
+    // No row of the second database is given out, and no value of it is read.
+    expect(rows(events)).toEqual([{ id: "1", body: "x" }]);
+    expect(problems(events)).toEqual(["6:two_databases"]);
+    expect(JSON.stringify(events)).not.toContain("192.0.2.");
+    expect(read([...two])).toEqual(events);
+    // A name with a database in front counts too.
+    const qualified = read([
+      `USE \`one\`;\n${create}INSERT INTO \`notes\` VALUES (1,'192.0.2.1','x');\nINSERT INTO \`other\`.\`notes\` VALUES (2,'192.0.2.2','y');\n`,
+    ]);
+    expect(rows(qualified)).toEqual([{ id: "1", body: "x" }]);
+    expect(problems(qualified)).toEqual(["4:two_databases"]);
+    // One database, named or not, and other tables in other databases, are fine.
+    const one = read([
+      `USE \`one\`;\n${create}INSERT INTO \`notes\` VALUES (1,'192.0.2.1','x');\nINSERT INTO \`one\`.\`notes\` VALUES (2,'192.0.2.2','y');\nUSE \`two\`;\nCREATE TABLE \`pages\` (\`id\` int);\nINSERT INTO \`pages\` VALUES (1);\n`,
+    ]);
+    expect(rows(one)).toHaveLength(2);
+    expect(problems(one)).toEqual([]);
+  });
+
   it("reads the columns of a CREATE TABLE", () => {
     expect(
       parseCreateTable(
