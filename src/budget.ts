@@ -357,9 +357,9 @@ export function jobWebhookRounds(config: Pick<Config, "d1WriteBudget">): number 
  * shim, the CPU time inside SQLite taken out, a stand-in `fetch`, Node.js's own Web Crypto
  * loaded before the run because the Workers runtime has it in C++, 5,200 links, 10 domains
  * with a Fathom site and an event). As the first work of a new process, the whole run took
- * about 4.2 ms on a normal day and 5.5 ms when every Fathom answer was as long as the run reads
+ * about 4.3 ms on a normal day and 5.6 ms when every Fathom answer was as long as the run reads
  * (4.1 ms and 5.2 ms as one esbuild bundle, as Wrangler builds it); with the earlier shares (20
- * Fathom calls, 384 KB, 150 hashes) it took 5.9 ms and 8.4 ms. Warm, it takes about 1 ms. Most
+ * Fathom calls, 384 KB, 150 hashes) it took 6.0 ms and 8.4 ms. Warm, it takes about 1 ms. Most
  * of a cold run is the first run of the code of each step, which no share changes: with every
  * share at its smallest (4 health requests, 30 hashes, 2 Fathom calls) it still took 3.5 ms.
  * About 0.35 ms of each cold number is Node.js's first `Date` call (its time zone data).

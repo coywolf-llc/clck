@@ -108,6 +108,7 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 4. Run `npm run deploy`. It applies new D1 migrations before it deploys. It prints a line that starts with `Daily limits:`. Show that line to the user, with any `WARNING` line.
 5. Run `curl -sI https://<primary domain>/_health`. It must return `200`.
 6. If this update is the first one with webhooks (the deploy applied the migration `0009_webhooks.sql`), tell the user to run both parts of "Check after a deploy" in the "Webhooks" section of `docs/setup.md` one time, before they add a webhook of their own. Part A makes and deletes two DNS records with the setup token. Part B needs a receiver of the user that shows request headers, and checks that no webhook request has the user's IP address. The user runs both. Do not run them for the user, and do not say that either was checked.
+7. If this update is the first one with link checks (the deploy applied `0011_link_rules.sql` to `0015_safety_valid_until.sql`), tell the user about "Checks after the first update with link checks" in the "Update" section of `docs/setup.md`: both Cron Triggers, health checks and private addresses, Safe Browsing (only with a key), Fathom (only with a token), and the password form in Safari and Firefox. Most of them need a day of runs. The user runs them. Do not say that any was checked. Tell the user that `LINK_HEALTH` is `on` by default, and that `npm run cf -- vars set LINK_HEALTH off` stops every request to a link destination.
 
 ## Add a domain
 

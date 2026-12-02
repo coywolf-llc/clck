@@ -1150,3 +1150,123 @@ Nothing was deployed, and nothing will be: no task waits for a result from a dep
 - **`Intl.DisplayNames` for region names** in the browsers that the admin supports. Task 6 checks it. The field also takes a typed code.
 - **The Phase 3 code.** It was read at `893246a` and again at `4bae5b7`, during its final check, with changes to five docs files that were not committed and without its report. Task 1 reads the merged code again.
 - **What the Coywolf Pack plugin does with `fathom` in the stats.** The plan follows the mockup.
+
+## Phase 4 report
+
+Written at the end of Task 15, on 2026-12-02. Branch `phase-4`, 14 task commits, three fix commits, and the commit of Task 15, on top of `12f70c3` (the approved plan).
+
+What was built:
+
+- Schema (Task 1, and Task 15): migrations `0011` to `0014` as in section 2 of this plan, and `0015_safety_valid_until.sql` (Task 15, below). No released migration changed. The Phase 3 carry-over: the partial index `links_channel` for the channel filters.
+- Link rules (Tasks 2, 3, 4, 6): `expires_at`, `max_clicks` with `counted_clicks` (Q100, Q101), the link password with the reservation, the lock, and the `__Host-clck_links` grants (Q102 to Q105), the preview page and the `~` after the slug (Q106), path passthrough (Q107), and 307 and 308 in the admin. A limited link fails closed on a day when clicks are stopped, and gives the not-found behavior to `HEAD` and to bots (Q127). The "Redirect rules" card of the link form, with the lock state and "Unlock now".
+- Targeting (Tasks 5, 6): up to 10 rules by country and device and one A/B split of 2 to 4 variants (Q108). The bucket is an HMAC in memory over the UTC day, the address (from `readVisitor()` only), the user agent, and the link ID; random without `UNIQUE_VISITORS` (Q109). `variant` in the click, the rollup, the reports, and the CSV. A click with a variant or on a limited link weighs 2 (Q110). The redirect is still one query: 2 rows read, 3 for a limited link.
+- The checks run (Task 7): a second Cron Trigger (`47 6 * * *`, Q99), one sender for every request to another host (`src/outbound/fetch.ts`), `LINK_HEALTH` (Q128), `checks_status`, the halved shares after a run with no end, and the owner's warnings.
+- Link health (Tasks 8, 10): the health step (Q111, Q112), "Check on the next run" (Q113), the `health` filter, "N broken destinations", and the badges of the stored result.
+- Safe Browsing (Tasks 9, 10): v5 `hashes.search` with hash prefixes only and the key in a header (Q114), the check before a create or a change (Q115), the safety step of the checks run, the warning page and the "not checked yet" page (Q116), the "Flagged" filter, and the red warnings with "Advisory provided by Google".
+- Fathom (Tasks 11, 12): the pull (Q118 to Q121, Q129), the site and event lists for the owner, the funnel, the Fathom cards, "Conversions" in the channel links card, `fathom` in both APIs and the CSV.
+- Link-in-bio page (Tasks 13, 14): one page for each domain (Q122, Q123), the root mode `bio`, the admin routes (Q124), and the editor at `/admin/bio`.
+- Task 15: the three fixes below, the manual check, the docs, and this report.
+
+Fix commits of Task 15 (the lead's follow-ups):
+
+| Commit | What it does |
+|---|---|
+| `8ef1e83` | Lowers the Free-value shares of the checks run for a cold isolate: 6 Fathom calls and 96 KB of answers (was 20 and 384 KB), 40 Safe Browsing hashes (was 150). Health stays at 20 requests. The Paid values do not change. |
+| `6e20e7f` | Google's usage rule: a Safe Browsing warning is shown only while the answer's `cache_duration` is valid. The reader reads `cache_duration` (protobuf and JSON, cut to one day; none, negative, or broken counts as 0). Migration `0015` adds `links.safety_valid_until`, set by the checks run for a match and copied to new channel links. After it, a flagged link gets the neutral "This link was not checked recently." page with no word of Google, until it is checked again. Flagged links are first in the safety step. The link answer and the OpenAPI have `safety.valid_until`. |
+| `6bc36d2` | A bio save checks only the URLs that are new or changed compared with the stored items. |
+
+Not built in Phase 4:
+
+- An owner override of a Safe Browsing match (Q115, option C), and Google's Web Risk API for commercial installs (Q117, option B).
+- The page title from the destination and the slug styles of `Create.dc.html`, a "Link health" screen (Q126, option B), "Restore" in the destination history (Q53), a split inside a targeting rule (Q108, option C), and images, colors, or more than one page for the link-in-bio page (Q122).
+- A health check of the destinations of rules and variants (Safe Browsing checks them).
+
+Test results:
+
+- 1,894 tests in 79 files (Phase 4 started with 1,219 in 60, counted at `12f70c3`). `npm run typecheck` and `npm run lint` pass.
+- The whole suite ran 3 times in a row at the end of Task 15: 1,894 passed each time (8.5 to 9.5 seconds). No test was flaky in these runs, or in the runs of the three fix commits.
+
+CPU time (Task 15, the lead's follow-ups). Measured as in Tasks 8, 9, and 12: Node.js 26.13.1 on this computer, a `node:sqlite` D1 shim with the CPU time inside SQLite subtracted, a stand-in `fetch`, Node.js's own Web Crypto loaded before the measure (the Workers runtime has it in C++), 5,200 links, 10 domains with a Fathom site and an event. "Cold" is the first run of a new process (the usual case for a run once a day), the median of 4 to 7 processes. The harness was the Vitest file of Task 12 in a temporary copy; the same code as one esbuild bundle (as Wrangler builds it) gave about 0.2 to 0.4 ms less. The old and the new shares were measured back to back:
+
+| Checks run, Free values | Old shares (20 calls, 384 KB, 150 hashes, 20 requests) | New shares (6 calls, 96 KB, 40 hashes, 20 requests) |
+|---|---|---|
+| Normal day (each answer 20 rows), cold | 6.0 ms | 4.3 ms (bundle 4.1) |
+| Worst case (every answer 1,000 rows of short text), cold | 8.4 ms | 5.6 ms (bundle 5.2) |
+| Every answer 1,000 rows of 100-character text, cold | 7.2 ms | 3.8 to 4.0 ms (such an answer is longer than 96 KB, so it is not read: code `large`) |
+| Without Fathom, cold | 3.8 ms (Task 12) | 2.7 to 2.9 ms |
+| Normal day, warm | 1.8 to 2.0 ms | 0.9 to 1.1 ms |
+
+- Most of a cold run is the first run of the code of each step, which no share changes: with every share at its smallest (4 health requests, 30 hashes, 2 Fathom calls) the run still took 3.5 ms. Per unit, in the cold run: about 0.014 ms for a health request, 0.012 ms for a hash, 0.05 ms for a Fathom call of a normal day, and 0.008 ms for each KB of a Fathom answer. About 0.35 ms of each cold number is Node.js's first `Date` call (its time zone data), and about 3 ms more (taken out, as in the earlier tasks) is Node.js's first Web Crypto call.
+- The lead's targets were "at most about 4 ms (normal) and 5 ms (worst)". The new shares give 4.3 and 5.6 ms in the Vitest harness and 4.1 and 5.2 ms as a bundle. Going lower costs function: 30 hashes and 4 Fathom calls save about 0.2 ms on a normal day; a byte share of 64 KB saves about 0.6 ms in the worst case but refuses every answer of 1,000 rows (about 85 KB with short texts) as `large` on the Free values. Open question 1.
+- The Free health share stays at 20 (the plan allowed 40 "if it fits"): 40 adds 0.1 to 0.3 ms to the cold run, and that time serves Safe Browsing better.
+- A bio save with 50 URL items and a key (Free values, cold): 5.0 to 5.3 ms with URLs of one host and a short path, 9.6 to 10.2 ms with long hosts and paths (30 hashes each), before `6bc36d2`. After it: a save that keeps its URLs checks none (0.2 ms), one with 1 new URL takes about 1 ms, and one with 5 new long URLs about 2.1 ms. A first save of 50 new URLs costs the same as before (open question 3).
+- The redirect rules (`resolve()`) of a link with 15 KB of targeting (10 rules of 50 countries, a split of 3), path passthrough, a limit, and an expiry, when no rule matches and the split decides: 0.017 ms warm (0.09 to 0.11 ms at the 99th percentile), 0.28 ms cold. The A/B HMAC adds about 0.01 ms (plan, section 6).
+
+Manual check in `npm run dev` with `localhost` and `two.localhost` (Task 15). A new local D1 in the scratch folder (`--persist-to`), migrations `0001` to `0015`, a local-only test owner and a session signed by the local `SESSION_SECRET`, 13 test links whose destinations use the reserved `.example` names (so no health check could send a request), and a Safe Browsing key that the sender refuses to send (a character that is not visible ASCII). No request went to Google, Fathom, or a destination. After the check, the dev server was stopped, the session and grant cookies were expired in the browser pane, and the local database was deleted.
+
+| Checked | Result |
+|---|---|
+| Expiry | An expired link `404`, a link that expires tomorrow `301`. |
+| Click limit | A limit of 2: two `301`, then `404`. A `HEAD` and a bot user agent on a limited link: `404`, nothing counted. Fail closed: with today's `click_rows` past the limit, a limited link `404` and a link without a limit `301`; after the restore, `301` again. `counted_clicks` counted only the redirected `GET`s. |
+| Password form | `401` with `FORM_CSP`, `no-store`, `noindex`, `<form method="post">` without `action`, no part of the request (a query with `"><b>`) and no destination in the page. `POST` with a wrong type `415`; without `Origin`, with another `Origin`, and with `Sec-Fetch-Site: cross-site` `403`. Wrong passwords: `401`, and the reservation rule refuses checks within a minute (`429`, `Retry-After: 60`). The fifth wrong password in a row locks: a correct one then gets `429` with `Retry-After: 900`, and the admin shows `locked_until` and `fails: 5`. A grant still passes while the form is locked. "Unlock now" (`POST …/unlock`) clears the lock, and the correct password then gets `200` with `no-store`, the grant cookie (`__Host-clck_links; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400`), "Continue" and the refresh to `/pw/a/b?q=1`. A `GET` with the grant `301`, without it `401`. In the browser pane (Chromium), typed with the keyboard: the answer went on through the refresh to the destination (`POST 200`, then `GET 301`). |
+| Preview and `~` | A link with `preview`: `200`, `PAGE_CSP`, the final URL with its UTM values escaped as text and as the one link. `/plain~` gives the preview page, `/plain~/x` too, `/nope~` `404`, and `/login~` and `/admin~` are not looked up as links (`404`). |
+| Path passthrough | `/gh`, `/gh/`, `/gh/clck/issues`, `/gh/clck/`, `/gh/a%20b`, and `/gh/clck?x=1` gave the rows of the table of Task 3. `/gh//evil.example/x`, `/gh/a//b`, `/gh/a%2fb`, `/gh/a%2Fb`, `/gh/a%5cb`, `/gh/%252e%252e/x`, `/gh/a%252fb`, and `/gh/%zz` gave `404`. A rest on a link without path passthrough is ignored. |
+| Targeting and the A/B split | A mobile user agent got the destination of its rule (`r:mob`). 40 desktop visitors: 24 and 16 over a 50/50 split; one visitor got the same variant 5 times. The clicks have `variant`, and `clicks` has no column for an address. `GET …/stats` has `variants` with the clicks of each. |
+| "Check on the next run" and both runs | The route answered `{"queued":true,"health":true,"safety":true}`. `/__scheduled?cron=47+6+*+*+*` wrote `checks_status` with a start and an end, the shares 20 and 40, the steps `fathom: off`, `safety: auth` (the key was not sent), `health: ok`, and every link `unknown` with the reason `not_public` (no request). `48 6 * * *` started nothing. `17 6 * * *` wrote `cron_status` with every step `ok`. The links screen showed the owner's warning for the failed Safe Browsing step. |
+| Safe Browsing pages | A flagged link with a valid answer: the warning page with Google's line. A flagged link whose answer ended: the neutral "This link was not checked recently." page, with no word of Google. A link `pending` for 25 hours: "This link was not checked yet." A link made with the refused key is `pending`. |
+| Fathom without a token | `GET /admin/api/fathom/sites` `409` with the command `npm run cf -- secrets set FATHOM_API_TOKEN`, which Domains and API shows too. The reports have `fathom: null`. |
+| Bio page and its root | `two.localhost/` shows the published page: `public, max-age=60`, `PAGE_CSP`, no cookie, no `noindex`, the title, the text, and the labels escaped (`Two &amp; &lt;friends&gt;`), the URL item with `rel="noopener"`, and the item of a deleted link left out. `POST /` `405`. The root of `localhost` (no page) `404`. `/two-link` of the page `301`. `/login` on `two.localhost` `302` to the primary domain. |
+| Keyboard only | The targeting editor: "Add targeting rule" moves the focus to the new rule's country field; "Move up" keeps the focus on the moved button (3 px ring, `:focus-visible`) and says "Moved rule … to position 1 of 2." in the status region. The bio editor: "Move down" keeps the focus on the moved item, with "Moved … to position 2 of 3."; the first "Move up" and the last "Move down" are off. The password form: the field has the focus on load, Tab reaches "Continue", Enter sends. |
+| Contrast (computed from the rendered colors) | No text under 4.5:1 on Links (with the flagged warning and the filters), the link form of a link with targeting and of a flagged link, new link, link analytics, Domains and API, the bio editor, the password form, the preview page, the warning page, the two "not checked" pages, and the bio page (lowest on the bio page 6.4:1). |
+| 375 px | No page wider than the screen on any of the screens and pages above. Wide tables scroll inside their own box. |
+
+Not checked by hand: the password form in Safari and Firefox (only Chromium is in the browser pane; an owner check in `docs/setup.md`), a screen reader, the native select menus with the keyboard, the dark theme of the public pages, a health check of a real destination, a real Google or Fathom answer, and anything on Cloudflare's servers.
+
+`npm run deploy` for an install with Phase 3 in production, read step by step:
+
+1. `check-config.mjs`: stops when `triggers.crons` does not have both `17 6 * * *` and `47 6 * * *` (Task 7), and when the compatibility flag is missing (Phase 3). `LINK_HEALTH` is checked when it is set, and a missing value is `on`.
+2. `sync-routes.mjs`: no change.
+3. `npm run build`.
+4. `db:migrate:remote`: `0011` to `0015` apply before the deploy. They add 15 columns to `links`, 1 to `clicks`, 1 to `domains`, the tables `fathom_daily`, `bio_pages`, and `bio_items`, and three partial indexes (each reads every link one time). No row of `links` or `clicks` is rewritten. A failed migration stops the deploy (`&&`).
+5. `wrangler deploy`: the new code and both Cron Triggers. An account with 5 Cron Triggers in its other Workers cannot deploy (R64); Cloudflare's message names the limit.
+
+Between steps 4 and 5 the Phase 3 Worker runs on the new schema. Its `INSERT` statements name their columns, so a link that it makes gets `counted_clicks`, `password_fails`, `password_pending`, and `health_fails` `0`, and NULL in every other new column: no limit, no targeting, no lock, never checked, no Safe Browsing result (it redirects as before). Its clicks have `variant` NULL. `npm install` adds no package. `docs/setup.md` ("Update") and the deploy skill say what to check after the first update.
+
+Decisions made during the build (lead, under the owner's standing instruction):
+
+1. Task 4: link password attempts stop at the budget minus the 5,000-row admin reserve, where clicks stop (more secure than the plan's full budget). Task 6: the Free-plan CPU note at the password field, and `freePlanValues` in `/me`.
+2. Task 5: a bot gets a random variant (the plan gave it the first one).
+3. Task 7: the one sender also writes the Workers address into `X-Real-IP`, as the webhook sender does, because the same sender serves the Safe Browsing check and the Fathom lists inside a user's request, and a destination can be in the Worker's own zone. `test/node/ip-headers.test.ts` allows exactly the two constant writes.
+4. Task 9: at most 250 hash prefixes in one request (the API takes 1,000 in a `GET`), so a URL stays near 5 KB. Channel links copy the result of their main link, so "Add channel" sends nothing.
+5. Task 11: no fourth Fathom path (`/v1/token`): a "Read some sites" token uses the typed site ID. The Free values got a byte share of the Fathom answers.
+6. Task 13: a failed Safe Browsing check refuses a bio save (`503 safety_unavailable`), because a bio item has no pending state.
+7. Task 15: the shares of the checks run, Google's usage rule for warnings (migration `0015`, the neutral page, flagged links first), and the bio save that checks only new and changed URLs (the fix commits above). The Free health share stays at 20. Without a key there is still no Safe Browsing page (the plan's rule).
+
+Deviations from the plan:
+
+- Task 1: the condition of `links_channel` is `channel > ''`, not `IS NOT NULL`: with `IS NOT NULL`, SQLite also chose it for the group statements and read every channel link of the domain.
+- Task 3: until Task 4, a link with a password failed closed.
+- Task 9: 250 prefixes in a request (decision 4). A JSON reader guards the protobuf reader, in case the service answers JSON.
+- Task 13: a bio save of 50 items counts 204 rows (the plan said 201): the audit row has an index row, and the usage row counts too.
+- Task 15: the plan's Free shares of the checks run (20 Fathom calls, 150 hashes) are now 6 calls with a 96 KB byte share and 40 hashes. The plan's flag rule (Q116: a flagged link gets the warning page) now has a time limit, Google's: after it, the neutral page. The safety step takes flagged links before pending ones. A bio save no longer checks the URLs that it keeps.
+- Task 15 changed `docs/spec.md` to match the approved answers and the built app: section 3 (two Cron Triggers, Q99), section 4 (`LINK_HEALTH`, Q128; the plan values; who checks the write budget; the weight of a click; the Fathom token and Google's terms), section 5 (`~` and `POST` on a slug), section 6 (every new column, `fathom_daily`, `bio_pages`, `bio_items`, the settings keys, the partial indexes), section 7 (the `bio` root and the 404 suggestions), section 8 (the redirect rules: the `~` after the slug, Q106; the not-found cases with the fail-closed limit, Q127; the password form, Q102 to Q105; targeting and the split, Q108; path passthrough, Q107; the three Safe Browsing pages, Q116; the counter, Q100), section 9 (the A/B bucket, Q109; the outbound rules; Safe Browsing and its time limit; the password lock), section 11 (the new fields, filters, and checks), section 12 (the new admin screens and cards, Q126), section 13 (the main run and the checks run), section 14 (the variants and the Fathom funnel, Q118 to Q120), and section 16 (Phase 4 built). `AGENTS.md`: rules for Safe Browsing, Fathom, and the server-made pages.
+
+What needs the owner after a deploy (`docs/setup.md`, "Update", "Checks after the first update with link checks", with exact commands; none of them was done in this phase):
+
+1. **The cron text.** On the day after the deploy, both `cron_status` and `checks_status` have a start and an end after the deploy. The Worker starts a run only for the exact texts `17 6 * * *` and `47 6 * * *`; if production sends another text, both runs stop and the admin warns.
+2. **R33 for health checks.** Two links to names that point to `10.0.0.1` and `127.0.0.1` must end `failing` with `network` or `timeout`, never with an HTTP status.
+3. **The Safe Browsing header and format** (only with a key). A new link to Google's test page must be refused. That shows that Google takes the key in `X-Goog-Api-Key` and that the reader reads the answer (the field numbers of the `.proto` file). If the link is saved, `steps.safety` says `auth` (the header) or `error` (the format).
+4. **The Fathom details** (only with a token and a site). `fathom_state` of each domain with `"code":"ok"` and yesterday's day, and the visits of one day equal to Fathom's (in UTC). `event_error` means that Fathom does not group an event by campaign and source. Also not verified: the day field of an answer, `timezone=UTC`, the text of the numbers, and what `GET /v1/sites` answers to a "Read some sites" token.
+5. **The password form in Safari and Firefox** goes on to the destination after "Password correct".
+6. **Q117, an owner decision for `clck.io`.** Google says that the Safe Browsing API is for non-commercial use only. Decide whether `clck.io` is a non-commercial install before you set `SAFE_BROWSING_API_KEY`. Without the key, no Safe Browsing request is made and no link gets a Safe Browsing page.
+
+Open questions for Phase 5:
+
+1. **The CPU targets of the checks run.** The new Free shares give 4.3 ms (normal) and 5.6 ms (worst) cold in the Vitest harness, a little over the lead's "about 4 and 5". Lower shares (30 hashes, 4 Fathom calls, 64 KB) reach about 4.1 and 5.0 ms, at the costs above. CPU time on Cloudflare's servers is still not measured.
+2. **Google's rule in the admin.** The public pages follow the time limit of Google's answer. The admin still shows a flagged link with "may be unsafe", the threat, and "Advisory provided by Google" after the answer ended (it says what visitors see). Google's rule speaks of every warning. Options: keep it (it is the owner's record of the last check, with its time), or show a neutral "matched at the last check" there too.
+3. **How long Google's answers are valid.** Not verified without a key. If v5 answers with a match are valid for minutes only, the warning page is shown for minutes after each daily check, and the neutral page the rest of the day. Flagged links are checked again in every run, so with 40 hashes a few flagged links can use the whole share and leave `pending` links waiting (R76 grows).
+4. **A first bio save of many new URLs** still costs 5 to 10 ms on the Free plan. Options: a limit of new URLs in one save with the Free values, or URL items with a pending state that the checks run checks. URLs that a page kept from before the key was set are never checked.
+5. **The password check on the Free plan** (R54): not measured on Cloudflare. A check that Cloudflare ends is never a wrong password, and the form says so on the Free values.
+6. **The `requests` count** of `checks_status` counts a Safe Browsing request that the sender refused to send (a key that is not visible ASCII). Small, but it reads as a sent request.
+7. **The read counter** of the bio page and other public reads (R65, from Phase 2).
+8. **Still not verified** (section 6, "Not verified"): production D1 row counts, the sub-select of the lookup on production D1, `request.cf.country` in production, how Cloudflare counts a `redirect: "manual"` answer toward the 50 requests, and what the Coywolf Pack plugin does with `fathom`.

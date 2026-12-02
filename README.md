@@ -24,7 +24,7 @@ You install it in your own Cloudflare account. Your links and click data stay in
 
 ## Status
 
-CLCK is built in phases. Phases 1, 2, and 3 of 5 are done, and Phase 4 is in progress. Built:
+CLCK is built in phases. Phases 1, 2, 3, and 4 of 5 are done. Built:
 
 - Short links on one or more domains, with each domain's root and not-found settings.
 - Passkey sign-in, authenticator-app codes, recovery codes, and a password as a fallback.
@@ -46,7 +46,7 @@ CLCK is built in phases. Phases 1, 2, and 3 of 5 are done, and Phase 4 is in pro
 - Targeting rules by country and device, and A/B splits of 2 to 4 destinations by weight. Link analytics has the clicks of each rule and variant, with a CSV file. See [docs/setup.md](docs/setup.md#targeting-and-ab-tests).
 - Link health: a daily checks run (a second Cron Trigger) sends a `GET` to a few link destinations each day, with fixed headers and no data of a visitor, and marks a link broken after two failed checks in a row. Never from a user's request. `GET /api/v1/links?health=broken` lists the broken links. `LINK_HEALTH=off` turns it off. See [docs/setup.md](docs/setup.md#link-health).
 - Fathom Analytics (optional): with a token that can only read, the checks run reads the visits and conversions of your links' campaigns from Fathom each day, and the reports show them next to the clicks: a funnel from clicks to visits to conversions in link analytics, conversions for each channel link, a Fathom card for the domain, and `fathom` in the stats of the REST API. Nothing is sent to Fathom but the site, the event, and the dates. See [docs/setup.md](docs/setup.md#fathom).
-- Google Safe Browsing (optional, for non-commercial installs only): with a key, the destinations of a link and of its targeting rules are checked before a save, with 4-byte hash prefixes only (never a URL), and again over time by the checks run. A match refuses the save. A flagged link shows a warning page, and a link that waits for its check for more than 24 hours shows a page before the destination. See [docs/setup.md](docs/setup.md#safe-browsing).
+- Google Safe Browsing (optional, for non-commercial installs only): with a key, the destinations of a link and of its targeting rules are checked before a save, with 4-byte hash prefixes only (never a URL), and again over time by the checks run. A match refuses the save. A flagged link shows a warning page while Google's answer is valid, then a neutral page until the next check, and a link that waits for its check for more than 24 hours shows a page before the destination. See [docs/setup.md](docs/setup.md#safe-browsing).
 
 - A link-in-bio page for each domain, with its own admin screen (**Link-in-bio page**): a title, a short text, and up to 50 short links of the domain or URLs, in the order you set, with a preview. The owner makes it the root of the domain. The public page is made by the Worker: no script, no cookie, no view counter, and every value escaped. A short link on it counts its clicks like every click. See [docs/setup.md](docs/setup.md#link-in-bio-page).
 
