@@ -1557,3 +1557,71 @@ Open questions:
 4. **The conformance suite**: run it when a release has `2026-07-28` scenarios and a way to send a bearer token.
 5. **Small things of the Apps screen**, not changed: after **Register the app** the focus stays on the button (the live region names the secret field), and the switch of each app row has the same label, **Members may approve it**, inside the row of its app.
 6. **Still not verified** (section 6, "Not verified"): every real client, CPU time and row counts on Cloudflare's servers, Cloudflare's own handling of `/.well-known/*` on a Worker custom domain, and OAuth 2.1 draft 17 after its first 100,000 characters.
+
+## Review fixes, round 1 (grants, holds, admin)
+
+The findings are in the review of Phase 6 (four reviewers: the OAuth server, the resource side, D1 cost, and conformance). Round 1 fixed O1 to O4, R1 to R4, C5 to C7, F1 to F3, F5, and Q2. Round 2 has C2 to C4, C8, Q1, F4, and F6. C1 is a separate backport. Each fix has a test that fails without it: each one was reverted one time, and the test named below failed.
+
+### `e4c53b9` Never revive a grant when a role comes back, and end every grant with its role
+
+- **O1.** A grant of a user who is not the owner counts only while the role row is as old as the grant: `user_domains.created_at <= oauth_grants.created_at` (`roleBeforeGrantSql()` in `src/db/oauth-grants.ts`). It is in:
+  - `holderSql()`: the approval, the code exchange, and the refresh statement
+  - the limit statement (`LIMIT_SQL` in `src/db/oauth-usage.ts`; this is the only change to that file)
+  - the `member_role` of the reason row (`ACCESS_CHECK_SQL`), which `roleOf()` reads for the REST API and the MCP endpoint
+  - the read of a refresh (`findGrantByRefreshHandle()`)
+  - the lists of the Apps screen, so a grant that no role covers shows that it gives nothing
+- A role change on a kept row keeps `created_at` (`replaceUserDomains()` did this already). A test holds it: editor, viewer, and editor again keeps the grant, with the scopes of the role.
+- The user `PATCH` also ends the grants that no role row covers, on every domain, before it inserts a role row.
+- **O2.** A role removal, and the removal of a user, end every grant of the user on the domains in their own batch (`endUserGrantsStatements()`), with no `LIMIT` from an earlier read. The delete names the domains that lose a role row and the domains with a grant that no role covers. The code exchange has `holderSql()`, as the refresh has.
+  - The gate counts 20 grants of 8 rows for each domain that had grants at the read. `api_rows` gets the rows of the grants that really end, counted in the batch.
+  - A change from the lead's text: a domain with no grant at the read is in the delete, and not in the gate. So the removal of a role with no grants is never refused at the budget. A grant that arrives on such a domain in that moment ends with at most 160 rows that the gate did not count; they are in `api_rows`.
+  - The last statement of the role change counts the grants that no role covers. While it is not 0, the answer is `202`, and the next request ends them.
+  - A user and a role now take one request. The `202` steps stay for an app, a redirect URI, and a domain.
+- **O3.** `refreshGrant()` keeps `code_hash` and `code_challenge` while the code lives, and clears them after. A live code is not in the `SET` list at all, because SQLite writes the index row of the code again for a column in the list (2 rows written for a refresh, and 1 without it). The daily job clears a used code that expired a day ago or more, on grants that go on: at most 100 a domain and 500 a run, 2 rows planned for each, after the grant deletes. The turn read counts both in one pass of the grants (a packed number in a materialized CTE), so it reads no more rows than before.
+- **O4.** `runGated()` gives `429 budget_reached` only for the gate's own constraint (`CHECK constraint failed: clicks_stopped`). Another constraint is `StepRace` (`409 changed`, no `Retry-After`). The removal of a user answers `202` with the grants that are left after a read. The removal of a domain reads why the guards kept the domain: `409 has_links` for a link, `202` for a grant.
+- Tests: `test/worker/oauth-holder.test.ts` (10 tests: the reviewer's scenarios, the race with an approval between the read and the batch, the exchange with no role, the gate's constraint, the user removal, and the domain removal through the route with a grant that arrives before the batch), and new cases in `oauth-db.test.ts`, `oauth-token.test.ts`, `cron.test.ts`, and `read-budget.test.ts`.
+- Measured on the local D1, with 500 grants of other users on the domain (no growth from 5 to 500):
+
+  | Statement | Rows read |
+  |---|---|
+  | The roles and the grants of a user (one batch) | 7 |
+  | The role change: gate, audit rows, count, delete, and the count of what is left, on two domains | 29 |
+  | The removal of every grant of a user on two domains | 28 |
+  | A refresh | 13 read, 1 written, as before |
+
+### `4c04698` Hold the links of the MCP script, and end a hold only for the destination a person saw
+
+- **R1.** `POST /links` and `POST /links/bulk` take `hold: true` from any caller (`LinkCreateSchema`). It sets `app_hold` on the new links and their channel links. Any other value is `400`. A `PATCH` with `hold` is `400 field_not_changeable`. `createRestClient()` in `scripts/mcp.mjs` adds it to every `POST /links`, as the last key. It is not in the tool schema.
+- **R2.** "Check on the next run" sends `{ "destination": <what the page shows> }`. `queueLinkCheck()` has `AND destination = ?`. A link with another destination gets `409 destination_changed`, and nothing is written. The admin then reads the link again and says why, in the status region.
+- **R3.** A person's save clears the hold with `CASE WHEN destination = ?before THEN NULL ELSE app_hold END`, in the single statement and in the group statement (`hold_seen` in `LinkChanges`). After such a race in a group, the person's destination is written and the holds stay until the next save.
+- **R4.** An OAuth caller always has the source `api`. An `external_key` that starts with `emdash:` (trimmed, any case) is `400 external_key_reserved`, on `POST /links` and as an item error in bulk. Reverting only the source is not caught by a test: with the refusal, no path gives an app the source `emdash`.
+- **F3.** A test: an API token makes a group, an app sends the same key with one more channel, and only the new channel link has `app_hold = 1`. The mutation of the review (`m.app_hold` in place of the `COALESCE`) now fails it.
+- Tests: `test/worker/app-hold.test.ts` (9 tests, one with the real REST client of the script against the Worker of the tests), `test/node/mcp.test.ts`, and the admin tests of the link form and the link report.
+- Docs: `AGENTS.md` (the rule stays, with how the script meets it), `docs/setup.md` (the REST field with a `curl` example, the script section, the `409`, and the `400` of an EmDash key), `docs/spec.md`, and the OpenAPI document.
+
+### `d1ca15a` Page the lists of the Apps screen, and show an app that a failed step left off
+
+- **C5.** The removal of a redirect URI reads the redirect URIs that the app's grants have (one statement), matches them in the code with the loopback rule, and reads the grants of the first domain with a match (one statement over every domain). Measured with grants on 61 domains: 5 D1 calls in a step, and 1,065 rows read. Before: 65 calls. A step names at most 200 URIs; a loopback app with more takes more steps.
+- **C6.** `GET /admin/api/domains/{id}/oauth/grants` gives 100 grants and `next_cursor`.
+  - A change from the lead's text: the cursor is on `(user_id, id)`, not on `(created_at, id)`. No index has the time of the approval, so that order reads and sorts every grant of the domain for each page. A new index would add a written row to each approval and each ended grant, and change the 8 rows of a grant delete that round 2 builds on. The order of the index `oauth_grants_domain_user` needs no new index: a page reads its own rows. The owner's list is in the order of the users, and the admin says so.
+  - Measured: 404 rows read for a page of 100 (the grant, its index row, the app, and the user), with 260 grants on the domain and 2,000 on another one. Before: 20,012 rows for 4,002 grants.
+  - `GET /oauth/apps` counts through the covering index: 2,273 rows for 2,263 grants. Before: two rows for each grant.
+  - The admin has **Show more approvals**. A page that fails shows its error and keeps the rows on the page.
+- **C7.** `migrations/0021_oauth_usage_user.sql`: `CREATE INDEX oauth_usage_user ON oauth_usage (user_id)`. Measured with 6,000 usage rows: the delete of a user reads 338 rows. Before: 22,045.
+- **F5.** `GET /admin/api/oauth/grants/mine`: the user's own grants on every domain that the user can open, with the hostname of each, in one read through the index `oauth_grants_user`. Measured with 60 domains, 120 own grants, and 1,200 grants of another user: 722 rows read and 3 D1 calls for the request. The admin sends one request in place of one for each domain, and a failed load keeps the list.
+- **F1.** After a failed request of an address change (Edit, or Read again), the row is read again. It shows **Disabled** and "The app is off until the change is done. Save the change again, then turn the app on if it should be on." The open form sends the state that the app had when the form opened, so a second try in the same form ends with the app on. The server is unchanged.
+- **F2.** `docs/setup.md`, "Roll back": a version before `clck-schema-0020` cannot remove a user or a domain with app approvals. The same sentence for the rollback warning is for round 2 (Q1).
+- **Q2.** Each switch of a row is named "Members may approve <app name>". After **Register the app**, the focus goes to the heading of the new row when the app has no secret.
+  - A change from the lead's text: with a secret, the focus goes to the note of the secret (a group named "The client secret is shown below. Copy it now."), not to the field. A screen reader reads a focused field aloud with its value, and `SecretNote` never lets a secret be read by itself. The field is the next stop of the Tab key.
+- Tests: `test/worker/oauth-lists.test.ts` (8 tests) and `admin/test/apps.test.tsx` (4 new tests).
+
+### After round 1
+
+- `npm test`: 2,760 tests in 116 files. `npm run typecheck`, `npm run lint`, and `npm run build` pass.
+- The admin bundle: the main script 319.3 KB (318.8 before), and the Apps chunk 29.8 KB (28.4 before).
+- Not measured: CPU time. The fixes change SQL statements and add no loop over rows in the Worker's own code.
+- Not checked in a browser: the Apps screen and the link form changes were run in the admin tests only.
+- For round 2:
+  - Q1: the rollback warning needs the sentence of F2.
+  - C2: the role change and the user removal add the real rows of their grant deletes to `api_rows` in their own batch (`endUserGrantsStatements()`), and migration `0021` adds 1 written row to an approval that makes a new usage row.
+  - F6: this round did not change the "Read again" steps or "through the API".
