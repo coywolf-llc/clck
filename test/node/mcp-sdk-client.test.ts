@@ -14,10 +14,14 @@ let api: FakeApi;
 let setup: ReturnType<typeof tempSetup>;
 
 beforeAll(async () => {
-  api = await fakeApi(() => ({
-    status: 200,
-    body: { links: [{ id: 1, slug: "spring", title: "Spring sale" }], next_cursor: null },
-  }));
+  api = await fakeApi((req) =>
+    req.url.startsWith("/api/v1/links/404")
+      ? { status: 404, body: { error: { code: "not_found", message: "There is no such link." } } }
+      : {
+          status: 200,
+          body: { links: [{ id: 1, slug: "spring", title: "Spring sale" }], next_cursor: null },
+        },
+  );
   setup = tempSetup();
 });
 
@@ -87,6 +91,22 @@ describe("the official MCP client", () => {
         expect(JSON.stringify(result.content)).toContain("Spring sale");
         expect(api.requests.length).toBe(before + 1);
         expect(api.requests.at(-1)?.url).toBe("/api/v1/links?q=spring&limit=20");
+        // The client checks structuredContent against the outputSchema of the tool.
+        expect(result.structuredContent).toEqual({
+          links: [{ id: 1, slug: "spring", title: "Spring sale" }],
+          next_cursor: null,
+        });
+        // An API error is a tool result with isError, not a protocol error.
+        const missing = await client.callTool({ name: "get_link", arguments: { id: 404 } });
+        expect(missing.isError).toBe(true);
+        expect(JSON.stringify(missing.content)).toContain("not_found");
+        // A tool that is off is a protocol error of the client.
+        await expect(
+          client.callTool({
+            name: "create_link",
+            arguments: { destination: "https://a.example/" },
+          }),
+        ).rejects.toThrow();
       } finally {
         await client.close();
       }

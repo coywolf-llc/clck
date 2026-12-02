@@ -7,6 +7,7 @@
  */
 
 import { type Message, parseErrorMessage, parseMessage } from "./protocol.ts";
+import { escapeJsonText } from "./text.ts";
 import { redact } from "./tools.ts";
 
 /** The longest line that is read, in bytes, without its newline. */
@@ -98,9 +99,10 @@ export function createLineReader(
 }
 
 /**
- * One line to write: the message as JSON, with no newline in it, and without the secrets.
- * The newline is added by the transport.
+ * One line to write: the message as JSON, with no newline in it, without the secrets, and
+ * with every control, bidirectional, invisible, and line-separator character as a `\u` escape
+ * (Q146). The newline is added by the transport.
  */
 export function encodeMessage(message: Message, secrets: readonly string[] = []): string {
-  return redact(JSON.stringify(message), secrets);
+  return escapeJsonText(redact(JSON.stringify(message), secrets));
 }

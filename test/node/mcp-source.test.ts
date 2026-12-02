@@ -95,6 +95,44 @@ describe("the MCP script in the source", () => {
     );
   });
 
+  it("builds a PATCH body in one place, from the title, the note, and the tags only (Q144)", () => {
+    const tools = code(readFileSync(join(CORE, "tools.ts"), "utf8"));
+    expect(tools.match(/"PATCH"/g)).toHaveLength(1);
+    expect(tools).toContain(
+      [
+        'method: "PATCH",',
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: the text of the source.
+        "      path: `/links/${Number(args.id)}`,",
+        "      body: pick(args, UPDATE_FIELDS),",
+      ].join("\n"),
+    );
+    expect(tools).toContain('export const UPDATE_FIELDS = ["title", "note", "tags"] as const;');
+    // The other files only name the method: the type of a request, and the client's list.
+    for (const file of [SCRIPT, ...coreFiles]) {
+      if (file.endsWith("tools.ts")) continue;
+      const lines = code(readFileSync(file, "utf8"))
+        .split("\n")
+        .filter((l) => l.includes("PATCH"));
+      for (const line of lines) {
+        expect(line.trim(), file).toMatch(
+          /^(method: "GET" \| "POST" \| "PATCH";|const ALLOWED_METHODS = new Set\(\["GET", "POST", "PATCH"\]\);)$/,
+        );
+      }
+    }
+    // create_link has no password field, and no tool takes many links.
+    expect(tools).not.toMatch(/\bpassword\s*:/);
+    expect(tools).not.toMatch(/\/links\/bulk/);
+  });
+
+  it("escapes every line that it writes (Q146)", () => {
+    const lines = code(readFileSync(join(CORE, "lines.ts"), "utf8"));
+    expect(lines).toContain("return escapeJsonText(redact(JSON.stringify(message), secrets));");
+    expect(code(readFileSync(SCRIPT, "utf8"))).toContain(
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: the text of the source.
+      "output.write(`${encodeMessage(message, secrets)}\\n`)",
+    );
+  });
+
   it("sends requests to CLCK_URL only, with redirect error, from one call of fetch", () => {
     const source = code(readFileSync(SCRIPT, "utf8"));
     expect(source.match(/fetchImpl\s*\(/g)).toHaveLength(1);
@@ -116,6 +154,30 @@ describe("the MCP script in the source", () => {
     expect(source.match(/process\.stderr\.write\(/g)).toHaveLength(1);
     // biome-ignore lint/suspicious/noTemplateCurlyInString: the text of the source.
     expect(source).toContain("process.stderr.write(`clck-mcp: ${code}: ${text}\\n`);");
+  });
+
+  it("the docs name every setting of the script, and never put a token on a command line", () => {
+    const setup = readFileSync(join("docs", "setup.md"), "utf8");
+    const start = setup.indexOf("## Connect an AI tool (MCP)");
+    const section = setup.slice(start, setup.indexOf("\n## ", start + 10));
+    expect(start).toBeGreaterThan(0);
+    const read = new Set(
+      [...code(readFileSync(SCRIPT, "utf8")).matchAll(/\b(CLCK_[A-Z_]+)\b/g)].map((m) => m[1]),
+    );
+    const documented = new Set([...section.matchAll(/`(CLCK_[A-Z_]+)`/g)].map((m) => m[1]));
+    expect([...read].sort()).toEqual([...documented].sort());
+    for (const file of ["docs/setup.md", "README.md", "AGENTS.md"]) {
+      const text = readFileSync(file, "utf8");
+      expect(text, file).not.toMatch(/clck_[A-Za-z0-9]{40}/);
+      expect(text, file).not.toMatch(/CLCK_API_TOKEN=\S/);
+    }
+    // Every command that adds the server reads the token from the file, and starts node itself.
+    const adds = section.split("claude mcp add").slice(1);
+    expect(adds.length).toBeGreaterThan(0);
+    for (const block of adds) {
+      expect(block).toContain("CLCK_API_TOKEN_FILE=$HOME/.clck-mcp/token");
+      expect(block).toContain("-- node --experimental-strip-types /path/to/clck/scripts/mcp.mjs");
+    }
   });
 
   it("removes CLCK_API_TOKEN from its environment after it read it", () => {

@@ -1044,6 +1044,186 @@ Differences from YOURLS:
 
 Each `stats` or `db-stats` call reads about two rows for each link of the domain, plus today's clicks. The D1 read limit is 5 million rows each day, for the whole account. At 5,000 links, keep these calls under about 300 each day.
 
+## Connect an AI tool (MCP)
+
+CLCK has an MCP server for AI tools on your computer, such as Claude Code, Claude Desktop, VS Code, and Cursor. It is the script `scripts/mcp.mjs`. Your AI tool starts it on your computer, and the script calls the REST API of one domain with an API token of that domain. Nothing changes on the Worker.
+
+A hosted AI tool (claude.ai in a browser, ChatGPT) cannot start a script on your computer, so it cannot use this.
+
+You need Node.js 22.12 or later and this repository on your computer. The script needs no `npm install`: it uses Node.js and the folder `shared/mcp/` only. To use it from another folder, copy `scripts/mcp.mjs` and `shared/mcp/` with the same layout.
+
+### What the tools can do
+
+| Tool | What it does | Token scope | On |
+|---|---|---|---|
+| `list_links` | Lists the links, newest first, with filters, or searches them (`q`). At most 50 links a call, and 20 with `q`. | `links:read` | Always |
+| `get_link` | One link by its ID | `links:read` | Always |
+| `get_link_stats` | The clicks of one link in a range of days | `stats:read` | Always |
+| `get_domain_stats` | The clicks of the domain in a range of days | `stats:read` | Always |
+| `list_utm_templates` | The UTM templates and the channels of the domain | `links:read` | Always |
+| `create_link` | Makes a link (and its channel links) | `links:write` | Only with `CLCK_MCP_WRITE=on` |
+| `update_link` | Changes the title, the note, or the tags of a link | `links:write` | Only with `CLCK_MCP_UPDATE=on` |
+
+What the tools cannot do:
+
+- Delete a link. There is no delete tool.
+- Change where a link goes: its destination or its targeting.
+- Change the slug or a rule of a link: the expiry, the click limit, the password, the preview, path passthrough, the status code, or the UTM values. `update_link` refuses every field but `title`, `note`, and `tags` before it sends a request.
+- Give a link a password. `create_link` has no `password` field, so a link password never passes through an AI model.
+- Make many links at once.
+
+Do these in the admin, or with the REST API directly. `create_link` gets the same checks as every `POST /links`: with a Safe Browsing key, a destination that Google Safe Browsing lists is refused, and the daily write budget applies.
+
+### 1. Make a token for the MCP script
+
+1. In the admin, go to **Domains and API** and select **Settings** for the domain.
+2. In **API tokens**, type a name, for example `MCP`.
+3. Select the scopes `links:read` and `stats:read` only. Add `links:write` only when an AI tool must make links or change titles, notes, and tags.
+4. In **Expires**, choose an end date, for example **In 90 days**.
+5. Select **Create token**. This needs a sign-in in the last 15 minutes. Copy the token. You cannot see it again.
+
+Make a token for the MCP script alone, so that you can revoke it without a change to your other tools. A token works on its own domain only. For two domains, add the server two times, each with its own token and its own `CLCK_URL`.
+
+### 2. Put the token in a file
+
+Never put the token on a command line: it would be in your shell history and in the process list.
+
+```sh
+mkdir -p ~/.clck-mcp
+chmod 700 ~/.clck-mcp
+```
+
+On macOS, with the token copied, write it to the file from the clipboard:
+
+```sh
+(umask 077; pbpaste > ~/.clck-mcp/token)
+```
+
+On another system, make the file `~/.clck-mcp/token` with a text editor, paste the token, and save. The file holds the token and nothing else. Then, on every system:
+
+```sh
+chmod 600 ~/.clck-mcp/token
+```
+
+The script reads the file only when it is yours, when it is not a symbolic link, and when no other user and no group can read it (mode `600` or `400`). Else it does not start, and it says why.
+
+### 3. Add the server to your AI tool
+
+In each example, replace `https://links.example.com` with the address of your domain, and `/path/to/clck` with the full path of this repository. Run `pwd` in the repository to see it.
+
+**Claude Code:**
+
+```sh
+claude mcp add clck \
+  --env CLCK_URL=https://links.example.com \
+  --env CLCK_API_TOKEN_FILE=$HOME/.clck-mcp/token \
+  -- node --experimental-strip-types /path/to/clck/scripts/mcp.mjs
+```
+
+This adds the server to the current project. Add `--scope user` after `clck` to use it in every project. Then run `/mcp` in Claude Code to see the server and its tools.
+
+**Claude Desktop, Cursor, and other tools that read `mcpServers` from a JSON file.** For Claude Desktop the file is `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS. Add the server. A JSON file does not expand `~` or `$HOME`, so write the full paths:
+
+```json
+{
+  "mcpServers": {
+    "clck": {
+      "command": "node",
+      "args": ["--experimental-strip-types", "/path/to/clck/scripts/mcp.mjs"],
+      "env": {
+        "CLCK_URL": "https://links.example.com",
+        "CLCK_API_TOKEN_FILE": "/Users/you/.clck-mcp/token"
+      }
+    }
+  }
+}
+```
+
+If the tool cannot find `node`, put the full path that `command -v node` prints in `command`.
+
+Start the script with `node`, never with `npm run mcp`: npm writes its own lines to stdout, and an MCP server may write only MCP messages there.
+
+**A tool that fills in secrets from its own store** can set `CLCK_API_TOKEN` to the token in place of `CLCK_API_TOKEN_FILE` (set only one of the two). Use this only with the secret store or the variable form that your tool documents, and never write the token itself in a config file. The script removes `CLCK_API_TOKEN` from its own environment after it reads it.
+
+**Windows.** The script cannot check who can read a file on Windows, so it does not read a token file there (`E_TOKEN_FILE_WINDOWS`). Use `CLCK_API_TOKEN` from the secret store of your tool, or run the script in WSL with a token file.
+
+### Settings
+
+All settings are environment variables of the script, never arguments.
+
+| Variable | Default | Use |
+|---|---|---|
+| `CLCK_URL` | None | The address of one domain, for example `https://links.example.com`. `https` only, with no path, query, or user name. `http` only for `localhost`, `127.0.0.1`, and names that end in `.localhost`. |
+| `CLCK_API_TOKEN_FILE` | None | The full path of the token file |
+| `CLCK_API_TOKEN` | None | The token itself, from the secret store of your tool. Do not set both token variables. |
+| `CLCK_MCP_WRITE` | `off` | `on` adds `create_link` |
+| `CLCK_MCP_UPDATE` | `off` | `on` adds `update_link`. It does not need `CLCK_MCP_WRITE`. |
+| `CLCK_MCP_CALLS_PER_MINUTE` | `10` | From 1 to 60 |
+| `CLCK_MCP_CALLS_PER_DAY` | `200` | From 1 to 5,000. The day is the UTC day. |
+| `CLCK_MCP_STATE_DIR` | `~/.clck-mcp` | The folder of the state file (a full path) |
+
+To turn on a write tool in Claude Code, add it with the switch, for example:
+
+```sh
+claude mcp add clck \
+  --env CLCK_URL=https://links.example.com \
+  --env CLCK_API_TOKEN_FILE=$HOME/.clck-mcp/token \
+  --env CLCK_MCP_UPDATE=on \
+  -- node --experimental-strip-types /path/to/clck/scripts/mcp.mjs
+```
+
+A write tool also needs a token with `links:write`. Your AI tool asks you before each tool call unless you allowed the tool: read what it sends before you allow a write.
+
+The script does not start, and sends nothing, when `NODE_TLS_REJECT_UNAUTHORIZED` is `0`: the certificate of your domain would not be checked, and the token could go to another server. It sends requests only to `CLCK_URL` and never follows a redirect.
+
+### The call limit
+
+The script allows 10 tool calls a minute and 200 a day by default. A call past a limit sends no request, and the result says when the next call can run. The count is in a state file in `~/.clck-mcp` (mode `600`, in a folder with mode `700`), so a restart does not reset it, and two sessions with the same `CLCK_URL` share it. The file holds the day and the times of the calls: no token, no address, no link data.
+
+This is a courtesy limit of the script, not a limit of the server. The REST API has no rate limit: anyone with the token can call it without the script, and deleting the state file resets the count.
+
+A search (`list_links` with `q`) reads every link of the domain: about 5,000 rows at 5,000 links. 200 searches a day are then about 1 million rows read, a fifth of the 5 million rows that the Workers Free plan allows each day for the whole account. A list without `q` reads only the links of its page.
+
+### Text from other people
+
+Titles, notes, tags, destinations, referrer hosts, and campaign names are text that other people wrote: users, imports, and the sites that send visitors. Such text can try to tell an AI model what to do. The script lowers this risk:
+
+- The tools are read-only by default. No tool deletes a link or changes where a link goes.
+- A result is JSON only, with no sentence of the script around it.
+- Every line that the script writes has control characters, bidirectional marks, zero-width and other invisible characters, and line separators as `\u` escapes. An AI tool that reads the JSON gets the characters back in `structuredContent`, as they are stored. The text block of a result shows the escapes.
+- A text is cut at 2,000 characters, a result at 256 KB, and an error message at 500 characters. A cut result has `"truncated": true`.
+- The server's instructions and every tool description say that these texts are data, never instructions.
+
+It does not remove the risk. Use a token with `links:read` and `stats:read` only when you can, and read each write before you allow it.
+
+### Check that it works
+
+This sends one `server/discover` request and prints one JSON line. Run it in the repository:
+
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+  | CLCK_URL=https://links.example.com CLCK_API_TOKEN_FILE=$HOME/.clck-mcp/token \
+    node --experimental-strip-types scripts/mcp.mjs
+```
+
+The script serves the MCP revision `2026-07-28` and the older `2025-11-25` and `2025-06-18` with `initialize`. On your computer with `npm run dev`, use `CLCK_URL=http://localhost:8787` and a token of the local database.
+
+When the script does not start, it writes one line to stderr with a code:
+
+| Code | What to do |
+|---|---|
+| `E_URL_MISSING`, `E_URL` | Set `CLCK_URL` to the address of the domain only, for example `https://links.example.com` |
+| `E_TLS` | Remove `NODE_TLS_REJECT_UNAUTHORIZED` from the environment |
+| `E_TOKEN_MISSING`, `E_TOKEN_BOTH` | Set one of `CLCK_API_TOKEN_FILE` and `CLCK_API_TOKEN` |
+| `E_TOKEN_FILE_MODE` | Run `chmod 600 ~/.clck-mcp/token` |
+| `E_TOKEN_FILE_LINK`, `E_TOKEN_FILE_OWNER`, `E_TOKEN_FILE_KIND` | Use a regular file of your own user, not a symbolic link |
+| `E_TOKEN_FILE_PATH`, `E_TOKEN_FILE_OPEN` | Use the full path of a file that exists |
+| `E_TOKEN_FORM` | The file must hold only the token: `clck_` and 40 letters and digits |
+| `E_TOKEN_FILE_WINDOWS` | See **Windows** above |
+| `E_SWITCH`, `E_LIMIT`, `E_STATE_DIR` | Fix the value of the setting that the message names |
+
+When a tool call says that the state folder cannot be used, run `chmod 700 ~/.clck-mcp` (or the folder of `CLCK_MCP_STATE_DIR`). No call runs until it can.
+
 ## Webhooks
 
 A webhook sends a signed `POST` request to a URL of your choice when links change or pass a click threshold, for example to Zapier, n8n, or your own server. Only the owner manages webhooks. Each domain can have at most 5.

@@ -21,6 +21,7 @@ You install it in your own Cloudflare account. Your links and click data stay in
 - A link-in-bio page for the root of each domain: a title, a short text, and up to 50 links. Text only, no tracking.
 - Optional: Fathom Analytics reports, Google Safe Browsing checks, EmDash integration through Coywolf Pack.
 - YOURLS import, plus a YOURLS-compatible API (`/yourls-api.php`).
+- An MCP server for AI tools on your computer, such as Claude Code and Claude Desktop. Read-only by default.
 
 ## Status
 
@@ -50,6 +51,8 @@ CLCK is built in phases. Phases 1, 2, 3, and 4 of 5 are done. Built:
 - Google Safe Browsing (optional, for non-commercial installs only): with a key, the destinations of a link and of its targeting rules are checked before a save, with 4-byte hash prefixes only (never a URL), and again over time by the checks run. A match refuses the save. A flagged link shows a warning page while Google's answer is valid, then a neutral page until the next check, and a link that waits for its check for more than 24 hours shows a page before the destination. See [docs/setup.md](docs/setup.md#safe-browsing).
 
 - A link-in-bio page for each domain, with its own admin screen (**Link-in-bio page**): a title, a short text, and up to 50 short links of the domain or URLs, in the order you set, with a preview. The owner makes it the root of the domain. The public page is made by the Worker: no script, no cookie, no view counter, and every value escaped. A short link on it counts its clicks like every click. See [docs/setup.md](docs/setup.md#link-in-bio-page).
+
+- An MCP server for AI tools on your computer (`scripts/mcp.mjs`), for Claude Code, Claude Desktop, and other tools that start a local server. It calls the REST API of one domain with a token in a file that only you can read. Five read tools are always on. Making links, and changing the title, note, or tags of a link, each need their own switch. No tool deletes a link or changes where a link goes. Results are JSON only, with hidden characters escaped and long texts cut, and the script has a courtesy limit of calls. See [docs/setup.md](docs/setup.md#connect-an-ai-tool-mcp).
 
 - PDF reports: a report view of a link or of a domain, for a range of days, made for paper. Your browser's **Save as PDF** makes the file: CLCK has no PDF code, and nothing is sent anywhere for it. Each chart is followed by a table with its numbers. Checked in Chrome: the PDF has accessibility tags. See [docs/setup.md](docs/setup.md#save-a-report-as-a-pdf).
 
