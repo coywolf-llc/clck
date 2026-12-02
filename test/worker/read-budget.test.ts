@@ -301,6 +301,51 @@ describe("rows read on a domain with many links", () => {
     expect(list.meta.rows_read).toBeLessThan(2.2 * LINKS);
   });
 
+  it("the Fathom numbers of a report read the rows of its days only (Phase 4, Task 12)", async () => {
+    await env.DB.prepare(
+      "UPDATE domains SET fathom_site_id = 'CDBUGS', fathom_event = 'x' WHERE id = ?",
+    )
+      .bind(domainId)
+      .run();
+    const today = Math.floor(Date.now() / 86_400_000);
+    // 31 days of 4 campaigns with 3 sources each: 372 rows, and 300 more days before them.
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 330)
+       INSERT INTO fathom_daily (domain_id, day, campaign, source, visits, conversions)
+       SELECT ?1, ?2 - 1 - n.i, c.value, s.value, 1, 1
+       FROM n, json_each('["c", "d", "e", "f"]') c, json_each('["", "bluesky", "(other)"]') s`,
+    )
+      .bind(domainId, today)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO settings (domain_id, key, value) VALUES (?, 'fathom_state', ?)`,
+    )
+      .bind(domainId, JSON.stringify({ day: today - 1, from: today - 331, code: "ok", at: 1 }))
+      .run();
+    const made = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
+      destination: "https://example.com/f",
+      slug: "fathom",
+      utm: { campaign: "c" },
+      channels: ["bluesky"],
+    });
+    const main = made.links[0] as Made;
+    const d = `/admin/api/domains/${domainId}`;
+    const report = { statement: 500, request: 1_500 };
+    const r = await within<{ fathom: { visits: number; days: number } }>(
+      200,
+      "GET",
+      `${d}/links/${main.id}/stats`,
+      undefined,
+      report,
+    );
+    // The days of the default range that are stored (29, or one less at 00:00 UTC).
+    expect(r.fathom.days).toBeGreaterThanOrEqual(28);
+    expect(r.fathom.visits).toBe(r.fathom.days * 3);
+    await within(200, "GET", `/api/v1/links/${main.id}/stats`, undefined, report);
+    await within(200, "GET", `${d}/stats`, undefined, report);
+    await within(200, "GET", "/api/v1/stats", undefined, report);
+  });
+
   it("every other Phase 3 request for one link, group, template, or channel", async () => {
     const template = await seedTemplate(domainId, "T", { campaign: "c" });
     const group = await makeGroup("post");

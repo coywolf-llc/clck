@@ -16,6 +16,7 @@ import { DateRange, presetRange, type RangeChoice } from "../components/date-ran
 import { DestinationCheck, FlaggedWarning } from "../components/destination-check";
 import { FormDialog } from "../components/dialog";
 import { ErrorSummary, type Problem } from "../components/forms";
+import { FathomFunnel } from "../components/funnel";
 import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
 import { PasswordLockNote } from "../components/redirect-rules";
@@ -35,11 +36,13 @@ import {
   countryName,
   dateTime,
   dateTimeYear,
+  type FathomLinkNumbers,
   formatNumber,
   type GroupNumbers,
   longDate,
   type SeriesDay,
   type SeriesHour,
+  shareText,
   shortDate,
   type Totals,
   UTC_NOTE,
@@ -85,6 +88,11 @@ interface Common {
   variants?: VariantNumbers[];
   /** The lock of the link password, or null for a link without one (Q103). */
   password_lock?: PasswordLock | null;
+  /**
+   * The Fathom numbers of the link (Phase 4, Q120), or null: the domain has no Fathom site, or
+   * the range is the last 24 hours.
+   */
+  fathom?: FathomLinkNumbers | null;
 }
 
 /** `GET …/links/:id/stats?from&to`. */
@@ -283,6 +291,7 @@ export function LinkDetail(props: { id: number }) {
                 domainId={active}
                 link={report.link}
                 group={report.group ?? null}
+                fathom={report.fathom ?? null}
                 canEdit={canEditLinks}
                 period={isHours(report) ? "the last 24 hours" : `these ${report.days} days`}
                 withBots={report.bots_included}
@@ -457,6 +466,21 @@ function Report(props: {
       sub: "From the YOURLS import",
     });
   }
+  // The Fathom cards (LinkDetail.dc.html, Q118): on the days that Fathom numbers are stored for.
+  const fathom = !hours && r.fathom && r.fathom.campaign && r.fathom.days > 0 ? r.fathom : null;
+  if (fathom) {
+    const on = `${formatNumber(fathom.days)} ${fathom.days === 1 ? "day" : "days"} with Fathom numbers`;
+    stats.push({
+      label: "Fathom visits",
+      value: formatNumber(fathom.visits),
+      sub: `${shareText(fathom.visits, fathom.clicks)} of clicks, on ${on}`,
+    });
+    stats.push({
+      label: "Conversions",
+      value: fathom.event ? formatNumber(fathom.conversions) : "–",
+      sub: fathom.event ? `Event: ${fathom.event}` : "No conversion event is set",
+    });
+  }
 
   const points: BarPoint[] = hours
     ? r.series.map((h, i) => {
@@ -519,6 +543,13 @@ function Report(props: {
           busy={busy}
         />
       </section>
+
+      {!hours && r.fathom ? (
+        <FathomFunnel
+          fathom={r.fathom}
+          csv={days ? csvLink(props.csvBase, days, "fathom", withBots) : null}
+        />
+      ) : null}
 
       {props.children}
 
@@ -660,12 +691,16 @@ function utmPair(source: string | null, medium: string | null): string {
  * its clicks in the range and its share of the group's clicks, and a "Total" row. Each link
  * has its own clicks: the main link does not add the clicks of its channel links (Q93).
  * Editors get "Add channel" with the channels that the group does not have yet.
- * Conversions are Phase 4.
+ * With a Fathom site and a conversion event (Phase 4, Q120), the "Conversions" column has the
+ * conversions of each link's source of the campaign, on the days that Fathom numbers are stored
+ * for: the main link has the visits without a source (or of its own source).
  */
 function ChannelLinks(props: {
   domainId: number;
   link: LinkItem;
   group: GroupNumbers | null;
+  /** The Fathom numbers of the report, for the "Conversions" column, or null. */
+  fathom: FathomLinkNumbers | null;
   canEdit: boolean;
   period: string;
   withBots: boolean;
@@ -742,6 +777,17 @@ function ChannelLinks(props: {
   };
 
   const total = group?.total_clicks ?? 0;
+  // The conversions of each link: the row of its source of the campaign. Only with an event.
+  const f = props.fathom;
+  const showConversions = f !== null && f.campaign !== null && f.event !== null;
+  const conversionsOf = (source: string | null): number | null => {
+    if (!showConversions || !f || f.days === 0) return null;
+    return f.by_source.find((s) => s.source === (source ?? ""))?.conversions ?? 0;
+  };
+  const totalConversions = (group?.links ?? []).reduce(
+    (n, l) => n + (conversionsOf(l.utm_source) ?? 0),
+    0,
+  );
   return (
     <section class="card report-card" aria-labelledby="channel-links-title">
       <div class="report-card-head">
@@ -771,6 +817,11 @@ function ChannelLinks(props: {
                   <th scope="col" class="num">
                     Clicks
                   </th>
+                  {showConversions ? (
+                    <th scope="col" class="num">
+                      Conversions
+                    </th>
+                  ) : null}
                   <th scope="col">Share of clicks</th>
                 </tr>
               </thead>
@@ -809,6 +860,14 @@ function ChannelLinks(props: {
                         <code>{utmPair(l.utm_source, l.utm_medium)}</code>
                       </td>
                       <td class="num">{formatNumber(l.clicks)}</td>
+                      {showConversions ? (
+                        <td class="num">
+                          {(() => {
+                            const c = conversionsOf(l.utm_source);
+                            return c === null ? "–" : formatNumber(c);
+                          })()}
+                        </td>
+                      ) : null}
                       <td>
                         <span class="share">
                           <span class="breakdown-track" aria-hidden="true">
@@ -831,6 +890,11 @@ function ChannelLinks(props: {
                   <td class="num">
                     <strong>{formatNumber(total)}</strong>
                   </td>
+                  {showConversions ? (
+                    <td class="num">
+                      <strong>{f && f.days > 0 ? formatNumber(totalConversions) : "–"}</strong>
+                    </td>
+                  ) : null}
                   <td>{total > 0 ? "100%" : "–"}</td>
                 </tr>
               </tfoot>
@@ -840,6 +904,11 @@ function ChannelLinks(props: {
             Clicks in {props.period}
             {props.withBots ? ", with bots" : ""}. Each link counts its own clicks: the main link
             does not include the clicks of its channel links.
+            {showConversions && f
+              ? f.days > 0
+                ? ` Conversions: Fathom's ${f.event} by the source of each link, on ${f.days} ${f.days === 1 ? "day" : "days"} with Fathom numbers (estimated). Sources that no link uses are not in the table.`
+                : " Conversions: Fathom has no stored numbers for these days."
+              : ""}
           </p>
         </>
       ) : (

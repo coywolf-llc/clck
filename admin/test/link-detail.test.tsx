@@ -897,3 +897,174 @@ describe("link analytics: destination checks (Task 10)", () => {
     expect(screen.queryByText("This link may be unsafe.")).toBeNull();
   });
 });
+
+describe("link analytics: Fathom (Task 12, Q118, Q120)", () => {
+  const FATHOM = {
+    event: "Newsletter signup",
+    through: "2026-11-30",
+    code: "ok",
+    from: "2026-11-02",
+    to: "2026-11-30",
+    days: 29,
+    clicks: 2914,
+    visits: 1980,
+    conversions: 64,
+    campaign: "spring",
+    source: null,
+    group: false,
+    by_source: [] as { source: string; visits: number; conversions: number }[],
+  };
+
+  function fathomRoutes(fathom: unknown, group: unknown = null) {
+    return {
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links/7/stats": () => ({
+        body: dayReport({ from: "2026-11-02", to: "2026-12-01", days: 30, fathom, group }),
+      }),
+      "GET /domains/1/links/7/stats?range=24h": () => ({
+        body: { ...hourReport(), fathom: null },
+      }),
+      "GET /domains/1/channels": () => ({ body: { channels: [] } }),
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    goTo("/admin/links/7/stats");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the funnel with its numbers as text, the two cards, the CSV, and Open in Fathom", async () => {
+    mockApi(fathomRoutes(FATHOM));
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Fathom funnel" });
+    const steps = within(card).getAllByRole("listitem");
+    expect(steps.map((s) => s.textContent?.replace(/\s+/g, " ").trim())).toEqual([
+      "Short-link clicks2,914Without bots, on the same days",
+      "Fathom visits1,98068% of clicks",
+      "Newsletter signup643.2% of visits",
+    ]);
+    // The bars repeat the numbers and are hidden from screen readers.
+    for (const bar of card.querySelectorAll(".breakdown-track")) {
+      expect(bar.getAttribute("aria-hidden")).toBe("true");
+    }
+    expect(within(card).getByText(/Matched by utm_campaign=spring, every source/)).toBeTruthy();
+    expect(within(card).getByText(/Fathom numbers update daily at 06:47 UTC/)).toBeTruthy();
+    expect(within(card).getByText(/Last day read: Nov 30, 2026/)).toBeTruthy();
+    expect(within(card).getByText(/Estimated\./)).toBeTruthy();
+    const open = within(card).getByRole("link", { name: "Open in Fathom" });
+    expect(open.getAttribute("href")).toBe("https://app.usefathom.com/");
+    expect(open.getAttribute("rel")).toBe("noopener noreferrer");
+    const csv = within(card).getByRole("link", { name: "Export CSV of the Fathom numbers" });
+    expect(csv.getAttribute("href")).toBe(
+      "/admin/api/domains/1/links/7/stats.csv?report=fathom&from=2026-11-02&to=2026-12-01",
+    );
+    const cards = within(document.querySelector(".stat-cards") as HTMLElement);
+    expect(cards.getByText("Fathom visits")).toBeTruthy();
+    expect(cards.getByText("1,980")).toBeTruthy();
+    expect(cards.getByText("68% of clicks, on 29 days with Fathom numbers")).toBeTruthy();
+    expect(cards.getByText("Conversions")).toBeTruthy();
+    expect(cards.getByText("Event: Newsletter signup")).toBeTruthy();
+  });
+
+  it("says how to get numbers for a link without a campaign, and has no card without a site", async () => {
+    mockApi(
+      fathomRoutes({
+        ...FATHOM,
+        campaign: null,
+        from: null,
+        to: null,
+        days: 0,
+        clicks: 0,
+        visits: 0,
+        conversions: 0,
+      }),
+    );
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Fathom funnel" });
+    expect(within(card).getByText(/has no/).textContent).toContain("utm_campaign");
+    expect(within(card).queryByRole("listitem")).toBeNull();
+    expect(screen.queryByText("Fathom visits")).toBeNull();
+    cleanup();
+    clearReportCache();
+    vi.unstubAllGlobals();
+    mockApi(fathomRoutes(null));
+    render(<App />);
+    await screen.findByRole("heading", { name: "Clicks per day" });
+    expect(screen.queryByRole("region", { name: "Fathom funnel" })).toBeNull();
+  });
+
+  it("names the group in the funnel of a main link, and adds Conversions to the channel table", async () => {
+    const group = {
+      id: 77,
+      total_clicks: 100,
+      deleted_channels: [],
+      links: [
+        {
+          id: 7,
+          slug: "spring",
+          short_url: "https://links.example.com/spring",
+          channel: null,
+          channel_name: null,
+          utm_source: null,
+          utm_medium: null,
+          clicks: 10,
+        },
+        {
+          id: 8,
+          slug: "spring-bs",
+          short_url: "https://links.example.com/spring-bs",
+          channel: "bluesky",
+          channel_name: "Bluesky",
+          utm_source: "bluesky",
+          utm_medium: "social",
+          clicks: 90,
+        },
+      ],
+    };
+    mockApi(
+      fathomRoutes(
+        {
+          ...FATHOM,
+          group: true,
+          by_source: [
+            { source: "", visits: 5, conversions: 2 },
+            { source: "(other)", visits: 9, conversions: 9 },
+            { source: "bluesky", visits: 50, conversions: 22 },
+          ],
+        },
+        group,
+      ),
+    );
+    render(<App />);
+    const funnel = await screen.findByRole("region", { name: "Fathom funnel" });
+    expect(within(funnel).getByText("Short-link clicks of the group")).toBeTruthy();
+    expect(within(funnel).getByText(/the clicks of the group/)).toBeTruthy();
+    const card = screen.getByRole("region", { name: "Channel links" });
+    expect(within(card).getByRole("columnheader", { name: "Conversions" })).toBeTruthy();
+    const rows = within(card)
+      .getAllByRole("row")
+      .map((r) => Array.from(r.querySelectorAll("td.num")).map((c) => c.textContent));
+    // Clicks, then conversions: the main link has the visits without a source.
+    expect(rows[1]).toEqual(["10", "2"]);
+    expect(rows[2]).toEqual(["90", "22"]);
+    expect(rows[3]).toEqual(["100", "24"]);
+    expect(within(card).getByText(/Sources that no link uses are not in the table/)).toBeTruthy();
+  });
+
+  it("has no Fathom numbers for the last 24 hours", async () => {
+    mockApi(fathomRoutes(FATHOM));
+    render(<App />);
+    await screen.findByRole("region", { name: "Fathom funnel" });
+    fireEvent.click(screen.getByRole("button", { name: "24 h" }));
+    await screen.findByRole("heading", { name: "Clicks per hour" });
+    expect(screen.queryByRole("region", { name: "Fathom funnel" })).toBeNull();
+  });
+});

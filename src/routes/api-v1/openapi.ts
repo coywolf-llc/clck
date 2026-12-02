@@ -540,6 +540,66 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
     },
   };
+  const fathomBase = {
+    event: {
+      type: ["string", "null"],
+      description: "The Fathom event that counts as a conversion on this domain, or null.",
+    },
+    through: {
+      type: ["string", "null"],
+      format: "date",
+      description: "The newest day that Fathom was read for (UTC), or null before the first read.",
+    },
+    code: {
+      type: ["string", "null"],
+      description:
+        "The code of the last Fathom call for the domain: ok, capped, event_error, auth, site, rate, large, budget, or error.",
+    },
+    from: {
+      type: ["string", "null"],
+      format: "date",
+      description:
+        "The first day of the numbers: the days of the range that Fathom numbers are stored for. Null when none is.",
+    },
+    to: { type: ["string", "null"], format: "date" },
+    days: { type: "integer" },
+    clicks: {
+      ...count,
+      description:
+        "Live clicks without bots on the same days (without imported clicks, also with bots=1).",
+    },
+    visits: { ...count, description: "Fathom visits on the same days" },
+    conversions: { ...count, description: "Fathom conversions of the event on the same days" },
+  };
+  const fathomNote =
+    "Fathom numbers, estimated, read from Fathom each day at 06:47 UTC. Null when the domain has no Fathom site. Only campaigns that links of the domain use are stored, and for each campaign only the sources that links use with it; every other source is (other).";
+  const fathomDomain = {
+    type: ["object", "null"],
+    description: fathomNote,
+    properties: fathomBase,
+  };
+  const fathomLink = {
+    type: ["object", "null"],
+    description: `${fathomNote} A link matches the rows of its utm_campaign, and of its utm_source when it has one. A link without utm_campaign has no numbers. The main link of a group uses the clicks of the whole group and every source of the campaign.`,
+    properties: {
+      ...fathomBase,
+      campaign: { type: ["string", "null"], description: "The campaign that is matched" },
+      source: {
+        type: ["string", "null"],
+        description: "The source that is matched, or null for every source",
+      },
+      group: { type: "boolean", description: "True for the main link of a group" },
+      by_source: {
+        type: "array",
+        description:
+          "For a link in a group: the visits and conversions of each source of the campaign on the same days. Empty otherwise.",
+        items: {
+          type: "object",
+          properties: { source: { type: "string" }, visits: count, conversions: count },
+        },
+      },
+    },
+  };
   const linkReport = {
     allOf: [{ $ref: "#/components/schemas/Report" }],
     type: "object",
@@ -547,6 +607,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       link_id: { type: "integer" },
       group,
       variants,
+      fathom: fathomLink,
       breakdowns: {
         type: "object",
         properties: {
@@ -603,6 +664,11 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         Targeting: targeting,
         Totals: totals,
         Report: report,
+        DomainReport: {
+          allOf: [{ $ref: "#/components/schemas/Report" }],
+          type: "object",
+          properties: { fathom: fathomDomain },
+        },
         LinkReport: linkReport,
         Channel: channel,
         Template: template,
@@ -811,7 +877,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       "/links/{id}/stats": {
         get: {
           summary:
-            "Clicks of one link: totals, daily series, previous period, breakdowns, variants",
+            "Clicks of one link: totals, daily series, previous period, breakdowns, variants, Fathom numbers",
           description: statsNote,
           parameters: [id, ...rangeParams],
           responses: {
@@ -828,14 +894,14 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
       "/stats": {
         get: {
-          summary: "Clicks of the domain: totals, daily series, previous period",
+          summary: "Clicks of the domain: totals, daily series, previous period, Fathom numbers",
           description: statsNote,
           parameters: rangeParams,
           responses: {
             "200": {
               description: "The report",
               content: {
-                "application/json": { schema: { $ref: "#/components/schemas/Report" } },
+                "application/json": { schema: { $ref: "#/components/schemas/DomainReport" } },
               },
             },
             ...errors,

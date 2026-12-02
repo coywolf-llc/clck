@@ -44,9 +44,10 @@ CLCK is built in phases. Phases 1, 2, and 3 of 5 are done, and Phase 4 is in pro
 - Link rules, in the admin and in the APIs: an expiry, a click limit, a password with a lock after wrong tries, a preview page (also with `~` after any slug), path passthrough, and the status codes 301, 302, 307, and 308. The links list shows the rules of each link and filters by state (active, expired, click limit reached). See [docs/setup.md](docs/setup.md#link-rules).
 - Targeting rules by country and device, and A/B splits of 2 to 4 destinations by weight. Link analytics has the clicks of each rule and variant, with a CSV file. See [docs/setup.md](docs/setup.md#targeting-and-ab-tests).
 - Link health: a daily checks run (a second Cron Trigger) sends a `GET` to a few link destinations each day, with fixed headers and no data of a visitor, and marks a link broken after two failed checks in a row. Never from a user's request. `GET /api/v1/links?health=broken` lists the broken links. `LINK_HEALTH=off` turns it off. See [docs/setup.md](docs/setup.md#link-health).
+- Fathom Analytics (optional): with a token that can only read, the checks run reads the visits and conversions of your links' campaigns from Fathom each day, and the reports show them next to the clicks: a funnel from clicks to visits to conversions in link analytics, conversions for each channel link, a Fathom card for the domain, and `fathom` in the stats of the REST API. Nothing is sent to Fathom but the site, the event, and the dates. See [docs/setup.md](docs/setup.md#fathom).
 - Google Safe Browsing (optional, for non-commercial installs only): with a key, the destinations of a link and of its targeting rules are checked before a save, with 4-byte hash prefixes only (never a URL), and again over time by the checks run. A match refuses the save. A flagged link shows a warning page, and a link that waits for its check for more than 24 hours shows a page before the destination. See [docs/setup.md](docs/setup.md#safe-browsing).
 
-Not built yet: Fathom, link-in-bio pages, the Bitly and CSV importers, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
+Not built yet: link-in-bio pages, the Bitly and CSV importers, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 

@@ -721,12 +721,18 @@ With a Fathom API token, the app reads the visits and the conversions of your ca
 
 To turn it off again, delete the token: `npm run cf -- secrets delete FATHOM_API_TOKEN`. The stored numbers stay. To delete them too, clear the site of each domain first (below).
 
-**Connect a domain to its Fathom site.** Each domain has its own Fathom site and, if you want conversions, one event that counts as a conversion (for example `Newsletter signup`). Only the owner sets them, in the admin API (`PATCH /admin/api/domains/{domainId}` with `fathomSiteId` and `fathomEvent`):
+**Connect a domain to its Fathom site.** Each domain has its own Fathom site and, if you want conversions, one event that counts as a conversion (for example `Newsletter signup`). Only the owner sets them:
 
-- `fathomSiteId` is the site ID of Fathom: the same text as in the tracking code of the site, for example `CDBUGS`. It has 1 to 32 letters and digits, and nothing else is accepted. `null` removes it.
-- `fathomEvent` is the name of the event, as Fathom shows it, at most 100 characters. `null` removes it, and then the app reads visits only.
-- `GET /admin/api/fathom/sites` lists the sites that the token can list, and `GET /admin/api/fathom/sites/{siteId}/events` lists the event names of a site. A **Read some sites** token cannot list the sites of the account (Fathom allows that only with **Read all sites** or **Full access**): then type the site ID. The event list of that ID shows that the token can read the site.
-- A new site ID deletes the stored Fathom numbers of the domain, because they belong to the old site. The change writes an audit row first. Its rows count in the write budget: when they do not fit today, the change gets `429` and nothing changes. A new event keeps the stored numbers, and the next run reads the last 31 days again with the new event. Older days keep the conversions of the old event.
+1. In the admin, go to **Domains and API**, and choose the domain with **Settings**.
+2. In the card **Fathom for** your domain, select **Connect a Fathom site** (or **Change Fathom site**).
+3. The admin reads your sites from Fathom. Choose the site. A **Read some sites** token cannot list the sites of the account (Fathom allows that only with **Read all sites** or **Full access**), so then type the site ID: the same text as in the tracking code of the site, for example `CDBUGS`. It has 1 to 32 letters and digits, and nothing else is accepted.
+4. Choose the conversion event from the events of the site, or type its name as Fathom shows it (at most 100 characters). **None: visits only** reads visits only. **Read the events of this site** reads the list again, and shows that the token can read the site.
+5. Select **Save Fathom site**.
+
+- Each list is one call to Fathom, so the admin reads them only when you open the form.
+- A new site, or none, deletes the stored Fathom numbers of the domain, because they belong to the old site. The admin asks first. The change writes an audit row first. Its rows count in the write budget: when they do not fit today, the change gets `429` and nothing changes.
+- A new event keeps the stored numbers, and the next run reads the last 31 days again with the new event. Older days keep the conversions of the old event.
+- The admin API has the same: `PATCH /admin/api/domains/{domainId}` with `fathomSiteId` and `fathomEvent` (`null` removes one), `GET /admin/api/fathom/sites`, and `GET /admin/api/fathom/sites/{siteId}/events`. Owner only.
 
 **What is asked for.** The [checks run](#the-checks-run) reads Fathom each day at 06:47 UTC, before its other steps. For each domain with a site, it asks Fathom's aggregation API (`GET https://api.usefathom.com/v1/aggregations`) for the visits of the days that it does not have, grouped by day, `utm_campaign`, and `utm_source`, in UTC, and, with an event, for the conversions of that event in the same way. The request has the site ID, the event name, the dates, and these fields, and nothing else. The token goes in the `Authorization` header, never in the URL. The request has a fixed user agent (`CLCK-Fathom/1`) and the fixed address of Cloudflare's Workers in `X-Real-IP`, and no value of a visitor or a user.
 
@@ -741,6 +747,27 @@ To turn it off again, delete the token: `npm run cf -- secrets delete FATHOM_API
 - For each campaign, only the sources that a link of the domain has together with that campaign, and the visits without a source. All other sources of a campaign and day are added up in one row with the source `(other)`.
 - Campaigns and sources are made lowercase and cut to 100 characters first. A link whose campaign is longer than 100 characters gets no Fathom numbers.
 - Numbers are kept for 25 months. The checks run deletes older ones.
+
+**The reports.** With a Fathom site, the reports of the domain show Fathom numbers next to the clicks, for every member of the domain:
+
+- The links list has a card **Fathom conversions** for the domain (or **Fathom visits** without an event), with its share of the clicks.
+- Link analytics has the cards **Fathom visits** and **Conversions**, and the **Fathom funnel**: short-link clicks, then Fathom visits with their share of the clicks, then conversions with their share of the visits. **Export CSV** gives the day, the source, the visits, and the conversions. **Open in Fathom** opens the Fathom app. Fathom's docs give no address of a site's dashboard, so pick the site there.
+- The **Channel links** card has a **Conversions** column: the conversions of the source of each channel link. The main link has the visits without a source.
+- The APIs have the same numbers: `fathom` in `GET /api/v1/links/{id}/stats` and in `GET /api/v1/stats`.
+
+How links and Fathom numbers are matched:
+
+- A link matches the Fathom numbers of its `utm_campaign`. When it also has a `utm_source`, only that source. A link without `utm_campaign` has no Fathom numbers: give it a campaign in **Edit link**.
+- The main link of a group uses the clicks of the whole group and every source of the campaign, because its channel links share the campaign.
+- Clicks, visits, and conversions use the same days: the days of the range that Fathom numbers are stored for. Fathom is read once a day, so the last day is yesterday at best, and the clicks of today are not in the funnel. The clicks are clicks without bots.
+
+**Why the numbers differ from clicks.** They are estimates, and they do not have to agree:
+
+- A visitor can block the Fathom script, or leave before the page loads. Then there is a click and no visit.
+- A bot click is never a visit.
+- Other links, other sites, and people who share the address of the page with its UTM values can bring visits with the same campaign.
+- Fathom's days follow UTC only while Fathom takes the `timezone` parameter, which its docs call deprecated. Without it, Fathom's days follow the time zone of the Fathom site.
+- Two links with the same campaign and source share their Fathom numbers. Give each link its own campaign or source when you want numbers for each one.
 
 **The state of a domain.** The app stores, for each domain, the newest and the oldest day that it has and the code of the last call:
 
@@ -907,6 +934,8 @@ The `stats:read` scope lets the plugin read click numbers:
 
 - `GET /api/v1/links/{id}/stats`: totals, a daily series, the previous period, and breakdowns by referrer host, country, device, browser, and OS for one link.
 - `GET /api/v1/stats`: totals, a daily series, and the previous period for the domain.
+
+With a [Fathom](#fathom) site on the domain, both also have `fathom`: the Fathom visits and conversions (`visits`, `conversions`), the clicks of the same days (`clicks`), the event name (`event`), the days of the numbers (`from`, `to`, `days`), and the last day read (`through`). For a link, `fathom` also names the matched `campaign` and `source`. `fathom` is `null` for a domain without a Fathom site. These numbers are estimated: see [Fathom](#fathom).
 
 For a link in a group, `GET /api/v1/links/{id}/stats` also has `group`, so one call gives the numbers of the whole post:
 

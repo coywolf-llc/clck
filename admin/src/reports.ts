@@ -128,11 +128,78 @@ export type CheckCode =
   | "rate"
   | "error"
   | "d1_error";
-export type ChecksWarning = "never_ran" | "no_end" | "late" | "step_failed";
+export type ChecksWarning = "never_ran" | "no_end" | "late" | "step_failed" | "fathom_failed";
+
+/**
+ * The codes of a domain's last Fathom call (`fathom_state`, Phase 4), in words. `docs/setup.md`,
+ * "Fathom", has the same list.
+ */
+export const FATHOM_CODE_TEXT: Record<string, string> = {
+  ok: "Read",
+  capped: "Read. One day had more than 1,000 rows and was stored as Fathom sent it.",
+  event_error: "The visits were read, but Fathom refused the event call. Check the event name.",
+  auth: "Fathom refused the token, or the token cannot read this site.",
+  site: "Fathom has no such site or event, or the token cannot read it.",
+  rate: "Fathom's rate limit was reached. The next run tries again.",
+  large: "Fathom's answer was larger than the app reads.",
+  budget: "The rows did not fit in the write budget of the day. The next run tries again.",
+  error: "Fathom did not answer, or sent something else. The next run tries again.",
+};
+
+/** The Fathom numbers of a report (Phase 4, Q120): the stored days of the range. */
+export interface FathomNumbers {
+  /** The conversion event of the domain, or null. */
+  event: string | null;
+  /** The newest day that Fathom was read for, or null before the first read. */
+  through: string | null;
+  code: string | null;
+  /** The days of the numbers: the days of the range that Fathom numbers are stored for. */
+  from: string | null;
+  to: string | null;
+  days: number;
+  /** Live clicks without bots, Fathom visits, and conversions, on those days. */
+  clicks: number;
+  visits: number;
+  conversions: number;
+}
+
+/** `fathom` of a link report. */
+export interface FathomLinkNumbers extends FathomNumbers {
+  /** The campaign that is matched, or null: the link has no utm_campaign. */
+  campaign: string | null;
+  /** The source that is matched, or null for every source of the campaign. */
+  source: string | null;
+  /** True for the main link of a group: the clicks are those of the group. */
+  group: boolean;
+  /** For a link in a group: each source of the campaign on the same days. */
+  by_source: { source: string; visits: number; conversions: number }[];
+}
+
+/**
+ * "Open in Fathom". Fathom's docs give no URL of a site's dashboard (docs/plan-phase-4.md, "Not
+ * verified"), so the link goes to the Fathom app, where the owner picks the site. CLCK sends
+ * nothing to Fathom from the browser.
+ */
+export const FATHOM_DASHBOARD_URL = "https://app.usefathom.com/";
+
+/** When the checks run reads Fathom (the second Cron Trigger). */
+export const FATHOM_UPDATE_NOTE = "Fathom numbers update daily at 06:47 UTC.";
+
+/** A share as text: "68%", "3.2%", "<0.1%", or "–" without a base. */
+export function shareText(part: number, whole: number): string {
+  if (whole <= 0) return "–";
+  const pct = (part / whole) * 100;
+  if (pct === 0) return "0%";
+  if (pct < 0.1) return "<0.1%";
+  if (pct < 10) return `${(Math.round(pct * 10) / 10).toLocaleString("en-US")}%`;
+  return `${formatNumber(Math.round(pct))}%`;
+}
 
 /** `GET /domains/:domainId/stats`. `usage` is for the owner only. */
 export interface DomainStats extends DayReport {
   today: string;
+  /** The Fathom numbers of the domain, or null without a Fathom site (Phase 4). */
+  fathom?: FathomNumbers | null;
   usage?: UsageNotes;
 }
 

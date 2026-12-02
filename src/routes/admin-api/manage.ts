@@ -1,4 +1,4 @@
-import { dayOf } from "../../../shared/day";
+import { dayOf, formatDay } from "../../../shared/day";
 import { fathomEventProblem, isFathomSiteId } from "../../../shared/schemas";
 import { canStartSlug, normalizeSlug } from "../../../shared/slug";
 import { UTM_FIELDS, type UtmField } from "../../../shared/utm";
@@ -36,10 +36,12 @@ import {
   tagsForLinks,
   utmValues,
 } from "../../db/links";
+import { fathomStates } from "../../db/reports";
 import type { DomainRow } from "../../db/types";
 import { memberCounts } from "../../db/user-domains";
 import { addApiRows, apiBudgetGate } from "../../db/write-usage";
 import type { AppEnv } from "../../env";
+import { type FathomState, parseFathomState } from "../../fathom/state";
 import { queueCheck } from "../../health/service";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
@@ -109,6 +111,17 @@ export function domainView(d: DomainRow) {
     fathomSiteId: d.fathom_site_id,
     fathomEvent: d.fathom_event,
     createdAt: new Date(d.created_at).toISOString(),
+  };
+}
+
+/** The `fathom_state` of a domain for the owner: days as text, the time, and the code. */
+function fathomStateView(state: FathomState | null) {
+  if (!state) return null;
+  return {
+    through: state.day === null ? null : formatDay(state.day),
+    from: state.from === null ? null : formatDay(state.from),
+    code: state.code,
+    at: new Date(state.at).toISOString(),
   };
 }
 
@@ -298,19 +311,27 @@ export function manageRoutes(app: AdminApp): void {
     domainBaseUrl(c.env, new URL(c.req.url), d);
 
   // Domains: only the domains of the user, each with the user's role (Q44). The owner also
-  // gets `members`: the number of users with access, the owner included.
+  // gets `members`: the number of users with access, the owner included, and `fathomState`:
+  // the Fathom days that are stored and the code of the last call (Q121), or null.
   app.get("/domains", async (c) => {
     const session = c.get("session");
     const list = await visibleDomains(c.env.DB, session.user);
     if (!isOwner(session)) {
       return json({ domains: list.map((d) => ({ ...domainView(d.domain), role: d.role })) });
     }
-    const counts = await memberCounts(c.env.DB);
+    const [counts, states] = await Promise.all([
+      memberCounts(c.env.DB),
+      fathomStates(c.env.DB).all<{ domain_id: number; value: string }>(),
+    ]);
+    const fathom = new Map(
+      states.results.map((s) => [s.domain_id, fathomStateView(parseFathomState(s.value))]),
+    );
     return json({
       domains: list.map((d) => ({
         ...domainView(d.domain),
         role: d.role,
         members: 1 + (counts.get(d.domain.id) ?? 0),
+        fathomState: fathom.get(d.domain.id) ?? null,
       })),
     });
   });

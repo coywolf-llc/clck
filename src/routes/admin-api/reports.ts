@@ -11,9 +11,14 @@ import {
   CSV_REPORTS,
   type CsvReport,
   dailyCsv,
+  domainFathom,
   domainReportPart,
+  fathomCsv,
+  fathomDomainPart,
+  fathomLinkPart,
   groupPart,
   historyPart,
+  linkFathom,
   linkHourPart,
   linkReportPart,
   runParts,
@@ -53,22 +58,30 @@ export function csvResponse(body: string, name: string): Response {
 const notFoundLink = () => jsonError(404, "not_found", "There is no such link on this domain.");
 
 export function reportRoutes(app: AdminApp): void {
-  // Dashboard totals. The owner also gets the usage notes (click limit, storage, daily job).
+  // Dashboard totals, and the Fathom numbers of the domain (`fathom`, Phase 4: null without a
+  // Fathom site). The owner also gets the usage notes (click limit, storage, daily job).
   app.get("/domains/:domainId/stats", async (c) => {
     const domain = c.get("domain");
     const today = dayOf(Date.now());
     const range = parseRange({ from: c.req.query("from"), to: c.req.query("to") }, today);
     const bots = parseBots(c.req.query("bots"));
     const report = domainReportPart(c.env.DB, domain.id, range, bots);
+    const fathom = fathomDomainPart(c.env.DB, domain, range);
     if (!isOwner(c.get("session"))) {
-      const [r] = await runParts(c.env.DB, [report] as const);
-      return json({ ...r, today: formatDay(today) });
+      const [r, f] = await runParts(c.env.DB, [report, fathom] as const);
+      return json({ ...r, fathom: domainFathom(f, domain, range, r), today: formatDay(today) });
     }
-    const [r, usage] = await runParts(c.env.DB, [
+    const [r, f, usage] = await runParts(c.env.DB, [
       report,
+      fathom,
       usagePart(c.env.DB, domain.id, today, { now: Date.now(), checksOn: checksOn(c.env) }),
     ] as const);
-    return json({ ...r, today: formatDay(today), usage });
+    return json({
+      ...r,
+      fathom: domainFathom(f, domain, range, r),
+      today: formatDay(today),
+      usage,
+    });
   });
 
   app.get("/domains/:domainId/stats.csv", async (c) => {
@@ -85,8 +98,9 @@ export function reportRoutes(app: AdminApp): void {
   });
 
   // Link analytics: totals, series, previous period, breakdowns, the clicks of each targeting
-  // rule and A/B variant (`variants`, Phase 4), the lock of a link password (`password_lock`),
-  // and destination history. `range=24h` gives
+  // rule and A/B variant (`variants`, Phase 4), the Fathom numbers (`fathom`, Phase 4: null
+  // without a Fathom site, and for `range=24h`), the lock of a link password
+  // (`password_lock`), and destination history. `range=24h` gives
   // hours from the raw clicks (Q53). A link in a group also has `group`: each link of the
   // group with its own clicks, and the total (Q93).
   app.get("/domains/:domainId/links/:id/stats", async (c) => {
@@ -116,6 +130,8 @@ export function reportRoutes(app: AdminApp): void {
         password_lock: lock,
         ...r,
         group: g,
+        // Fathom has days, not hours.
+        fathom: null,
         today: formatDay(dayOf(now)),
         destination_history: h,
       });
@@ -125,22 +141,26 @@ export function reportRoutes(app: AdminApp): void {
     }
     const today = dayOf(now);
     const range = parseRange({ from: c.req.query("from"), to: c.req.query("to") }, today);
-    const [r, h, g] = await runParts(c.env.DB, [
+    const [r, h, g, f] = await runParts(c.env.DB, [
       linkReportPart(c.env.DB, domain.id, found.link, range, bots),
       history,
       group(range),
+      fathomLinkPart(c.env.DB, domain, found.link, range),
     ] as const);
+    const fathom = linkFathom(f, domain, found.link, range, r.series, r.bots_included);
     return json({
       link,
       password_lock: lock,
       ...r,
       group: g,
+      fathom: fathom?.report ?? null,
       today: formatDay(today),
       destination_history: h,
     });
   });
 
-  // CSV of one report of a link: the daily series, one breakdown, or the variants.
+  // CSV of one report of a link: the daily series, one breakdown, the variants, or the Fathom
+  // numbers (`fathom`: day, source, visits, conversions; 404 without a Fathom site).
   app.get("/domains/:domainId/links/:id/stats.csv", async (c) => {
     const domain = c.get("domain");
     const report = (c.req.query("report") ?? "daily") as CsvReport;
@@ -154,6 +174,18 @@ export function reportRoutes(app: AdminApp): void {
       dayOf(Date.now()),
     );
     const bots = parseBots(c.req.query("bots"));
+    if (report === "fathom") {
+      const [r, f] = await runParts(c.env.DB, [
+        linkReportPart(c.env.DB, domain.id, link, range, bots),
+        fathomLinkPart(c.env.DB, domain, link, range),
+      ] as const);
+      const fathom = linkFathom(f, domain, link, range, r.series, r.bots_included);
+      if (!fathom) return jsonError(404, "no_fathom", "This domain has no Fathom site.");
+      return csvResponse(
+        fathomCsv(fathom.csvRows),
+        `${domain.hostname}-${link.slug}-fathom-${r.from}-${r.to}.csv`,
+      );
+    }
     const [r] = await runParts(c.env.DB, [
       linkReportPart(c.env.DB, domain.id, link, range, bots),
     ] as const);

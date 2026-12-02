@@ -38,6 +38,8 @@ export interface Me {
   linkHealth?: boolean;
   /** A Safe Browsing key is set (never the key). Missing means no key. */
   safeBrowsing?: boolean;
+  /** A Fathom token is set (never the token). Missing means no token. */
+  fathom?: boolean;
 }
 
 /** The active domain: a domain ID, or "all" for the read-only "All domains" view. */

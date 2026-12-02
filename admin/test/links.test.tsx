@@ -1219,3 +1219,85 @@ describe("links list: link health and Safe Browsing (Task 10)", () => {
     expect(liveRegionText()).toBe("");
   });
 });
+
+describe("links list: Fathom (Task 12)", () => {
+  const FATHOM = {
+    event: "Newsletter signup",
+    through: "2026-11-30",
+    code: "ok",
+    from: "2026-11-02",
+    to: "2026-11-30",
+    days: 29,
+    clicks: 18_000,
+    visits: 9_000,
+    conversions: 418,
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  function show(fathom: unknown) {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
+      "GET /domains/1/stats": () => ({ body: { ...domainStats(), fathom } }),
+    });
+    render(<App />);
+  }
+
+  it("shows the Fathom conversions card with the share of clicks", async () => {
+    show(FATHOM);
+    expect(await screen.findByText("Fathom conversions")).toBeTruthy();
+    const cards = within(document.querySelector(".stat-cards") as HTMLElement);
+    expect(cards.getByText("418")).toBeTruthy();
+    expect(cards.getByText("2.3% of clicks, on 29 days with Fathom numbers")).toBeTruthy();
+    expect(screen.getByText(/Fathom numbers are estimated/).textContent).toContain(
+      "Last day read: Nov 30, 2026.",
+    );
+  });
+
+  it("shows visits without an event, a warning for a failed read, and no card without a site", async () => {
+    show({ ...FATHOM, event: null, code: "auth" });
+    expect(await screen.findByText("Fathom visits")).toBeTruthy();
+    expect(screen.getByText("9,000")).toBeTruthy();
+    expect(screen.getByText(/Last Fathom read: Fathom refused the token/)).toBeTruthy();
+    cleanup();
+    clearReportCache();
+    vi.unstubAllGlobals();
+    show(null);
+    await screen.findByText("Clicks, 30 days");
+    expect(screen.queryByText(/Fathom/)).toBeNull();
+  });
+
+  it("words a Fathom step that left domains behind", () => {
+    const base: UsageNotes = {
+      clicks_stopped: false,
+      storage_warning: null,
+      cron_status: null,
+      rollup_day: null,
+    };
+    const list = checksProblems({
+      ...base,
+      checks_status: {
+        started_at: "2026-12-01T06:47:00.000Z",
+        ended_at: "2026-12-01T06:47:02.000Z",
+        last_ok_at: null,
+        steps: { fathom: "rate", fathom_old: "budget", safety: "ok", health: "ok" },
+        health_share: 20,
+        safety_share: 150,
+        counts: {},
+      },
+      checks_warnings: ["fathom_failed"],
+    });
+    expect(list).toEqual([
+      "In its last run, Fathom did not read every domain: Fathom: rate (Fathom's rate limit was reached); Fathom, older days: budget (the write budget of the day had no room). The domains that are left wait for the next run, so their Fathom numbers fall behind.",
+    ]);
+  });
+});

@@ -782,6 +782,25 @@
     border-block-end: 0;
   }
 
+  /* The Fathom funnel (link analytics): the numbers are text, the bars repeat them. */
+  .funnel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .funnel li {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    max-inline-size: none;
+  }
+  .funnel-value {
+    font-variant-numeric: tabular-nums;
+  }
+
   /* Report cards (link analytics) */
   .report-grid {
     display: grid;

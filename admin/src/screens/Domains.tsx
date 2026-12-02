@@ -10,6 +10,7 @@ import { TableWrap } from "../components/table";
 import { shortBase } from "../links";
 import { type DomainInfo, useApp } from "../state";
 import { type CfZone, Command, type DomainCheckResult, DomainChecks } from "./Cloudflare";
+import { type FathomInfo, FathomSettings, type FathomStateInfo } from "./domains/Fathom";
 import { Webhooks } from "./domains/Webhooks";
 
 interface Token {
@@ -37,7 +38,10 @@ function rootText(d: DomainInfo): string {
   return "Not found (404)";
 }
 
-/** Domains and API (Domains.dc.html, Phase 1 parts, and the webhooks of a domain, Phase 3). */
+/**
+ * Domains and API (Domains.dc.html, Phase 1 parts, the webhooks of a domain, Phase 3, and the
+ * Fathom site of a domain, Phase 4).
+ */
 export function Domains() {
   const { me, active, isOwner, refresh, toast } = useApp();
   const primary = me.domains.find((d) => d.isPrimary) ?? me.domains[0];
@@ -49,13 +53,41 @@ export function Domains() {
     if (active !== "all") setSelectedId(active);
   }, [active]);
   const selected = me.domains.find((d) => d.id === selectedId) ?? primary;
-  // Members: the number of users with access to each domain, the owner included (Q44).
+  // Members: the number of users with access to each domain, the owner included (Q44). The
+  // same answer has the Fathom site, event, and state of each domain (the state for the owner).
   const [members, setMembers] = useState<Map<number, number> | null>(null);
+  const [fathom, setFathom] = useState<Map<number, FathomInfo> | null>(null);
+  const [version, setVersion] = useState(0);
   useEffect(() => {
-    apiFetch<{ domains: { id: number; members?: number }[] }>("/domains")
-      .then((r) => setMembers(new Map(r.domains.map((d) => [d.id, d.members ?? 0]))))
-      .catch(() => setMembers(new Map()));
-  }, [me.domains]);
+    apiFetch<{
+      domains: {
+        id: number;
+        members?: number;
+        fathomSiteId?: string | null;
+        fathomEvent?: string | null;
+        fathomState?: FathomStateInfo | null;
+      }[];
+    }>("/domains")
+      .then((r) => {
+        setMembers(new Map(r.domains.map((d) => [d.id, d.members ?? 0])));
+        setFathom(
+          new Map(
+            r.domains.map((d) => [
+              d.id,
+              {
+                siteId: d.fathomSiteId ?? null,
+                event: d.fathomEvent ?? null,
+                state: d.fathomState ?? null,
+              },
+            ]),
+          ),
+        );
+      })
+      .catch(() => {
+        setMembers(new Map());
+        setFathom(new Map());
+      });
+  }, [me.domains, version]);
 
   return (
     <section class="stack" aria-labelledby="page-title">
@@ -121,6 +153,18 @@ export function Domains() {
           onSaved={async () => {
             await refresh();
             toast(`Saved the settings for ${selected.hostname}.`);
+          }}
+        />
+      ) : null}
+      {selected && isOwner && fathom ? (
+        <FathomSettings
+          key={`f${selected.id}`}
+          domain={selected}
+          info={fathom.get(selected.id) ?? null}
+          tokenSet={me.fathom === true}
+          onSaved={async (text) => {
+            setVersion((v) => v + 1);
+            toast(text);
           }}
         />
       ) : null}

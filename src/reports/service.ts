@@ -1,5 +1,5 @@
 import { toCsv } from "../../shared/csv";
-import { formatDay } from "../../shared/day";
+import { formatDay, parseDay } from "../../shared/day";
 import { parseTargeting, parseVariant, variantInfo, variantTexts } from "../../shared/targeting";
 import {
   CHECK_CODES,
@@ -11,14 +11,22 @@ import {
 } from "../cron/status";
 import {
   type DailyRow,
+  type DayClicksRow,
   type DimRow,
   destinationHistory,
   domainDailyRows,
   domainLinkTotals,
   domainRawRows,
+  type FathomCampaignRow,
+  type FathomDayRow,
+  fathomCampaignRows,
+  fathomDomainDays,
+  fathomStateRow,
   type GroupClicksRow,
   type GroupLinkRow,
   groupDailyRows,
+  groupDayDailyRows,
+  groupDayRawRows,
   groupDeletedChannels,
   groupHourRows,
   groupLinkRows,
@@ -46,7 +54,8 @@ import {
   usageToday,
 } from "../db/reports";
 import { OTHER_HOSTS, TOP_REFERRER_HOSTS } from "../db/stats";
-import type { StatsDim } from "../db/types";
+import type { DomainRow, LinkRow, StatsDim } from "../db/types";
+import { type FathomStateCode, parseFathomState } from "../fathom/state";
 import {
   type DayRange,
   daysOfHours,
@@ -56,6 +65,7 @@ import {
   LIST_SERIES_DAYS,
   previousHours,
   previousRange,
+  rangeDays,
   rangeView,
 } from "./range";
 
@@ -576,6 +586,251 @@ export function groupPart(
   };
 }
 
+/*
+ * Fathom numbers (docs/plan-phase-4.md, section 3, "Fathom", "The reports", Q118, Q120). Only
+ * for a domain with a Fathom site: without one, a report has `fathom: null`, and the admin shows
+ * no Fathom card.
+ *
+ * - **Days.** Clicks, visits, and conversions use the same days: the days of the range that are
+ *   in the stored range of the domain (`fathom_state`: from `from` to `day`). So a range that
+ *   ends today counts the clicks only up to the newest day that Fathom was read for.
+ * - **Clicks** are live clicks without bots, whatever `bots=1` says: a bot click is never a
+ *   visit, and imported clicks have no campaign.
+ * - **Matching** (Q120). A link with `utm_campaign` matches the rows of that campaign. When the
+ *   link also has `utm_source`, only the rows of that source. A link without a source gets every
+ *   row of the campaign, the `(other)` row too. A link without `utm_campaign` has no numbers.
+ * - **The main link of a group** uses the clicks of the whole group, because its channel links
+ *   share the campaign. So it matches the whole campaign, every source, also when the main link
+ *   has a source of its own: the funnel of a main link is the funnel of the group.
+ * - The numbers are estimated: a visitor can block the Fathom script, a bot click is not a
+ *   visit, and other links or other sites can use the same campaign.
+ */
+
+/** The Fathom part of a report: the days that it covers, the state, and the event. */
+interface FathomBase {
+  /** The conversion event of the domain (Q118), or null: then conversions are 0. */
+  event: string | null;
+  /** The newest day that Fathom was read for, or null before the first read. */
+  through: string | null;
+  /** The code of the last call for the domain (`docs/setup.md`, "Fathom"), or null. */
+  code: FathomStateCode | null;
+  /** The days of the numbers: the days of the range that are stored. Null when none is. */
+  from: string | null;
+  to: string | null;
+  days: number;
+  /** Live clicks without bots, Fathom visits, and conversions, on those days. */
+  clicks: number;
+  visits: number;
+  conversions: number;
+}
+
+/** `fathom` of the report of a link. */
+export interface FathomLinkReport extends FathomBase {
+  /** The campaign that is matched (the link's `utm_campaign`), or null: no numbers. */
+  campaign: string | null;
+  /** The source that is matched, or null: every source of the campaign. */
+  source: string | null;
+  /** True for the main link of a group: the clicks are those of the group. */
+  group: boolean;
+  /**
+   * For a link in a group: the visits and conversions of each source of the campaign on the
+   * same days, for the "Conversions" column of the channel links card. Empty otherwise.
+   */
+  by_source: { source: string; visits: number; conversions: number }[];
+}
+
+/** `fathom` of the domain totals. Only campaigns that links of the domain use are stored. */
+export type FathomDomainReport = FathomBase;
+
+/** What a Fathom part read: the state, and the rows of its days. */
+interface FathomRead<R> {
+  state: ReturnType<typeof parseFathomState>;
+  rows: R[];
+}
+
+/** The days of `range` that are stored for the domain, or null when none is. */
+function storedDays(range: DayRange, state: ReturnType<typeof parseFathomState>): DayRange | null {
+  if (!state || state.day === null || state.from === null) return null;
+  const from = Math.max(range.from, state.from);
+  const to = Math.min(range.to, state.day);
+  return from <= to ? { from, to } : null;
+}
+
+function fathomBase(
+  domain: Pick<DomainRow, "fathom_event">,
+  state: ReturnType<typeof parseFathomState>,
+  days: DayRange | null,
+): FathomBase {
+  return {
+    event: domain.fathom_event,
+    through: state?.day !== null && state?.day !== undefined ? formatDay(state.day) : null,
+    code: state?.code ?? null,
+    from: days ? formatDay(days.from) : null,
+    to: days ? formatDay(days.to) : null,
+    days: days ? rangeDays(days) : 0,
+    clicks: 0,
+    visits: 0,
+    conversions: 0,
+  };
+}
+
+/** Live clicks without bots of the days of a series that are in `days`. */
+function seriesClicks(series: SeriesDay[], botsIncluded: boolean, days: DayRange): number {
+  let n = 0;
+  for (const d of series) {
+    const day = parseDay(d.date);
+    if (day !== null && day >= days.from && day <= days.to) {
+      n += d.clicks - (botsIncluded ? d.bots : 0);
+    }
+  }
+  return n;
+}
+
+/** The link of a Fathom report: its campaign, its source, and its group. */
+export type FathomLink = Pick<
+  LinkRow,
+  "id" | "utm_campaign" | "utm_source" | "group_id" | "channel"
+>;
+
+/** True for the main link of a group: its funnel uses the clicks of the group. */
+function isMainLink(link: FathomLink): boolean {
+  return link.group_id !== null && link.channel === null;
+}
+
+/** The raw part of the Fathom numbers of a link. The clicks of a group come with it. */
+export interface FathomLinkRead extends FathomRead<FathomCampaignRow> {
+  groupClicks: DayClicksRow[] | null;
+}
+
+/**
+ * The statements of the Fathom part of a link report for the days of `range`. Null (no
+ * statement) for a domain without a Fathom site.
+ */
+export function fathomLinkPart(
+  db: D1Database,
+  domain: Pick<DomainRow, "id" | "fathom_site_id">,
+  link: FathomLink,
+  range: DayRange,
+): Part<FathomLinkRead | null> {
+  if (domain.fathom_site_id === null) return { statements: [], read: () => null };
+  const campaign = link.utm_campaign;
+  const statements = [fathomStateRow(db, domain.id)];
+  if (campaign !== null) {
+    statements.push(fathomCampaignRows(db, domain.id, campaign, range.from, range.to));
+    if (isMainLink(link)) {
+      statements.push(groupDayDailyRows(db, domain.id, link.id, range.from, range.to));
+      statements.push(groupDayRawRows(db, domain.id, link.id, range.from, range.to));
+    }
+  }
+  return {
+    statements,
+    read: ([state, rows, daily, raw]) => ({
+      state: parseFathomState(rowsOf<{ value: string }>(state)[0]?.value),
+      rows: rowsOf<FathomCampaignRow>(rows),
+      groupClicks:
+        daily || raw ? [...rowsOf<DayClicksRow>(daily), ...rowsOf<DayClicksRow>(raw)] : null,
+    }),
+  };
+}
+
+/**
+ * The `fathom` of a link report, from its Fathom part and the daily series of its own report
+ * (`series`, with `botsIncluded` as the report has it). Also the rows for the CSV file: day,
+ * source, visits, conversions, of the matched rows on the same days.
+ */
+export function linkFathom(
+  read: FathomLinkRead | null,
+  domain: Pick<DomainRow, "fathom_event">,
+  link: FathomLink,
+  range: DayRange,
+  series: SeriesDay[],
+  botsIncluded: boolean,
+): { report: FathomLinkReport; csvRows: FathomCampaignRow[] } | null {
+  if (!read) return null;
+  const main = isMainLink(link);
+  const days = link.utm_campaign === null ? null : storedDays(range, read.state);
+  const source = main ? null : link.utm_source;
+  const report: FathomLinkReport = {
+    ...fathomBase(domain, read.state, days),
+    campaign: link.utm_campaign,
+    source,
+    group: main,
+    by_source: [],
+  };
+  if (!days) return { report, csvRows: [] };
+  const inDays = read.rows.filter((r) => r.day >= days.from && r.day <= days.to);
+  const matched = inDays.filter((r) => source === null || r.source === source);
+  for (const r of matched) {
+    report.visits += num(r.visits);
+    report.conversions += num(r.conversions);
+  }
+  if (main && read.groupClicks) {
+    for (const r of read.groupClicks) {
+      if (r.day >= days.from && r.day <= days.to) report.clicks += num(r.clicks);
+    }
+  } else {
+    report.clicks = seriesClicks(series, botsIncluded, days);
+  }
+  if (link.group_id !== null) {
+    const bySource = new Map<string, { source: string; visits: number; conversions: number }>();
+    for (const r of inDays) {
+      const row = bySource.get(r.source) ?? { source: r.source, visits: 0, conversions: 0 };
+      row.visits += num(r.visits);
+      row.conversions += num(r.conversions);
+      bySource.set(r.source, row);
+    }
+    report.by_source = [...bySource.values()].sort((a, b) =>
+      a.source < b.source ? -1 : a.source > b.source ? 1 : 0,
+    );
+  }
+  const csvRows = [...matched].sort(
+    (a, b) => a.day - b.day || (a.source < b.source ? -1 : a.source > b.source ? 1 : 0),
+  );
+  return { report, csvRows };
+}
+
+/**
+ * The statements of the Fathom part of the domain totals for the days of `range`. Null (no
+ * statement) for a domain without a Fathom site.
+ */
+export function fathomDomainPart(
+  db: D1Database,
+  domain: Pick<DomainRow, "id" | "fathom_site_id">,
+  range: DayRange,
+): Part<FathomRead<FathomDayRow> | null> {
+  if (domain.fathom_site_id === null) return { statements: [], read: () => null };
+  return {
+    statements: [
+      fathomStateRow(db, domain.id),
+      fathomDomainDays(db, domain.id, range.from, range.to),
+    ],
+    read: ([state, rows]) => ({
+      state: parseFathomState(rowsOf<{ value: string }>(state)[0]?.value),
+      rows: rowsOf<FathomDayRow>(rows),
+    }),
+  };
+}
+
+/** The `fathom` of the domain totals, with the clicks of the domain report on the same days. */
+export function domainFathom(
+  read: FathomRead<FathomDayRow> | null,
+  domain: Pick<DomainRow, "fathom_event">,
+  range: DayRange,
+  report: Pick<DayReport, "series" | "bots_included">,
+): FathomDomainReport | null {
+  if (!read) return null;
+  const days = storedDays(range, read.state);
+  const out = fathomBase(domain, read.state, days);
+  if (!days) return out;
+  for (const r of read.rows) {
+    if (r.day < days.from || r.day > days.to) continue;
+    out.visits += num(r.visits);
+    out.conversions += num(r.conversions);
+  }
+  out.clicks = seriesClicks(report.series, report.bots_included, days);
+  return out;
+}
+
 export interface ListStats {
   /** The days of `last_14_days`. */
   from: string;
@@ -932,7 +1187,7 @@ export function usagePart(
 
 /* CSV (shared/csv.ts guards every text cell). */
 
-export const CSV_REPORTS = ["daily", ...DIMS, "variants"] as const;
+export const CSV_REPORTS = ["daily", ...DIMS, "variants", "fathom"] as const;
 export type CsvReport = (typeof CSV_REPORTS)[number];
 
 /** The daily series as CSV. With bots, the click columns include the bot clicks. */
@@ -974,5 +1229,18 @@ export function variantsCsv(report: LinkDayReport): string {
   return toCsv(
     ["variant", "kind", "id", "name", "destination", "clicks"],
     report.variants.map((v) => [v.variant, v.kind, v.id, v.name, v.destination, v.clicks]),
+  );
+}
+
+/**
+ * The Fathom numbers of a link as CSV (Q120): each day and source of the matched rows, on the
+ * days of the report's `fathom`. A source is text that visitors can make, so it goes through the
+ * formula guard of shared/csv.ts. `''` is a visit without a source, `(other)` every source that
+ * no link uses.
+ */
+export function fathomCsv(rows: FathomCampaignRow[]): string {
+  return toCsv(
+    ["date", "source", "visits", "conversions"],
+    rows.map((r) => [formatDay(r.day), r.source, num(r.visits), num(r.conversions)]),
   );
 }

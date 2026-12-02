@@ -29,9 +29,12 @@ import {
   changeText,
   type DomainStats,
   dateTime,
+  FATHOM_CODE_TEXT,
+  FATHOM_UPDATE_NOTE,
   formatNumber,
   longDate,
   type SeriesDay,
+  shareText,
   type UsageNotes,
   UTC_NOTE,
 } from "../reports";
@@ -870,6 +873,22 @@ function Overview(props: { domainId: number }) {
       sub: "From the YOURLS import",
     });
   }
+  // The Fathom card (Main.dc.html, Q118): for a domain with a Fathom site, on the days of the
+  // range that Fathom numbers are stored for, with the share of the clicks of the same days.
+  const f = r.fathom ?? null;
+  if (f) {
+    const value = f.event ? f.conversions : f.visits;
+    stats.push({
+      label: f.event ? "Fathom conversions" : "Fathom visits",
+      value: f.days > 0 ? formatNumber(value) : "–",
+      sub:
+        f.days > 0
+          ? `${shareText(value, f.clicks)} of clicks${f.days < r.days ? `, on ${formatNumber(f.days)} ${f.days === 1 ? "day" : "days"} with Fathom numbers` : ""}`
+          : f.through
+            ? "No Fathom numbers for these days"
+            : "Not read from Fathom yet",
+    });
+  }
   return (
     <>
       {r.usage && !busy ? <OwnerNotes usage={r.usage} today={r.today} series={r.series} /> : null}
@@ -878,7 +897,13 @@ function Overview(props: { domainId: number }) {
         <p class="muted small">
           {UTC_NOTE} Bot clicks are not counted. Your own clicks are not counted while you are
           signed in, but only on the primary domain. IP addresses are never stored.
+          {f
+            ? ` Fathom numbers are estimated, for the campaigns of your links${f.event ? ` (event: ${f.event})` : ""}. ${FATHOM_UPDATE_NOTE}${f.through ? ` Last day read: ${longDate(f.through)}.` : ""}`
+            : ""}
         </p>
+        {f?.code && FATHOM_CODE_TEXT[f.code] && f.code !== "ok" && f.code !== "capped" ? (
+          <p class="note warn">Last Fathom read: {FATHOM_CODE_TEXT[f.code]}</p>
+        ) : null}
       </div>
     </>
   );
@@ -964,6 +989,15 @@ const CHECK_CODE_TEXT: Partial<Record<CheckCode, string>> = {
   d1_error: "the database refused a query",
 };
 
+/** The codes of a Fathom step that left domains behind (`fathom_failed`), in words. */
+const FATHOM_STEP_TEXT: Partial<Record<CheckCode, string>> = {
+  budget: "the write budget of the day had no room",
+  calls: "the run had no database call left",
+  late: "the time of the run was up",
+  limit: "the run had no request to other hosts left",
+  rate: "Fathom's rate limit was reached",
+};
+
 /**
  * Why the checks run (the second Cron Trigger, Phase 4) needs the owner's attention, from the
  * fixed codes of `checks_warnings` and the numbers of the last run, or an empty list:
@@ -1002,6 +1036,20 @@ export function checksProblems(usage: UsageNotes): string[] {
         ([step, code]) => `${CHECK_STEP_TEXT[step] ?? step}: ${code} (${CHECK_CODE_TEXT[code]})`,
       );
     if (failed.length > 0) out.push(`In its last run, these steps failed: ${failed.join("; ")}.`);
+  }
+  if (warnings.includes("fathom_failed") && status) {
+    const behind = (["fathom", "fathom_old"] as const)
+      .map((step) => [step, status.steps[step]] as const)
+      .filter(([, code]) => code !== undefined && FATHOM_STEP_TEXT[code])
+      .map(
+        ([step, code]) =>
+          `${CHECK_STEP_TEXT[step]}: ${code} (${FATHOM_STEP_TEXT[code as CheckCode]})`,
+      );
+    if (behind.length > 0) {
+      out.push(
+        `In its last run, Fathom did not read every domain: ${behind.join("; ")}. The domains that are left wait for the next run, so their Fathom numbers fall behind.`,
+      );
+    }
   }
   const old = status?.counts.pending_old ?? 0;
   if (old > 0) {
