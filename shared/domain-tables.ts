@@ -11,4 +11,11 @@ export const DOMAIN_TABLES = [
   "daily_domain_stats",
   "link_totals",
   "import_runs",
+  // Phase 3 (migrations/0007_templates_channels_groups.sql).
+  "utm_templates",
+  "channels",
+  "destination_groups",
+  // Phase 3 (migrations/0009_webhooks.sql).
+  "webhooks",
+  "webhook_deliveries",
 ] as const;

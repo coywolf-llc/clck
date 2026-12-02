@@ -1,6 +1,6 @@
 import { openRunStatement } from "../../shared/importers/sql";
 import type { YourlsConvert } from "../../shared/importers/yourls/keywords";
-import { all, first } from "./query";
+import { all, first, stmt } from "./query";
 import type { ImportRunRow } from "./types";
 
 /*
@@ -67,12 +67,28 @@ export async function yourlsReservation(
   db: D1Database,
   domainId: number,
 ): Promise<YourlsReservation | null> {
-  const rows = await all<{ key: string; value: string }>(
+  const result = await yourlsReservationStatement(db, domainId).all<ReservationRow>();
+  return parseReservation(result.results);
+}
+
+/** A `settings` row of the YOURLS keyword numbers. */
+export interface ReservationRow {
+  key: string;
+  value: string;
+}
+
+/** The read of `yourlsReservation()`, for a batch. */
+export function yourlsReservationStatement(db: D1Database, domainId: number): D1PreparedStatement {
+  return stmt(
     db,
     `SELECT key, value FROM settings
      WHERE domain_id = ? AND key IN ('yourls_next_id', 'yourls_convert')`,
     domainId,
   );
+}
+
+/** The numbers of the rows of `yourlsReservationStatement()`, or null. */
+export function parseReservation(rows: ReservationRow[]): YourlsReservation | null {
   const next = rows.find((r) => r.key === "yourls_next_id")?.value ?? "";
   const convert = rows.find((r) => r.key === "yourls_convert")?.value;
   if (!/^\d{1,30}$/.test(next)) return null;

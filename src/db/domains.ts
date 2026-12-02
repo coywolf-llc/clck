@@ -207,6 +207,33 @@ export function deleteDomainStatements(
       domainId,
       domainId,
     ),
+    // Phase 3: templates, channels, and groups. A domain without links has no group in
+    // use, but a row is deleted all the same, so no row is left without its domain.
+    stmt(
+      db,
+      `DELETE FROM utm_templates WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(db, `DELETE FROM channels WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
+    stmt(
+      db,
+      `DELETE FROM destination_groups WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    // Webhooks and their deliveries. A domain without links has no link event, but it can
+    // have webhooks and test events.
+    stmt(
+      db,
+      `DELETE FROM webhook_deliveries WHERE domain_id = ? AND ${guard}`,
+      domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(db, `DELETE FROM webhooks WHERE domain_id = ? AND ${guard}`, domainId, domainId, domainId),
     stmt(
       db,
       `DELETE FROM domains WHERE id = ? AND is_primary = 0
@@ -219,7 +246,8 @@ export function deleteDomainStatements(
 
 /**
  * Deletes a domain that has no links (deleted links count too): its API tokens, its
- * settings, its memberships and invite roles, its import runs, and the domain row. An open
+ * settings, its memberships and invite roles, its import runs, its UTM templates, channels,
+ * groups, webhooks, and webhook deliveries, and the domain row. An open
  * invite that has no other domain is revoked. Returns false when the domain has links or is
  * primary.
  */

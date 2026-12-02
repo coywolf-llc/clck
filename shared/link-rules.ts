@@ -1,4 +1,4 @@
-import { normalizeSlug, SLUG_PROBLEM_TEXT, slugProblem } from "./slug.ts";
+import { normalizeSlug, SLUG_MAX_LENGTH, SLUG_PROBLEM_TEXT, slugProblem } from "./slug.ts";
 import { normalizeUtm, type Utm, UtmError, type UtmInput } from "./utm.ts";
 
 /**
@@ -70,6 +70,43 @@ export function checkSlugRules(slug: string): void {
     throw new LinkRuleError("slug_reserved", SLUG_PROBLEM_TEXT.reserved, "slug");
   }
   if (problem) throw new LinkRuleError("slug_invalid", SLUG_PROBLEM_TEXT[problem], "slug");
+}
+
+/**
+ * The slug of a channel link: `<main slug>-<suffix>` (Q74), for example `emdash-review-bs`.
+ * It follows the slug rules like any slug: `channelSlugProblem()` checks it.
+ */
+export function channelSlug(mainSlug: string, suffix: string): string {
+  return `${mainSlug}-${suffix}`;
+}
+
+/**
+ * Why the slug of a channel link cannot be used, or null. The main slug passed the rules,
+ * so only the length can fail, but every rule runs. The message names the channel.
+ */
+export function channelSlugProblem(slug: string, channel: string): LinkRuleError | null {
+  const problem = slugProblem(slug);
+  if (!problem) return null;
+  if (problem === "too_long") {
+    return new LinkRuleError(
+      "slug_invalid",
+      `The slug of the ${channel} channel link, ${slug.slice(0, 40)}…, would have more than ${SLUG_MAX_LENGTH} characters. Choose a shorter slug.`,
+      "slug",
+    );
+  }
+  return new LinkRuleError(
+    problem === "reserved" ? "slug_reserved" : "slug_invalid",
+    `The slug of the ${channel} channel link, ${slug}, cannot be used. ${SLUG_PROBLEM_TEXT[problem]}`,
+    "slug",
+  );
+}
+
+/**
+ * The external key of a channel link: the key of the main link, ":", and the channel key
+ * (the EmDash contract, spec section 11): `emdash:<siteId>:<postId>:<channel>`.
+ */
+export function channelExternalKey(mainKey: string, channel: string): string {
+  return `${mainKey}:${channel}`;
 }
 
 /** The UTM values as they are stored. Throws LinkRuleError (`invalid_utm`). */

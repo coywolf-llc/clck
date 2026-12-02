@@ -307,7 +307,7 @@ npm run cf -- secrets delete SETUP_TOKEN
 ## 9. Test
 
 1. Sign in at `https://<primary-domain>/login`.
-2. In **Links**, select **New link**. Type a destination and select **Create link**.
+2. In **Links**, select **New link**. Type a destination. Under **UTM parameters**, keep **None**, or choose **From template** or **Manual**. With a template or manual values, you can also select channels under **Also make one link for each channel**. **Links to create** lists every link, and the button counts them. Select **Create link** (or, for example, **Create 3 links** with two channels).
 3. Open the short link in a private browser window. Make sure that it redirects.
 4. Make sure that the click shows in the report. In **Links**, select the slug of the link. The click is in **Clicks per day**, on today's date (UTC). It shows at once. If the report was open before the click, reload the page.
 
@@ -401,8 +401,8 @@ The owner can give other people access to the admin. Each user has a role on eac
 
 | Role | What the user can do on the domain |
 |---|---|
-| Viewer | See the links, the reports, and the CSV exports. |
-| Editor | Also make, change, and delete links. |
+| Viewer | See the links, the reports, the CSV exports, and the UTM templates and channels. |
+| Editor | Also make, change, and delete links, UTM templates, and channels. |
 | No access | Nothing. The domain does not show for the user. A new domain has no members. |
 
 Only the owner manages domains, API tokens, domain settings, users and invites, imports, and the **Cloudflare** screen. Every user manages their own passkeys, password, recovery codes, and sessions in **Account**. There is one owner. An invite cannot make another owner.
@@ -482,7 +482,7 @@ The admin never changes the Worker's code, secrets, or variables. Run these comm
 
 These changes need you to type the name first (or `--confirm <NAME>` without a terminal):
 
-- `ENCRYPTION_KEY`: a new value makes every authenticator app and every password stop working.
+- `ENCRYPTION_KEY`: a new value makes every authenticator app and every password stop working. Every webhook stops too: its sends end with the code `secret_error`. For each webhook, make a new secret and type its URL again (see [Webhooks](#webhooks)).
 - `SESSION_SECRET`: a new value signs everyone out and ends every "Trust this browser".
 - `CF_API_TOKEN`: the Cloudflare screen uses it. The command stores only a token that passes the [admin token check](#the-admin-token-stored-in-the-worker-as-cf_api_token) and that is not your setup token.
 - `PRIMARY_DOMAIN`: every passkey stops working, and sign-in moves to the new domain. The new domain must be attached first.
@@ -496,21 +496,185 @@ These changes need you to type the name first (or `--confirm <NAME>` without a t
 
 Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 
+To make a token, you must have signed in in the last 15 minutes. When your sign-in is older, the card says "For your security, sign in again to make this change." Select **Sign in again**. To revoke a token, you do not need a new sign-in. CLCK writes each new token and each revoked token to its audit log (`auth_events`), with the name of the token and its domain, never the token.
+
+## UTM templates and channels
+
+Each domain has its own UTM templates and channels. Editors of the domain and the owner change them. Viewers can read them.
+
+In the admin, choose the domain in the sidebar and go to **UTM templates**. The screen has two cards:
+
+- **Channels**: a table with the name, the key, `utm_source / utm_medium`, and the slug ending of each channel. To add one, fill in **Add a channel** and select **Add channel**. The key follows the name until you type a key. When the domain has no channels, select **Add suggested channels** to add the six channels below at once. **Edit** changes the name, `utm_source`, `utm_medium`, and the slug ending. The key cannot change. **Delete** asks first.
+- **Templates**: a table with the name, the UTM values, and the channels of each template. To add one, fill in **Add a template**: a name, the five UTM values, custom parameters, and the channels that the new-link form selects with the template. Then select **Add template**. **Edit** and **Delete** work as for channels.
+
+A viewer sees both tables and no buttons. In **All domains**, the screen asks you to choose a domain.
+
+Use them when you make links:
+
+- **New link** has three UTM modes: **None**, **From template**, and **Manual**. **From template** shows the values that the link gets and selects the channels of the template. You can change the channels for the link. **Manual** has the five UTM fields and custom parameters, and **Save as template** saves the values and the selected channels as a new template. **Links to create** shows the short URL and the final URL of the main link and of each channel link before you save. A random slug shows as `{slug}` there, because it is made when you save.
+- **Edit** has **None** and **Manual** only: a template is applied when a link is made. For a link in a group, the destination field says how many other links share the destination. A change of the destination changes all of them.
+- **Quick shorten**, at the top of **Links**, makes one link from a URL, an optional slug, and an optional template, and copies its short URL. It makes no channel links. CLCK does not open the page, so it does not suggest a slug from the page title.
+- In **Links**, channel links are folded under their main link: the main link shows, for example, "4 channel links", which opens its analytics. The **Channel links** filter shows only channel links, or every link. A search always finds channel links. Deleting a main link also deletes its channel links. The confirm dialog says how many.
+- The analytics of a link in a group have a **Channel links** card: each link of the group with its clicks in the range, its share of the group's clicks, and a total. Each link counts its own clicks. **Add channel** makes links for the channels that the group does not have yet. A channel link that was deleted is not made again, so **Add channel** does not offer its channel, and the card says so.
+- A request with channels counts against the day's write budget (see [Plan limits](#plan-limits)). When the budget is used up, the admin says so and when it resets (00:00 UTC). One link without channels is never refused.
+
+A **channel** is a place where you share a link, for example Bluesky. It has:
+
+| Field | Rule |
+|---|---|
+| Key | 1 to 30 lowercase letters, digits, and hyphens (`-`), not at the start or the end. It never changes. EmDash uses it in its keys, so choose it with care. |
+| Name | What the admin shows, for example `Bluesky`. At most 80 characters. |
+| `utm_source` | Required. Made lowercase. |
+| `utm_medium` | Optional. Made lowercase. |
+| Slug ending | 1 to 10 lowercase letters and digits. A channel link gets the slug `<main slug>-<ending>`, for example `emdash-review-bs`. |
+
+The key and the slug ending are unique on the domain. A new domain has no channels. CLCK can add six suggested channels at once: Bluesky (`bluesky / social`, `bs`), Mastodon (`mastodon / social`, `ma`), Newsletter (`newsletter / email`, `nl`), LinkedIn (`linkedin / social`, `li`), Threads (`threads / social`, `th`), and Print / QR (`print / qr`, `qr`).
+
+A **UTM template** has a name (unique on the domain, without case), the five UTM values, custom parameters, and a list of channels. All values are made lowercase. Type `{slug}` in a value to use the slug of the link. For example, `utm_campaign` = `{slug}` gives the link `emdash-review` the campaign `emdash-review`. Its channel links get the same value. `{slug}` is the only text in braces that a value can have.
+
+How a link gets its UTM values:
+
+- The template's values are copied when the link is made. A later change of the template, or of a channel, changes no link that exists. Deleting a template or a channel changes no link either.
+- UTM values that you type for the link win over the template's values, field by field.
+- A channel link gets the channel's `utm_source`, and its `utm_medium` when the channel has one. These win over the template and over the values that you typed.
+- The channel list of a template only selects channels in the admin form. An API request makes channel links only for the channels that it names.
+
+A domain can have at most 20 channels and 50 templates. When you delete a channel, the templates stop listing it.
+
+The REST API lists the templates and channels of a domain at `GET https://<domain>/api/v1/utm-templates`. The token needs the `links:read` scope.
+
+## QR codes
+
+Every link has a QR code. The admin makes it in your browser: no request leaves the browser for it, and no other service sees the link. The code holds the short URL, for example `https://clck.io/emdash-review`.
+
+Where to find it:
+
+- **Links**: select **QR code** in the row of a link.
+- **Link analytics**: select **QR code** next to **Copy short link**. In the **Channel links** card, each link of the group has its own **QR code** button.
+- **New link**: the side column shows the code while the custom slug is **Available**. It is a preview: the download buttons work only after you save the link, so a printed code never points to a slug that is not saved. A random slug is made when you save, so its code is in **Links** after the save.
+
+**Download SVG** saves a vector file, for print. **Download PNG** saves an image. The file name is `<domain>-<slug>.svg` or `.png`, for example `clck.io-emdash-review.png`.
+
+**Customize** has three settings:
+
+| Setting | Choices | Default |
+|---|---|---|
+| Error correction | Low (7%), Medium (15%), Quartile (25%), High (30%). A higher level still scans when part of the code is covered or damaged. The code gets more modules. | Medium |
+| PNG size | 256, 512, 1,024, or 2,048 pixels | 1,024 |
+| Quiet zone | 4 to 10 modules: the white margin around the code. Scanners need at least 4. | 4 |
+
+The PNG size is a target. Each module is a whole number of pixels, so the image is never blurred, and the file can be a little smaller than the size you chose. The text next to **Download PNG** shows the real size, for example "PNG, 1,014 × 1,014 pixels". A code is always black on white, with no colors and no logo, so that phones can read it. Scan a code with a phone before you print it.
+
+The PNG file needs a current browser (it uses `CompressionStream`). In an older browser, the admin says that it cannot make a PNG file, and the SVG file still works.
+
+The QR code of the authenticator app on the **Account** screen only shows on the screen. It has no download, because it holds the secret of the app.
+
+## Jump to (command palette)
+
+To open the command palette, select **Jump to** at the top of the sidebar, or press ⌘K on a Mac, iPhone, or iPad and Ctrl+K on Windows, Linux, ChromeOS, and Android. (On a Mac, Ctrl+K keeps its own meaning in text fields.) Type the start of a slug to jump to a link of the active domain: from 2 characters, the palette lists up to 8 links whose slug starts with the text, and Enter opens the analytics of the link. **Search links for …** opens **Links** with a full search (slug, destination, title, campaign, and note). Paste a URL that starts with `http://` or `https://` and choose **Shorten** to open **New link** with that destination (editors and the owner only). The palette also switches the domain and opens each screen that you can use. Use the Up and Down arrows (or Home and End) to choose, Enter to run, and Escape or **Close** to close it. The key does nothing while another dialog is open. In **All domains**, the palette lists no links, so choose a domain first. Each pause in typing reads a few rows from D1 (the session, the domain, and at most 8 links), not every link of the domain.
+
 ## Connect EmDash (Coywolf Pack)
 
 1. In the admin, go to **Domains and API** and select **Settings** for the domain.
-2. In **API tokens**, type a name, select the scopes `links:write` and `stats:read`, and select **Create token**. Copy the token. You cannot see it again.
+2. In **API tokens**, type a name, select the scopes `links:read`, `links:write`, and `stats:read`, and select **Create token**. This needs a sign-in in the last 15 minutes. Copy the token. You cannot see it again.
 3. In EmDash, open the Coywolf Pack settings.
 4. Set the API base URL to `https://<domain>/api/v1`.
 5. Paste the token.
 6. Add the domain as an allowed network host for the plugin.
+
+The `links:read` scope lets the plugin read the links, and the UTM templates and channels of the domain (`GET /api/v1/utm-templates`). The `links:write` scope lets it make and change links.
+
+### How EmDash makes its links
+
+When a post is published, the plugin makes a main link and one channel link for each channel. All of them are one **group**: they always have the same destination. These examples use `curl`. Set your domain and token first:
+
+```sh
+CLCK=https://clck.io/api/v1
+TOKEN=clck_your_token
+```
+
+**Publish.** One call makes the main link and its channel links. The external key `emdash:<siteId>:<postId>` makes the call safe to repeat. Each channel link gets the key `emdash:<siteId>:<postId>:<channel key>` and the slug `<main slug>-<slug ending>`:
+
+```sh
+curl -X POST "$CLCK/links" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"destination": "https://example.com/emdash-review/", "slug": "emdash-review",
+       "template": 3, "channels": ["bluesky", "mastodon"],
+       "external_key": "emdash:site1:42"}'
+```
+
+The answer is `201` with `{ "links": [ … ], "skipped": [] }`: the main link first (`emdash-review`), then `emdash-review-bs` and `emdash-review-ma`. Each link has `created`, `group_id`, and `channel`.
+
+**Publish again.** Send the same call. The links that exist come back as they are, with `created: false`, and nothing changes. The answer is `200` when every link exists. A channel that is new in the list gets its link, in the same group, with the group's destination. This works also when the template or a channel was deleted since, as long as no new link must be made.
+
+**Permalink change.** Send the new destination for each link of the post. The first call changes every link of the group, and each link gets one row in its destination history. The next calls find the same destination and change nothing:
+
+```sh
+curl -X PATCH "$CLCK/links/1234" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"destination": "https://example.com/2026/emdash-review/"}'
+```
+
+Other rules:
+
+- A main link and its channel links cannot have different destinations. A change of the destination of any link of a group changes the whole group.
+- Deleting a main link deletes its channel links too. Deleting a channel link deletes only that link. A deleted channel link is not made again: a publish again names it in `skipped`. Deleted slugs and keys cannot be used again, so a publish again after the main link was deleted gets `409`.
+- `GET /api/v1/links?group=<group_id>` lists the links of a group. `GET /api/v1/links?channel=bluesky` lists the channel links of one channel.
+- A request with channels counts its rows in the daily write budget (see [Plan limits](#plan-limits)). One link without channels does not. To make the links of many posts on one day, use `POST /links/bulk` (below).
+
+The error codes of `POST /links`:
+
+| Status | Code | Meaning |
+|---|---|---|
+| `400` | `unknown_template` | The domain has no template with this ID, and a link must be made. |
+| `400` | `unknown_channel` | The domain has no channel with this key, and its link must be made. |
+| `400` | `slug_invalid`, `slug_reserved` | A slug, or the slug of a channel link made from it, breaks the slug rules (for example more than 100 characters) or is a reserved path. Nothing is made. |
+| `400` | `external_key_too_long` | The external key, `:`, and a channel key have more than 200 characters. |
+| `400` | `invalid_request` | The body is not valid, for example more than 10 channels. |
+| `409` | `slug_taken`, `slug_taken_deleted`, `slug_taken_yourls` | A slug that you chose, or the slug of a channel link made from it, belongs to another link, a deleted link, or the old YOURLS install. Nothing is made. |
+| `409` | `external_key_deleted` | The main key belongs to a deleted link. |
+| `409` | `external_key_is_channel_link` | The main key is the key of a channel link, for example `emdash:site1:42:bluesky`. |
+| `409` | `external_key_taken` | Another link has the key that a channel link needs. Nothing is made. |
+| `429` | `budget_reached` | Today's write budget is used up. `Retry-After` gives the seconds to 00:00 UTC. |
+| `503` | `try_again`, `no_free_slug` | Other requests changed the same links at the same time. Send the same call again. |
 
 The `stats:read` scope lets the plugin read click numbers:
 
 - `GET /api/v1/links/{id}/stats`: totals, a daily series, the previous period, and breakdowns by referrer host, country, device, browser, and OS for one link.
 - `GET /api/v1/stats`: totals, a daily series, and the previous period for the domain.
 
+For a link in a group, `GET /api/v1/links/{id}/stats` also has `group`, so one call gives the numbers of the whole post:
+
+- `group.links`: each link of the group that is not deleted, the main link first, with `id`, `slug`, `short_url`, `channel`, `channel_name`, `utm_source`, `utm_medium`, and `clicks`, its clicks in the range.
+- `group.total_clicks`: the sum of the clicks of the links.
+- `group.deleted_channels`: the keys of the channels whose link in this group is deleted. A deleted channel link is not made again.
+
+Each link has its own numbers. The clicks of a main link (in `totals` and in `group.links`) do not include the clicks of its channel links, so a click never counts two times. The numbers are the same for every link of the group, and the same before and after the daily job. `clicks` has no bot clicks, as `totals.clicks` (with `bots=1`, it has them). `group` is `null` for a link without a group.
+
 Both take `from` and `to` (`YYYY-MM-DD`). Days are UTC days. A range has at most 366 days. The default is the last 30 days. `bots=1` adds bot clicks. Totals of past days update each day at 06:17 UTC. `GET /api/v1/openapi.json` describes every field.
+
+### Old posts: bulk create
+
+To make the links of many posts at once, send up to 100 links in one call to `POST /links/bulk`. Each item of `links` is a body of `POST /links`. The channel links count: 25 posts with three channels each are 100 links.
+
+```sh
+curl -X POST "$CLCK/links/bulk" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"links": [
+        {"destination": "https://example.com/first-post/", "template": 3,
+         "channels": ["bluesky"], "external_key": "emdash:site1:7"},
+        {"destination": "https://example.com/second-post/", "template": 3,
+         "channels": ["bluesky"], "external_key": "emdash:site1:8"}
+      ]}'
+```
+
+The answer is `{ "items": [ { "links": [ … ], "skipped": [ … ] }, … ] }`: one item for each item of the request, in the same order, as `POST /links` answers. The status is `201` when at least one link was made, else `200`.
+
+- **All or nothing.** When one item cannot be made, nothing is made. The error lists each failed item with its place in `links` (from 0), for example `{ "error": { "code": "slug_taken", "message": "1 item of the request cannot be made. Nothing was made.", "items": [ { "index": 3, "status": 409, "field": "slug", "code": "slug_taken", "message": "The slug spring is taken." } ] } }`. The codes are those of `POST /links`. When the items have different codes, the code is `items_failed`. The status is `400` when one of them is a `400`, else `409`. Fix or remove the failed items, and send the call again.
+- **Safe to repeat.** An item whose `external_key` exists returns its links, as `POST /links` does. So a call that got no answer, or `429` or `503`, can be sent again as it is. Give each item an `external_key`: an item without one makes new links each time.
+- **One time each.** Every slug and every key of the call must be there one time, also the slugs and keys of the channel links. For example, a post with the slug `spring` and the channel `bluesky` makes `spring-bs`, so another item cannot have the slug `spring-bs`. Both items get `400` (`duplicate_in_request`).
+- **Limits.** At most 100 links (`400`, `too_many_links`) and a body of at most 512 KB (`413`, `too_large`).
+- **Write budget.** A bulk call has the budget of an import (see [Plan limits](#plan-limits)). When its rows do not fit, it gets `429` (`budget_reached`) with `Retry-After`, and makes nothing. Send it again after 00:00 UTC, or send smaller calls.
 
 ## Use the YOURLS-compatible API
 
@@ -541,6 +705,203 @@ Differences from YOURLS:
 - `limit` of `stats` is at most 100. YOURLS has no top value.
 
 Each `stats` or `db-stats` call reads about two rows for each link of the domain, plus today's clicks. The D1 read limit is 5 million rows each day, for the whole account. At 5,000 links, keep these calls under about 300 each day.
+
+## Webhooks
+
+A webhook sends a signed `POST` request to a URL of your choice when links change or pass a click threshold, for example to Zapier, n8n, or your own server. Only the owner manages webhooks. Each domain can have at most 5.
+
+### In the admin
+
+Open **Domains and API**, and select **Settings** for a domain. The card **Webhooks for <domain>** lists the webhooks of the domain: name, host of the URL, events, last result, and on or off. It never shows the full URL or the secret.
+
+- **Add a webhook**: type a name and the URL, and choose the events. The URL field checks the [URL rules](#url-rules) when you leave it, and the server checks them again. When the host seems to be in the same Cloudflare zone as a domain of this install, the field shows a warning (see [URL rules](#url-rules)). The warning does not stop you. After you add it, the screen shows the secret with **Copy secret** and the text "Copy this secret now. You cannot see it again." Put it in your receiver, then select **Done**.
+- **Manage** opens one webhook:
+  - **Send test event** sends `webhook.test` now and shows the result, for example "Test event delivered: HTTP 200." It is off while the webhook is off.
+  - **Show the URL** shows the full URL until you choose another webhook or select **Hide the URL**.
+  - **Change**: the name, the events, or a new URL. Leave the URL empty to keep it.
+  - **New secret** makes a new secret and shows it one time. The old secret stops at once.
+  - **Turn off** stops the sends at once, and **Turn on** turns the webhook on again. The events from before are never sent: the daily job ends them with the code `webhook_off`. Until then, the list shows them as "Waiting for a retry".
+  - **Delete** asks you to type the host of the URL. **Delete webhook** stays off until the text is the host. A webhook with more than 2,000 events is turned off first, and the admin deletes its events in steps. When the write budget of the day is used up, the delete stops with a message, and the webhook stays off. Delete it again the next day.
+  - **Last 20 events**: the event, when it was made, the attempts, the status, and the last result (an HTTP status or a code from [Retries and order](#retries-and-order)). Never a body.
+- When the app turned a webhook off (a `410` answer, or failures for 3 days), the card shows a warning with the reason.
+- Adding a webhook, **Show the URL**, **New secret**, a new URL or new events, and **Turn on** need a sign-in in the last 15 minutes. When the session is older, the card says "For your security, sign in again to make this change." Select **Sign in again**.
+
+### In the admin API
+
+The same actions are in the admin API, under `/admin/api/domains/<domain id>/webhooks`:
+
+| Method and path | Use |
+|---|---|
+| `GET /webhooks` | The webhooks of the domain: name, host of the URL, events, on or off, and the last result. No secret and no full URL. |
+| `POST /webhooks` | Make a webhook: `{ "name", "url", "events": [ … ] }`. The answer has the secret, this one time. Needs a sign-in in the last 15 minutes. |
+| `GET /webhooks/<id>` | One webhook with its full URL. Never the secret. Needs a sign-in in the last 15 minutes. |
+| `PATCH /webhooks/<id>` | Change `name`, `url`, `events`, or `active` (on or off). A new URL, new events, or turning it on need a sign-in in the last 15 minutes. |
+| `POST /webhooks/<id>/secret` | Make a new secret. The answer has it, this one time. The old secret stops at once. Needs a sign-in in the last 15 minutes. |
+| `POST /webhooks/<id>/test` | Send the event `webhook.test` now. The answer has the HTTP status or the code of the result. `409` for a webhook that is off. |
+| `GET /webhooks/<id>/deliveries` | The last 20 events: event, time, attempts, status, and code. No body. |
+| `DELETE /webhooks/<id>` | Delete the webhook and its events: `{ "confirm": "<host of the URL>" }`. The host must match exactly. `204` when the webhook is deleted. One request deletes at most 2,000 events, and with a write budget only as many as fit in it today. When events are left, the answer is `202` with `{ "removed": false }`, and the webhook is off: send the same request again. `429` when no event fits in the write budget of the day. |
+
+A request with a field that the route does not know gets `400` with the code `unknown_field`, and nothing changes. The requests that take no field (`/secret` and `/test`) take no body, or an empty JSON object, `{}`. The admin API for UTM templates, channels, and **Add channel** does the same.
+
+The app stores the secret and the URL encrypted with `ENCRYPTION_KEY`, because a URL can hold a token. Copy the secret when you make it. You cannot see it again. Each change is in the audit log with the host of the URL, never the full URL or the secret.
+
+### Events
+
+| Event | When | `data` |
+|---|---|---|
+| `links.created` | Links were made: in the admin, with the REST API (also bulk), or with YOURLS `shorturl`. An import makes no event. | `links`: at most 25 links. A request with more links sends more events. |
+| `links.updated` | A link changed: its destination, title, status code, query mode, UTM values, or tags. A change of the note alone sends no event. A new destination of a group is one event with every link of the group. | `links`, `changed` (the field names), and `previous_destination` when the destination changed |
+| `links.deleted` | A link was deleted. A main link and its channel links are one event. | `links` |
+| `link.click_threshold` | The daily job counted that a link passed 100, 1,000, 10,000, 100,000, or 1,000,000 clicks (without bots), on the day before. `clicks` is the number of the links list: it has the YOURLS counter and imported clicks. An import itself makes no event, and a deleted link gets none. The job sends it in the same run, within its limit of sends (see [Retries and order](#retries-and-order)). | `link` (`id`, `slug`, `short_url`), `threshold`, `clicks`, `day` |
+| `webhook.test` | You sent a test event. Only to that webhook. | Empty |
+
+A link in `links` has only these fields: `id`, `slug`, `short_url`, `destination`, `title`, `status_code`, `query_mode`, `utm`, `tags`, `source`, `external_key`, `group_id`, `channel`, `created_at`, `updated_at`, and `deleted_at` for a deleted link. It never has the private note, and no body has an IP address, a user agent, a referrer, a country, or any other value of a click.
+
+### The request
+
+```
+POST https://hooks.example.com/clck
+Content-Type: application/json
+User-Agent: CLCK-Webhooks/1
+X-Real-IP: 2a06:98c0:3600::103
+webhook-id: msg_4815162342
+webhook-timestamp: 1796112131
+webhook-signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
+
+{"type":"links.created","timestamp":"2026-12-01T08:02:11.000Z","domain":"clck.io","data":{"links":[ … ]}}
+```
+
+- The request follows the [Standard Webhooks](https://www.standardwebhooks.com/) specification, so you can check it with an existing library, for example the `standardwebhooks` package.
+- `webhook-id` is the same for every attempt of one event. Drop a repeat by `webhook-id`. An event can come two times, for example when the app stops after the send and before it saves the result.
+- The body is made again for each attempt, from the links as they are then. So two attempts of one event can have different bodies. `timestamp` is the time of the event and does not change. Compare `webhook-id`, never the bodies.
+- These are all the headers that the app sets. The app builds each request from this fixed set. It never forwards a header of the request that started the send, so no cookie, no `Authorization`, and no address of a person.
+- The app sets `X-Real-IP` to the address of Cloudflare's Workers (`2a06:98c0:3600::103`) on every request. The first attempt runs in the request of the person who made the change, and Cloudflare's documentation says this about the client address of a request that a Worker sends:
+  - For a receiver in the zone of your CLCK domain, Cloudflare takes `CF-Connecting-IP` from `X-Real-IP`. Without the fixed value, that would be the address of the person who made the change. This is why the app sets `X-Real-IP`.
+  - For a receiver in another Cloudflare zone, Cloudflare sets `CF-Connecting-IP` to the address of its Workers.
+  - A receiver that is not behind Cloudflare gets the address of a person only when the Worker forwards the headers of the request. The app never forwards them.
+  
+  The app does not set `CF-Connecting-IP`. Cloudflare's error 1000 page names a request with that header as one cause of the error, so the header could stop a delivery to a receiver behind Cloudflare.
+
+  This is from the documentation only. It is not checked on a deploy yet. Run the [check after a deploy](#check-after-a-deploy), part B, on your install.
+- Cloudflare adds its own headers to a request of a Worker. It always adds `CF-Worker` with the name of the zone of your CLCK domain, and it can add other `CF-` headers. The app cannot remove them. See the [Cloudflare HTTP headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/).
+- The request has no cookie and no `Authorization` header.
+
+### Check the signature
+
+The signed text is `<webhook-id>.<webhook-timestamp>.<body>`, with the body exactly as it came. The key is the bytes of the secret after `whsec_`, in base64. This example uses Web Crypto, which Node.js, Deno, Bun, and Workers have:
+
+```js
+async function verifyWebhook(secret, headers, body) {
+  const id = headers.get("webhook-id");
+  const timestamp = headers.get("webhook-timestamp");
+  // Refuse an old or a future request: 5 minutes either way.
+  if (!id || !timestamp || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false;
+  const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey(
+    "raw", bytes(secret.slice("whsec_".length)),
+    { name: "HMAC", hash: "SHA-256" }, false, ["verify"],
+  );
+  const signed = new TextEncoder().encode(`${id}.${timestamp}.${body}`);
+  for (const part of (headers.get("webhook-signature") ?? "").split(" ")) {
+    const [version, signature] = part.split(",");
+    if (version !== "v1" || !signature) continue;
+    if (await crypto.subtle.verify("HMAC", key, bytes(signature), signed)) return true;
+  }
+  return false;
+}
+```
+
+### Retries and order
+
+- The first attempt starts right after the change, after the answer to the request that made it. It never makes that request slower.
+- An answer from `200` to `299` is a success. Every other answer is a failure, also a redirect: the app does not follow redirects. The time limit is 5 seconds. The app does not read the body of the answer. Answer at once and do the work later.
+- With the Free plan values, one change sends at most 4 events right away, because the sends use the CPU time of the request (see [Plan limits](#plan-limits)). With `D1_WRITE_BUDGET=0` (the [Workers Paid plan](#workers-paid-plan) values), at most 20, and at most 4 to one webhook. The events that are left go with the next change on the domain that has an event, or with the daily job.
+- After a failure, the next attempts are due after 1 minute, 10 minutes, 1 hour, 6 hours, and 24 hours. At most 6 attempts. A retry is sent by the next change on the domain that has an event, or by the daily job, whichever comes first. So a retry can be up to 24 hours late.
+- An event fails for good when its first attempt is more than 3 days old. An event that was never sent does not expire. The daily job runs at the same time each day, so an event that only the job sends gets 4 attempts on 4 days.
+- The daily job sends at most 4 events in a run with the Free plan values. The Free plan gives the job 10 ms of CPU time, and each send costs CPU time to decrypt, build, and sign (see [Plan limits](#plan-limits)). With `D1_WRITE_BUDGET=0` (the [Workers Paid plan](#workers-paid-plan) values), it sends up to 200, in rounds of 40 with at most 10 to one webhook in a round. The oldest events of all domains go first. The rest waits for the next change on its domain or for the next run. So on the Free plan, the job is a slow fallback: most events are sent right after their change, and a `link.click_threshold` event of a quiet domain can wait some days.
+- The daily job makes at most 100 `link.click_threshold` events for each domain and day: one for each link, threshold, and webhook, the highest thresholds first. A day with more events than the limit is counted in `thresholds_capped` (see [The daily job](#the-daily-job)), and the admin shows a warning. A `link.click_threshold` event of a link that was deleted before the send is not sent. It ends with the code `link_deleted`.
+- The app turns a webhook off when it answers `410`, or when it has failed for 3 days and at least 5 times in a row. Failures count in a row only while the attempts are at most 25 hours apart. After a longer time without an attempt, the count starts again, so one failure after a quiet month does not turn a webhook off. The audit log has a `webhook_disabled` row. Turn it on again with `PATCH` and `"active": true`.
+- A webhook that is off gets no request, also when you turned it off yourself. Its open events are never sent, also not after you turn it on again. The daily job ends them with the code `webhook_off`, at most 1,000 in a run and within its write budget.
+- A webhook that you turn off, delete, or give a new URL while events are being sent gets at most the request that is on its way and the requests of the next second. Events that wait for a new URL go to the new URL with the next round.
+- The audit log has one row for each kind of change, with the host of the URL: `webhook_created`, `webhook_renamed`, `webhook_url_changed` (with the new host), `webhook_events_changed`, `webhook_turned_on`, `webhook_turned_off`, `webhook_secret_made`, `webhook_removed`, and `webhook_disabled` (by the app).
+- The events of one webhook are sent one after the other, oldest first. A failed event does not hold back the later ones, so after a retry the order can change. When the order matters to you, use `timestamp` of the body and `updated_at` of each link.
+- A failed attempt keeps only the HTTP status or one of these codes: `timeout`, `network`, `redirect`, `blocked_url` (the URL rules refuse the URL now), `too_large` (a body over 256 KB), `secret_error` (the secret or the URL cannot be decrypted, for example after a change of `ENCRYPTION_KEY`), `expired`, `webhook_off` (the webhook was turned off), `link_deleted` (a click-threshold event of a link that was deleted), and `not_sent` (a test event that could not be sent). Never a body or an error message.
+
+### URL rules
+
+The app checks a URL when you save it and again before each send:
+
+- `https://` only, on port 443. No user name or password in the URL, and no `#` part. At most 2,048 characters.
+- A domain name with at least one dot, such as `hooks.example.com`. Not an IP address in any form. No dot at the end and no two dots in a row.
+- Not a local or internal name: `localhost`, and no name that ends in `.localhost`, `.local`, `.internal`, `.intranet`, `.private`, `.corp`, `.home`, `.lan`, `.localdomain`, `.home.arpa`, `.arpa`, `.test`, `.invalid`, `.example`, `.onion`, or `.alt`.
+- Not a domain of this CLCK install.
+
+The Worker cannot look up the address of a name before it sends, so these rules cannot see a public name that points to a private address. The request starts in Cloudflare's network, not in yours.
+
+The compatibility flag `global_fetch_strictly_public` in `wrangler.jsonc` does one thing: a request to a host of your own zone goes through Cloudflare's front door, as a request from the public Internet does, and not straight to the origin server of the zone. Keep it.
+
+The flag does not make your WAF rules apply. Cloudflare does not run the WAF custom rules and managed rules of a zone on a request that a Worker sends to a hostname of its own zone. So do not rely on WAF rules to keep webhook requests away from a host in a zone of this install. Use a receiver that checks the signature, and do not point a webhook at a host that must not get requests. The admin form warns when the host of a URL seems to be in the same zone as a domain of this install. It compares the names only, so it can be wrong.
+
+### Check after a deploy
+
+Run both parts of this check one time after you deploy webhooks. Neither part is checked by the project on a deploy: the answers depend on Cloudflare.
+
+#### Part A: a public name that points to a private address
+
+This part shows what Cloudflare does with a public name that points to a private address. You need the setup token in `CLOUDFLARE_API_TOKEN` (see [Run setup](#run-setup)).
+
+1. Set the zone of one of your domains, and read its zone ID:
+
+   ```sh
+   ZONE=example.com
+   ZONE_ID=$(curl -s "https://api.cloudflare.com/client/v4/zones?name=$ZONE" \
+     -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+     | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).result[0].id))')
+   ```
+
+2. Make two DNS records that are not proxied: `clck-check-private` points to `10.0.0.1`, and `clck-check-loopback` points to `127.0.0.1`:
+
+   ```sh
+   for RECORD in clck-check-private:10.0.0.1 clck-check-loopback:127.0.0.1; do
+     curl -s -X POST "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_records" \
+       -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" \
+       -d "{\"type\":\"A\",\"name\":\"${RECORD%%:*}.$ZONE\",\"content\":\"${RECORD#*:}\",\"proxied\":false,\"ttl\":60}"
+   done
+   ```
+
+3. In the admin, open **Domains and API**, select **Settings** for a domain of that zone, and in **Webhooks for <domain>**, use **Add a webhook** two times: one for `https://clck-check-private.<your zone>/` and one for `https://clck-check-loopback.<your zone>/`, each with any event.
+4. For each webhook, select **Manage**, then **Send test event**. The result must be "Test event not delivered" with the code `network` or `timeout`. It must never be an HTTP status, such as `HTTP 200` or `HTTP 404`.
+5. Delete both webhooks: **Manage**, **Delete**, type the host, and **Delete webhook**. Then delete the two DNS records:
+
+   ```sh
+   for HOST in clck-check-private clck-check-loopback; do
+     ID=$(curl -s "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_records?name=$HOST.$ZONE" \
+       -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+       | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).result[0].id))')
+     curl -s -X DELETE "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_records/$ID" \
+       -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+   done
+   ```
+
+If a test event gets an HTTP status, turn every webhook off and report it to the CLCK project.
+
+#### Part B: no request has your IP address
+
+This part shows the headers that a receiver gets. Do it from a browser on your own Internet connection, and know your public IP address first (for example from your router).
+
+1. Use a receiver that is not behind Cloudflare and that shows the headers of each request it gets. For example, on a server of your own with a public name and a certificate, run a small program that prints the request headers. Do not use a receiver that you do not trust: it sees the body of the test event, and it sees your address if the check fails.
+2. In the admin, open **Domains and API**, select **Settings** for a domain, and in **Webhooks for <domain>**, use **Add a webhook** with the URL of the receiver and any event.
+3. Select **Manage**, then **Send test event**. The result must be "Test event delivered".
+4. Read the headers of the request in the receiver:
+   - `X-Real-IP` must be `2a06:98c0:3600::103`, or missing.
+   - `CF-Connecting-IP` must be missing, or `2a06:98c0:3600::103`. The app does not set it.
+   - `X-Forwarded-For` and `True-Client-IP` must be missing, or hold an address of Cloudflare.
+   - No header may hold your public IP address. Search the whole request for it.
+5. Make a link on that domain in the admin (**New link**), so that a `links.created` event is sent from your own request. Read the headers of that request in the receiver in the same way.
+6. If you have a receiver behind Cloudflare in another zone, or in the zone of your CLCK domain, do steps 2 to 5 for it too. The test event must be delivered there as well, and `CF-Connecting-IP` must be `2a06:98c0:3600::103` there. If Cloudflare answers with an error page (for example error 1000), report it to the CLCK project. This was not tried on a deploy.
+7. Delete the webhooks of the check: **Manage**, **Delete**, type the host, and **Delete webhook**.
+
+If a header holds your IP address, turn every webhook off and report it to the CLCK project. Until then, only the daily job would send events without a person's request behind them.
 
 ## Import from YOURLS
 
@@ -659,6 +1020,8 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
 
    The token needs **Account > D1 > Edit** (see [The setup token](#the-setup-token-stays-on-your-computer)). The command never stores or prints it. With the token in your shell, a dry run also reads the links that the domain already has. It only reads.
 
+   The command needs the database of this version of CLCK. When the database is older, the command stops before it reads or writes a link, and tells you to run `npm run deploy` first (with `--local`: `npm run db:migrate:local`).
+
    The command takes the limits of the day (`D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY`) from the `wrangler.jsonc` on your computer. It prints both numbers and says where they come from. With the token, it also reads the vars of the deployed Worker to compare them. It uses **Account > Workers Scripts > Edit** of the setup token for that, and it only reads. If the Worker runs with other numbers, the import writes nothing. Then run `npm run deploy`, or change the vars in `wrangler.jsonc`, so that both are the same. If the command cannot read the Worker, it says so and goes on with the numbers of the file.
 
 4. Run the same command without `--dry-run`:
@@ -703,6 +1066,10 @@ git pull
 ```
 
 `npm run deploy` applies new migrations before it deploys.
+
+`wrangler.jsonc` has `"compatibility_flags": ["global_fetch_strictly_public"],` after `compatibility_date`. Keep it after the pull. Webhook requests need it (see [Webhooks](#webhooks)). `npm run deploy` stops when it is missing.
+
+After the first update with webhooks, run both parts of the [check after a deploy](#check-after-a-deploy) one time, before you add a webhook of your own.
 
 An update keeps the settings that are in your `wrangler.jsonc`. But check the daily limits after the pull. An update from a version without click reports adds `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to your `wrangler.jsonc`, with the values for the Workers Free plan. With these values, the app records at most 7,500 clicks each day. `npm run deploy` prints the limits that it uses, in a line that starts with `Daily limits:`.
 
@@ -778,6 +1145,8 @@ Do not commit backup files. They contain your link data.
 - For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt, with a key from `ENCRYPTION_KEY`. It does this in memory. It stores only the first 8 bytes of the hash. The salt changes each day and the old salt is deleted. The daily job deletes the hashes of a day when it adds the day to the daily totals. To turn this off, set `vars.UNIQUE_VISITORS` to `off`. Then the app does not read the IP address at all.
 - The app keeps the referrer for reports, up to 1,024 characters, in the raw clicks. The daily totals keep the referrer host only: the 20 hosts with the most clicks for each link and day, and `(other)` for the rest. A YOURLS import keeps the referrer host only.
 - The app does not count your own clicks while you are signed in to the admin. This works on the primary domain only. The sign-in cookie belongs to the primary domain, so the browser does not send it to your other domains. Your clicks on short links of other domains are counted.
+- A webhook body has link data and numbers only. It never has an IP address, a user agent, a referrer, a country, or the private note of a link (see [Webhooks](#webhooks)).
+- A webhook request names the address of Cloudflare's Workers as its client, in `X-Real-IP`. This fixed value is the only IP address that the app sends anywhere. The app never reads an address to set it, and it never forwards a header of the request that started the send. Whether a receiver gets no other address is not checked on a deploy yet. Check it on your install with the [check after a deploy](#check-after-a-deploy), part B.
 - Keep `observability.enabled` set to `false`.
 
 ## Plan limits
@@ -787,14 +1156,19 @@ These are the Workers Free plan limits that apply to this app:
 | Limit | Free plan | Effect |
 |---|---|---|
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
-| CPU time | 10 ms for each request | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself. |
+| CPU time | 10 ms for each request and each run of the daily job | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose. Cloudflare allows this when it is rare. Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself, except for webhook sends: each send decrypts the URL and the secret of its webhook, builds the body, and signs it. Measured on a laptop, the job's own code took 0.4 ms for 60 domains without sends, 1.7 ms with 4 sends of the largest bodies (about 64 KB), and 9.9 ms with 40. Cloudflare's servers can be 2 to 3 times slower. So with the Free plan values, the job sends at most 4 events in a run (see [Retries and order](#retries-and-order)). The first attempt of an event uses the CPU time of the request that made the change. Measured in the same way, with the largest bodies and each send to another webhook, a round of sends took 0.5 ms with 1 send, 1.2 ms with 4, and 4.4 ms with 20 (warm), and 2.2 ms, 3.5 ms, and 9.0 ms when it was the first work of a new process. So with the Free plan values, a request sends at most 4 events, and the rest waits for the next change or for the daily job. |
+| Requests to other hosts | 50 for each request or job run | A webhook send is one. A request sends at most 4 (20 with `D1_WRITE_BUDGET=0`), and a run of the daily job at most 4 (200 with `D1_WRITE_BUDGET=0`). |
 | D1 queries | 50 for each request or job run | The daily job makes at most 40. |
 | D1 rows read | 5 million each day | A redirect and its click read about 3 rows. A page of the links list with its click numbers reads a few hundred rows, also when it is sorted by clicks. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. |
-| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A new link writes 5 or 6 rows, and 3 more for each tag. A changed link and a sign-in write a few rows. |
+| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A new link writes 5 or 6 rows, and 3 more for each tag. In a group, a link writes 1 more row. A changed link and a sign-in write a few rows. |
 | D1 storage | 500 MB for one database (5 GB for the account) | A raw click uses about 130 bytes, and up to 1.2 KB with a long referrer. At 7,500 clicks each day, 90 days of raw clicks use about 90 MB. Daily totals are kept permanently: 20 to 230 bytes for each click. The storage guard (`STORAGE_GUARD_MB`) acts at 400 MB. |
 
-The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, and imports check it. 5,000 rows of it are kept for the admin and the APIs.
+The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the daily job, imports, bulk create, and requests that make channel links check it. 5,000 rows of it are kept for the admin and the APIs.
 
+- A request that makes a link with channel links (`POST /links` with `channels`, or **Add channel** in the admin) counts its rows before it writes. A post with four channels and 2 tags on each link counts about 67 rows. With 10 channels and 20 tags, about 740. It may use the 5,000 rows of the reserve. When its rows would pass the full `D1_WRITE_BUDGET`, it gets `429` and writes nothing. These rows count as used rows, so on a day with many such requests clicks stop earlier. One link without channels is not counted and never refused.
+- A bulk request (`POST /links/bulk`) counts its rows before it writes: up to 7 rows for each link, 3 for each tag of each link, and 1 for each group. 100 links with 2 tags each count about 1,300 rows. It has the budget of an import: it must leave the 5,000 rows of the reserve, the rows of the clicks that can still come today, and the rows of the daily job when the job has not run today. When its rows do not fit, it gets `429` and writes nothing. These rows count as used rows too.
+- Webhooks count their rows too. Each event writes 3 rows for each webhook that gets it, in the batch of the change. These rows count with the request when the request is counted (channel links, bulk create). Each send counts 5 rows. When the sends would pass the full `D1_WRITE_BUDGET`, they wait for the daily job of the next day. "Send test event" counts 8 rows, and gets `429` when they do not fit. Turning a webhook off or on writes a few rows, whatever the number of its events. Deleting a webhook counts 3 rows for each of its events, deletes at most 2,000 events in one request and only as many as fit, and gets `429` when none fits.
+- The daily job counts its webhook rows with its own rows, and within its own budget: 5 rows for each send, up to 300 rows for the click-threshold events of each domain and day, and 2 rows for each event that ends (expired, or of a webhook that is off: at most 1,000 of each in a run) or is deleted.
 - When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC.
 - The daily job stops where the budget ends and goes on the next day. It keeps the rows that the clicks of the rest of the day can still need, so the job never takes the place of a click. A domain with a day that does not fit waits, and the other domains go on.
 - If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
@@ -820,8 +1194,9 @@ npm run deploy
 With these values:
 
 - Every click is recorded.
-- The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 150 domain-days. A longer backlog takes more runs.
+- The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 140 domain-days. A longer backlog takes more runs. It sends up to 200 webhook events in a run, not 4. A request sends up to 20 events right after its change, not 4.
 - An import has no daily limit. **Rows to write each day** in the admin, or `--max-rows` on the command line, still sets one.
+- A request that makes channel links, and a bulk request, are never refused by the budget.
 - The storage guard acts at 8,000 MB, under the 10 GB of a database.
 - The app still counts its rows in the database, so a change back to the Free plan sees the rows of the day.
 - A click can cost up to 11 rows written (see the table above). 50 million rows each month are about 150,000 clicks each day in the worst case, and more when clicks go to a few links.
@@ -851,6 +1226,7 @@ The Free plan allows 500 MB for a database. If the database is larger, lower `RA
 | Clicks of today are not counted after some time | The click limit (`MAX_CLICKS_PER_DAY`) or the write budget (`D1_WRITE_BUDGET`) was reached. Redirects still work. | Wait until 00:00 UTC. If it happens often, see [Plan limits](#plan-limits). |
 | Every redirect fails until 00:00 UTC | The account reached a D1 daily limit. The writes and reads of other D1 databases in the account count too. | Lower `D1_WRITE_BUDGET` by the rows that the other databases write each day. Or use the Workers Paid plan. |
 | The admin says that the daily job is late, behind, or has a step that failed | The daily job stopped at a limit, D1 refused a query, or the job did not run | Read the result of the last run. See [The daily job](#the-daily-job). |
+| The admin says that webhook events still wait to be sent, or failed for good | The daily job had more events than it sends in one run, or a receiver failed 6 times or for more than 3 days | See `webhooks` in [The daily job](#the-daily-job), and [Retries and order](#retries-and-order). |
 | The admin shows a storage warning | The database is larger than `STORAGE_GUARD_MB`. The daily job deletes the oldest raw clicks that are already in the daily totals, then the oldest breakdown rows. | Lower `RAW_CLICK_RETENTION_DAYS`, or use the Workers Paid plan. |
 | The admin shows "The SETUP_TOKEN secret is too short" | `SETUP_TOKEN` has fewer than 16 characters | Set a longer token: `npx wrangler secret put SETUP_TOKEN`. |
 | `npm run deploy` prints a WARNING about `PRIMARY_DOMAIN` | `vars.PRIMARY_DOMAIN` is still `links.example.com`, or it is not in `routes` | Set your own domain in `wrangler.jsonc`, in both places. |
@@ -866,7 +1242,7 @@ The Free plan allows 500 MB for a database. If the database is larger, lower `RA
 
 ### The daily job
 
-The daily job runs at 06:17 UTC. It rolls up the clicks of past days into daily totals and clears their unique-visitor hashes. It deletes raw clicks after `RAW_CLICK_RETENTION_DAYS`, deletes old salts, runs the storage guard, and deletes expired sign-in data. It logs nothing. It stores the result of its last run in the database. The admin shows a warning on the links screen when the last good run is more than 36 hours ago, when a domain is more than one day behind, or when a step did not end with `ok`.
+The daily job runs at 06:17 UTC. It rolls up the clicks of past days into daily totals and clears their unique-visitor hashes, and it makes the [click-threshold events](#events) of those days. It deletes raw clicks after `RAW_CLICK_RETENTION_DAYS`, deletes old salts, and runs the storage guard. It sends the [webhook events](#webhooks) that are due, and ends events whose first attempt is more than 3 days old. It deletes expired sign-in data, and webhook events 7 days after they ended. It logs nothing. It stores the result of its last run in the database. The admin shows a warning on the links screen when the last good run is more than 36 hours ago, when a domain is more than one day behind, when a step did not end with `ok`, or when one of the three webhook numbers below is more than 0.
 
 To read the result yourself:
 
@@ -882,13 +1258,17 @@ The value has these fields. Times are milliseconds since 1970-01-01 UTC.
 | `ended_at` | The end of the last run. |
 | `last_ok_at` | The end of the last run in which every step had the code `ok`. |
 | `lag_days` | How many days the domain that is the most behind waits for its rollup. `0` means that every day before today is rolled up. |
-| `steps` | One code for each step: `salts`, `rollup`, `prune`, `storage`, `housekeeping`. |
+| `steps` | One code for each step: `salts`, `rollup`, `prune`, `storage`, `webhooks`, `housekeeping`. |
+| `webhooks_due` | Webhook events that were still due to be sent at the end of the run. |
+| `webhooks_failed` | Webhook events that failed for good in the run: their first attempt was more than 3 days old, or their sixth attempt failed. |
+| `thresholds_capped` | Days of a domain that reached the limit of 100 click-threshold events in the run. |
 
 | Code | Meaning | Fix |
 |---|---|---|
 | `ok` | The step finished. | None. |
-| `budget` | The step stopped at the write budget. The rest waits for the next day. In the rollup, a domain with a day that does not fit waits, and the other domains go on. | None, if `lag_days` goes down in the next days. If it grows, see [A day that does not fit in the budget](#a-day-that-does-not-fit-in-the-budget). |
+| `budget` | The step stopped at the write budget. The rest waits for the next day. In the rollup, a domain with a day that does not fit waits, and the other domains go on. In `webhooks`, each send counts 5 rows. | None, if `lag_days` goes down in the next days. If it grows, see [A day that does not fit in the budget](#a-day-that-does-not-fit-in-the-budget). |
 | `calls` | The step stopped at the limit of 40 D1 calls for each run. The rest waits for the next day. | None. This happens after a long pause, or with many domains. |
+| `late` | Only in `webhooks`: more events were due than the job sends in one run (4, or 200 with `D1_WRITE_BUDGET=0`). `webhooks_due` has the number that waits. Events of a domain are also sent after the next change on that domain. | None, if `webhooks_due` goes down in the next days. If it stays high on the Free plan, see [Workers Paid plan](#workers-paid-plan). |
 | `d1_error` | D1 refused a query. The other steps still ran. Pruning and the storage guard never delete raw clicks that are not in the daily totals. | Wait for the next run. If the code stays for several days, check the [Cloudflare status page](https://www.cloudflarestatus.com/) and open an issue. |
 
 #### A day that does not fit in the budget

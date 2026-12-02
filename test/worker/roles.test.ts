@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { createSession } from "../../src/auth/sessions";
 import type { AppEnv } from "../../src/env";
 import { adminApi } from "../../src/routes/admin-api/app";
-import { resetDb, seedDomain, seedLink, sortClicksErrors } from "./helpers/db";
+import { groupErrors, resetDb, seedDomain, seedLink, sortClicksErrors } from "./helpers/db";
 import { api, type Member, memberSession, type Owner, setupOwner } from "./helpers/request";
 
 /**
@@ -38,12 +38,38 @@ function domainRoutes(): { method: string; path: string }[] {
   return out;
 }
 
-/** A route path with real IDs. `:id` is a link of the domain (or a token, which then is unknown). */
-function fill(path: string, domainId: number, linkId: number): string {
+/**
+ * A route path with real IDs. `:id` is a link of the domain (or a token, which then is
+ * unknown). Other parameters come from `params`, or are "1".
+ */
+function fill(
+  path: string,
+  domainId: number,
+  linkId: number,
+  params: Record<string, string> = {},
+): string {
   return path
     .replace(":domainId", String(domainId))
     .replace(":id", String(linkId))
-    .replace(/:[A-Za-z]+/g, "1");
+    .replace(/:([A-Za-z]+)/g, (_, name: string) => params[name] ?? "1");
+}
+
+/** A channel and a template on a domain, for the routes with `:key` and `:templateId`. */
+async function seedTemplateAndChannel(domainId: number): Promise<Record<string, string>> {
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO channels (domain_id, key, name, source, suffix, created_at)
+     VALUES (?, 'seeded', 'Seeded', 'seeded', 'sd', ?)`,
+  )
+    .bind(domainId, now)
+    .run();
+  const id = await env.DB.prepare(
+    `INSERT INTO utm_templates (domain_id, name, created_at, updated_at)
+     VALUES (?, 'Seeded', ?, ?) RETURNING id`,
+  )
+    .bind(domainId, now, now)
+    .first<number>("id");
+  return { key: "seeded", templateId: String(id) };
 }
 
 /** The routes that change data and that only the owner may use (Q65, Task 9). */
@@ -58,12 +84,37 @@ const OWNER_ONLY = new Set([
   "POST /domains/:domainId/import/runs/:runId/totals",
   "POST /domains/:domainId/import/runs/:runId/finish",
   "POST /domains/:domainId/import/runs/:runId/clear",
+  // Webhooks (Phase 3, Task 9, Q88).
+  "POST /domains/:domainId/webhooks",
+  "PATCH /domains/:domainId/webhooks/:webhookId",
+  "DELETE /domains/:domainId/webhooks/:webhookId",
+  "POST /domains/:domainId/webhooks/:webhookId/secret",
+  "POST /domains/:domainId/webhooks/:webhookId/test",
 ]);
+
+/** Every webhook route, reads too, is for the owner only (Q88). */
+const WEBHOOK_ROUTES = [
+  "GET /domains/:domainId/webhooks",
+  "POST /domains/:domainId/webhooks",
+  "GET /domains/:domainId/webhooks/:webhookId",
+  "PATCH /domains/:domainId/webhooks/:webhookId",
+  "DELETE /domains/:domainId/webhooks/:webhookId",
+  "POST /domains/:domainId/webhooks/:webhookId/secret",
+  "POST /domains/:domainId/webhooks/:webhookId/test",
+  "GET /domains/:domainId/webhooks/:webhookId/deliveries",
+];
 
 /** Bodies that make the routes for editors work. */
 const BODIES: Record<string, unknown> = {
   "POST /domains/:domainId/links": { destination: "https://example.com/new" },
+  // "Add channel" (Phase 3, Task 3): editors add channel links.
+  "POST /domains/:domainId/links/:id/channels": { channels: ["seeded"] },
   "PATCH /domains/:domainId/links/:id": { title: "Changed" },
+  // UTM templates and channels (Phase 3, Task 2): editors change them (Q88).
+  "POST /domains/:domainId/channels": { key: "made", name: "Made", source: "made", suffix: "md" },
+  "PATCH /domains/:domainId/channels/:key": { name: "Changed" },
+  "POST /domains/:domainId/utm-templates": { name: "Made" },
+  "PATCH /domains/:domainId/utm-templates/:templateId": { name: "Changed" },
 };
 
 async function call(
@@ -77,6 +128,14 @@ async function call(
     cookie,
     ...(MUTATING.has(method) ? { body: body ?? {} } : {}),
   });
+}
+
+async function rowCount(table: "channels" | "utm_templates", domainId: number): Promise<number> {
+  return (
+    (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE domain_id = ?`)
+      .bind(domainId)
+      .first<number>("n")) ?? 0
+  );
 }
 
 async function linkCount(domainId: number): Promise<number> {
@@ -108,12 +167,23 @@ describe("roles for each domain", () => {
     for (const k of [
       "GET /domains/:domainId/links",
       "POST /domains/:domainId/links",
+      "POST /domains/:domainId/links/:id/channels",
       "PATCH /domains/:domainId/links/:id",
       "DELETE /domains/:domainId/links/:id",
       "GET /domains/:domainId/stats",
       "GET /domains/:domainId/links/:id/stats.csv",
       "GET /domains/:domainId/tokens",
+      "GET /domains/:domainId/channels",
+      "POST /domains/:domainId/channels",
+      "POST /domains/:domainId/channels/suggested",
+      "PATCH /domains/:domainId/channels/:key",
+      "DELETE /domains/:domainId/channels/:key",
+      "GET /domains/:domainId/utm-templates",
+      "POST /domains/:domainId/utm-templates",
+      "PATCH /domains/:domainId/utm-templates/:templateId",
+      "DELETE /domains/:domainId/utm-templates/:templateId",
       ...OWNER_ONLY,
+      ...WEBHOOK_ROUTES,
     ]) {
       expect(keys).toContain(k);
     }
@@ -121,13 +191,14 @@ describe("roles for each domain", () => {
 
   it("gives 404 on every domain route for a user without a membership", async () => {
     const outsider = await memberSession("out@example.com", { [a]: "editor" });
+    const params = await seedTemplateAndChannel(c);
     const unknown = await api("/domains/999999/links", { cookie: outsider.cookie });
     expect(unknown.status).toBe(404);
     const unknownBody = await unknown.json();
     for (const r of domainRoutes()) {
       const res = await call(
         r.method,
-        fill(r.path, c, linkC),
+        fill(r.path, c, linkC, params),
         outsider.cookie,
         BODIES[`${r.method} ${r.path}`],
       );
@@ -137,6 +208,8 @@ describe("roles for each domain", () => {
     }
     // Nothing changed on domain C.
     expect(await linkCount(c)).toBe(1);
+    expect(await rowCount("channels", c)).toBe(1);
+    expect(await rowCount("utm_templates", c)).toBe(1);
     expect(
       await env.DB.prepare("SELECT hostname FROM domains WHERE id = ?").bind(c).first("hostname"),
     ).toBe("c.example.net");
@@ -145,18 +218,22 @@ describe("roles for each domain", () => {
   it("gives 403 on every route of a viewer's domain that changes data, and works for the editor", async () => {
     const user = await memberSession("mixed@example.com", { [a]: "editor", [b]: "viewer" });
     const mutating = domainRoutes().filter((r) => MUTATING.has(r.method));
-    expect(mutating.length).toBeGreaterThanOrEqual(7);
+    expect(mutating.length).toBeGreaterThanOrEqual(14);
+    const paramsA = await seedTemplateAndChannel(a);
+    const paramsB = await seedTemplateAndChannel(b);
 
     for (const r of mutating) {
       const key = `${r.method} ${r.path}`;
-      const res = await call(r.method, fill(r.path, b, linkB), user.cookie, BODIES[key]);
+      const res = await call(r.method, fill(r.path, b, linkB, paramsB), user.cookie, BODIES[key]);
       expect(res.status, `${key} on the viewer's domain`).toBe(403);
     }
     expect(await linkCount(b)).toBe(1);
+    expect(await rowCount("channels", b)).toBe(1);
+    expect(await rowCount("utm_templates", b)).toBe(1);
 
     for (const r of mutating) {
       const key = `${r.method} ${r.path}`;
-      const res = await call(r.method, fill(r.path, a, linkA), user.cookie, BODIES[key]);
+      const res = await call(r.method, fill(r.path, a, linkA, paramsA), user.cookie, BODIES[key]);
       if (OWNER_ONLY.has(key)) {
         expect(res.status, `${key} is for the owner`).toBe(403);
       } else {
@@ -164,6 +241,46 @@ describe("roles for each domain", () => {
       }
     }
     expect(await sortClicksErrors()).toEqual([]);
+    expect(await groupErrors()).toEqual([]);
+  });
+
+  it("gives 403 on every webhook route to an editor and a viewer, reads too (Q88)", async () => {
+    const user = await memberSession("hooks@example.com", { [a]: "editor", [b]: "viewer" });
+    const now = Date.now();
+    const seeded: Record<number, string> = {};
+    for (const d of [a, b]) {
+      const id = 4_000_000 + d;
+      await env.DB.prepare(
+        `INSERT INTO webhooks (id, domain_id, name, url_encrypted, host, events, secret_encrypted,
+           created_at, updated_at)
+         VALUES (?, ?, 'Seeded', 'v1.x.y', 'hooks.example.org', 'links.created', 'v1.x.y', ?, ?)`,
+      )
+        .bind(id, d, now, now)
+        .run();
+      seeded[d] = String(id);
+    }
+    for (const route of WEBHOOK_ROUTES) {
+      const [method, path] = route.split(" ") as [string, string];
+      for (const d of [a, b]) {
+        const res = await call(
+          method,
+          fill(path, d, d === a ? linkA : linkB, { webhookId: seeded[d] as string }),
+          user.cookie,
+          {
+            name: "x",
+            url: "https://hooks.example.org/x",
+            events: ["links.created"],
+            confirm: "hooks.example.org",
+          },
+        );
+        expect(res.status, `${route} on domain ${d}`).toBe(403);
+      }
+    }
+    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM webhooks").first<number>("n");
+    expect(left).toBe(2);
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM webhook_deliveries").first<number>("n"),
+    ).toBe(0);
   });
 
   it("lets a viewer read the domain", async () => {
@@ -177,6 +294,8 @@ describe("roles for each domain", () => {
       `/domains/${b}/stats.csv`,
       `/domains/${b}/slug-check?slug=x`,
       `/domains/${b}/utm-values?field=source`,
+      `/domains/${b}/channels`,
+      `/domains/${b}/utm-templates`,
     ]) {
       expect((await api(path, { cookie: viewer.cookie })).status, path).toBe(200);
     }

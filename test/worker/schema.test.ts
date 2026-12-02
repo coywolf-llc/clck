@@ -1,5 +1,6 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import { deleteDomainWithoutLinks } from "../../src/db/domains";
 import { DOMAIN_TABLES } from "../../src/db/query";
 import { resetDb, seedDomain, seedLink } from "./helpers/db";
 
@@ -170,6 +171,18 @@ describe("schema", () => {
         .first<{ sql: string }>();
       expect(row?.sql).not.toMatch(/CHECK\s*\(\s*(device|browser|os|dim)\b/i);
     }
+    // Webhook events, delivery status, and codes (docs/plan-phase-3.md, section 1).
+    for (const table of ["webhooks", "webhook_deliveries"]) {
+      const row = await env.DB.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+      )
+        .bind(table)
+        .first<{ sql: string }>();
+      expect(row?.sql).toBeTruthy();
+      expect(row?.sql).not.toMatch(
+        /CHECK\s*\(\s*(events|event_type|status|last_code|disabled_reason)\b/i,
+      );
+    }
   });
 
   it("a slug is unique on its own domain only", async () => {
@@ -196,6 +209,149 @@ describe("schema", () => {
     await seedDomain({ hostname: "a.example", is_primary: 1 });
     await seedDomain({ hostname: "b.example", is_primary: 0 });
     await expect(seedDomain({ hostname: "c.example", is_primary: 1 })).rejects.toThrow(/UNIQUE/);
+  });
+
+  it("has the Phase 3 domain tables in the domain list", () => {
+    for (const table of [
+      "utm_templates",
+      "channels",
+      "destination_groups",
+      "webhooks",
+      "webhook_deliveries",
+    ]) {
+      expect(DOMAIN_TABLES as readonly string[]).toContain(table);
+    }
+  });
+
+  it("a channel link needs a group, and a group has one main link and one link for each channel", async () => {
+    const a = await seedDomain({ hostname: "a.example" });
+    const b = await seedDomain({ hostname: "b.example" });
+    const now = Date.now();
+    const insert = (
+      domainId: number,
+      slug: string,
+      groupId: number | null,
+      channel: string | null,
+    ) =>
+      env.DB.prepare(
+        `INSERT INTO links (domain_id, slug, destination, status_code, group_id, channel,
+           created_at, updated_at)
+         VALUES (?, ?, 'https://example.com/', 301, ?, ?, ?, ?)`,
+      )
+        .bind(domainId, slug, groupId, channel, now, now)
+        .run();
+    // The CHECK on links.channel (measured on the local D1).
+    await expect(insert(a, "no-group", null, "bluesky")).rejects.toThrow(/CHECK constraint failed/);
+    await insert(a, "main", 7, null);
+    await insert(a, "main-bs", 7, "bluesky");
+    await insert(a, "main-ma", 7, "mastodon");
+    // A second main link, and a second link of one channel, in the same group.
+    await expect(insert(a, "main2", 7, null)).rejects.toThrow(/UNIQUE constraint failed/);
+    await expect(insert(a, "main-bs2", 7, "bluesky")).rejects.toThrow(/UNIQUE constraint failed/);
+    // Deleted links count, as slugs do.
+    await env.DB.prepare("UPDATE links SET deleted_at = ? WHERE domain_id = ? AND slug = 'main-ma'")
+      .bind(now, a)
+      .run();
+    await expect(insert(a, "main-ma2", 7, "mastodon")).rejects.toThrow(/UNIQUE constraint failed/);
+    // Links without a group have no row in the index. The index is for one domain.
+    await insert(a, "plain1", null, null);
+    await insert(a, "plain2", null, null);
+    await insert(b, "main", 7, null);
+    await insert(b, "main-bs", 7, "bluesky");
+    // A channel link cannot leave its group.
+    await expect(
+      env.DB.prepare("UPDATE links SET group_id = NULL WHERE domain_id = ? AND slug = 'main-bs'")
+        .bind(a)
+        .run(),
+    ).rejects.toThrow(/CHECK constraint failed/);
+    // The links of a group are one range of the index.
+    const plan = await env.DB.prepare(
+      "EXPLAIN QUERY PLAN SELECT id FROM links WHERE domain_id = ? AND group_id = ?",
+    )
+      .bind(a, 7)
+      .all<{ detail: string }>();
+    expect(plan.results.map((r) => r.detail).join(" ")).toMatch(/links_group_channel/);
+  });
+
+  it("a channel key and a slug ending are unique on their own domain, a template name too, without case", async () => {
+    const a = await seedDomain({ hostname: "a.example" });
+    const b = await seedDomain({ hostname: "b.example" });
+    const now = Date.now();
+    const channel = (domainId: number, key: string, suffix: string) =>
+      env.DB.prepare(
+        `INSERT INTO channels (domain_id, key, name, source, suffix, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(domainId, key, key, key, suffix, now)
+        .run();
+    const template = (domainId: number, name: string) =>
+      env.DB.prepare(
+        "INSERT INTO utm_templates (domain_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+      )
+        .bind(domainId, name, now, now)
+        .run();
+    await channel(a, "bluesky", "bs");
+    await expect(channel(a, "bluesky", "bx")).rejects.toThrow(/UNIQUE constraint failed/);
+    await expect(channel(a, "other", "bs")).rejects.toThrow(/UNIQUE constraint failed/);
+    await channel(b, "bluesky", "bs");
+    await template(a, "Article launch");
+    await expect(template(a, "ARTICLE LAUNCH")).rejects.toThrow(/UNIQUE constraint failed/);
+    await template(b, "Article launch");
+    const row = await env.DB.prepare(
+      "SELECT channels, extra FROM utm_templates WHERE domain_id = ?",
+    )
+      .bind(a)
+      .first();
+    expect(row).toEqual({ channels: "[]", extra: null });
+  });
+
+  it("removes a domain with templates, channels, groups, and webhooks and no links", async () => {
+    const a = await seedDomain({ hostname: "a.example" });
+    const keep = await seedDomain({ hostname: "b.example" });
+    const now = Date.now();
+    const rows = (domainId: number) => [
+      env.DB.prepare(
+        `INSERT INTO channels (domain_id, key, name, source, suffix, created_at)
+         VALUES (?, 'bluesky', 'Bluesky', 'bluesky', 'bs', ?)`,
+      ).bind(domainId, now),
+      env.DB.prepare(
+        `INSERT INTO utm_templates (domain_id, name, channels, created_at, updated_at)
+         VALUES (?, 'Launch', '["bluesky"]', ?, ?)`,
+      ).bind(domainId, now, now),
+      env.DB.prepare(
+        `INSERT INTO destination_groups (id, domain_id, name, destination, created_at, updated_at)
+         VALUES (?, ?, 'old', 'https://example.com/', ?, ?)`,
+      ).bind(domainId * 1000, domainId, now, now),
+      // A webhook and a test event: a domain without links can have both.
+      env.DB.prepare(
+        `INSERT INTO webhooks (id, domain_id, name, url_encrypted, host, events, secret_encrypted,
+           created_at, updated_at)
+         VALUES (?, ?, 'Hook', 'v1.a.b', 'hooks.example.org', 'links.created', 'v1.a.b', ?, ?)`,
+      ).bind(domainId * 1000, domainId, now, now),
+      env.DB.prepare(
+        `INSERT INTO webhook_deliveries (domain_id, webhook_id, id, event_type, subject,
+           next_attempt_at, created_at)
+         VALUES (?, ?, 1, 'webhook.test', '{}', ?, ?)`,
+      ).bind(domainId, domainId * 1000, now, now),
+    ];
+    await env.DB.batch([...rows(a), ...rows(keep)]);
+    await seedLink(keep, "x", "https://example.com/");
+    const actor = { userId: null, now, ua: null };
+    expect(await deleteDomainWithoutLinks(env.DB, a, actor)).toBe(true);
+    // The domain with a link keeps everything.
+    expect(await deleteDomainWithoutLinks(env.DB, keep, actor)).toBe(false);
+    for (const table of [
+      "channels",
+      "utm_templates",
+      "destination_groups",
+      "webhooks",
+      "webhook_deliveries",
+    ]) {
+      const left = await env.DB.prepare(`SELECT domain_id FROM ${table}`).all();
+      expect(left.results, table).toEqual([{ domain_id: keep }]);
+    }
+    const fk = await env.DB.prepare("PRAGMA foreign_key_check").all();
+    expect(fk.results).toEqual([]);
   });
 
   it("a redirect root needs a URL", async () => {

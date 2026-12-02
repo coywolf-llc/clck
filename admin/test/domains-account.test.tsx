@@ -1,8 +1,8 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/preact";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RESERVED_PATHS } from "../../shared/reserved";
 import { App } from "../src/app";
-import { goTo, ME, mockApi } from "./helpers";
+import { goTo, liveRegionText, ME, mockApi } from "./helpers";
 
 const TOKENS = {
   tokens: [
@@ -66,6 +66,38 @@ describe("Domains and API", () => {
     for (const p of RESERVED_PATHS) expect(note.textContent).toContain(p);
   });
 
+  it("asks to sign in again when the session is too old to make a token (P1)", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "POST /domains/1/tokens": () => ({
+        status: 403,
+        body: {
+          error: {
+            code: "reauth_required",
+            message: "For your security, sign in again to make this change.",
+          },
+        },
+      }),
+      "POST /auth/sign-out": () => ({ status: 204 }),
+    });
+    render(<App />);
+    const form = await screen.findByRole("form", { name: "Create token" });
+    expect(
+      within(form).getByText(/Making a token needs a sign-in in the last 15 minutes/),
+    ).toBeTruthy();
+    fireEvent.input(within(form).getByLabelText("Name"), { target: { value: "EmDash" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create token" }));
+    const again = await screen.findByRole("button", { name: "Sign in again" });
+    expect(screen.getByText("For your security, sign in again to make this change.")).toBeTruthy();
+    fireEvent.click(again);
+    await waitFor(() =>
+      expect(calls.some((c) => c.method === "POST" && c.path === "/auth/sign-out")).toBe(true),
+    );
+    await waitFor(() => expect(window.location.pathname).toBe("/login"));
+    expect(window.location.search).toBe("?next=/admin/domains");
+  });
+
   it("shows a new token one time, with a copy button", async () => {
     let made = false;
     mockApi({
@@ -84,15 +116,24 @@ describe("Domains and API", () => {
       },
     });
     render(<App />);
-    fireEvent.input(await screen.findByLabelText("Name"), { target: { value: "EmDash" } });
+    // The token form, not the webhook form of the same screen.
+    const form = await screen.findByRole("form", { name: "Create token" });
+    fireEvent.input(within(form).getByLabelText("Name"), { target: { value: "EmDash" } });
     fireEvent.click(screen.getByRole("button", { name: "Create token" }));
-    expect(await screen.findByText("clck_AbCdE0123456789012345678901234567890xyz")).toBeTruthy();
+    // The token is in a plain labelled field. No live region has it: a screen reader says
+    // only that the token is shown (follow-up item 4).
+    const field = (await screen.findByLabelText("New API token")) as HTMLInputElement;
+    expect(field.value).toBe("clck_AbCdE0123456789012345678901234567890xyz");
+    expect(field.readOnly).toBe(true);
+    expect(await screen.findByText("The new API token is shown below. Copy it now.")).toBeTruthy();
+    expect(liveRegionText()).toContain("The new API token is shown below.");
+    expect(liveRegionText()).not.toContain("clck_AbCdE0123456789012345678901234567890xyz");
+    expect(liveRegionText()).not.toContain("0123456789012345678901234567890xyz");
     expect(screen.getByRole("button", { name: "Copy token" })).toBeTruthy();
     expect(screen.getByText("Copy the token now. You cannot see it again.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    await waitFor(() =>
-      expect(screen.queryByText("clck_AbCdE0123456789012345678901234567890xyz")).toBeNull(),
-    );
+    await waitFor(() => expect(screen.queryByLabelText("New API token")).toBeNull());
+    expect(document.body.innerHTML).not.toContain("0123456789012345678901234567890xyz");
     expect(screen.getByText("clck_AbCdE…")).toBeTruthy();
   });
 

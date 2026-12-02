@@ -121,8 +121,8 @@ async function localD1(path: string): Promise<{ db: Db; dispose: () => Promise<v
   return { db: proxy.env.DB as unknown as Db, dispose: () => proxy.dispose() };
 }
 
-async function migrate(db: Db): Promise<void> {
-  for (const file of MIGRATIONS) {
+async function migrate(db: Db, upTo = "9999"): Promise<void> {
+  for (const file of MIGRATIONS.filter((f) => f.slice(0, 4) <= upTo)) {
     const statements = unstable_splitSqlQuery(readFileSync(join("migrations", file), "utf8"));
     await db.batch(statements.map((sql: string) => db.prepare(sql)));
   }
@@ -678,6 +678,11 @@ describe("import through the D1 query API", () => {
 
   it("prints the limits and where they come from, before the typed name", async () => {
     const configPath = configWith({ D1_WRITE_BUDGET: "80000", MAX_CLICKS_PER_DAY: "500" });
+    // The rows of the API writers (Q79) are used rows too.
+    await d1.db
+      .prepare("INSERT INTO write_usage (day, api_rows) VALUES (?1, ?2)")
+      .bind(Math.floor(Date.now() / 86_400_000), 1234)
+      .run();
     const res = await runCli(ARGS, {
       token: TOKEN,
       fetch: fakeD1Api(d1.db).fetch,
@@ -691,6 +696,7 @@ describe("import through the D1 query API", () => {
     );
     expect(limits).toBeGreaterThan(-1);
     expect(limits).toBeLessThan(text.indexOf(`[asked to type ${HOST}]`));
+    expect(text).toContain("Clicks, imports, the daily job, and the APIs used 1,234.");
     // The fake API has no Worker: the command says that it could not compare.
     expect(text).toContain("The command could not read the vars of the deployed Worker");
   });
@@ -1113,5 +1119,34 @@ describe("--local and the admin API", () => {
     expect(res.code).toBe(1);
     expect(res.text()).toContain("Run npm run db:migrate:local first.");
     expect(existsSync(empty)).toBe(true);
+  });
+
+  it("stops with the command to run when the database is at an older version (review finding C4)", async () => {
+    // A database with the migrations of Phase 2 only: `write_usage` has no `api_rows`.
+    const path = tempDir();
+    const old = await localD1(path);
+    try {
+      await migrate(old.db, "0007");
+      await seedDomain(old.db);
+      // The D1 API: the first read stops the run, and nothing is written.
+      const api = fakeD1Api(old.db);
+      const remote = await runCli(ARGS, { token: TOKEN, fetch: api.fetch, answers: [HOST] });
+      expect(remote.code).toBe(1);
+      expect(remote.text()).toContain("Run npm run deploy first.");
+      expect(remote.text()).not.toContain("no such column");
+      expect(writes(api.calls)).toEqual([]);
+      expect(await rows(old.db, "SELECT * FROM import_runs")).toEqual([]);
+    } finally {
+      await old.dispose();
+    }
+    // The local database.
+    const local = await runCli([...ARGS, "--local"], {
+      answers: [HOST],
+      configPath: "wrangler.jsonc",
+      local: { persistPath: path },
+    });
+    expect(local.code).toBe(1);
+    expect(local.text()).toContain("Run npm run db:migrate:local first.");
+    expect(local.text()).not.toContain("no such column");
   });
 });

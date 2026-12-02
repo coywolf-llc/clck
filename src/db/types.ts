@@ -106,6 +106,11 @@ export interface LinkRow {
   created_at: number;
   updated_at: number;
   deleted_at: number | null;
+  /**
+   * The channel key of a channel link (Phase 3, migrations/0007). NULL for a main link and
+   * for a link without a group. A channel link always has a `group_id`.
+   */
+  channel: string | null;
 }
 
 export interface ApiTokenRow {
@@ -202,6 +207,8 @@ export interface WriteUsageRow {
   click_rows: number;
   import_rows: number;
   cron_rows: number;
+  /** Rows of the API writers that count (Q79): channel links, "Add channel", bulk create. */
+  api_rows: number;
   clicks_stopped: 0 | 1;
 }
 
@@ -260,4 +267,110 @@ export interface ImportRunRow {
   created_by: number | null;
   created_at: number;
   updated_at: number;
+}
+
+/* Row types for UTM templates, channels, and groups (migrations/0007_templates_channels_groups.sql). */
+
+/** A channel of a domain (Q71). The key never changes. */
+export interface ChannelRow {
+  domain_id: number;
+  key: string;
+  name: string;
+  /** utm_source, lowercase. */
+  source: string;
+  /** utm_medium, lowercase. */
+  medium: string | null;
+  /** The slug ending of a channel link: `<main slug>-<suffix>`. */
+  suffix: string;
+  position: number;
+  created_at: number;
+}
+
+/** A UTM template of a domain. A value can hold `{slug}` (Q75). */
+export interface UtmTemplateRow {
+  id: number;
+  domain_id: number;
+  name: string;
+  source: string | null;
+  medium: string | null;
+  campaign: string | null;
+  term: string | null;
+  content: string | null;
+  /** JSON object of custom parameters, or NULL. */
+  extra: string | null;
+  /** JSON array of channel keys. A key whose channel is gone is dropped when it is read. */
+  channels: string;
+  created_by: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/** A main link and its channel links (Q72). `id` is a random 53-bit number. */
+export interface DestinationGroupRow {
+  id: number;
+  domain_id: number;
+  /** The slug of the main link when the group was made. */
+  name: string;
+  /** The destination of every link of the group. */
+  destination: string;
+  created_at: number;
+  updated_at: number;
+}
+
+/* Row types for webhooks (migrations/0009_webhooks.sql). */
+
+/** Why a webhook is off: the owner turned it off, it failed too long, or it answered 410. */
+export type WebhookDisabledReason = "owner" | "failures" | "gone";
+
+/**
+ * A webhook of a domain. `id` is a random 53-bit number. The URL and the secret are
+ * encrypted (contexts `webhook-url:<id>` and `webhook-secret:<id>`). `host` is in clear text
+ * for lists, audit rows, and the typed confirm of a delete.
+ */
+export interface WebhookRow {
+  id: number;
+  domain_id: number;
+  name: string;
+  url_encrypted: string;
+  host: string;
+  /** Space-separated event names. */
+  events: string;
+  secret_encrypted: string;
+  active: 0 | 1;
+  disabled_reason: WebhookDisabledReason | null;
+  failures: number;
+  failing_since: number | null;
+  /** An HTTP status or a fixed code. Never a response body. */
+  last_code: string | null;
+  last_attempt_at: number | null;
+  last_success_at: number | null;
+  created_by: number | null;
+  created_at: number;
+  updated_at: number;
+  /**
+   * The time the webhook was last turned on again (migrations/0010), or NULL. An older
+   * delivery is never sent.
+   */
+  active_since: number | null;
+}
+
+export type DeliveryStatus = "pending" | "delivered" | "failed";
+
+/**
+ * One event for one webhook (the outbox, Q84). `id` is the same for every webhook of one
+ * event: the `webhook-id` of the request. `subject` is JSON: link IDs, field names, numbers.
+ */
+export interface WebhookDeliveryRow {
+  domain_id: number;
+  webhook_id: number;
+  id: number;
+  event_type: string;
+  subject: string;
+  status: DeliveryStatus;
+  attempts: number;
+  next_attempt_at: number;
+  last_code: string | null;
+  created_at: number;
+  first_attempt_at: number | null;
+  finished_at: number | null;
 }

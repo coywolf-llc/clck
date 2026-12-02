@@ -3,6 +3,12 @@
   "name": "clck",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-15",
+  // A webhook request (`fetch()`) goes out as if from the public Internet. Without this
+  // flag, a request to a host of the Worker's own zone goes straight to the zone's origin
+  // server. Keep it. It does not make WAF rules apply: Cloudflare does not run the WAF
+  // custom rules and managed rules of a zone on a Worker's request to its own zone, so do
+  // not rely on them for a webhook receiver in the zone (docs/setup.md, "URL rules").
+  "compatibility_flags": ["global_fetch_strictly_public"],
 
   // Admin interface files. The build writes them to ./dist/admin.
   // The Worker runs first for every path except /admin/assets/*, so host checks,
@@ -25,9 +31,11 @@
     }
   ],
 
-  // Daily job at 06:17 UTC: rolls up the clicks of past days into daily totals, deletes
-  // raw clicks after RAW_CLICK_RETENTION_DAYS, deletes old salts, runs the storage guard,
-  // and deletes expired sign-in data. With `npm run dev`, start it by hand:
+  // Daily job at 06:17 UTC: rolls up the clicks of past days into daily totals and makes
+  // their click-threshold webhook events, deletes raw clicks after RAW_CLICK_RETENTION_DAYS,
+  // deletes old salts, runs the storage guard, sends the webhook events that are due (at most
+  // 4 in a run with a write budget, 200 with D1_WRITE_BUDGET=0), and deletes expired sign-in
+  // data and old webhook events. With `npm run dev`, start it by hand:
   // curl "http://localhost:8787/__scheduled?cron=17+6+*+*+*"
   "triggers": { "crons": ["17 6 * * *"] },
 

@@ -12,6 +12,7 @@ import {
   type LinkPatchInput,
   LinkPatchSchema,
   TAG_MAX,
+  unknownField,
 } from "../../shared/schemas";
 import {
   normalizeSlug,
@@ -20,9 +21,12 @@ import {
   SLUG_PROBLEM_TEXT,
   slugProblem,
 } from "../../shared/slug";
-import { UTM_FIELDS, type Utm, type UtmInput } from "../../shared/utm";
+import { applyTemplate } from "../../shared/templates";
+import { UTM_FIELDS, type Utm, UtmError, type UtmInput } from "../../shared/utm";
 import { yourlsReservation } from "../db/import-runs";
 import {
+  type ChannelListMode,
+  type DeletedLink,
   findLinkByExternalKey,
   findLinkById,
   findLinkBySlug,
@@ -33,10 +37,13 @@ import {
   listLinksByClicks,
   softDeleteLink,
   tagsForLinks,
-  updateLink,
+  updateLinkWithEvent,
 } from "../db/links";
 import { isUniqueViolation } from "../db/query";
+import { findTemplate, templateUtm } from "../db/templates";
 import type { DomainRow, LinkRow, LinkSource, QueryMode, StatusCode } from "../db/types";
+import { newEventId } from "../webhooks/deliver";
+import type { EventField } from "../webhooks/events";
 
 /**
  * One service for links. The admin API, the REST API, and the YOURLS API all use it,
@@ -49,8 +56,34 @@ export class ServiceError extends Error {
     readonly code: string,
     message: string,
     readonly field?: string,
+    /** Headers of the answer, for example `Retry-After` of a 429. */
+    readonly headers?: Record<string, string>,
   ) {
     super(message);
+  }
+}
+
+/** The problem of one item of a bulk request (Q78). `index` is its place in the request. */
+export interface ItemError {
+  index: number;
+  status: number;
+  field: string | null;
+  code: string;
+  message: string;
+}
+
+/**
+ * The answer of a bulk request with failed items: all or nothing, so nothing was written,
+ * and `items` lists the problem of each failed item.
+ */
+export class ItemsError extends ServiceError {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    readonly items: ItemError[],
+  ) {
+    super(status, code, message);
   }
 }
 
@@ -72,6 +105,10 @@ export interface LinkView {
   note: string | null;
   source: LinkSource;
   external_key: string | null;
+  /** The group of a main link and its channel links (Q72), or null. */
+  group_id: number | null;
+  /** The channel key of a channel link, or null. */
+  channel: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -117,13 +154,15 @@ export function toView(row: LinkRow, tags: string[], baseUrl: BaseUrl): LinkView
     note: row.note,
     source: row.source,
     external_key: row.external_key,
+    group_id: row.group_id,
+    channel: row.channel,
     created_at: new Date(row.created_at).toISOString(),
     updated_at: new Date(row.updated_at).toISOString(),
   };
 }
 
 /** A rule error of shared/link-rules.ts as a 400 answer. */
-function ruleError(e: unknown): unknown {
+export function ruleError(e: unknown): unknown {
   return e instanceof LinkRuleError ? new ServiceError(400, e.code, e.message, e.field) : e;
 }
 
@@ -139,7 +178,7 @@ export function checkDestination(destination: string): string {
   }
 }
 
-function normalizeTags(tags: string[] | undefined): string[] | undefined {
+export function normalizeTags(tags: string[] | undefined): string[] | undefined {
   if (tags === undefined) return undefined;
   const out = new Set<string>();
   for (const t of tags) {
@@ -158,7 +197,7 @@ function normalizeTags(tags: string[] | undefined): string[] | undefined {
   return [...out];
 }
 
-function utmColumns(utm: Utm) {
+export function utmColumns(utm: Utm) {
   return {
     utm_source: utm.source,
     utm_medium: utm.medium,
@@ -169,7 +208,7 @@ function utmColumns(utm: Utm) {
   };
 }
 
-function parseUtm(input: UtmInput | null | undefined): Utm {
+export function parseUtm(input: UtmInput | null | undefined): Utm {
   try {
     return checkUtm(input);
   } catch (e) {
@@ -246,10 +285,34 @@ export async function checkSlug(
   return { available: true, slug: normalized };
 }
 
-/** Parses and checks unknown input with a valibot schema. */
+/** The answer for a field that a route does not know: `400 unknown_field`. */
+export function unknownFieldError(field: string): ServiceError {
+  return new ServiceError(
+    400,
+    "unknown_field",
+    `The field ${field.slice(0, 100)} is not known here. Nothing was saved.`,
+    field.slice(0, 100),
+  );
+}
+
+/**
+ * Refuses a body with a key that is not in `known` (`400 unknown_field`). For the routes
+ * that read their fields without a schema.
+ */
+export function onlyKnownFields(body: Record<string, unknown>, known: readonly string[]): void {
+  const unknown = Object.keys(body).find((k) => !known.includes(k));
+  if (unknown !== undefined) throw unknownFieldError(unknown);
+}
+
+/**
+ * Parses and checks unknown input with a valibot schema. A field that a strict schema does
+ * not know is `400 unknown_field`.
+ */
 export function parseInput<T extends v.GenericSchema>(schema: T, input: unknown): v.InferOutput<T> {
   const result = v.safeParse(schema, input);
   if (!result.success) {
+    const unknown = unknownField(result.issues);
+    if (unknown !== null) throw unknownFieldError(unknown);
     const { field, message } = firstIssue(result.issues);
     throw new ServiceError(400, "invalid_request", message, field);
   }
@@ -264,31 +327,68 @@ export interface CreateResult {
 }
 
 /**
+ * A result with the number of webhook outbox rows that the write made (Q84). The route
+ * starts their delivery after the response (`deliverAfterResponse()`).
+ */
+export interface WithOutbox {
+  outbox: number;
+}
+
+/**
  * Makes a link. With an external key, the same key returns the existing link and
- * changes nothing. The key of a deleted link is refused (409).
+ * changes nothing. The key of a deleted link is refused (409), and so is the key of a
+ * channel link (409, Q76). This is the single-link path of Phase 1: a request with channels
+ * goes through `createLinks()` in src/links/create-many.ts.
  */
 export async function createLink(
   db: D1Database,
   domain: DomainRow,
   rawInput: unknown,
   actor: Actor,
-): Promise<CreateResult> {
-  const input: LinkCreateInput = parseInput(LinkCreateSchema, rawInput);
+): Promise<CreateResult & WithOutbox> {
+  return createParsedLink(db, domain, parseInput(LinkCreateSchema, rawInput), actor);
+}
 
+/** The 400 answer for a template that the domain does not have (Q76). */
+export function unknownTemplate(): ServiceError {
+  return new ServiceError(
+    400,
+    "unknown_template",
+    "There is no such UTM template on this domain.",
+    "template",
+  );
+}
+
+/**
+ * `createLink()` with input that passed the schema. A template (Q75) is read only when the
+ * link must be made: a request whose key has a link returns it, also when the template was
+ * deleted since.
+ */
+export async function createParsedLink(
+  db: D1Database,
+  domain: DomainRow,
+  input: LinkCreateInput,
+  actor: Actor,
+): Promise<CreateResult & WithOutbox> {
   if (input.external_key) {
     const existing = await existingForKey(db, domain.id, input.external_key);
-    if (existing) return existing;
+    if (existing) return { ...existing, outbox: 0 };
   }
 
   const destination = checkDestination(input.destination);
-  const utm = parseUtm(input.utm);
+  parseUtm(input.utm);
   const tags = normalizeTags(input.tags) ?? [];
+  let template: Utm | null = null;
+  if (input.template) {
+    const row = await findTemplate(db, domain.id, input.template);
+    if (!row) throw unknownTemplate();
+    template = templateUtm(row);
+  }
   const base = {
     destination,
     title: input.title || null,
     status_code: input.status_code ?? domain.default_status,
     query_mode: input.query_mode ?? "pass",
-    ...utmColumns(utm),
     note: input.note || null,
     source: actor.source,
     external_key: input.external_key ?? null,
@@ -325,21 +425,68 @@ export async function createLink(
     ) {
       continue;
     }
+    // `{slug}` in a template value becomes this slug (Q75). `utm` wins over the template.
+    const utm = applyUtm(template, input.utm, slug);
     try {
-      const link = await insertLink(db, domain.id, { ...base, slug }, tags, Date.now());
-      return { link, tags, created: true };
+      const { link, outbox } = await insertLink(
+        db,
+        domain.id,
+        { ...base, ...utmColumns(utm), slug },
+        tags,
+        Date.now(),
+        newEventId(),
+      );
+      return { link, tags, created: true, outbox };
     } catch (e) {
       if (!isUniqueViolation(e)) throw e;
       // Another request used the same external key at the same time.
       if (input.external_key) {
         const existing = await existingForKey(db, domain.id, input.external_key);
-        if (existing) return existing;
+        if (existing) return { ...existing, outbox: 0 };
       }
       if (wanted !== null) throw new ServiceError(409, "slug_taken", "This slug is taken.", "slug");
       // A random slug was taken: try another one.
     }
   }
   throw new ServiceError(503, "no_free_slug", "No free random slug was found. Try again.");
+}
+
+/**
+ * The UTM values of a new main link: the template's values with `{slug}` filled in, and
+ * the request's `utm`, which wins field by field (Q75). 400 when the result breaks a UTM
+ * rule (for example too many custom parameters).
+ */
+export function applyUtm(
+  template: Utm | null,
+  utm: UtmInput | null | undefined,
+  slug: string,
+): Utm {
+  try {
+    return applyTemplate(template, utm, slug);
+  } catch (e) {
+    if (e instanceof UtmError) throw new ServiceError(400, "invalid_utm", e.message, e.field);
+    throw e;
+  }
+}
+
+/** The 409 answer for a main key that belongs to a channel link (Q76). */
+export function keyIsChannelLink(): ServiceError {
+  return new ServiceError(
+    409,
+    "external_key_is_channel_link",
+    "This external key belongs to a channel link. A channel link cannot be a main link.",
+    "external_key",
+  );
+}
+
+/** The 409 answer for the external key of a deleted link. */
+export function keyDeleted(): ServiceError {
+  return new ServiceError(
+    409,
+    "external_key_deleted",
+    "A deleted link has this external key. It cannot be used again.",
+    "external_key",
+  );
 }
 
 async function existingForKey(
@@ -349,14 +496,8 @@ async function existingForKey(
 ): Promise<CreateResult | null> {
   const existing = await findLinkByExternalKey(db, domainId, key);
   if (!existing) return null;
-  if (existing.deleted_at !== null) {
-    throw new ServiceError(
-      409,
-      "external_key_deleted",
-      "A deleted link has this external key. It cannot be used again.",
-      "external_key",
-    );
-  }
+  if (existing.deleted_at !== null) throw keyDeleted();
+  if (existing.channel !== null) throw keyIsChannelLink();
   const tags = (await tagsForLinks(db, domainId, [existing.id])).get(existing.id) ?? [];
   return { link: existing, tags, created: false };
 }
@@ -372,8 +513,18 @@ export async function getLink(
   return { link, tags };
 }
 
-/** The slug and the external key of a link never change. */
-const FIXED_KEYS = ["slug", "external_key"] as const;
+/**
+ * The slug and the external key of a link never change. A template and channels are used
+ * only when a link is made.
+ */
+const FIXED_KEYS = ["slug", "external_key", "template", "channels"] as const;
+
+const FIXED_TEXT: Record<(typeof FIXED_KEYS)[number], string> = {
+  slug: "The slug of a link cannot change. Delete the link and make a new one.",
+  external_key: "The external_key of a link cannot change. Delete the link and make a new one.",
+  template: "A template is used only when a link is made. Change the UTM values instead.",
+  channels: "Channel links are made with the link, or with Add channel.",
+};
 
 /**
  * The UTM values after a partial change: only the fields in `patch` change. A field set
@@ -391,7 +542,10 @@ function mergeUtm(before: Utm, patch: UtmInput | null): Utm {
 
 /**
  * Changes a link. Only the fields in the patch change. A destination change writes one
- * destination_history row. A patch with `slug` or `external_key` is refused.
+ * destination_history row. A patch with `slug`, `external_key`, `template`, or `channels`
+ * is refused. A destination change of a link in a group moves the whole group: every link
+ * of the group gets the new destination and one history row, in one batch (Q77). The
+ * group is found inside the batch (`updateLink()`), never from the row read here.
  */
 export async function changeLink(
   db: D1Database,
@@ -399,15 +553,10 @@ export async function changeLink(
   id: number,
   rawPatch: unknown,
   actor: Actor,
-): Promise<{ link: LinkRow; tags: string[] }> {
+): Promise<{ link: LinkRow; tags: string[] } & WithOutbox> {
   for (const key of FIXED_KEYS) {
     if (typeof rawPatch === "object" && rawPatch !== null && key in rawPatch) {
-      throw new ServiceError(
-        400,
-        "field_not_changeable",
-        `The ${key} of a link cannot change. Delete the link and make a new one.`,
-        key,
-      );
+      throw new ServiceError(400, "field_not_changeable", FIXED_TEXT[key], key);
     }
   }
   const patch: LinkPatchInput = parseInput(LinkPatchSchema, rawPatch);
@@ -415,7 +564,12 @@ export async function changeLink(
   if (!before) throw new ServiceError(404, "not_found", "There is no such link on this domain.");
 
   const changes: LinkChanges = {};
-  if (patch.destination !== undefined) changes.destination = checkDestination(patch.destination);
+  // The admin form sends the destination with every save. The destination that the link
+  // has is no change: no history row, no group statement, and no `destination` in the event.
+  if (patch.destination !== undefined) {
+    const destination = checkDestination(patch.destination);
+    if (destination !== before.destination) changes.destination = destination;
+  }
   if (patch.title !== undefined) changes.title = patch.title || null;
   if (patch.note !== undefined) changes.note = patch.note || null;
   if (patch.status_code !== undefined) changes.status_code = patch.status_code;
@@ -424,26 +578,77 @@ export async function changeLink(
     Object.assign(changes, utmColumns(mergeUtm(utmOf(before), patch.utm)));
   }
   const tags = normalizeTags(patch.tags);
+  const beforeTags =
+    tags === undefined ? [] : ((await tagsForLinks(db, domain.id, [id])).get(id) ?? []);
 
-  const link = await updateLink(
+  const { link, outbox } = await updateLinkWithEvent(
     db,
     domain.id,
-    before,
+    { id: before.id },
     changes,
     tags,
     actor.userId,
     actor.source,
     Date.now(),
+    { id: newEventId(), others: changedFields(before, changes, beforeTags, tags) },
   );
   if (!link) throw new ServiceError(404, "not_found", "There is no such link on this domain.");
   const finalTags = tags ?? (await tagsForLinks(db, domain.id, [id])).get(id) ?? [];
-  return { link, tags: finalTags };
+  return { link, tags: finalTags, outbox };
 }
 
-export async function removeLink(db: D1Database, domainId: number, id: number): Promise<void> {
-  if (!(await softDeleteLink(db, domainId, id, Date.now()))) {
+/**
+ * The fields of a change that a `links.updated` event names, other than the destination
+ * (the outbox statement checks the destination inside SQL): the fields whose new value is
+ * not the value that was read. `note` is private, so a change of the note alone makes no
+ * event.
+ */
+function changedFields(
+  before: LinkRow,
+  changes: LinkChanges,
+  beforeTags: string[],
+  tags: string[] | undefined,
+): EventField[] {
+  const out: EventField[] = [];
+  if (changes.title !== undefined && changes.title !== before.title) out.push("title");
+  if (changes.status_code !== undefined && changes.status_code !== before.status_code) {
+    out.push("status_code");
+  }
+  if (changes.query_mode !== undefined && changes.query_mode !== before.query_mode) {
+    out.push("query_mode");
+  }
+  const utmKeys = [
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_extra",
+  ] as const;
+  if (utmKeys.some((k) => changes[k] !== undefined && changes[k] !== before[k])) out.push("utm");
+  if (tags !== undefined) {
+    const a = [...new Set(beforeTags)].sort().join("\n");
+    const b = [...new Set(tags)].sort().join("\n");
+    if (a !== b) out.push("tags");
+  }
+  return out;
+}
+
+/**
+ * Deletes a link (soft delete). Deleting a main link also deletes its channel links in the
+ * same batch (Q98), with one `links.deleted` event that names them all. Returns the deleted
+ * links, the link first, and the number of outbox rows.
+ */
+export async function removeLink(
+  db: D1Database,
+  domainId: number,
+  id: number,
+): Promise<{ links: DeletedLink[] } & WithOutbox> {
+  const deleted = await softDeleteLink(db, domainId, id, Date.now(), newEventId());
+  if (deleted.links.length === 0) {
     throw new ServiceError(404, "not_found", "There is no such link on this domain.");
   }
+  return deleted;
 }
 
 /** The order of a links list: newest first, or most all-time clicks first (Q52). */
@@ -455,6 +660,12 @@ export interface ListQuery {
   tag?: string | undefined;
   source?: string | undefined;
   campaign?: string | undefined;
+  /** A group ID (text from a query string). */
+  group?: string | undefined;
+  /** A channel key. */
+  channel?: string | undefined;
+  /** Default `all`. */
+  channels?: ChannelListMode | undefined;
   cursor?: string | undefined;
   limit?: number | undefined;
   /** Default "newest". */
@@ -497,6 +708,16 @@ function decodeClicksCursor(cursor: string): { clicks: number; id: number } {
   return { clicks: Number(m[1]), id: Number(m[2]) };
 }
 
+/** The `group` filter: a group ID, or 400. */
+function groupFilter(value: string | undefined): number | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (!/^\d{1,16}$/.test(text) || !Number.isSafeInteger(Number(text))) {
+    throw new ServiceError(400, "invalid_group", "The group is a group ID.", "group");
+  }
+  return Number(text);
+}
+
 export async function searchLinks(
   db: D1Database,
   domainId: number,
@@ -510,6 +731,9 @@ export async function searchLinks(
     tag: query.tag?.trim().toLowerCase() || undefined,
     source: query.source?.trim() || undefined,
     campaign: query.campaign?.trim().toLowerCase() || undefined,
+    group: groupFilter(query.group),
+    channel: query.channel?.trim() || undefined,
+    channels: query.channels,
     before: query.cursor && !byClicks ? decodeCursor(query.cursor) : undefined,
     afterClicks: query.cursor && byClicks ? decodeClicksCursor(query.cursor) : undefined,
     limit,

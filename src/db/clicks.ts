@@ -39,7 +39,7 @@ export function insertClick(db: D1Database, c: NewClick, limits: ClickLimits): D
        SELECT 1 FROM write_usage
        WHERE day = ?2
          AND ((?14 > 0 AND click_rows >= ?14)
-           OR (?15 > 0 AND click_rows + import_rows + cron_rows >= ?15 - ?16))
+           OR (?15 > 0 AND click_rows + import_rows + cron_rows + api_rows >= ?15 - ?16))
      )`,
     c.domainId,
     c.day,

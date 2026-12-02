@@ -4,19 +4,24 @@ import {
   env,
   waitOnExecutionContext,
 } from "cloudflare:test";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DAY_MS, dayStart } from "../../shared/day";
 import {
   ADMIN_RESERVE_ROWS,
+  JOB_SENDS_PER_WEBHOOK,
+  JOB_WEBHOOK_SENDS,
+  JOB_WEBHOOK_SENDS_FREE,
   ROLLUP_ROWS_PER_CLICK,
   ROLLUP_ROWS_PER_DAY,
   rollupEstimate,
 } from "../../src/budget";
-import { runClock } from "../../src/cron/index";
+import { runClock, runDailyJob } from "../../src/cron/index";
 import { DOMAIN_TABLES } from "../../src/db/query";
 import { exactRollupRows, rollupStatements } from "../../src/db/stats";
 import type { AppEnv } from "../../src/env";
 import worker from "../../src/index";
+import { webhookRuntime } from "../../src/webhooks/deliver";
+import { thresholdDeliveryId } from "../../src/webhooks/events";
 import {
   blobBytes,
   CHROME_UA,
@@ -34,6 +39,7 @@ import {
   setLinkTotals,
   sortClicksErrors,
 } from "./helpers/db";
+import { makeWebhook, receiver } from "./helpers/webhooks";
 
 /**
  * The daily job (docs/plan-phase-2.md, Task 4). Every run goes through the `scheduled`
@@ -118,25 +124,28 @@ interface Spy {
   calls: number;
   /** Every SQL text that the job prepared. */
   sql: string[];
+  /** The SQL texts of each batch, in order. */
+  batches: string[][];
 }
 
 /**
  * A D1 binding for the job that counts calls and records SQL. `size` replaces
  * `meta.size_after`. `failLast` adds a statement that fails at the end of a matching batch,
  * so the batch runs and then rolls back. `throwOn` makes a matching batch throw before it
- * runs.
+ * runs. `inject` puts one more statement into a batch, after the statement at `after`.
  */
 function spyDb(
   o: {
     size?: number;
     failLast?: (sql: string[]) => boolean;
     throwOn?: (sql: string[]) => Error | null;
+    inject?: (sql: string[]) => { after: number; sql: string } | null;
   } = {},
 ): Spy {
   const real = env.DB;
   const sqlOf = new WeakMap<object, string>();
   const unwrap = new WeakMap<object, D1PreparedStatement>();
-  const spy: Spy = { db: real, calls: 0, sql: [] };
+  const spy: Spy = { db: real, calls: 0, sql: [], batches: [] };
 
   const track = (s: D1PreparedStatement, sql: string): D1PreparedStatement => {
     const bind = s.bind.bind(s);
@@ -169,9 +178,12 @@ function spyDb(
         return async (statements: D1PreparedStatement[]) => {
           spy.calls += 1;
           const sql = statements.map((s) => sqlOf.get(s) ?? "");
+          spy.batches.push(sql);
           const error = o.throwOn?.(sql);
           if (error) throw error;
           const list = statements.map((s) => unwrap.get(s) ?? s);
+          const extra = o.inject?.(sql);
+          if (extra) list.splice(extra.after + 1, 0, target.prepare(extra.sql));
           if (o.failLast?.(sql)) {
             list.push(
               target.prepare(
@@ -183,6 +195,7 @@ function spyDb(
           if (o.size !== undefined) {
             for (const r of results) r.meta.size_after = o.size;
           }
+          if (extra) results.splice(extra.after + 1, 1);
           return results;
         };
       }
@@ -207,6 +220,9 @@ interface StatusValue {
   last_ok_at: number | null;
   lag_days: number;
   steps: Record<string, string>;
+  webhooks_due: number;
+  webhooks_failed: number;
+  thresholds_capped: number;
 }
 
 async function cronStatus(): Promise<StatusValue | null> {
@@ -251,7 +267,14 @@ async function rawDays(domainId: number): Promise<number[]> {
   return r.map((x) => x.day);
 }
 
-const ALL_OK = { salts: "ok", rollup: "ok", prune: "ok", storage: "ok", housekeeping: "ok" };
+const ALL_OK = {
+  salts: "ok",
+  rollup: "ok",
+  prune: "ok",
+  storage: "ok",
+  webhooks: "ok",
+  housekeeping: "ok",
+};
 
 describe("daily job: rollup", () => {
   let domainId: number;
@@ -717,7 +740,8 @@ describe("daily job: budget and calls", () => {
   });
 
   it("stops at the call limit and goes on the next run", async () => {
-    // 200 domain-days: more than the 150 of one run.
+    // 200 domain-days: more than the 140 of one run (28 batches of 5 days: the steps after the
+    // rollup keep 9 of the 40 calls).
     const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
     const linkId = await seedLink(domainId, "one", "https://e.org/");
     for (let d = T - 200; d < T; d++) await addManyClicks(domainId, linkId, d, 1);
@@ -729,7 +753,7 @@ describe("daily job: budget and calls", () => {
     const status = await cronStatus();
     expect(status?.steps.rollup).toBe("calls");
     const done = Number(await setting(domainId, "rollup_day"));
-    expect(done).toBeGreaterThanOrEqual(T - 200 + 140);
+    expect(done).toBeGreaterThanOrEqual(T - 200 + 139);
     expect(status?.lag_days).toBe(T - (done + 1));
 
     await runJob(T, { D1_WRITE_BUDGET: "0", RAW_CLICK_RETENTION_DAYS: "3650" });
@@ -986,7 +1010,10 @@ describe("daily job: salts, housekeeping, status, errors", () => {
     const before = await rows("SELECT * FROM link_totals WHERE link_id = ?", kept);
 
     // With no room in the budget, nothing is added.
-    await env.DB.prepare("INSERT INTO write_usage (day, import_rows) VALUES (?, 600)")
+    // The rows of the API writers (Q79) count as much as the import's.
+    await env.DB.prepare(
+      "INSERT INTO write_usage (day, import_rows, api_rows) VALUES (?, 300, 300)",
+    )
       .bind(T)
       .run();
     await runJob(T, { D1_WRITE_BUDGET: String(ADMIN_RESERVE_ROWS + 500) });
@@ -1090,6 +1117,9 @@ describe("daily job: salts, housekeeping, status, errors", () => {
       "last_ok_at",
       "started_at",
       "steps",
+      "thresholds_capped",
+      "webhooks_due",
+      "webhooks_failed",
     ]);
     expect(status.steps).toEqual({ ...ALL_OK, rollup: "d1_error" });
     expect(status.lag_days).toBe(1);
@@ -1177,6 +1207,609 @@ describe("daily job: salts, housekeeping, status, errors", () => {
         (m[1] ?? "").toLowerCase(),
       );
       if (tables.some((t) => (DOMAIN_TABLES as readonly string[]).includes(t))) {
+        expect(sql).toMatch(/\bdomain_id\b/);
+      }
+    }
+  });
+});
+
+describe("daily job: webhooks", () => {
+  const MINUTE = 60_000;
+  let domainId: number;
+  let linkId: number;
+  let fake: ReturnType<typeof receiver>;
+
+  beforeEach(async () => {
+    await resetDb();
+    domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    linkId = await seedLink(domainId, "one", "https://e.org/");
+    fake = receiver();
+    vi.spyOn(webhookRuntime, "fetch").mockImplementation((url, init) => fake.fetch(url, init));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** A webhook for click thresholds only. */
+  const thresholdHook = (d = domainId, url = "https://hooks.example.org/in") =>
+    makeWebhook(d, { url, events: ["link.click_threshold"] });
+
+  /** Sets the all-time clicks of a link before the day (`sort_clicks`). */
+  const startAt = (d: number, l: number, clicks: number) =>
+    env.DB.batch([setLinkTotals(d, l, { clicks })]);
+
+  const thresholdRows = () =>
+    rows<{ webhook_id: number; id: number; subject: string; status: string }>(
+      `SELECT webhook_id, id, subject, status FROM webhook_deliveries
+       WHERE event_type = 'link.click_threshold' ORDER BY webhook_id, id`,
+    );
+
+  /** A delivery row of `links.created` with no links, written as the outbox writes it. */
+  async function addDelivery(
+    d: number,
+    webhookId: number,
+    id: number,
+    o: {
+      next: number;
+      created?: number;
+      attempts?: number;
+      first?: number | null;
+      finished?: number | null;
+    },
+  ): Promise<void> {
+    await env.DB.prepare(
+      `INSERT INTO webhook_deliveries (domain_id, webhook_id, id, event_type, subject, status,
+         attempts, next_attempt_at, created_at, first_attempt_at, finished_at)
+       VALUES (?, ?, ?, 'links.created', '{"ids":[]}', ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        d,
+        webhookId,
+        id,
+        o.finished == null ? "pending" : "delivered",
+        o.attempts ?? 0,
+        o.next,
+        o.created ?? o.next,
+        o.first ?? null,
+        o.finished ?? null,
+      )
+      .run();
+  }
+
+  const sentIds = () => fake.sent.map((s) => Number(s.headers["webhook-id"]?.slice(4)));
+
+  it("makes one click_threshold event for each webhook with the event when a link passes 100, and sends it in the same run", async () => {
+    const one = await thresholdHook();
+    const two = await thresholdHook(domainId, "https://two.example.org/in");
+    // A webhook without the event gets nothing.
+    await makeWebhook(domainId, { url: "https://other.example.org/", events: ["links.created"] });
+    await startAt(domainId, linkId, 95);
+    await addManyClicks(domainId, linkId, T - 1, 10);
+
+    await runJob(T);
+
+    const made = await thresholdRows();
+    expect(made.map((r) => [r.webhook_id, r.id, r.status])).toEqual(
+      [one.id, two.id]
+        .sort((x, y) => x - y)
+        .map((w) => [w, thresholdDeliveryId(linkId, 0), "delivered"]),
+    );
+    for (const r of made) {
+      expect(JSON.parse(r.subject)).toEqual({
+        link_id: linkId,
+        threshold: 100,
+        clicks: 105,
+        day: T - 1,
+      });
+    }
+    expect(fake.sent).toHaveLength(2);
+    const body = JSON.parse(fake.sent[0]?.body ?? "{}");
+    expect(body).toEqual({
+      type: "link.click_threshold",
+      timestamp: new Date(at(T)).toISOString(),
+      domain: "links.example.com",
+      data: {
+        link: { id: linkId, slug: "one", short_url: "https://links.example.com/one" },
+        threshold: 100,
+        clicks: 105,
+        day: "2025-11-30",
+      },
+    });
+    // The signature has the real time, not the scheduled time of the run.
+    const signed = Number(fake.sent[0]?.headers["webhook-timestamp"]);
+    expect(Math.abs(signed - Date.now() / 1000)).toBeLessThan(120);
+    expect((await cronStatus())?.steps).toEqual(ALL_OK);
+
+    // A second run of the day, and the next day, make no second row.
+    await runJob(T);
+    await runJob(T + 1);
+    expect(await thresholdRows()).toHaveLength(2);
+    expect(fake.sent).toHaveLength(2);
+  });
+
+  it("makes events for 100 and 1,000 when a link goes from 90 to 1,200, and none for bots or imported clicks", async () => {
+    await thresholdHook();
+    const big = linkId;
+    const bots = await seedLink(domainId, "bots", "https://e.org/");
+    const imported = await seedLink(domainId, "imported", "https://e.org/");
+    const offset = await seedLink(domainId, "offset", "https://e.org/");
+    await startAt(domainId, big, 90);
+    await addManyClicks(domainId, big, T - 1, 1_110);
+    // 95 + 4 clicks and 10 bot clicks: 99, no event.
+    await startAt(domainId, bots, 95);
+    await addClicks([
+      ...Array.from({ length: 4 }, () => ({ domainId, linkId: bots, day: T - 1 })),
+      ...Array.from({ length: 10 }, () => ({ domainId, linkId: bots, day: T - 1, isBot: true })),
+    ]);
+    // Imported clicks alone make no event, also above a threshold.
+    await env.DB.batch([setLinkTotals(domainId, imported, { imported: 150 })]);
+    // The YOURLS offset (50) and imported clicks (45) count: 95 + 10 = 105.
+    await env.DB.prepare("UPDATE links SET imported_click_offset = 50 WHERE id = ?")
+      .bind(offset)
+      .run();
+    await env.DB.batch([setLinkTotals(domainId, offset, { imported: 45 })]);
+    await addManyClicks(domainId, offset, T - 1, 10);
+
+    await runJob(T);
+
+    const made = (await thresholdRows()).map((r) => JSON.parse(r.subject));
+    expect(made).toEqual(
+      expect.arrayContaining([
+        { link_id: big, threshold: 100, clicks: 1_200, day: T - 1 },
+        { link_id: big, threshold: 1_000, clicks: 1_200, day: T - 1 },
+        { link_id: offset, threshold: 100, clicks: 105, day: T - 1 },
+      ]),
+    );
+    expect(made).toHaveLength(3);
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
+  it("gives no event to a deleted link", async () => {
+    await thresholdHook();
+    await startAt(domainId, linkId, 99);
+    await addManyClicks(domainId, linkId, T - 1, 1);
+    await env.DB.prepare("UPDATE links SET deleted_at = 1 WHERE id = ?").bind(linkId).run();
+    await runJob(T);
+    expect(await thresholdRows()).toEqual([]);
+  });
+
+  it("runs the old batch for a domain without a threshold webhook", async () => {
+    const other = await seedDomain({ hostname: "two.example.com" });
+    const otherLink = await seedLink(other, "one", "https://e.org/");
+    await thresholdHook(other);
+    // This domain has a webhook, but not for click thresholds.
+    await makeWebhook(domainId, { events: ["links.created"] });
+    for (const [d, l] of [
+      [domainId, linkId],
+      [other, otherLink],
+    ] as const) {
+      await startAt(d, l, 99);
+      await addManyClicks(d, l, T - 1, 1);
+    }
+    const spy = spyDb();
+
+    await runJob(T, {}, spy.db);
+
+    const rollup = spy.batches.find((b) =>
+      b.some((s) => s.includes("INSERT INTO daily_link_stats")),
+    );
+    if (!rollup) throw new Error("no rollup batch");
+    // One domain-day without the threshold statement, one with it.
+    const plain = rollupStatements(env.DB, domainId, T - 1).length;
+    const starts = rollup.flatMap((s, i) =>
+      s.includes("INSERT INTO daily_link_stats") ? [i] : [],
+    );
+    const days = starts.map((start, k) => rollup.slice(start, starts[k + 1] ?? start + plain + 1));
+    const withEvent = days.filter((d) => d.some((s) => s.includes("'link.click_threshold'")));
+    expect(withEvent).toHaveLength(1);
+    expect(days.filter((d) => d !== withEvent[0]).map((d) => d.slice(0, plain).length)).toEqual([
+      plain,
+    ]);
+    expect(
+      days.find((d) => d !== withEvent[0])?.some((s) => s.includes("link.click_threshold")),
+    ).toBe(false);
+    expect((await thresholdRows()).map((r) => JSON.parse(r.subject).link_id)).toEqual([otherLink]);
+  });
+
+  it("reads the clicks of the day from daily_link_stats, not again from the raw clicks", async () => {
+    await thresholdHook();
+    await startAt(domainId, linkId, 95);
+    await addManyClicks(domainId, linkId, T - 1, 10);
+    // After daily_link_stats and link_totals are written, 9 of the 10 raw clicks become bots.
+    // From the raw clicks, the day would have 1 click, and 105 - 1 does not pass 100.
+    const spy = spyDb({
+      inject: (sql) => {
+        const i = sql.findIndex((s) => s.includes("INSERT INTO link_totals"));
+        return i < 0 || !sql.some((s) => s.includes("'link.click_threshold'"))
+          ? null
+          : {
+              after: i,
+              sql: `UPDATE clicks SET is_bot = 1 WHERE domain_id = ${domainId} AND day = ${T - 1}
+                    AND id IN (SELECT id FROM clicks WHERE domain_id = ${domainId} AND day = ${T - 1} LIMIT 9)`,
+            };
+      },
+    });
+
+    await runJob(T, {}, spy.db);
+
+    expect((await thresholdRows()).map((r) => JSON.parse(r.subject))).toEqual([
+      { link_id: linkId, threshold: 100, clicks: 105, day: T - 1 },
+    ]);
+    expect(await rows("SELECT SUM(is_bot) AS bots FROM clicks")).toEqual([{ bots: 9 }]);
+  });
+
+  it("writes at most 100 threshold rows for a domain-day and counts the cut in thresholds_capped", async () => {
+    for (let i = 0; i < 3; i++) await thresholdHook(domainId, `https://h${i}.example.org/`);
+    for (let i = 0; i < 50; i++) {
+      const l = await seedLink(domainId, `l${i}`, "https://e.org/");
+      await startAt(domainId, l, 99);
+      await addManyClicks(domainId, l, T - 1, 1);
+    }
+    const spy = spyDb();
+
+    // 150 rows would be made. No budget, so the 100 rows are all sent in this run.
+    await runJob(T, { D1_WRITE_BUDGET: "0" }, spy.db);
+
+    expect(await thresholdRows()).toHaveLength(100);
+    const status = await cronStatus();
+    expect(status?.thresholds_capped).toBe(1);
+    expect(status?.steps).toEqual(ALL_OK);
+    expect(fake.sent).toHaveLength(100);
+    expect(spy.calls).toBeLessThanOrEqual(40);
+
+    // A domain-day under the cap counts nothing.
+    await runJob(T + 1);
+    expect((await cronStatus())?.thresholds_capped).toBe(0);
+  });
+
+  it("does not count a domain-day with exactly 100 threshold rows as cut (W9)", async () => {
+    for (let i = 0; i < 2; i++) await thresholdHook(domainId, `https://h${i}.example.org/`);
+    for (let i = 0; i < 50; i++) {
+      const l = await seedLink(domainId, `l${i}`, "https://e.org/");
+      await startAt(domainId, l, 99);
+      await addManyClicks(domainId, l, T - 1, 1);
+    }
+    await runJob(T, { D1_WRITE_BUDGET: "0" });
+    // 50 links and 2 webhooks: exactly 100 rows, and no event is left without a row.
+    expect(await thresholdRows()).toHaveLength(100);
+    expect((await cronStatus())?.thresholds_capped).toBe(0);
+
+    // One more link on the next day, with 3 webhooks: 51 * 3 = 153 events, 100 rows: cut.
+    await thresholdHook(domainId, "https://h2.example.org/");
+    await env.DB.prepare("DELETE FROM webhook_deliveries").run();
+    for (let i = 0; i < 51; i++) {
+      const l = await seedLink(domainId, `m${i}`, "https://e.org/");
+      await startAt(domainId, l, 99);
+      await addManyClicks(domainId, l, T, 1);
+    }
+    await runJob(T + 1, { D1_WRITE_BUDGET: "0" });
+    expect(await thresholdRows()).toHaveLength(100);
+    expect((await cronStatus())?.thresholds_capped).toBe(1);
+  });
+
+  it("sends at most 10 rows to one webhook in a round (W2)", async () => {
+    expect(JOB_SENDS_PER_WEBHOOK).toBe(10);
+    const hook = await makeWebhook(domainId);
+    for (let i = 0; i < 15; i++) {
+      await addDelivery(domainId, hook.id, 2_000 + i, { next: at(T) - (20 - i) * MINUTE });
+    }
+    const spy = spyDb();
+    await runJob(T, { D1_WRITE_BUDGET: "0" }, spy.db);
+    expect(fake.sent).toHaveLength(15);
+    const claims = spy.batches.filter((b) =>
+      b.some((s) => s.includes("UPDATE webhook_deliveries\n     SET attempts")),
+    );
+    // 10 in the first round, 5 in the second.
+    expect(claims).toHaveLength(2);
+    expect((await cronStatus())?.steps.webhooks).toBe("ok");
+  });
+
+  it("ends the open rows of a webhook that is off, within the budget, and counts them in cron_rows (W8)", async () => {
+    const off = await makeWebhook(domainId, { url: "https://off.example.org/" });
+    const on = await makeWebhook(domainId, { url: "https://on.example.org/" });
+    for (let i = 0; i < 6; i++) {
+      await addDelivery(domainId, off.id, 3_000 + i, { next: at(T) - MINUTE });
+    }
+    await addDelivery(domainId, on.id, 3_100, { next: at(T) - MINUTE });
+    await env.DB.prepare("UPDATE webhooks SET active = 0, disabled_reason = 'owner' WHERE id = ?")
+      .bind(off.id)
+      .run();
+
+    await runJob(T);
+
+    const ended = await rows<{
+      id: number;
+      status: string;
+      last_code: string;
+      finished_at: number;
+    }>(
+      "SELECT id, status, last_code, finished_at FROM webhook_deliveries WHERE webhook_id = ? ORDER BY id",
+      off.id,
+    );
+    expect(ended.map((r) => [r.status, r.last_code])).toEqual(
+      Array.from({ length: 6 }, () => ["failed", "webhook_off"]),
+    );
+    expect(ended.every((r) => r.finished_at === at(T))).toBe(true);
+    // The webhook that is on got its row, and nothing was sent to the one that is off.
+    expect(fake.sent.map((s) => new URL(s.url).host)).toEqual(["on.example.org"]);
+    const status = await cronStatus();
+    expect(status?.steps).toEqual(ALL_OK);
+    expect(status?.webhooks_due).toBe(0);
+    // Rows that end because their webhook is off are not failed sends.
+    expect(status?.webhooks_failed).toBe(0);
+
+    // With no room in the budget, nothing is ended.
+    await env.DB.prepare(
+      "UPDATE webhook_deliveries SET status = 'pending', finished_at = NULL, last_code = NULL WHERE webhook_id = ?",
+    )
+      .bind(off.id)
+      .run();
+    await env.DB.prepare("UPDATE write_usage SET cron_rows = 1000000 WHERE day = ?")
+      .bind(T + 1)
+      .run();
+    await env.DB.prepare(
+      "INSERT INTO write_usage (day, cron_rows) VALUES (?, 1000000) ON CONFLICT (day) DO UPDATE SET cron_rows = 1000000",
+    )
+      .bind(T + 1)
+      .run();
+    await runJob(T + 1);
+    expect(
+      await rows("SELECT COUNT(*) AS n FROM webhook_deliveries WHERE finished_at IS NULL"),
+    ).toEqual([{ n: 6 }]);
+  });
+
+  it("sends the 4 oldest due rows over all domains in one round on the Free plan values, and 60 in two rounds of 40 without a budget", async () => {
+    expect(JOB_WEBHOOK_SENDS_FREE).toBe(4);
+    expect(JOB_WEBHOOK_SENDS).toBe(40);
+    const domains = [domainId];
+    for (const h of ["two.example.com", "three.example.com"]) {
+      domains.push(await seedDomain({ hostname: h }));
+    }
+    const hooks: number[] = [];
+    for (const d of domains) hooks.push((await makeWebhook(d)).id);
+    const addRows = async () => {
+      await env.DB.prepare("DELETE FROM webhook_deliveries").run();
+      // 60 due rows, 20 on each domain. The oldest are spread over the domains.
+      for (let i = 0; i < 60; i++) {
+        const k = i % 3;
+        await addDelivery(domains[k] as number, hooks[k] as number, 1_000 + i, {
+          next: at(T) - (60 - i) * MINUTE,
+        });
+      }
+    };
+    await addRows();
+
+    await runJob(T);
+
+    expect(sentIds().sort((x, y) => x - y)).toEqual(
+      Array.from({ length: JOB_WEBHOOK_SENDS_FREE }, (_, i) => 1_000 + i),
+    );
+    let status = await cronStatus();
+    expect(status?.steps.webhooks).toBe("late");
+    expect(status?.webhooks_due).toBe(60 - JOB_WEBHOOK_SENDS_FREE);
+    expect(status?.webhooks_failed).toBe(0);
+    // The rows of the job count in cron_rows, not in api_rows.
+    expect(await rows("SELECT api_rows FROM write_usage WHERE day = ?", T)).toEqual([
+      { api_rows: 0 },
+    ]);
+
+    fake.sent.length = 0;
+    await addRows();
+    const spy = spyDb();
+    await runJob(T, { D1_WRITE_BUDGET: "0" }, spy.db);
+    expect(fake.sent).toHaveLength(60);
+    status = await cronStatus();
+    expect(status?.steps.webhooks).toBe("ok");
+    expect(status?.webhooks_due).toBe(0);
+    const claims = spy.batches.filter((b) =>
+      b.some((s) => s.includes("UPDATE webhook_deliveries\n     SET attempts")),
+    );
+    expect(claims).toHaveLength(2);
+  });
+
+  it("sends nothing and stores budget when the budget has no room, and sends what fits", async () => {
+    const hook = await makeWebhook(domainId);
+    for (let i = 0; i < 60; i++) {
+      await addDelivery(domainId, hook.id, 1_000 + i, { next: at(T) - (60 - i) * MINUTE });
+    }
+    // No room: today's rows already use the budget.
+    await env.DB.prepare("INSERT INTO write_usage (day, cron_rows) VALUES (?, 90000)")
+      .bind(T)
+      .run();
+    await runJob(T);
+    expect(fake.sent).toEqual([]);
+    let status = await cronStatus();
+    expect(status?.steps.webhooks).toBe("budget");
+    expect(status?.webhooks_due).toBe(60);
+    expect(await rows("SELECT COUNT(*) AS n FROM webhook_deliveries WHERE attempts > 0")).toEqual([
+      { n: 0 },
+    ]);
+
+    // Room for 3 sends (a round has 4 on the Free plan values) after the room for today's
+    // clicks and the few rows of the job's status: what fits is sent.
+    const budget = 20_000;
+    const clickRoom = Math.floor((budget - ADMIN_RESERVE_ROWS) / 11);
+    await env.DB.prepare("UPDATE write_usage SET cron_rows = ?, click_rows = ? WHERE day = ?")
+      .bind(budget - ADMIN_RESERVE_ROWS - clickRoom - 22, clickRoom, T)
+      .run();
+    await runJob(T, { D1_WRITE_BUDGET: String(budget), MAX_CLICKS_PER_DAY: "0" });
+    expect(fake.sent).toHaveLength(3);
+    status = await cronStatus();
+    expect(status?.steps.webhooks).toBe("budget");
+    expect(status?.webhooks_due).toBe(60 - fake.sent.length);
+    const usage = await writeUsage(T);
+    expect(
+      (usage?.cron_rows ?? 0) + (usage?.click_rows ?? 0) + ADMIN_RESERVE_ROWS,
+    ).toBeLessThanOrEqual(budget);
+  });
+
+  it("starts no round after the first minutes of a run", async () => {
+    const hook = await makeWebhook(domainId);
+    await addDelivery(domainId, hook.id, 7, { next: at(T) - MINUTE });
+    let first = true;
+    // The run's clock reads 9 minutes after its start from the second reading on.
+    await runDailyJob(env as AppEnv, () => {
+      const t = first ? at(T) : at(T) + 9 * MINUTE;
+      first = false;
+      return t;
+    });
+    expect(fake.sent).toEqual([]);
+    expect((await cronStatus())?.steps.webhooks).toBe("late");
+    expect((await cronStatus())?.webhooks_due).toBe(1);
+  });
+
+  it("never expires a row that was never sent, and expires a row whose first attempt is more than 3 days old", async () => {
+    const hook = await makeWebhook(domainId);
+    // Never sent, made 10 days ago, due later today.
+    await addDelivery(domainId, hook.id, 1, {
+      next: at(T) + 60 * MINUTE,
+      created: at(T) - 10 * DAY_MS,
+    });
+    // First attempt more than 3 days ago: expired.
+    await addDelivery(domainId, hook.id, 2, {
+      next: at(T) - MINUTE,
+      attempts: 4,
+      first: at(T) - 3 * DAY_MS - 1,
+    });
+    // First attempt exactly 3 days ago: sent one more time.
+    await addDelivery(domainId, hook.id, 3, {
+      next: at(T) - MINUTE,
+      attempts: 3,
+      first: at(T) - 3 * DAY_MS,
+    });
+    fake = receiver(() => new Response("", { status: 500 }));
+
+    await runJob(T);
+
+    expect(
+      await rows("SELECT id, status, attempts, last_code FROM webhook_deliveries ORDER BY id"),
+    ).toEqual([
+      { id: 1, status: "pending", attempts: 0, last_code: null },
+      { id: 2, status: "failed", attempts: 4, last_code: "expired" },
+      { id: 3, status: "pending", attempts: 4, last_code: "500" },
+    ]);
+    expect(sentIds()).toEqual([3]);
+    const status = await cronStatus();
+    expect(status?.webhooks_failed).toBe(1);
+    expect(status?.webhooks_due).toBe(0);
+    expect(status?.steps.webhooks).toBe("ok");
+  });
+
+  it("gives an event 4 attempts on 4 days in a row from the daily job alone, then expires it", async () => {
+    const hook = await makeWebhook(domainId);
+    await addDelivery(domainId, hook.id, 9, { next: at(T) - 60 * MINUTE });
+    fake = receiver(() => new Response("", { status: 503 }));
+
+    for (let d = 0; d < 4; d++) {
+      await runJob(T + d);
+      expect(fake.sent, `day ${d}`).toHaveLength(d + 1);
+    }
+    expect(await rows("SELECT attempts, status FROM webhook_deliveries")).toEqual([
+      { attempts: 4, status: "pending" },
+    ]);
+    await runJob(T + 4);
+    expect(fake.sent).toHaveLength(4);
+    expect(await rows("SELECT status, last_code FROM webhook_deliveries")).toEqual([
+      { status: "failed", last_code: "expired" },
+    ]);
+    expect((await cronStatus())?.webhooks_failed).toBe(1);
+  });
+
+  it("counts a sixth failed attempt in webhooks_failed", async () => {
+    const hook = await makeWebhook(domainId);
+    await addDelivery(domainId, hook.id, 5, {
+      next: at(T) - MINUTE,
+      attempts: 5,
+      first: at(T) - DAY_MS,
+    });
+    fake = receiver(() => new Response("", { status: 500 }));
+    await runJob(T);
+    expect(await rows("SELECT status, attempts FROM webhook_deliveries")).toEqual([
+      { status: "failed", attempts: 6 },
+    ]);
+    expect((await cronStatus())?.webhooks_failed).toBe(1);
+  });
+
+  it("deletes deliveries 7 days after they finished, and keeps open ones", async () => {
+    const hook = await makeWebhook(domainId);
+    const now = at(T);
+    await addDelivery(domainId, hook.id, 1, { next: 0, finished: now - 7 * DAY_MS - 60 * MINUTE });
+    await addDelivery(domainId, hook.id, 2, { next: 0, finished: now - 7 * DAY_MS + 60 * MINUTE });
+    await addDelivery(domainId, hook.id, 3, { next: now + DAY_MS, created: now - 30 * DAY_MS });
+
+    await runJob(T);
+
+    expect(await rows("SELECT id FROM webhook_deliveries ORDER BY id")).toEqual([
+      { id: 2 },
+      { id: 3 },
+    ]);
+    // With no room in the budget, nothing is deleted.
+    await env.DB.prepare(
+      "UPDATE webhook_deliveries SET finished_at = ?, status = 'delivered' WHERE id = 2",
+    )
+      .bind(now - 30 * DAY_MS)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO write_usage (day, cron_rows) VALUES (?, 90000)
+       ON CONFLICT (day) DO UPDATE SET cron_rows = 90000`,
+    )
+      .bind(T)
+      .run();
+    await runJob(T);
+    expect(await rows("SELECT id FROM webhook_deliveries ORDER BY id")).toEqual([
+      { id: 2 },
+      { id: 3 },
+    ]);
+  });
+
+  it("stays under 40 D1 calls with 60 domains that each have a threshold event", async () => {
+    await resetDb();
+    for (let i = 0; i < 60; i++) {
+      const d = await seedDomain({ hostname: `d${i}.example.com`, is_primary: i ? 0 : 1 });
+      const l = await seedLink(d, "one", "https://e.org/");
+      await thresholdHook(d);
+      await startAt(d, l, 99);
+      await addClicks([{ domainId: d, linkId: l, day: T - 1 }]);
+    }
+    const spy = spyDb();
+
+    await runJob(T, {}, spy.db);
+
+    expect(spy.calls).toBeLessThanOrEqual(40);
+    expect(await thresholdRows()).toHaveLength(60);
+    expect(fake.sent).toHaveLength(JOB_WEBHOOK_SENDS_FREE);
+    const status = await cronStatus();
+    expect(status?.steps).toEqual({ ...ALL_OK, webhooks: "late" });
+    expect(status?.webhooks_due).toBe(60 - JOB_WEBHOOK_SENDS_FREE);
+    expect(status?.lag_days).toBe(0);
+  });
+
+  it("filters every webhook statement of the job by domain_id", async () => {
+    const hook = await thresholdHook();
+    await startAt(domainId, linkId, 99);
+    await addManyClicks(domainId, linkId, T - 1, 1);
+    await addDelivery(domainId, hook.id, 2, {
+      next: at(T) - MINUTE,
+      attempts: 4,
+      first: at(T) - 4 * DAY_MS,
+    });
+    await addDelivery(domainId, hook.id, 3, { next: 0, finished: at(T) - 8 * DAY_MS });
+    const spy = spyDb();
+    await runJob(T, {}, spy.db);
+    const all = spy.sql.join("\n");
+    for (const part of [
+      "'link.click_threshold'",
+      "SET attempts = attempts + 1",
+      "last_code = 'expired'",
+      "AS due",
+      "DELETE FROM webhook_deliveries",
+      "'webhooks_due'",
+    ]) {
+      expect(all).toContain(part);
+    }
+    for (const sql of spy.sql) {
+      if (/\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:webhooks|webhook_deliveries)\b/i.test(sql)) {
         expect(sql).toMatch(/\bdomain_id\b/);
       }
     }

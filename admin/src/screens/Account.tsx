@@ -1,11 +1,11 @@
 import { useEffect, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
-import { renderSVG } from "uqr";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { createPasskey } from "../auth/webauthn";
 import { ConfirmDialog } from "../components/dialog";
 import { codeInputProps, Field } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { QrCode } from "../components/qr";
 import { RecoveryCodesView } from "../components/recovery-codes";
 import { useApp } from "../state";
 
@@ -99,10 +99,6 @@ export function Account() {
       });
       setPasskeyNameValue("");
     }, "Added the passkey.");
-
-  const qr = totpSetup
-    ? `data:image/svg+xml;utf8,${encodeURIComponent(renderSVG(totpSetup.uri))}`
-    : null;
 
   return (
     <section class="stack" aria-labelledby="page-title">
@@ -279,15 +275,8 @@ export function Account() {
               Scan the QR code with your authenticator app, or type the key. Then type the code that
               the app shows.
             </p>
-            {qr ? (
-              <img
-                class="qr"
-                src={qr}
-                width={192}
-                height={192}
-                alt="QR code for the authenticator app"
-              />
-            ) : null}
+            {/* Display only (Q91): no download, and the otpauth: text is in no attribute. */}
+            <QrCode mode="display" text={totpSetup.uri} size={192} />
             <div class="stack-sm">
               <span class="label">Setup key</span>
               <p class="secret">{totpSetup.secret}</p>

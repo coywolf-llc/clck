@@ -25,13 +25,24 @@ import { createSession } from "../../src/auth/sessions";
 import { ADMIN_RESERVE_ROWS, clickLimits, ROLLUP_ROWS_PER_CLICK } from "../../src/budget";
 import { readConfig } from "../../src/config";
 import { runDailyJob } from "../../src/cron/index";
+import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
 import { ADMIN_CSP } from "../../src/http/security-headers";
+import { addChannels } from "../../src/links/create-many";
 import { LINK_RULE_CASES } from "../fixtures/link-rules";
 import BASIC from "../fixtures/yourls/basic.sql?raw";
-import { orphanRows, resetDb, seedDomain, seedLink, sortClicksErrors } from "./helpers/db";
+import {
+  groupErrors,
+  orphanRows,
+  resetDb,
+  seedDomain,
+  seedLink,
+  sortClicksErrors,
+} from "./helpers/db";
+import { seedChannels } from "./helpers/groups";
 import { addClicks } from "./helpers/reports";
 import { api, memberSession, type Owner, setupOwner } from "./helpers/request";
+import { deliveryRows, makeWebhook } from "./helpers/webhooks";
 
 /**
  * YOURLS import through the admin API (docs/plan-phase-2.md, Task 12). The tests drive the
@@ -358,6 +369,77 @@ describe("YOURLS import through the admin API", () => {
       { type: "import_started", target: PRIMARY },
       { type: "import_finished", target: PRIMARY },
     ]);
+  });
+
+  it("makes no webhook event (Q81)", async () => {
+    await makeWebhook(primaryId, {
+      events: ["links.created", "links.updated", "links.deleted", "link.click_threshold"],
+    });
+    const client = new Client(owner.cookie, primaryId);
+    const first = await client.importAll(BASIC, settings());
+    expect(first.summary.links.created).toBeGreaterThan(0);
+    expect(await deliveryRows()).toEqual([]);
+  });
+
+  it("never sets a group or a channel, and changes only the offset of a matched link in a group", async () => {
+    const client = new Client(owner.cookie, primaryId);
+    const s = settings();
+    await client.importAll(BASIC, s);
+    expect(
+      await one<number>(
+        "SELECT COUNT(*) AS n FROM links WHERE domain_id = ? AND (group_id IS NOT NULL OR channel IS NOT NULL)",
+        primaryId,
+      ),
+    ).toEqual({ n: 0 });
+    // An imported link gets channel links in the admin, so it is a main link in a group.
+    await seedChannels(primaryId, [{ key: "bluesky", source: "bluesky", suffix: "bs" }]);
+    const main = await one<{ id: number; slug: string; group_id: number | null }>(
+      "SELECT id, slug, group_id FROM links WHERE domain_id = ? AND source = 'yourls-import' ORDER BY id LIMIT 1",
+      primaryId,
+    );
+    const domain = await one<DomainRow>("SELECT * FROM domains WHERE id = ?", primaryId);
+    await addChannels(
+      env.DB,
+      domain,
+      main.id,
+      { channels: ["bluesky"] },
+      { userId: null, source: "admin" },
+      { config: { d1WriteBudget: 0 } },
+    );
+    const before = await rows<Record<string, unknown>>(
+      "SELECT id, slug, destination, group_id, channel, deleted_at FROM links WHERE domain_id = ? ORDER BY id",
+      primaryId,
+    );
+    const offset = await one<{ imported_click_offset: number }>(
+      "SELECT imported_click_offset FROM links WHERE id = ?",
+      main.id,
+    );
+    // Move the offset (and the sort number with it), so the import has one to set again.
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE links SET imported_click_offset = imported_click_offset + 5 WHERE id = ?",
+      ).bind(main.id),
+      env.DB.prepare(
+        "UPDATE link_totals SET sort_clicks = sort_clicks + 5 WHERE domain_id = ? AND link_id = ?",
+      ).bind(primaryId, main.id),
+    ]);
+    const second = await client.importAll(BASIC, s);
+    expect(second.summary.links.created).toBe(0);
+    expect(
+      await rows(
+        "SELECT id, slug, destination, group_id, channel, deleted_at FROM links WHERE domain_id = ? ORDER BY id",
+        primaryId,
+      ),
+    ).toEqual(before);
+    // The offset of the link in the group is set again by the import.
+    expect(
+      await one<{ imported_click_offset: number }>(
+        "SELECT imported_click_offset FROM links WHERE id = ?",
+        main.id,
+      ),
+    ).toEqual(offset);
+    expect(await groupErrors()).toEqual([]);
+    expect(await sortClicksErrors()).toEqual([]);
   });
 
   it("changes no number when a batch is sent two times", async () => {
@@ -1276,7 +1358,7 @@ describe("YOURLS import through the admin API", () => {
     const today = dayOf(Date.now());
     await env.DB.batch([
       env.DB.prepare(
-        "INSERT INTO write_usage (day, click_rows, import_rows, cron_rows) VALUES (?, 32, 0, 10)",
+        "INSERT INTO write_usage (day, click_rows, import_rows, cron_rows, api_rows) VALUES (?, 32, 0, 6, 4)",
       ).bind(today),
       env.DB.prepare("INSERT INTO write_usage (day, click_rows) VALUES (?, 16)").bind(today - 1),
     ]);
@@ -1286,8 +1368,9 @@ describe("YOURLS import through the admin API", () => {
     // The click limit of the day is the one of the click statements (src/budget.ts): 100,
     // but a budget of 1,000 rows after the reserve pays for 90 clicks at 11 rows each.
     expect(clickLimits(readConfig(limits)).maxClicks).toBe(90);
-    // 6,000 - 5,000 reserved - 42 used today - 58 clicks that can still come today
-    // - 9 rows for each of the 16 clicks of yesterday (the daily job has not run today).
+    // 6,000 - 5,000 reserved - 42 used today (4 of them by the API writers, Q79) - 58 clicks
+    // that can still come today - 9 rows for each of the 16 clicks of yesterday (the daily
+    // job has not run today).
     const expected = 6000 - ADMIN_RESERVE_ROWS - 42 - (90 - 32) - CRON_ROWS_PER_CLICK * 16;
     expect(await budget()).toEqual({
       allowed: expected,

@@ -1,6 +1,9 @@
 import { vi } from "vitest";
 
-export type Handler = (body: unknown, init: RequestInit) => { status?: number; body?: unknown };
+export type Handler = (
+  body: unknown,
+  init: RequestInit,
+) => { status?: number; body?: unknown; headers?: Record<string, string> };
 
 /** Replaces fetch with a table of admin API routes: "METHOD /path" or "METHOD /path?query". */
 export function mockApi(routes: Record<string, Handler>) {
@@ -28,7 +31,7 @@ export function mockApi(routes: Record<string, Handler>) {
     if (status === 204) return new Response(null, { status });
     return new Response(JSON.stringify(out.body ?? {}), {
       status,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...out.headers },
     });
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -85,4 +88,23 @@ export function memberMe(roles: Record<number, "editor" | "viewer">) {
       .filter((d) => roles[d.id] !== undefined)
       .map((d) => ({ ...d, role: roles[d.id] })),
   };
+}
+
+/**
+ * The text that a screen reader can read on its own: every live region of the page (a role
+ * with an implied `aria-live`, `aria-live` itself, and `<output>`), with the values of the
+ * fields inside it. A one-time secret or token must never be in it.
+ */
+export function liveRegionText(): string {
+  const regions = document.querySelectorAll(
+    '[role="status"], [role="alert"], [role="log"], [aria-live], output',
+  );
+  return [...regions]
+    .map((region) => {
+      const values = [...region.querySelectorAll("input, textarea")].map(
+        (f) => (f as HTMLInputElement).value,
+      );
+      return [region.textContent ?? "", ...values].join("\n");
+    })
+    .join("\n");
 }

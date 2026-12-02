@@ -1,18 +1,23 @@
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { bearerToken, checkToken, type Scope } from "../../auth/api-tokens";
+import { readConfig } from "../../config";
 import type { ApiTokenRow, DomainRow } from "../../db/types";
 import type { AppEnv } from "../../env";
 import { domainBaseUrl, requestDomain } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
+import { createBulk, createLinks, type ItemResult } from "../../links/create-many";
 import {
+  type Actor,
+  type BaseUrl,
   changeLink,
-  createLink,
   getLink,
   removeLink,
   searchLinks,
   toView,
 } from "../../links/service";
+import { templatesAndChannels } from "../../links/templates";
+import { deliverAfterResponse } from "../../webhooks/deliver";
 import { errorResponse, jsonBody } from "../admin-api/index";
 import { openApiDocument } from "./openapi";
 import { statsRoutes } from "./stats";
@@ -37,6 +42,29 @@ const requireScope = (scope: Scope) =>
     c.set("token", result.token);
     await next();
   });
+
+/**
+ * The answer of a request that made links: every link, the main link first, each with
+ * `created`, and the channels that were skipped (a deleted channel link, Q76). `201` when
+ * at least one link was made, else `200`.
+ */
+export function createdAnswer(result: ItemResult, base: BaseUrl) {
+  return {
+    status: result.links.some((l) => l.created) ? 201 : 200,
+    body: {
+      links: result.links.map((l) => ({ ...toView(l.link, l.tags, base), created: l.created })),
+      skipped: result.skipped,
+    },
+  } as const;
+}
+
+/** The source of the links of an API request: `emdash` for an EmDash key, else `api`. */
+function apiActor(externalKey: string | null): Actor {
+  return { userId: null, source: externalKey?.startsWith("emdash:") ? "emdash" : "api" };
+}
+
+/** The largest body of `POST /links/bulk` (docs/plan-phase-3.md, section 3). */
+export const BULK_BODY_MAX = 512 * 1024;
 
 function linkId(value: string): number {
   const id = Number(value);
@@ -67,6 +95,8 @@ export function createApiV1(): Hono<ApiEnv> {
       tag: q.tag,
       source: q.source,
       campaign: q.campaign,
+      group: q.group,
+      channel: q.channel,
       cursor: q.cursor,
       limit,
     });
@@ -79,13 +109,29 @@ export function createApiV1(): Hono<ApiEnv> {
 
   app.post("/links", requireScope("links:write"), async (c) => {
     const body = await jsonBody(c.req.raw);
-    const key = typeof body.external_key === "string" ? body.external_key : "";
-    const source = key.startsWith("emdash:") ? "emdash" : "api";
-    const result = await createLink(c.env.DB, c.get("domain"), body, {
-      userId: null,
-      source,
+    const key = typeof body.external_key === "string" ? body.external_key : null;
+    const result = await createLinks(c.env.DB, c.get("domain"), body, apiActor(key), {
+      config: readConfig(c.env),
     });
-    return json({ links: [toView(result.link, result.tags, base(c))] }, result.created ? 201 : 200);
+    deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, result.outbox);
+    const answer = createdAnswer(result, base(c));
+    return json(answer.body, answer.status);
+  });
+
+  // Up to 100 links, channel links counted. All or nothing (Q78). The budget of an import
+  // (Q79). The scope is checked before the body is read.
+  app.post("/links/bulk", requireScope("links:write"), async (c) => {
+    const body = await jsonBody(c.req.raw, BULK_BODY_MAX);
+    const result = await createBulk(c.env.DB, c.get("domain"), body, apiActor, {
+      config: readConfig(c.env),
+    });
+    deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, result.outbox);
+    const b = base(c);
+    const answers = result.items.map((item) => createdAnswer(item, b));
+    return json(
+      { items: answers.map((a) => a.body) },
+      answers.some((a) => a.status === 201) ? 201 : 200,
+    );
   });
 
   app.get("/links/:id", requireScope("links:read"), async (c) => {
@@ -100,12 +146,19 @@ export function createApiV1(): Hono<ApiEnv> {
       userId: null,
       source: "api",
     });
+    deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, changed.outbox);
     return json({ link: toView(changed.link, changed.tags, base(c)) });
   });
 
   app.delete("/links/:id", requireScope("links:write"), async (c) => {
-    await removeLink(c.env.DB, c.get("domain").id, linkId(c.req.param("id")));
+    const removed = await removeLink(c.env.DB, c.get("domain").id, linkId(c.req.param("id")));
+    deliverAfterResponse(c.executionCtx, c.env, c.get("domain").id, removed.outbox);
     return new Response(null, { status: 204 });
+  });
+
+  // The UTM templates and the channels of this domain (Q80: links:read only).
+  app.get("/utm-templates", requireScope("links:read"), async (c) => {
+    return json(await templatesAndChannels(c.env.DB, c.get("domain").id));
   });
 
   statsRoutes(app, requireScope, linkId);

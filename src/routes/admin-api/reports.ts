@@ -11,6 +11,7 @@ import {
   type CsvReport,
   dailyCsv,
   domainReportPart,
+  groupPart,
   historyPart,
   linkHourPart,
   linkReportPart,
@@ -82,7 +83,8 @@ export function reportRoutes(app: AdminApp): void {
   });
 
   // Link analytics: totals, series, previous period, breakdowns, and destination history.
-  // `range=24h` gives hours from the raw clicks (Q53).
+  // `range=24h` gives hours from the raw clicks (Q53). A link in a group also has `group`:
+  // each link of the group with its own clicks, and the total (Q93).
   app.get("/domains/:domainId/links/:id/stats", async (c) => {
     const domain = c.get("domain");
     const found = await getLink(c.env.DB, domain.id, linkId(c.req.param("id")));
@@ -91,24 +93,30 @@ export function reportRoutes(app: AdminApp): void {
     const bots = parseBots(c.req.query("bots"));
     const rangeParam = c.req.query("range");
     const history = historyPart(c.env.DB, domain.id, found.link.id);
-    const link = toView(found.link, found.tags, domainBaseUrl(c.env, new URL(c.req.url), domain));
+    const base = domainBaseUrl(c.env, new URL(c.req.url), domain);
+    const link = toView(found.link, found.tags, base);
+    const group = (range: Parameters<typeof groupPart>[3]) =>
+      groupPart(c.env.DB, domain.id, found.link, range, bots, base);
     if (rangeParam === "24h") {
-      const [r, h] = await runParts(c.env.DB, [
-        linkHourPart(c.env.DB, domain.id, found.link.id, last24Hours(now), bots),
+      const hours = last24Hours(now);
+      const [r, h, g] = await runParts(c.env.DB, [
+        linkHourPart(c.env.DB, domain.id, found.link.id, hours, bots),
         history,
+        group(hours),
       ] as const);
-      return json({ link, ...r, today: formatDay(dayOf(now)), destination_history: h });
+      return json({ link, ...r, group: g, today: formatDay(dayOf(now)), destination_history: h });
     }
     if (rangeParam !== undefined && rangeParam !== "") {
       return jsonError(400, "invalid_range", "range is 24h. Leave it out for a range of days.");
     }
     const today = dayOf(now);
     const range = parseRange({ from: c.req.query("from"), to: c.req.query("to") }, today);
-    const [r, h] = await runParts(c.env.DB, [
+    const [r, h, g] = await runParts(c.env.DB, [
       linkReportPart(c.env.DB, domain.id, found.link.id, range, bots),
       history,
+      group(range),
     ] as const);
-    return json({ link, ...r, today: formatDay(today), destination_history: h });
+    return json({ link, ...r, group: g, today: formatDay(today), destination_history: h });
   });
 
   // CSV of one report of a link: the daily series or one breakdown.

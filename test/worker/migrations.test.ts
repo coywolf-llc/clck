@@ -482,6 +482,145 @@ const SEED: Record<string, Row[]> = {
       updated_at: T + 7,
     },
   ],
+
+  // migrations/0007_templates_channels_groups.sql
+  channels: [
+    {
+      domain_id: 1,
+      key: "bluesky",
+      name: "Bluesky",
+      source: "bluesky",
+      medium: "social",
+      suffix: "bs",
+      position: 2,
+      created_at: T + 8,
+    },
+    {
+      domain_id: 2,
+      key: "print-qr",
+      name: "Print / QR",
+      source: "print",
+      medium: null,
+      suffix: "qr",
+      position: 0,
+      created_at: T + 9,
+    },
+  ],
+  utm_templates: [
+    {
+      id: 1,
+      domain_id: 1,
+      name: "Article launch",
+      source: "emdash",
+      medium: "social",
+      campaign: "{slug}",
+      term: "links",
+      content: "footer",
+      extra: '{"utm_id":"{slug}"}',
+      channels: '["bluesky"]',
+      created_by: 1,
+      created_at: T + 10,
+      updated_at: T + 11,
+    },
+    {
+      id: 2,
+      domain_id: 2,
+      name: "Empty",
+      source: null,
+      medium: null,
+      campaign: null,
+      term: null,
+      content: null,
+      extra: null,
+      channels: "[]",
+      created_by: null,
+      created_at: T + 12,
+      updated_at: T + 12,
+    },
+  ],
+  // The group of link 10, which has had group_id 3 since the Phase 1 seed.
+  destination_groups: [
+    {
+      id: 3,
+      domain_id: 1,
+      name: "Launch",
+      destination: "https://example.com/launch?ref=a",
+      created_at: T + 13,
+      updated_at: T + 14,
+    },
+  ],
+
+  // migrations/0009_webhooks.sql
+  webhooks: [
+    {
+      id: 900_719_925_474,
+      domain_id: 1,
+      name: "Zapier",
+      url_encrypted: "v1.aXY.Y3Q",
+      host: "hooks.example.org",
+      events: "links.created links.deleted",
+      secret_encrypted: "v1.aXY.c2VjcmV0",
+      active: 1,
+      disabled_reason: null,
+      failures: 0,
+      failing_since: null,
+      last_code: "200",
+      last_attempt_at: T + 15,
+      last_success_at: T + 15,
+      created_by: 1,
+      created_at: T + 14,
+      updated_at: T + 14,
+    },
+    {
+      id: 7,
+      domain_id: 2,
+      name: "Off",
+      url_encrypted: "v1.aXY.Y3Q",
+      host: "receiver.example.net",
+      events: "link.click_threshold",
+      secret_encrypted: "v1.aXY.c2VjcmV0",
+      active: 0,
+      disabled_reason: "gone",
+      failures: 6,
+      failing_since: T + 10,
+      last_code: "410",
+      last_attempt_at: T + 16,
+      last_success_at: null,
+      created_by: null,
+      created_at: T + 9,
+      updated_at: T + 16,
+    },
+  ],
+  webhook_deliveries: [
+    {
+      domain_id: 1,
+      webhook_id: 900_719_925_474,
+      id: 41,
+      event_type: "links.created",
+      subject: '{"ids":[10]}',
+      status: "delivered",
+      attempts: 1,
+      next_attempt_at: T + 60_015,
+      last_code: "200",
+      created_at: T + 15,
+      first_attempt_at: T + 15,
+      finished_at: T + 15,
+    },
+    {
+      domain_id: 2,
+      webhook_id: 7,
+      id: -5,
+      event_type: "link.click_threshold",
+      subject: '{"link_id":12,"threshold":100,"clicks":104,"day":20000}',
+      status: "pending",
+      attempts: 0,
+      next_attempt_at: T + 16,
+      last_code: null,
+      created_at: T + 16,
+      first_attempt_at: null,
+      finished_at: null,
+    },
+  ],
 };
 
 /**
@@ -665,6 +804,60 @@ describe("migrations over a database with data", () => {
       "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'link_totals_sort'",
     ).first<{ sql: string }>();
     expect(index?.sql).toMatch(/\(domain_id, sort_clicks DESC, link_id DESC\)/);
+
+    // 0007: every old link has no channel. A channel needs a group, and a group has one
+    // main link and one link for each channel.
+    const channels = await env.DB.prepare(
+      "SELECT id, group_id, channel FROM links ORDER BY id",
+    ).all();
+    expect(channels.results).toEqual([
+      { id: 10, group_id: 3, channel: null },
+      { id: 11, group_id: null, channel: null },
+      { id: 12, group_id: null, channel: null },
+    ]);
+    await expect(
+      env.DB.prepare("UPDATE links SET channel = 'bluesky' WHERE id = 11").run(),
+    ).rejects.toThrow(/CHECK constraint failed/);
+    await expect(
+      env.DB.prepare("UPDATE links SET group_id = 3 WHERE id = 11").run(),
+    ).rejects.toThrow(/UNIQUE constraint failed/);
+    await env.DB.prepare("UPDATE links SET group_id = 3, channel = 'bluesky' WHERE id = 11").run();
+    await expect(
+      env.DB.prepare(
+        `INSERT INTO links (id, domain_id, slug, destination, status_code, created_at,
+           updated_at, group_id, channel)
+         VALUES (13, 1, 'launch-bs', 'https://example.com/', 301, 0, 0, 3, 'bluesky')`,
+      ).run(),
+    ).rejects.toThrow(/UNIQUE constraint failed/);
+    // A channel link cannot leave its group.
+    await expect(
+      env.DB.prepare("UPDATE links SET group_id = NULL WHERE id = 11").run(),
+    ).rejects.toThrow(/CHECK constraint failed/);
+
+    // 0008: the old usage rows have 0 rows of the API writers (Q79).
+    const usage = await env.DB.prepare("SELECT day, api_rows FROM write_usage ORDER BY day").all();
+    expect(usage.results.length).toBeGreaterThan(0);
+    for (const row of usage.results) expect(row).toMatchObject({ api_rows: 0 });
+
+    // 0010: a webhook from before has no `active_since`, so none of its events is too old.
+    const hooks = await env.DB.prepare("SELECT id, active_since FROM webhooks ORDER BY id").all();
+    expect(hooks.results).toEqual([
+      { id: 7, active_since: null },
+      { id: 900_719_925_474, active_since: null },
+    ]);
+
+    // 0009: a delivery needs its webhook, and deleting a webhook deletes its deliveries.
+    await expect(
+      env.DB.prepare(
+        `INSERT INTO webhook_deliveries (domain_id, webhook_id, id, event_type, subject,
+           next_attempt_at, created_at) VALUES (1, 12345, 1, 'webhook.test', '{}', 0, 0)`,
+      ).run(),
+    ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+    await env.DB.prepare("DELETE FROM webhooks WHERE id = 7").run();
+    const deliveries = await env.DB.prepare(
+      "SELECT webhook_id FROM webhook_deliveries ORDER BY webhook_id",
+    ).all();
+    expect(deliveries.results).toEqual([{ webhook_id: 900_719_925_474 }]);
   });
 
   it("the orphan check finds rows without a link on their own domain", async () => {

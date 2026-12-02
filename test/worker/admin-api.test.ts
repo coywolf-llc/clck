@@ -1,6 +1,8 @@
 import { env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
+import { createSession } from "../../src/auth/sessions";
+import type { AppEnv } from "../../src/env";
 import { resetDb } from "./helpers/db";
 import { api, memberSession, type Owner, setupOwner } from "./helpers/request";
 
@@ -206,6 +208,62 @@ describe("admin API", () => {
     expect(after.status).toBe(401);
   });
 
+  it("needs a fresh session to make a token, and writes an audit row for a new and a revoked token (P1)", async () => {
+    // A token can copy every link of its domain, as a webhook can. An old session that
+    // someone found open must not make one.
+    const old = await createSession(env as AppEnv, owner.userId, null, Date.now() - 16 * 60_000);
+    const stale = old.setCookie.split(";")[0] as string;
+    const body = { name: "  EmDash  ", scopes: ["links:read"], expiresInDays: null };
+    const refused = await api(`/domains/${otherId}/tokens`, { body, cookie: stale });
+    expect(refused.status).toBe(403);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe(
+      "reauth_required",
+    );
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM api_tokens").first("n")).toBe(0);
+    const audit = () =>
+      env.DB.prepare(
+        "SELECT type, target, user_id FROM auth_events WHERE type LIKE 'api_token_%' ORDER BY id",
+      ).all<{ type: string; target: string; user_id: number }>();
+    expect((await audit()).results).toEqual([]);
+    // A body that is not valid writes no audit row.
+    const bad = await api(`/domains/${otherId}/tokens`, {
+      body: { ...body, scopes: [] },
+      cookie: owner.cookie,
+    });
+    expect(bad.status).toBe(400);
+    expect((await audit()).results).toEqual([]);
+
+    const made = await api(`/domains/${otherId}/tokens`, { body, cookie: owner.cookie });
+    expect(made.status).toBe(201);
+    const { token, id, prefix } = (await made.json()) as {
+      token: string;
+      id: number;
+      prefix: string;
+    };
+    const created = { type: "api_token_created", target: "EmDash on two.example.net" };
+    expect((await audit()).results).toEqual([{ ...created, user_id: owner.userId }]);
+
+    // The list and a revoke only show or take away access: the old session can do both.
+    expect((await api(`/domains/${otherId}/tokens`, { cookie: stale })).status).toBe(200);
+    // A token of another domain, or one that does not exist: 404 and no audit row.
+    for (const path of [`/domains/${primaryId}/tokens/${id}`, `/domains/${otherId}/tokens/999`]) {
+      expect((await api(path, { method: "DELETE", cookie: stale })).status).toBe(404);
+    }
+    expect((await audit()).results).toHaveLength(1);
+    expect(
+      (await api(`/domains/${otherId}/tokens/${id}`, { method: "DELETE", cookie: stale })).status,
+    ).toBe(204);
+    expect((await audit()).results).toEqual([
+      { ...created, user_id: owner.userId },
+      { type: "api_token_removed", target: "EmDash on two.example.net", user_id: owner.userId },
+    ]);
+    // No audit row has the token, its hash, or its prefix.
+    const all = JSON.stringify((await env.DB.prepare("SELECT * FROM auth_events").all()).results);
+    expect(all).not.toContain(token);
+    expect(all).not.toContain(prefix);
+    expect(all).not.toContain(token.slice(5, 15));
+  });
+
   it("does not let a viewer change data", async () => {
     const viewer = (await memberSession("viewer@example.com", { [primaryId]: "viewer" })).cookie;
     expect((await api(`/domains/${primaryId}/links`, { cookie: viewer })).status).toBe(200);
@@ -251,6 +309,84 @@ describe("admin API", () => {
       expect(res.status).toBe(400);
       expect(await res.json()).toMatchObject({ error: { code: "invalid_cursor" } });
     }
+  });
+
+  describe("the slug-prefix read of the command palette (Q89)", () => {
+    const make = async (domainId: number, slug: string) => {
+      const res = await api(`/domains/${domainId}/links`, {
+        body: { destination: `https://example.com/${slug}`, slug, title: `Title ${slug}` },
+        cookie: owner.cookie,
+      });
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { link: { id: number } }).link.id;
+    };
+    const jump = async (domainId: number, q: string, cookie = owner.cookie) => {
+      const res = await api(`/domains/${domainId}/links/jump?q=${encodeURIComponent(q)}`, {
+        cookie,
+      });
+      return {
+        status: res.status,
+        body: (await res.json()) as {
+          links: { id: number; slug: string; short_url: string; title: string | null }[];
+        },
+      };
+    };
+
+    it("lists up to 8 links whose slug starts with the text, in slug order", async () => {
+      for (const slug of ["spring-b", "spring-a", "summer", "spr"]) await make(primaryId, slug);
+      for (let i = 0; i < 10; i++) await make(primaryId, `sale-${i}`);
+      const { status, body } = await jump(primaryId, "spr");
+      expect(status).toBe(200);
+      expect(body.links.map((l) => l.slug)).toEqual(["spr", "spring-a", "spring-b"]);
+      expect(body.links[1]).toMatchObject({
+        short_url: "https://links.example.com/spring-a",
+        title: "Title spring-a",
+      });
+      expect(Object.keys(body.links[0] ?? {}).sort()).toEqual(
+        ["channel", "destination", "id", "short_url", "slug", "title"].sort(),
+      );
+      expect((await jump(primaryId, "sale-")).body.links).toHaveLength(8);
+      expect((await jump(primaryId, "x")).body.links).toEqual([]);
+    });
+
+    it("never has a link of another domain or a deleted link", async () => {
+      await make(otherId, "only-two");
+      const gone = await make(primaryId, "only-gone");
+      await make(primaryId, "only-one");
+      expect(
+        (
+          await api(`/domains/${primaryId}/links/${gone}`, {
+            method: "DELETE",
+            cookie: owner.cookie,
+          })
+        ).status,
+      ).toBe(204);
+      expect((await jump(primaryId, "only")).body.links.map((l) => l.slug)).toEqual(["only-one"]);
+      expect((await jump(otherId, "only")).body.links.map((l) => l.slug)).toEqual(["only-two"]);
+    });
+
+    it("makes the text lowercase on a domain that is not case-sensitive", async () => {
+      await make(primaryId, "Launch-Day");
+      expect((await jump(primaryId, "LAUNCH")).body.links.map((l) => l.slug)).toEqual([
+        "launch-day",
+      ]);
+    });
+
+    it("reads nothing for text that no slug starts with, and refuses an empty text", async () => {
+      await make(primaryId, "ab");
+      for (const q of ["a b", "https://example.com/", "%", "a".repeat(101)]) {
+        expect(await jump(primaryId, q)).toEqual({ status: 200, body: { links: [] } });
+      }
+      expect((await jump(primaryId, "")).status).toBe(400);
+    });
+
+    it("answers members of the domain only, viewers too", async () => {
+      await make(primaryId, "team");
+      const viewer = (await memberSession("viewer@example.com", { [primaryId]: "viewer" })).cookie;
+      expect((await jump(primaryId, "te", viewer)).body.links.map((l) => l.slug)).toEqual(["team"]);
+      expect((await jump(otherId, "te", viewer)).status).toBe(404);
+      expect((await api(`/domains/${primaryId}/links/jump?q=te`)).status).toBe(401);
+    });
   });
 
   it("refuses a link change with slug or external_key", async () => {

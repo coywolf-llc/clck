@@ -251,12 +251,15 @@ describe("the write budget (src/budget.ts)", () => {
     // 85,000 after the reserve. No click yet: 7,500 rows stay for the clicks of today.
     expect(jobRowsLeft(config, null)).toBe(77_500);
     // 2,000 clicks came: they are used, and 5,500 can still come. The job's own rows count.
-    const usage = { click_rows: 2_000, import_rows: 300, cron_rows: 100 };
+    const usage = { click_rows: 2_000, import_rows: 300, cron_rows: 100, api_rows: 0 };
     expect(jobRowsLeft(config, usage)).toBe(85_000 - 2_400 - 5_500);
     expect(jobRowsLeft(config, usage, 50)).toBe(85_000 - 2_400 - 5_500 - 50);
+    // The rows of the API writers (Q79) are used rows too.
+    expect(jobRowsLeft(config, { ...usage, api_rows: 600 })).toBe(85_000 - 3_000 - 5_500);
     // At the click limit, nothing more is kept. Never below 0.
-    expect(jobRowsLeft(config, { click_rows: 7_504, import_rows: 0, cron_rows: 0 })).toBe(77_496);
-    expect(jobRowsLeft(config, { click_rows: 0, import_rows: 90_000, cron_rows: 0 })).toBe(0);
+    const none = { click_rows: 0, import_rows: 0, cron_rows: 0, api_rows: 0 };
+    expect(jobRowsLeft(config, { ...none, click_rows: 7_504 })).toBe(77_496);
+    expect(jobRowsLeft(config, { ...none, import_rows: 90_000 })).toBe(0);
     // The steady worst case fits: the rollup of a full day, then its delete.
     expect(rollupEstimate(7_500) + 7_500).toBeLessThanOrEqual(jobRowsLeft(config, null));
   });
@@ -360,6 +363,20 @@ describe("check-config", () => {
     bad.d1_databases[0].database_id = "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
     bad.observability.enabled = true;
     expect(checkConfig(bad)).toEqual([expect.stringContaining("observability")]);
+  });
+
+  it("has global_fetch_strictly_public, and stops when a merge dropped it", () => {
+    expect(config.compatibility_flags).toContain("global_fetch_strictly_public");
+    const ok = structuredClone(config);
+    ok.d1_databases[0].database_id = "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+    for (const flags of [undefined, [], ["nodejs_compat"], "global_fetch_strictly_public"]) {
+      const bad = structuredClone(ok);
+      if (flags === undefined) delete bad.compatibility_flags;
+      else bad.compatibility_flags = flags;
+      expect(checkConfig(bad)).toEqual([expect.stringContaining("global_fetch_strictly_public")]);
+    }
+    ok.compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"];
+    expect(checkConfig(ok)).toEqual([]);
   });
 });
 

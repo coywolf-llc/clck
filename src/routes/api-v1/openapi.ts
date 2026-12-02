@@ -31,6 +31,15 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       note: { type: ["string", "null"] },
       source: { enum: ["admin", "api", "emdash", "yourls-import", "csv-import"] },
       external_key: { type: ["string", "null"] },
+      group_id: {
+        type: ["integer", "null"],
+        description:
+          "The group of a main link and its channel links. Every link of a group has the destination of the group.",
+      },
+      channel: {
+        type: ["string", "null"],
+        description: "The channel key of a channel link. Null for a main link and any other link.",
+      },
       created_at: { type: "string", format: "date-time" },
       updated_at: { type: "string", format: "date-time" },
     },
@@ -54,8 +63,148 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         type: "string",
         maxLength: 200,
         description:
-          "Makes the call idempotent. The same key returns the existing link with 200. The key of a deleted link returns 409.",
+          'Makes the call idempotent. The same key returns the existing link with 200. The key of a deleted link returns 409. With channels, the channel link of channel c gets the key <external_key>:<c>, so the key, ":", and each channel key fit in 200 characters.',
       },
+      template: {
+        type: "integer",
+        description:
+          "A UTM template of the domain (GET /utm-templates). Its values are copied into the new links. {slug} becomes the slug of the main link. Values in utm win, field by field. Checked only when a link must be made.",
+      },
+      channels: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: 10,
+        description:
+          "Channel keys (GET /utm-templates). One more link for each channel, in one group with the main link. Its slug is <main slug>-<channel suffix>. The channel sets utm_source and utm_medium. Its other values are those of the main link. A key given two times counts one time. At most 10 channels.",
+      },
+    },
+  };
+  const madeLink = {
+    allOf: [{ $ref: "#/components/schemas/Link" }],
+    type: "object",
+    properties: {
+      created: {
+        type: "boolean",
+        description: "True when this request made the link. False when it existed.",
+      },
+    },
+  };
+  const made = {
+    type: "object",
+    properties: {
+      links: {
+        type: "array",
+        description: "Every link that the request names, the main link first.",
+        items: madeLink,
+      },
+      skipped: {
+        type: "array",
+        description:
+          "Channels whose channel link was deleted. A deleted channel link is not made again.",
+        items: {
+          type: "object",
+          properties: {
+            channel: { type: "string" },
+            id: { type: "integer" },
+            slug: { type: "string" },
+            reason: { enum: ["deleted"] },
+          },
+        },
+      },
+    },
+  };
+  const bulkInput = {
+    type: "object",
+    required: ["links"],
+    properties: {
+      links: {
+        type: "array",
+        minItems: 1,
+        maxItems: 100,
+        items: { $ref: "#/components/schemas/LinkInput" },
+        description:
+          "Each item as for POST /links. At most 100 links in all, channel links counted. Every slug and every external key of the request, channel slugs and derived keys included, must be there one time.",
+      },
+    },
+  };
+  const bulkMade = {
+    type: "object",
+    properties: {
+      items: {
+        type: "array",
+        description: "One answer for each item, in the order of the request.",
+        items: { $ref: "#/components/schemas/MadeLinks" },
+      },
+    },
+  };
+  const itemsError = {
+    type: "object",
+    properties: {
+      error: {
+        type: "object",
+        properties: {
+          code: {
+            type: "string",
+            description:
+              "The code of the items when they all have the same one, else items_failed.",
+          },
+          message: { type: "string" },
+          items: {
+            type: "array",
+            description: "Each item that cannot be made. Nothing of the request was made.",
+            items: {
+              type: "object",
+              properties: {
+                index: { type: "integer", description: "The place of the item in links, from 0" },
+                status: { type: "integer", description: "400 or 409" },
+                field: { type: ["string", "null"] },
+                code: { type: "string" },
+                message: { type: "string" },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  const channel = {
+    type: "object",
+    description:
+      "A channel of the domain, for example Bluesky. A channel link gets its utm_source and utm_medium, and the slug <main slug>-<suffix>.",
+    properties: {
+      key: {
+        type: "string",
+        description:
+          "a-z, 0-9, and -. It never changes. A channel link's external_key ends in :<key>.",
+      },
+      name: { type: "string" },
+      source: { type: "string", description: "utm_source, lowercase" },
+      medium: { type: ["string", "null"], description: "utm_medium, lowercase" },
+      suffix: { type: "string", description: "The slug ending of a channel link" },
+      position: { type: "integer", description: "The order in lists" },
+      created_at: { type: "string", format: "date-time" },
+    },
+  };
+  const template = {
+    type: "object",
+    description:
+      "A UTM template of the domain. Its values are copied into a link when the link is made. A later change of the template changes no link.",
+    properties: {
+      id: { type: "integer" },
+      name: { type: "string" },
+      utm: {
+        ...utm,
+        description:
+          "Lowercase values. {slug} in a value becomes the slug of the main link. Values in the utm of a request win over the template, field by field.",
+      },
+      channels: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Keys of channels that the admin form selects for this template. A request makes channel links only for the channels that it names.",
+      },
+      created_at: { type: "string", format: "date-time" },
+      updated_at: { type: "string", format: "date-time" },
     },
   };
   const error = {
@@ -146,11 +295,50 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
     },
   };
+  const group = {
+    type: ["object", "null"],
+    description:
+      "For a link in a group: every link of the group that is not deleted, the main link first, each with its own clicks in the range, and the total of the group. The report of a main link does not add the clicks of its channel links. Null for a link without a group.",
+    properties: {
+      id: { type: "integer", description: "The group ID" },
+      links: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "integer" },
+            slug: { type: "string" },
+            short_url: { type: "string", format: "uri" },
+            channel: { type: ["string", "null"], description: "Null for the main link" },
+            channel_name: {
+              type: ["string", "null"],
+              description: "Null for the main link and for a channel that was deleted",
+            },
+            utm_source: { type: ["string", "null"] },
+            utm_medium: { type: ["string", "null"] },
+            clicks: {
+              ...count,
+              description:
+                "The clicks of this link in the range, as totals.clicks of its own report: without bot clicks (with them for bots=1), and without imported clicks.",
+            },
+          },
+        },
+      },
+      total_clicks: { ...count, description: "The sum of clicks of the links" },
+      deleted_channels: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "The keys of the channels whose link in this group is deleted. A deleted channel link is not made again.",
+      },
+    },
+  };
   const linkReport = {
     allOf: [{ $ref: "#/components/schemas/Report" }],
     type: "object",
     properties: {
       link_id: { type: "integer" },
+      group,
       breakdowns: {
         type: "object",
         properties: {
@@ -199,10 +387,16 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       schemas: {
         Link: link,
         LinkInput: linkInput,
+        MadeLinks: made,
+        BulkInput: bulkInput,
+        BulkMade: bulkMade,
+        ItemsError: itemsError,
         Error: error,
         Totals: totals,
         Report: report,
         LinkReport: linkReport,
+        Channel: channel,
+        Template: template,
       },
     },
     security: [{ bearer: [] }],
@@ -211,9 +405,17 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         get: {
           summary: "List and search links",
           description: "Scope: links:read",
-          parameters: ["q", "tag", "source", "campaign", "cursor"]
+          parameters: ["q", "tag", "source", "campaign", "channel", "cursor"]
             .map((name) => ({ name, in: "query", schema: { type: "string" } }))
-            .concat([{ name: "limit", in: "query", schema: { type: "integer" } } as never]),
+            .concat([
+              {
+                name: "group",
+                in: "query",
+                schema: { type: "integer" },
+                description: "The links of one group",
+              } as never,
+              { name: "limit", in: "query", schema: { type: "integer" } } as never,
+            ]),
           responses: {
             "200": {
               description: "A page of links",
@@ -233,19 +435,100 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
           },
         },
         post: {
-          summary: "Make a link",
-          description: "Scope: links:write",
+          summary: "Make a link, and a channel link for each channel",
+          description:
+            "Scope: links:write. Get or create for each key: a link whose key exists is returned as it is, and only the missing links are made. A new channel link of a main link that exists joins its group and takes the group's destination. A request with channels counts its rows in the daily write budget of the install and gets 429 when they do not fit. A taken, reserved, or invalid slug of any link fails the whole request: nothing is made.",
           requestBody: {
             required: true,
             content: { "application/json": { schema: { $ref: "#/components/schemas/LinkInput" } } },
           },
           responses: {
-            "201": { description: "Made" },
-            "200": { description: "The link with this external_key exists" },
-            "409": {
-              description: "The slug is taken, or the external_key belongs to a deleted link",
+            "201": {
+              description: "At least one link was made",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/MadeLinks" } },
+              },
             },
-            ...errors,
+            "200": {
+              description: "Every link exists. Nothing was written.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/MadeLinks" } },
+              },
+            },
+            "400": {
+              description:
+                "Not valid: invalid_request, invalid_destination, invalid_utm, invalid_tag, slug_invalid, slug_reserved, unknown_template, unknown_channel, external_key_too_long",
+              content: { "application/json": { schema: error } },
+            },
+            "409": {
+              description:
+                "slug_taken, slug_taken_deleted, slug_taken_yourls (a slug of the request, or the slug of a channel link made from it), external_key_deleted (the main key belongs to a deleted link), external_key_is_channel_link (the main key belongs to a channel link), external_key_taken (another link holds the key of a channel link)",
+              content: { "application/json": { schema: error } },
+            },
+            "429": {
+              description:
+                "budget_reached: the rows of a request with channels do not fit in today's write budget. Retry-After gives the seconds to 00:00 UTC.",
+              content: { "application/json": { schema: error } },
+            },
+            "503": {
+              description: "try_again or no_free_slug: send the same request again",
+              content: { "application/json": { schema: error } },
+            },
+            "401": errors["401"],
+            "403": errors["403"],
+          },
+        },
+      },
+      "/links/bulk": {
+        post: {
+          summary: "Make up to 100 links in one request",
+          description:
+            "Scope: links:write. All or nothing: when an item cannot be made, nothing is made, and the error lists each failed item. An item whose external key exists returns its links, as POST /links does, so a request can be sent again after a failure. The body can have at most 512 KB. The rows count in the daily write budget of the install, with the budget of an import: they must leave room for the clicks that can still come today and for the daily job.",
+          requestBody: {
+            required: true,
+            content: { "application/json": { schema: { $ref: "#/components/schemas/BulkInput" } } },
+          },
+          responses: {
+            "201": {
+              description: "At least one link was made",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/BulkMade" } },
+              },
+            },
+            "200": {
+              description: "Every link exists. Nothing was written.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/BulkMade" } },
+              },
+            },
+            "400": {
+              description:
+                "too_many_links (more than 100 links, channel links counted), invalid_request, or failed items (the codes of POST /links, and duplicate_in_request for a slug or a key that is two times in the request). At least one failed item is a 400.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/ItemsError" } },
+              },
+            },
+            "409": {
+              description: "Every failed item is a 409 of POST /links, for example slug_taken.",
+              content: {
+                "application/json": { schema: { $ref: "#/components/schemas/ItemsError" } },
+              },
+            },
+            "413": {
+              description: "too_large: the body has more than 512 KB",
+              content: { "application/json": { schema: error } },
+            },
+            "429": {
+              description:
+                "budget_reached: the rows do not fit in today's write budget. Retry-After gives the seconds to 00:00 UTC.",
+              content: { "application/json": { schema: error } },
+            },
+            "503": {
+              description: "try_again or no_free_slug: send the same request again",
+              content: { "application/json": { schema: error } },
+            },
+            "401": errors["401"],
+            "403": errors["403"],
           },
         },
       },
@@ -263,7 +546,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         patch: {
           summary: "Change a link",
           description:
-            'Scope: links:write. Only the fields in the request change. A destination change is kept in the history. In `utm`, only the fields that you send change: a field set to null or "" is removed, the other fields keep their values, and `extra`, when you send it, replaces all custom parameters. `utm: null` removes all UTM values. The slug and the external key cannot change: a request with `slug` or `external_key` gets 400.',
+            'Scope: links:write. Only the fields in the request change. A destination change is kept in the history. A destination change of a link in a group changes every link of the group and the group, with one history row for each link: the links of a group always have one destination. In `utm`, only the fields that you send change: a field set to null or "" is removed, the other fields keep their values, and `extra`, when you send it, replaces all custom parameters. `utm: null` removes all UTM values. The slug and the external key cannot change, and a template and channels are used only when a link is made: a request with `slug`, `external_key`, `template`, or `channels` gets 400.',
           parameters: [id],
           requestBody: {
             content: { "application/json": { schema: { $ref: "#/components/schemas/LinkInput" } } },
@@ -276,7 +559,8 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         },
         delete: {
           summary: "Delete a link (soft delete). Its slug stays taken.",
-          description: "Scope: links:write",
+          description:
+            "Scope: links:write. Deleting a main link also deletes its channel links. Deleting a channel link deletes only that link. The slugs and the external keys of deleted links cannot be used again.",
           parameters: [id],
           responses: {
             "204": { description: "Deleted" },
@@ -312,6 +596,32 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
               description: "The report",
               content: {
                 "application/json": { schema: { $ref: "#/components/schemas/Report" } },
+              },
+            },
+            ...errors,
+          },
+        },
+      },
+      "/utm-templates": {
+        get: {
+          summary: "The UTM templates and the channels of the domain",
+          description: "Scope: links:read",
+          responses: {
+            "200": {
+              description: "Every template and every channel",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      templates: {
+                        type: "array",
+                        items: { $ref: "#/components/schemas/Template" },
+                      },
+                      channels: { type: "array", items: { $ref: "#/components/schemas/Channel" } },
+                    },
+                  },
+                },
               },
             },
             ...errors,

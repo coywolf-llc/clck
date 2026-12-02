@@ -6,8 +6,9 @@ import { CallLimitReached, Job, type StepCode } from "./job";
 import { prune } from "./prune";
 import { rollup } from "./rollup";
 import { deleteSalts } from "./salts";
-import { type StepCodes, writeEnd, writeStart } from "./status";
+import { type RunCounts, type StepCodes, writeEnd, writeStart } from "./status";
 import { storageGuard } from "./storage";
+import { sendWebhooks } from "./webhooks";
 
 /**
  * The daily job (spec section 13, docs/plan-phase-2.md, Task 4). The Cron Trigger runs it
@@ -15,12 +16,15 @@ import { storageGuard } from "./storage";
  *
  * 1. `cron_status` gets the start time, so a run that dies is visible.
  * 2. Salts of days before today are deleted.
- * 3. and 4. Rollup of past days into the daily tables, within the write budget.
+ * 3. and 4. Rollup of past days into the daily tables, within the write budget. A domain
+ *    with a webhook for click thresholds also gets its `link.click_threshold` events.
  * 5. Pruning of raw clicks older than `RAW_CLICK_RETENTION_DAYS`, within the budget.
  * 6. The storage guard.
- * 7. Housekeeping.
- * 8. Every D1 call adds the rows that earlier calls wrote to `write_usage.cron_rows`.
- * 9. `cron_status` gets the end time, the lag, and one code for each step.
+ * 7. Webhooks: due deliveries are sent, and old ones expire (docs/plan-phase-3.md, Task 10).
+ * 8. Housekeeping, also of finished webhook deliveries.
+ * 9. Every D1 call adds the rows that earlier calls wrote to `write_usage.cron_rows`.
+ * 10. `cron_status` gets the end time, the lag, one code for each step, and the webhook
+ *    numbers.
  *
  * Each step has its own `try`. A failed step gets `d1_error`, and the next step runs.
  * Pruning and the storage guard check `rollup_day` in their delete statements, so they never
@@ -56,10 +60,13 @@ export async function runDailyJob(env: AppEnv, now: () => number): Promise<JobRe
     // The end status is written anyway.
   }
 
+  // The webhook claims of the run, and the click-threshold events, use one time: the start.
+  const counts: RunCounts = { webhooksFailed: 0, thresholdsCapped: 0 };
   const salts = await step(() => deleteSalts(job));
-  const rolledUp = await step(() => rollup(job));
+  const rolledUp = await step(() => rollup(job, startedAt, counts));
   const pruned = await step(() => prune(job));
   const storage = await storageGuard(job);
+  const hooks = await step(() => sendWebhooks(job, env, startedAt, now, counts));
   const cleaned = await step(() => housekeeping(job, now()));
 
   const steps: StepCodes = {
@@ -67,10 +74,18 @@ export async function runDailyJob(env: AppEnv, now: () => number): Promise<JobRe
     rollup: rolledUp,
     prune: pruned,
     storage: storage.code,
+    webhooks: hooks,
     housekeeping: cleaned,
   };
   try {
-    await writeEnd(job, { startedAt, endedAt: now(), steps, warning: storage.warning });
+    await writeEnd(job, {
+      startedAt,
+      endedAt: now(),
+      steps,
+      warning: storage.warning,
+      webhooksAt: startedAt,
+      counts,
+    });
   } catch {
     // Nothing else can record it. The next run writes the status again.
   }

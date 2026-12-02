@@ -1,3 +1,9 @@
+import {
+  type EventField,
+  linksCreatedStatement,
+  linksDeletedStatement,
+  linksUpdatedStatement,
+} from "../webhooks/events";
 import { all, first, type Param, stmt } from "./query";
 import type { LinkRow, LinkSource, QueryMode, StatusCode } from "./types";
 
@@ -56,22 +62,22 @@ export function findLinkByExternalKey(
 }
 
 /**
- * Inserts a link, its `link_totals` row, and its tags in one batch (one transaction).
- * Throws a UNIQUE error when the slug or the external key is taken.
+ * The insert of one link, with its group when it has one (a new main link with channel
+ * links, whose group row is in the same batch). Returns the row.
  */
-export async function insertLink(
+export function insertLinkStatement(
   db: D1Database,
   domainId: number,
   link: NewLink,
-  tags: string[],
   now: number,
-): Promise<LinkRow> {
-  const insert = stmt(
+  groupId: number | null = null,
+): D1PreparedStatement {
+  return stmt(
     db,
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
-       external_key, created_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+       external_key, created_by, created_at, updated_at, group_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
     domainId,
     link.slug,
     link.destination,
@@ -90,7 +96,25 @@ export async function insertLink(
     link.created_by,
     now,
     now,
+    groupId,
   );
+}
+
+/**
+ * Inserts a link, its `link_totals` row, its tags, and the outbox rows of its `links.created`
+ * event (one for each webhook with the event, Q84) in one batch (one transaction). Throws a
+ * UNIQUE error when the slug or the external key is taken. `outbox` is the number of outbox
+ * rows: the caller starts their delivery after the response.
+ */
+export async function insertLink(
+  db: D1Database,
+  domainId: number,
+  link: NewLink,
+  tags: string[],
+  now: number,
+  eventId: number,
+): Promise<{ link: LinkRow; outbox: number }> {
+  const insert = insertLinkStatement(db, domainId, link, now);
   const tagInserts = tags.map((tag) =>
     stmt(
       db,
@@ -113,10 +137,11 @@ export async function insertLink(
     domainId,
     link.slug,
   );
-  const [result] = await db.batch<LinkRow>([insert, totals, ...tagInserts]);
-  const row = result?.results[0];
+  const outbox = linksCreatedStatement(db, domainId, [{ id: eventId, slugs: [link.slug] }], now);
+  const results = await db.batch<LinkRow>([insert, totals, ...tagInserts, outbox]);
+  const row = results[0]?.results[0];
   if (!row) throw new Error("The link was not saved.");
-  return row;
+  return { link: row, outbox: results[results.length - 1]?.meta.changes ?? 0 };
 }
 
 export interface LinkChanges {
@@ -148,23 +173,60 @@ const CHANGE_COLUMNS = [
 ] as const;
 
 /**
- * Updates a link, its tags (when `tags` is given), and the destination history
- * (when the destination changes), in one batch. Every statement checks that the link
- * is not deleted, so nothing is written for a link that was deleted after it was read.
+ * The IDs of the link `?2` of the domain `?1` and of every link of its group, deleted ones
+ * too. No ID when the link is deleted or gone.
+ *
+ * The statements that use it name their rows by ID (`id IN (...)`, with `+domain_id`), so
+ * SQLite finds each row by its primary key. With `domain_id = ?1 AND (id = ?2 OR group_id =
+ * (...))` it walked the index on `domain_id` and read every link of the domain (measured:
+ * 5,007 rows for one link on a domain with 5,000 links, now 4). `CROSS JOIN` keeps the link
+ * as the outer table, and the group is read from the index `links_group_channel`.
  */
-export async function updateLink(
+const GROUP_OF_LINK = `
+  SELECT g.id FROM links g WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL
+  UNION
+  SELECT l.id FROM links g CROSS JOIN links l
+  WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL
+    AND l.domain_id = ?1 AND l.group_id = g.group_id`;
+
+/**
+ * Updates a link, its tags (when `tags` is given), and the destination history (when the
+ * destination changes), in one batch. Every statement checks that the link is not deleted,
+ * so nothing is written for a link that was deleted after it was read. Only the ID of the
+ * link that was read is used: no statement binds another value of that row.
+ *
+ * A destination change runs the same statements for every link, in a group or not
+ * (docs/plan-phase-3.md, "Groups", Q77). The group of the link is read inside each
+ * statement, by sub-select from the link row, so a group that another request made after
+ * the read is seen:
+ *
+ * 1. One history row for the link and for each other link of its group that is not
+ *    deleted and whose destination changes, with the destination before the change.
+ * 2. The new destination on the link and on every link of its group, deleted ones too, so
+ *    every link of a group always has the group's destination (Q72).
+ * 3. The new destination on the group row. No row for a link without a group.
+ * 4. The other fields on the one link.
+ *
+ * The `links.updated` outbox statement (Q84) runs first, so it reads the link before the
+ * change: one event for every link of the group when the destination moves (`event.others`
+ * names the other fields that change). Returns the link after the change, or null, and the
+ * number of outbox rows.
+ */
+export async function updateLinkWithEvent(
   db: D1Database,
   domainId: number,
-  before: LinkRow,
+  link: Pick<LinkRow, "id">,
   changes: LinkChanges,
   tags: string[] | undefined,
   changedBy: number | null,
   source: LinkSource,
   now: number,
-): Promise<LinkRow | null> {
+  event: { id: number; others: EventField[] } | null,
+): Promise<{ link: LinkRow | null; outbox: number }> {
   const sets: string[] = [];
   const params: Param[] = [];
   for (const col of CHANGE_COLUMNS) {
+    if (col === "destination") continue;
     if (changes[col] !== undefined) {
       sets.push(`${col} = ?`);
       params.push(changes[col] ?? null);
@@ -173,21 +235,56 @@ export async function updateLink(
   sets.push("updated_at = ?");
   params.push(now);
   const statements: D1PreparedStatement[] = [];
+  if (event) {
+    statements.push(
+      linksUpdatedStatement(
+        db,
+        domainId,
+        event.id,
+        link.id,
+        changes.destination ?? null,
+        event.others,
+        now,
+      ),
+    );
+  }
   if (changes.destination !== undefined) {
-    // Runs before the UPDATE and records the destination that the row has now, so two
+    // Runs before the UPDATE and records the destination that each row has now, so two
     // changes at the same time do not both record the same old destination.
     statements.push(
       stmt(
         db,
         `INSERT INTO destination_history (domain_id, link_id, destination, changed_by, source, changed_at)
-         SELECT domain_id, id, destination, ?, ?, ? FROM links
-         WHERE domain_id = ? AND id = ? AND deleted_at IS NULL AND destination <> ?`,
+         SELECT domain_id, id, destination, ?4, ?5, ?6 FROM links
+         WHERE +domain_id = ?1 AND deleted_at IS NULL AND destination <> ?3
+           AND id IN (${GROUP_OF_LINK})`,
+        domainId,
+        link.id,
+        changes.destination,
         changedBy,
         source,
         now,
+      ),
+      stmt(
+        db,
+        `UPDATE links SET destination = ?3, updated_at = ?4
+         WHERE +domain_id = ?1 AND destination <> ?3
+           AND id IN (${GROUP_OF_LINK})`,
         domainId,
-        before.id,
+        link.id,
         changes.destination,
+        now,
+      ),
+      stmt(
+        db,
+        `UPDATE destination_groups SET destination = ?3, updated_at = ?4
+         WHERE domain_id = ?1 AND destination <> ?3
+           AND id = (SELECT g.group_id FROM links g
+                     WHERE g.domain_id = ?1 AND g.id = ?2 AND g.deleted_at IS NULL)`,
+        domainId,
+        link.id,
+        changes.destination,
+        now,
       ),
     );
   }
@@ -199,19 +296,21 @@ export async function updateLink(
        WHERE domain_id = ? AND id = ? AND deleted_at IS NULL RETURNING *`,
       ...params,
       domainId,
-      before.id,
+      link.id,
     ),
   );
   if (tags !== undefined) {
+    // `+domain_id` keeps SQLite on the primary key (`link_id`, `tag`). With the index on
+    // (`domain_id`, `tag`) the delete read every tag of the domain (`tagsForLinks()`).
     statements.push(
       stmt(
         db,
-        `DELETE FROM link_tags WHERE domain_id = ? AND link_id = ?
+        `DELETE FROM link_tags WHERE +domain_id = ? AND link_id = ?
            AND EXISTS (SELECT 1 FROM links WHERE domain_id = ? AND id = ? AND deleted_at IS NULL)`,
         domainId,
-        before.id,
+        link.id,
         domainId,
-        before.id,
+        link.id,
       ),
     );
     for (const tag of tags) {
@@ -223,33 +322,106 @@ export async function updateLink(
            WHERE domain_id = ? AND id = ? AND deleted_at IS NULL`,
           tag,
           domainId,
-          before.id,
+          link.id,
         ),
       );
     }
   }
   const results = await db.batch<LinkRow>(statements);
-  return results[updateIndex]?.results[0] ?? null;
+  return {
+    link: results[updateIndex]?.results[0] ?? null,
+    outbox: event ? (results[0]?.meta.changes ?? 0) : 0,
+  };
 }
 
-/** Soft delete. Returns false when there is no such link on the domain. */
+/** `updateLinkWithEvent()` without an event. Returns the link after the change, or null. */
+export async function updateLink(
+  db: D1Database,
+  domainId: number,
+  link: Pick<LinkRow, "id">,
+  changes: LinkChanges,
+  tags: string[] | undefined,
+  changedBy: number | null,
+  source: LinkSource,
+  now: number,
+): Promise<LinkRow | null> {
+  const result = await updateLinkWithEvent(
+    db,
+    domainId,
+    link,
+    changes,
+    tags,
+    changedBy,
+    source,
+    now,
+    null,
+  );
+  return result.link;
+}
+
+/** A link that a delete changed. */
+export type DeletedLink = Pick<LinkRow, "id" | "slug" | "channel">;
+
+/**
+ * Soft delete (Q98). Deleting a main link also deletes its channel links, in one batch:
+ *
+ * 1. The channel links of the link's group, only when the link is a main link that is not
+ *    deleted. The sub-select reads the main link, which this statement never changes, so
+ *    the answer does not depend on the order in which SQLite visits the rows.
+ * 2. The link itself.
+ *
+ * The `links.deleted` outbox statement (Q84) runs first, so it reads the links before the
+ * delete: one event that names every link that this batch deletes.
+ *
+ * Deleting a channel link deletes only that link. Returns the deleted links, the link
+ * first (an empty list when there is no such link on the domain), and the number of outbox
+ * rows.
+ */
 export async function softDeleteLink(
   db: D1Database,
   domainId: number,
   id: number,
   now: number,
-): Promise<boolean> {
-  const result = await stmt(
-    db,
-    "UPDATE links SET deleted_at = ?, updated_at = ? WHERE domain_id = ? AND id = ? AND deleted_at IS NULL",
-    now,
-    now,
-    domainId,
-    id,
-  ).run();
-  return result.meta.changes === 1;
+  eventId: number,
+): Promise<{ links: DeletedLink[]; outbox: number }> {
+  const [outbox, channels, link] = await db.batch<DeletedLink>([
+    linksDeletedStatement(db, domainId, eventId, id, now),
+    stmt(
+      db,
+      `UPDATE links SET deleted_at = ?3, updated_at = ?3
+       WHERE domain_id = ?1 AND deleted_at IS NULL AND channel IS NOT NULL
+         AND group_id = (SELECT g.group_id FROM links g
+                         WHERE g.domain_id = ?1 AND g.id = ?2 AND g.channel IS NULL
+                           AND g.deleted_at IS NULL)
+       RETURNING id, slug, channel`,
+      domainId,
+      id,
+      now,
+    ),
+    stmt(
+      db,
+      `UPDATE links SET deleted_at = ?3, updated_at = ?3
+       WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL
+       RETURNING id, slug, channel`,
+      domainId,
+      id,
+      now,
+    ),
+  ]);
+  const self = link?.results ?? [];
+  if (self.length === 0) return { links: [], outbox: 0 };
+  const others = [...(channels?.results ?? [])].sort((x, y) =>
+    (x.channel ?? "").localeCompare(y.channel ?? ""),
+  );
+  return { links: [...self, ...others], outbox: outbox?.meta.changes ?? 0 };
 }
 
+/**
+ * The tags of links, by link ID. The IDs are one JSON parameter, so a page of 100 links stays
+ * under the 100 bound parameters that D1 allows for one statement. `+t.domain_id` keeps
+ * SQLite on the primary key of `link_tags` (`link_id`, `tag`): with the index on
+ * (`domain_id`, `tag`) it read every tag of the domain (measured: 10,000 rows for 50 links).
+ */
 export async function tagsForLinks(
   db: D1Database,
   domainId: number,
@@ -274,11 +446,50 @@ export async function tagsForLinks(
   return map;
 }
 
+/** The most links that one jump read of the command palette returns (Q89). */
+export const JUMP_LIMIT = 8;
+
+export type JumpLink = Pick<LinkRow, "id" | "slug" | "title" | "destination" | "channel">;
+
+/**
+ * The command palette (Q89): the links of a domain whose slug starts with `prefix`, in slug
+ * order, at most `JUMP_LIMIT`. It is a range on the index `links_domain_slug`, so it reads
+ * one row for each link that it returns (and each deleted link in the range), never the
+ * whole domain. `prefix` has only slug characters (ASCII, `canStartSlug`), and `slug` has
+ * the BINARY collation, so the range ends at the prefix with its last character one higher.
+ */
+export function jumpLinks(db: D1Database, domainId: number, prefix: string): Promise<JumpLink[]> {
+  const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+  return all<JumpLink>(
+    db,
+    `SELECT id, slug, title, destination, channel FROM links
+     WHERE domain_id = ? AND slug >= ? AND slug < ? AND deleted_at IS NULL
+     ORDER BY slug LIMIT ?`,
+    domainId,
+    prefix,
+    end,
+    JUMP_LIMIT,
+  );
+}
+
+/**
+ * Which links of groups a list shows: `all`, only main links and links without a group
+ * (`fold`, the channel links are folded under their main link), or only channel links
+ * (`only`).
+ */
+export type ChannelListMode = "all" | "fold" | "only";
+
 export interface ListFilter {
   q?: string | undefined;
   tag?: string | undefined;
   source?: string | undefined;
   campaign?: string | undefined;
+  /** The links of one group. */
+  group?: number | undefined;
+  /** The channel links of one channel key. */
+  channel?: string | undefined;
+  /** Default `all`. */
+  channels?: ChannelListMode | undefined;
   /** Rows older than this position (created_at, id). For the order "newest". */
   before?: { createdAt: number; id: number } | undefined;
   /** Rows after this position (all-time clicks, id). For the order "clicks". */
@@ -291,7 +502,10 @@ function likePattern(q: string): string {
   return `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 }
 
-/** The conditions of a filter (search, source, campaign, tag) on `links`, without the position. */
+/**
+ * The conditions of a filter (search, source, campaign, tag, group, channel) on `links`,
+ * without the position.
+ */
 function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
   const where: string[] = [];
   const params: Param[] = [];
@@ -311,6 +525,16 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
     where.push("utm_campaign = ?");
     params.push(f.campaign);
   }
+  if (f.group !== undefined) {
+    where.push("group_id = ?");
+    params.push(f.group);
+  }
+  if (f.channel) {
+    where.push("channel = ?");
+    params.push(f.channel);
+  }
+  if (f.channels === "fold") where.push("channel IS NULL");
+  if (f.channels === "only") where.push("channel IS NOT NULL");
   if (f.tag) {
     // One search of the primary key of `link_tags` (`link_id`, `tag`) for each link that the
     // list reaches. `id IN (SELECT link_id … WHERE tag = ?)` with the domain of the outer
@@ -327,18 +551,27 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
   return { where, params };
 }
 
-/** Links of one domain, newest first. Returns `limit + 1` rows so the caller can tell if more exist. */
+/**
+ * Links of one domain, newest first. Returns `limit + 1` rows so the caller can tell if more
+ * exist.
+ *
+ * With a group filter the order is written `+created_at DESC, +id DESC`: SQLite then reads
+ * the few links of the group from the index `links_group_channel` and sorts them. Without
+ * the `+` it walked `links_domain_created` and read every link of the domain to find them
+ * (measured: 5,003 rows for a group of 3 on a domain with 5,000 links, now 3).
+ */
 export function listLinks(db: D1Database, domainId: number, f: ListFilter): Promise<LinkRow[]> {
   const { where, params } = filterWhere(f);
   if (f.before) {
     where.push("(created_at < ? OR (created_at = ? AND id < ?))");
     params.push(f.before.createdAt, f.before.createdAt, f.before.id);
   }
+  const order = f.group === undefined ? "created_at DESC, id DESC" : "+created_at DESC, +id DESC";
   return all<LinkRow>(
     db,
     `SELECT * FROM links WHERE domain_id = ? AND deleted_at IS NULL
      ${where.map((w) => `AND ${w}`).join("\n")}
-     ORDER BY created_at DESC, id DESC LIMIT ?`,
+     ORDER BY ${order} LIMIT ?`,
     domainId,
     ...params,
     f.limit + 1,

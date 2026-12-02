@@ -34,6 +34,13 @@ export interface Me {
 /** The active domain: a domain ID, or "all" for the read-only "All domains" view. */
 export type ActiveDomain = number | "all";
 
+/**
+ * What the command palette hands to the next screen, in memory and never in the address
+ * bar: a destination for the new-link form ("Shorten https://…"), or a search for the
+ * links list ("Search links for …"). The screen takes it and sets it back to null.
+ */
+export type Handoff = { kind: "destination"; value: string } | { kind: "search"; value: string };
+
 interface AppState {
   me: Me;
   refresh: () => Promise<void>;
@@ -43,11 +50,17 @@ interface AppState {
   canEditLinks: boolean;
   isOwner: boolean;
   toast: (message: string) => void;
+  /** Opens the command palette ("Jump to"). */
+  openPalette: () => void;
+  handoff: Handoff | null;
+  setHandoff: (value: Handoff | null) => void;
 }
 
 const AppContext = createContext<AppState | null>(null);
 
 const STORAGE_KEY = "clck.activeDomain";
+
+const noop = () => {};
 
 function readStored(): ActiveDomain | null {
   try {
@@ -64,9 +77,11 @@ export function AppProvider(props: {
   me: Me;
   reload: () => Promise<void>;
   toast: (message: string) => void;
+  openPalette?: () => void;
   children: ComponentChildren;
 }) {
   const { me } = props;
+  const [handoff, setHandoff] = useState<Handoff | null>(null);
   const primary = me.domains.find((d) => d.isPrimary) ?? me.domains[0] ?? null;
   const [active, setActiveState] = useState<ActiveDomain>(() => {
     const stored = readStored();
@@ -103,8 +118,11 @@ export function AppProvider(props: {
       canEditLinks: domain !== null && (domain.role === "owner" || domain.role === "editor"),
       isOwner: me.user.role === "owner",
       toast: props.toast,
+      openPalette: props.openPalette ?? noop,
+      handoff,
+      setHandoff,
     };
-  }, [me, active, setActive, props.reload, props.toast]);
+  }, [me, active, setActive, props.reload, props.toast, props.openPalette, handoff]);
 
   return <AppContext.Provider value={value}>{props.children}</AppContext.Provider>;
 }

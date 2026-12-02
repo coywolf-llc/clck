@@ -147,8 +147,8 @@ const RUN_MAX = `(SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INT
 const ALLOWED = `MIN(
     CASE WHEN ?7 > 0 THEN
       ?7 - ?8
-      - COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows FROM write_usage u
-                  WHERE u.day = ?4), 0)
+      - COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+                  FROM write_usage u WHERE u.day = ?4), 0)
       - CASE WHEN ?9 > 0
           THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
           ELSE 0 END
@@ -162,6 +162,19 @@ const ALLOWED = `MIN(
     CASE WHEN COALESCE(${RUN_MAX}, 0) > 0
       THEN ${RUN_MAX} - COALESCE((SELECT u.import_rows FROM write_usage u WHERE u.day = ?4), 0)
       ELSE ${NO_LIMIT} END)`;
+
+/**
+ * The budget of an import as SQL, for bulk create, which has the same budget
+ * (docs/plan-phase-3.md, Q79; `apiBudgetGate()` in src/db/write-usage.ts). `allowed` is the
+ * rows that may still be written today. It uses the parameters ?1 to ?9 of `params`, with
+ * `rows` as ?3. There is no run (?2 is 0), so no run limit applies.
+ */
+export function importAllowance(
+  scope: Omit<RunScope, "runId">,
+  rows: number,
+): { allowed: string; params: SqlParam[] } {
+  return { allowed: ALLOWED, params: scopeParams({ ...scope, runId: 0 }, rows) };
+}
 
 /** The domain's `import_fingerprint`: the import whose numbers are in the `imported` columns. */
 const HOLDER = `(SELECT f.value FROM settings f
@@ -1124,7 +1137,7 @@ export function domainByHostnameStatement(hostname: string): SqlStatement {
 /** Today's `write_usage` numbers. Not a domain table: the budget is for the whole install. */
 export function usageReadStatement(today: number): SqlStatement {
   return {
-    sql: "SELECT click_rows, import_rows, cron_rows FROM write_usage WHERE day = ?1",
+    sql: "SELECT click_rows, import_rows, cron_rows, api_rows FROM write_usage WHERE day = ?1",
     params: [today],
   };
 }

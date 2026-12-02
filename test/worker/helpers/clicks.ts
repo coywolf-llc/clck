@@ -161,6 +161,8 @@ export interface DbHooks {
   /** Runs before `first`, `run`, `all`, and `raw` of a statement. */
   beforeRun?(sql: string, index: number): Promise<void> | void;
   beforeBatch?(sql: string[]): Promise<void> | void;
+  /** A test double: a statement of a batch for which this returns one is replaced by it. */
+  replaceInBatch?(sql: string): D1PreparedStatement | null;
 }
 
 /**
@@ -206,7 +208,9 @@ export function wrapDb(db: D1Database, hooks: DbHooks): D1Database {
       if (prop === "batch") {
         return async (statements: D1PreparedStatement[]) => {
           await hooks.beforeBatch?.(statements.map((s) => sqlOf.get(s) ?? ""));
-          return target.batch(statements.map((s) => real.get(s) ?? s));
+          return target.batch(
+            statements.map((s) => hooks.replaceInBatch?.(sqlOf.get(s) ?? "") ?? real.get(s) ?? s),
+          );
         };
       }
       if (prop === "exec") {

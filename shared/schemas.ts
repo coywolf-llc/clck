@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import { CHANNELS_MAX } from "./channels.ts";
 import { DESTINATION_MAX, NOTE_MAX, TITLE_MAX } from "./link-rules.ts";
 
 /** Request schemas shared by the Worker and the admin interface. */
@@ -24,6 +25,17 @@ export const UtmSchema = v.object({
 });
 
 export const StatusCodeSchema = v.picklist([301, 302, 307, 308]);
+
+/**
+ * Channel keys of a request for links (Q73). A key that is given two times counts one time,
+ * so the list is checked after the repeats are dropped (`channelKeys()` in
+ * src/links/create-many.ts). Each key is checked against the domain's channels only when its
+ * link must be made (Q76).
+ */
+export const ChannelKeysSchema = v.pipe(
+  v.array(v.pipe(v.string(), v.trim(), v.maxLength(100))),
+  v.maxLength(100),
+);
 export const QueryModeSchema = v.picklist(["pass", "drop"]);
 
 export const LinkCreateSchema = v.object({
@@ -45,13 +57,79 @@ export const LinkCreateSchema = v.object({
   external_key: v.optional(
     v.nullable(v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(EXTERNAL_KEY_MAX))),
   ),
+  /** A UTM template of the domain (Q75). Its values are copied into the new links. */
+  template: v.optional(v.nullable(v.pipe(v.number(), v.safeInteger(), v.minValue(1)))),
+  /** Channel keys: one more link for each channel (Q73). */
+  channels: v.optional(v.nullable(ChannelKeysSchema)),
 });
 
-/** A change to a link. The slug and the external key cannot change. */
-export const LinkPatchSchema = v.partial(v.omit(LinkCreateSchema, ["slug", "external_key"]));
+/**
+ * A change to a link. The slug and the external key cannot change. A template and channels
+ * are applied when a link is made only.
+ */
+export const LinkPatchSchema = v.partial(
+  v.omit(LinkCreateSchema, ["slug", "external_key", "template", "channels"]),
+);
+
+/**
+ * "Add channel" in the admin: channel links for a main link that exists. A strict object,
+ * as every schema of the Phase 3 admin routes: a field that the route does not know is
+ * refused with `400 unknown_field` (`parseInput()`), so a value in the wrong place never
+ * saves something else.
+ */
+export const AddChannelsSchema = v.strictObject({
+  channels: v.pipe(ChannelKeysSchema, v.minLength(1, "Choose at least one channel.")),
+});
 
 export type LinkCreateInput = v.InferOutput<typeof LinkCreateSchema>;
 export type LinkPatchInput = v.InferOutput<typeof LinkPatchSchema>;
+
+/**
+ * A channel of a domain (Q71). The values are checked by `checkChannel()` in
+ * shared/channels.ts: these schemas only check the types, and keep long texts out.
+ */
+const shortText = v.pipe(v.string(), v.maxLength(500));
+
+export const ChannelCreateSchema = v.strictObject({
+  key: shortText,
+  name: shortText,
+  source: shortText,
+  medium: v.optional(v.nullable(shortText)),
+  suffix: shortText,
+  position: v.optional(v.nullable(v.number())),
+});
+
+/** A change to a channel. The key cannot change. */
+export const ChannelPatchSchema = v.partial(v.omit(ChannelCreateSchema, ["key"]));
+
+/**
+ * A UTM template of a domain. The values are checked by `checkTemplate()` in
+ * shared/templates.ts. `channels` lists channel keys. Only keys of channels that exist are
+ * kept.
+ */
+export const TemplateCreateSchema = v.strictObject({
+  name: shortText,
+  utm: v.optional(v.nullable(v.strictObject(UtmSchema.entries))),
+  channels: v.optional(v.nullable(v.pipe(v.array(v.string()), v.maxLength(CHANNELS_MAX)))),
+});
+
+/** A change to a template. Only the fields in the request change. */
+export const TemplatePatchSchema = v.partial(TemplateCreateSchema);
+
+export type ChannelCreateInput = v.InferOutput<typeof ChannelCreateSchema>;
+export type ChannelPatchInput = v.InferOutput<typeof ChannelPatchSchema>;
+export type TemplateCreateInput = v.InferOutput<typeof TemplateCreateSchema>;
+export type TemplatePatchInput = v.InferOutput<typeof TemplatePatchSchema>;
+
+/**
+ * The field that a strict schema does not know, with its path ("utm.utm_campaign"), or null
+ * when no problem of the result is an unknown field.
+ */
+export function unknownField(issues: readonly v.BaseIssue<unknown>[]): string | null {
+  const issue = issues.find((i) => i.type === "strict_object" && i.expected === "never");
+  if (!issue) return null;
+  return issue.path?.map((p) => String(p.key)).join(".") ?? "";
+}
 
 /** A short message for the first problem in a valibot result. */
 export function firstIssue(issues: [v.BaseIssue<unknown>, ...v.BaseIssue<unknown>[]]): {

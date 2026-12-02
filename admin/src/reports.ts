@@ -32,8 +32,39 @@ export interface DayReport {
   previous: { from: string; to: string; days: number; totals: Totals; series: SeriesDay[] };
 }
 
-export type StepName = "salts" | "rollup" | "prune" | "storage" | "housekeeping";
-export type StepCode = "ok" | "budget" | "calls" | "d1_error";
+/** A link of a group in the report of a link (Task 5, Q93). */
+export interface GroupLinkNumbers {
+  id: number;
+  slug: string;
+  short_url: string;
+  /** The channel key, or null for the main link. */
+  channel: string | null;
+  /** The channel name, or null for the main link and for a deleted channel. */
+  channel_name: string | null;
+  utm_source: string | null;
+  utm_medium: string | null;
+  /** The clicks of this link in the range, as its own report counts them. */
+  clicks: number;
+}
+
+/**
+ * `group` of a link report: every link of the group that is not deleted, the main link
+ * first, each with its own clicks. The main link does not add the clicks of its channel
+ * links (Q93): their sum is `total_clicks`.
+ */
+export interface GroupNumbers {
+  id: number;
+  links: GroupLinkNumbers[];
+  total_clicks: number;
+  /**
+   * The keys of the channels whose link in this group is deleted. The server never makes a
+   * deleted channel link again, so "Add channel" does not offer them.
+   */
+  deleted_channels: string[];
+}
+
+export type StepName = "salts" | "rollup" | "prune" | "storage" | "webhooks" | "housekeeping";
+export type StepCode = "ok" | "budget" | "calls" | "late" | "d1_error";
 
 /** The notes for the owner in `GET /domains/:domainId/stats`. */
 export interface UsageNotes {
@@ -45,6 +76,12 @@ export interface UsageNotes {
     last_ok_at: string | null;
     lag_days: number | null;
     steps: Partial<Record<StepName, StepCode>>;
+    /** Webhook events that were still due after the last run. */
+    webhooks_due?: number | null;
+    /** Webhook events that expired or failed for the last time in the last run. */
+    webhooks_failed?: number | null;
+    /** Domain-days whose click-threshold events were cut at 100 in the last run. */
+    thresholds_capped?: number | null;
   } | null;
   rollup_day: string | null;
 }

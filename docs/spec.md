@@ -47,7 +47,7 @@ Do not use KV, Queues, Durable Objects, R2, or external databases. One Worker an
 | `PRIMARY_DOMAIN` | Domain for the admin, sign-in, and passkeys (WebAuthn RP ID) |
 | `UNIQUE_VISITORS` | `on` or `off` |
 | `RAW_CLICK_RETENTION_DAYS` | Default `90`. A whole number from 2 to 3650. |
-| `D1_WRITE_BUDGET` | Rows that the install may write to D1 in one UTC day. Default `90000`. `0` means no budget. Clicks, the daily job, and imports check it, and 5,000 rows of it are kept for the admin and the APIs. A budget with room for less than one click (11 rows after the reserve) records no click. |
+| `D1_WRITE_BUDGET` | Rows that the install may write to D1 in one UTC day. Default `90000`. `0` means no budget. Clicks, the daily job, imports, bulk create, requests that make channel links, and webhook sends check it, and 5,000 rows of it are kept for the admin and the APIs. A budget with room for less than one click (11 rows after the reserve) records no click. |
 | `MAX_CLICKS_PER_DAY` | Clicks recorded in one UTC day. Default `7500`. `0` means no limit. After the limit, redirects work and clicks are not recorded until 00:00 UTC. With a budget, the limit is never more than the budget pays for: (`D1_WRITE_BUDGET` - 5,000) / 11, rounded down, because one click can cost 11 written rows (the click, 9 in the rollup, and its delete). So the rollup of one day always fits in the budget of one day. |
 | `STORAGE_GUARD_MB` | Database size at which the daily job warns and deletes the oldest rolled-up raw clicks, then the oldest breakdown rows. Default `400`. `0` turns it off. |
 | `WORKER_NAME` | The Worker name, default `clck`. Must match `name`. The Cloudflare screen reads the Worker with it. |
@@ -59,7 +59,7 @@ Secrets:
 |---|---|---|
 | `SETUP_TOKEN` | First run only | Makes the owner account at `/admin/setup` |
 | `SESSION_SECRET` | Yes | Signs session cookies |
-| `ENCRYPTION_KEY` | Yes | Encrypts TOTP secrets and stored third-party tokens (AES-GCM) |
+| `ENCRYPTION_KEY` | Yes | Encrypts TOTP secrets, stored third-party tokens, and the secret and URL of each webhook (AES-GCM) |
 | `FATHOM_API_TOKEN` | No | Fathom reports |
 | `SAFE_BROWSING_API_KEY` | No | Destination checks |
 | `CF_API_TOKEN` | No | The one optional token for Cloudflare management in the admin (the admin token) |
@@ -71,6 +71,8 @@ The D1 daily limits are for the whole Cloudflare account, and at a limit no quer
 The defaults fit the Workers Free plan, and a missing var uses its default. On the Workers Paid plan, D1 has no daily limit: set `D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY` to `0` (no limit) and `STORAGE_GUARD_MB` to `8000` (a database can have 10 GB). `npm run setup` asks for the plan and sets the three vars. `docs/setup.md` gives the commands for both plans.
 
 `observability.enabled` is `false`. Do not change it.
+
+`compatibility_flags` has `global_fetch_strictly_public`. With it, a `fetch()` of the Worker (a webhook request) goes out as if from the public Internet. Without it, a request to a host of the Worker's own zone goes straight to the zone's origin server. Do not remove it. The flag does not make WAF rules apply: Cloudflare does not run the WAF custom rules and managed rules of a zone on a Worker's request to a hostname of its own zone. So no rule and no doc relies on WAF rules for a webhook receiver in a zone of the install, and the admin form warns about such a host.
 
 Cloudflare tokens:
 
@@ -123,28 +125,33 @@ No table has a column for an IP address. A test checks this.
 | `trusted_browsers` | `id_hash`, `user_id`, `created_at`, `expires_at`, `ua_summary` ("Trust this browser", section 10) |
 | `auth_challenges` | `id_hash`, `kind`, `user_id`, `challenge`, `data`, `created_at`, `expires_at` (one-time WebAuthn challenges and the step between password and second factor) |
 | `auth_events` | `id`, `user_id`, `type`, `created_at`, `ua_summary` (audit log) |
-| `links` | `id`, `domain_id`, `slug`, `destination`, `title`, `status_code`, `query_mode`, `path_passthrough`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_extra` (JSON), `group_id`, `password_hash`, `preview`, `expires_at`, `max_clicks`, `note`, `source` (`admin`, `api`, `emdash`, `yourls-import`, `csv-import`), `external_key`, `imported_click_offset`, `health_status`, `health_checked_at`, `created_by`, `created_at`, `updated_at`, `deleted_at` |
+| `links` | `id`, `domain_id`, `slug`, `destination`, `title`, `status_code`, `query_mode`, `path_passthrough`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, `utm_extra` (JSON), `group_id`, `channel` (the channel key of a channel link, NULL for any other link; a link with a channel always has a `group_id`), `password_hash`, `preview`, `expires_at`, `max_clicks`, `note`, `source` (`admin`, `api`, `emdash`, `yourls-import`, `csv-import`), `external_key`, `imported_click_offset`, `health_status`, `health_checked_at`, `created_by`, `created_at`, `updated_at`, `deleted_at` |
 | `link_tags` | `domain_id`, `link_id`, `tag` |
-| `destination_groups` | `id`, `domain_id`, `name`, `destination` (shared destination for channel links) |
+| `destination_groups` | `id` (random 53-bit number), `domain_id`, `name` (the slug of the main link when the group was made), `destination` (the shared destination of the main link and its channel links), `created_at`, `updated_at` |
 | `destination_history` | `id`, `domain_id`, `link_id`, `destination`, `changed_by`, `source`, `changed_at` |
-| `utm_templates` | `id`, `domain_id`, `name`, `source`, `medium`, `campaign`, `term`, `content`, `extra`, `channels` (JSON) |
+| `utm_templates` | `id`, `domain_id`, `name` (unique on the domain, without case), `source`, `medium`, `campaign`, `term`, `content`, `extra` (JSON), `channels` (JSON list of channel keys: the channels that the admin form selects), `created_by`, `created_at`, `updated_at` |
+| `channels` | `domain_id`, `key` (`a-z 0-9 -`, never changes), `name`, `source` (`utm_source`), `medium` (`utm_medium`, nullable), `suffix` (the slug ending of a channel link), `position`, `created_at`. The channels of one domain. |
 | `clicks` | `domain_id`, `day`, `link_id`, `id` (random 53-bit number), `ts`, `referrer`, `referrer_host`, `country`, `device`, `browser`, `os`, `is_bot`, `visitor_hash`. Live clicks only. Imported clicks are daily totals. |
 | `daily_link_stats` | `domain_id`, `link_id`, `day`, `clicks`, `uniques`, `bots` (the daily job), `imported`, `imported_bots` (the importer) |
 | `daily_dim_stats` | `domain_id`, `link_id`, `day`, `dim` (`referrer_host`, `country`, `device`, `browser`, `os`), `value`, `clicks`, `imported` |
 | `daily_domain_stats` | `domain_id`, `day`, `clicks`, `uniques`, `bots`, `imported`, `imported_bots` (dashboard totals) |
 | `link_totals` | `domain_id`, `link_id`, `clicks`, `bots`, `imported`, `imported_bots` (all-time totals up to the last rolled-up day), `sort_clicks` (`links.imported_click_offset` + `clicks` + `imported`, for the sort by clicks). Every link has a row, made with the link. |
-| `write_usage` | `day`, `click_rows`, `import_rows`, `cron_rows`, `clicks_stopped` (rows written on one day, for the write budget) |
+| `write_usage` | `day`, `click_rows`, `import_rows`, `cron_rows`, `api_rows` (the counted rows of bulk create, of a request with channel links, of "Add channel", and of the webhook sends of a request), `clicks_stopped` (rows written on one day, for the write budget) |
 | `salts` | `day`, `salt` (only the current day is kept) |
 | `api_tokens` | `id`, `domain_id`, `name`, `prefix`, `token_hash`, `scopes`, `expires_at`, `last_used_at`, `created_by`, `created_at` |
 | `fathom_daily` | `domain_id`, `campaign`, `source`, `day`, `visits`, `conversions` |
 | `bio_pages`, `bio_items` | Link-in-bio page for a domain |
-| `webhooks` | `id`, `domain_id`, `url`, `events`, `secret_encrypted` |
+| `webhooks` | `id` (random 53-bit number), `domain_id`, `name`, `url_encrypted` (the full URL, encrypted with `ENCRYPTION_KEY`, because a URL can hold a token), `host` (the host of the URL in clear text, for lists, audit rows, and the typed confirm of a delete), `events` (space-separated), `secret_encrypted`, `active`, `disabled_reason` (`owner`, `failures`, `gone`), `failures`, `failing_since`, `last_code`, `last_attempt_at`, `last_success_at`, `created_by`, `created_at`, `updated_at`, `active_since` (the time it was last turned on again; an older event is never sent). At most 5 for a domain. |
+| `webhook_deliveries` | `domain_id`, `webhook_id`, `id` (the same for every webhook of one event: the `webhook-id` of the request), `event_type`, `subject` (JSON: link IDs, field names, numbers), `status` (`pending`, `delivered`, `failed`), `attempts`, `next_attempt_at`, `last_code`, `created_at`, `first_attempt_at`, `finished_at`. The outbox: a change writes its rows in the same batch. The body is made from the link rows when it is sent. |
 | `import_runs` | `id`, `domain_id`, `kind`, `source`, `status`, `fingerprint`, `settings` (JSON), `report` (JSON), `links_total`, `links_done`, `totals_total`, `totals_done`, `rows_written`, `created_by`, `created_at`, `updated_at` |
 | `settings` | `domain_id` (`0` = the whole install), `key`, `value`. Keys include `rollup_day`, `import_fingerprint`, `yourls_next_id`, and `yourls_convert` for a domain, and `cron_status` and `storage_warning` for the install. |
 
 Indexes:
 - `links (domain_id, slug)` unique. On a case-insensitive domain, store `slug` in lowercase.
 - `links (domain_id, external_key)` unique where `external_key` is not null.
+- `links (domain_id, group_id, ifnull(channel, ''))` unique where `group_id` is not null. A group has one main link and one link for each channel. Deleted links count.
+- `channels (domain_id, suffix)` unique. `utm_templates (domain_id, name COLLATE NOCASE)` unique.
+- `webhook_deliveries (domain_id, next_attempt_at)` where `finished_at` is null, for the due rows, and `webhook_deliveries (domain_id, webhook_id, created_at)`, for the last 20 events of a webhook and the send order.
 - `clicks` is a `WITHOUT ROWID` table with the primary key `(domain_id, day, link_id, id)` and no other index. So a click writes one row, and the clicks of one domain and day are one range.
 - `link_totals (domain_id, sort_clicks DESC, link_id DESC)`, for the links list sorted by "Clicks, all time". A sorted page reads about one page of rows. The daily job writes one more row for each link with clicks on the day.
 - Keep indexes on `clicks` to the minimum. Each index adds a written row for each click.
@@ -156,6 +163,15 @@ Slugs:
 - When no slug is given, make a random one: 6 characters from lowercase letters and digits, without look-alikes (`0 o 1 l i`). Try again when it is taken.
 - A deleted link keeps its slug. The slug cannot be used again.
 - `case_sensitive` can change only while the domain has no links.
+
+UTM templates and channels:
+- Each domain has its own channels, for example Bluesky. A channel has a key, a name, a `utm_source`, an optional `utm_medium`, and a slug ending. The list starts empty. The admin offers to add six suggested channels (Bluesky, Mastodon, Newsletter, LinkedIn, Threads, Print / QR). A migration never adds them.
+- A channel link is one more link for one channel, made together with its main link. The main link and its channel links are a group (`destination_groups`).
+- A template's values are copied into a link when the link is made. A later change of the template or the channel changes no link.
+- The request's `utm` values win over the template's values, field by field.
+- A template value can hold `{slug}`. It becomes the slug of the main link, in lowercase, also for a channel link. It is the only text in braces that a template value can have.
+- A channel sets `utm_source`, and `utm_medium` when it has one. It wins over the template and over `utm`.
+- A request without `channels` makes no channel link, also when the template lists channels. The channel list of a template only selects the channels in the admin form.
 
 ## 7. Domain root and not found
 
@@ -177,7 +193,7 @@ This is the hot path. Keep it small.
 3. If `password_hash` is set: show the password form. Verify. Then continue.
 4. If `preview` is on, or the request path ends with `~`: show the preview page.
 5. Build the final URL:
-   - Start with `destination`. If `group_id` is set, use the group's destination.
+   - Start with `destination`. A link in a group has the group's destination in its own `destination` column: every change of a group's destination changes the group row and every link of the group in one batch. So the lookup stays one query, with no join.
    - Add `path_passthrough` path parts if on.
    - Merge the incoming query string if `query_mode` is `pass`. The link's UTM values win.
    - Add the link's UTM values.
@@ -197,6 +213,8 @@ If the click write fails, the redirect still works. At a D1 daily limit no query
 ## 9. Privacy rules
 
 - Never write an IP address to D1, to logs, to `console.log`, to webhooks, or to third parties.
+- A webhook body has link data and numbers only: never an IP address, a user agent, a referrer, a country, a value of one click, or the private note of a link. A webhook request has a fixed set of headers (`Content-Type`, `User-Agent`, `X-Real-IP`, and the three signature headers). No header of the request that started the send is ever forwarded. It sets `X-Real-IP` to the address of Cloudflare's Workers (`2a06:98c0:3600::103`), so that a receiver does not get the address of the person whose request started the send. Cloudflare's documentation says this about the client address of a request that a Worker sends: a receiver in the Worker's own zone gets `CF-Connecting-IP` from `X-Real-IP` (this is why the constant is set); for a receiver in another Cloudflare zone, Cloudflare sets `CF-Connecting-IP` to the Workers address itself; and a receiver that is not behind Cloudflare gets the client address only when the Worker forwards the headers of the request, which the app never does. The app does not set `CF-Connecting-IP`: Cloudflare's error 1000 page names a request with that header as a cause, so it could stop a delivery. This one constant write in `src/webhooks/deliver.ts` is the only IP address in the code. The value is never read from a request. What a receiver gets is not checked on a deploy yet: the owner checks it with `docs/setup.md`, "Check after a deploy".
+- A webhook request goes only to a URL that passes `shared/webhook-url.ts`: `https` on port 443, a DNS name (not an IP address, not a local or internal name, not a hostname of this install), with no redirect followed, a time limit of 5 seconds, and the answer's body never read.
 - `salts` keeps only today's salt. The cron job deletes older salts. So hashes from different days cannot be joined.
 - `UNIQUE_VISITORS=off` removes all IP use, also in memory.
 - Keep the referrer for reports. A raw click keeps it cut to 1,024 characters (section 8). The daily totals keep referrer hosts only (section 13), and an imported YOURLS click log too (section 15).
@@ -220,6 +238,7 @@ If the click write fails, the redirect still works. At a D1 daily limit no query
 - Making an invite, changing roles, and removing a user need a session that is less than 15 minutes old. The owner removes a user by typing the user's email address. This deletes the user's passkeys, sessions, and roles. The user's links stay. The owner's own row cannot be changed or removed.
 - Passkeys use discoverable credentials and `userVerification: "required"`.
 - Adding or removing a passkey, setting a password, removing TOTP, and making new recovery codes need a session that is less than 15 minutes old.
+- Making an API token needs a session that is less than 15 minutes old, because a token can read or change every link of its domain. Revoking a token does not. Each new token and each revoked token writes an `auth_events` row with the name of the token and the hostname of its domain, never the token, its hash, or its prefix.
 - Session cookie: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only on `PRIMARY_DOMAIN`, 30 days. "Trust this browser" skips the second factor for 30 days. It sets a separate `__Host-clck_trust` cookie, stored as a hash in `trusted_browsers`, so it stays after sign-out.
 - Admin API (`/admin/api/*`) uses the session cookie. Check the `Origin` header on every request that changes data.
 - WebAuthn RP ID is `PRIMARY_DOMAIN`.
@@ -234,18 +253,42 @@ Scopes: `links:read`, `links:write`, `stats:read`.
 
 | Method and path | Use |
 |---|---|
-| `GET /links` | List and search. Filters: `q`, `tag`, `source`, `campaign`, `health`. Cursor pagination. |
-| `POST /links` | Make a link. Optional `external_key` makes the call idempotent: the same key returns the existing link with `200` and changes nothing. The key of a deleted link returns `409`. |
-| `POST /links/bulk` | Make up to 100 links |
+| `GET /links` | List and search. Filters: `q`, `tag`, `source`, `campaign`, `health`, `group` (group ID), `channel` (channel key). Cursor pagination. |
+| `POST /links` | Make a link, and one channel link for each channel. Optional `external_key` makes the call idempotent: the same key returns the existing link with `200` and changes nothing. The key of a deleted link returns `409`. |
+| `POST /links/bulk` | Make up to 100 links, channel links counted. Each item as for `POST /links`. All or nothing (see below). |
 | `GET /links/{id}` | One link |
-| `PATCH /links/{id}` | Change a link. A destination change writes `destination_history`. |
-| `DELETE /links/{id}` | Soft delete |
-| `GET /links/{id}/stats?from&to` | Totals, daily series, breakdowns |
+| `PATCH /links/{id}` | Change a link. A destination change writes `destination_history`. A destination change of a link in a group changes every link of the group and the group, with one history row for each link. |
+| `DELETE /links/{id}` | Soft delete. Deleting a main link also deletes its channel links. Deleting a channel link deletes only that link. |
+| `GET /links/{id}/stats?from&to` | Totals, daily series, breakdowns. A link in a group also has `group`: each link of the group with its own clicks in the range, and the total. |
 | `GET /stats?from&to` | Domain totals |
-| `GET /utm-templates` | Templates for this domain |
+| `GET /utm-templates` | `{ "templates": [ … ], "channels": [ … ] }` for this domain. Scope `links:read`. |
 | `GET /openapi.json` | OpenAPI 3.1 description |
 
-`POST /links` body includes `destination`, optional `slug`, `title`, `tags`, `utm` (manual values), `template` (template ID), `channels` (list of channel names that make one link each), `status_code`, and the redirect options. The response lists every link that was made.
+`POST /links` body includes `destination`, optional `slug`, `title`, `tags`, `utm` (manual values), `template` (template ID), `channels` (list of channel keys that make one link each), `status_code`, and the redirect options. The response is `{ "links": [ … ], "skipped": [ … ] }`: every link that the request names, the main link first, each with `created` (true or false). The status is `201` when at least one link was made, else `200`.
+
+A request with `channels`:
+
+- Makes the main link and one link for each channel, in one group (`destination_groups`). A key that is given two times counts one time. At most 10 channels.
+- The slug of a channel link is `<main slug>-<channel suffix>`, for example `emdash-review-bs`. A taken, reserved, or invalid slug of any link fails the whole request: nothing is made. Only a random main slug is made again instead.
+- A channel link takes every value of the main link (destination, title, tags, status code, query mode, UTM values), except `utm_source` and `utm_medium`, which come from the channel.
+- With `external_key = K`, the channel link of channel `c` gets the key `K:c`. `K:c` must fit in 200 characters.
+- Get or create for each key: a link whose key exists is returned as it is, and nothing of it changes. A missing channel link of a main link that exists joins its group and takes the group's destination. The `destination` of the request is then not used.
+- The template and the channels are checked only when a link must be made. So a request whose links all exist returns them, also after its template or a channel was deleted.
+- The main key of a deleted link gets `409` (`external_key_deleted`). A channel key of a deleted link is not made again: the response names it in `skipped`, and the other links are made or returned.
+- A main key that belongs to a channel link gets `409` (`external_key_is_channel_link`). A channel key that belongs to a link that is not that channel link of this group gets `409` (`external_key_taken`).
+- The rows of the request count in the daily write budget (`write_usage.api_rows`). It may use the reserve. When the rows would pass the full `D1_WRITE_BUDGET`, the answer is `429` (`budget_reached`) with `Retry-After`. One link without channels is not counted.
+- When another request changes the same links at the same time, the request reads again and tries again, at most 3 rounds, then `503` (`try_again`).
+
+`POST /links/bulk` body is `{ "links": [ … ] }`, each item as for `POST /links`:
+
+- At most 100 links in one request, after the channel links are counted (`400`, `too_many_links`). The body has at most 512 KB (`413`).
+- All or nothing: an item that fails any check fails the request, and nothing is made. The error lists each failed item: `{ "error": { "code", "message", "items": [ { "index", "status", "field", "code", "message" } ] } }`.
+- An item whose key exists returns its links, as `POST /links` does. So a request can be sent again after a failure. The other rules of `POST /links` hold for each item.
+- Every slug and every key of the request, channel slugs and derived keys included, must be there one time (`400`, `duplicate_in_request`, for both items).
+- The response is `{ "items": [ { "links": [ … ], "skipped": [ … ] } ] }`, in the order of the request. `201` when at least one link was made, else `200`.
+- The rows count in `write_usage.api_rows`, with the budget of an import: they must leave room for the reserve, the clicks that can still come today, and the daily job. Else `429` (`budget_reached`) with `Retry-After`. `0` means no limit.
+
+The admin has "Add channel" for a main link that exists: it makes the group when the link has none. A channel link cannot get channels (`400`, `not_a_main_link`). A link cannot leave its group.
 
 ### YOURLS-compatible API
 
@@ -253,9 +296,26 @@ Scopes: `links:read`, `links:write`, `stats:read`.
 
 ### EmDash / Coywolf Pack contract
 
+- The token of the plugin has the scopes `links:read`, `links:write`, and `stats:read`.
 - On publish: `POST /links` with `destination` (canonical URL), `template`, `channels`, and `external_key = "emdash:<siteId>:<postId>"`. Channel links get `external_key = "emdash:<siteId>:<postId>:<channel>"`.
-- Re-publish: the same keys return the existing links. No duplicates.
-- Permalink change: `PATCH /links/{id}` with the new destination for each link.
+- Re-publish: the same keys return the existing links. No duplicates. A channel that is new in the list gets its link, in the same group, with the group's destination.
+- Permalink change: `PATCH /links/{id}` with the new destination for each link. The first call moves the whole group. The next calls find the same destination and change nothing.
+- Deleting the main link deletes its channel links. A later publish with the same key gets `409`.
+- Old posts: `POST /links/bulk`, with the same keys.
+
+### Webhooks
+
+- Only the owner manages webhooks: the "Webhooks" card of a domain in "Domains and API", and the admin API. At most 5 for a domain. Making one, a new URL, new events, turning one on, a new secret, and showing the full URL need a session younger than 15 minutes. Deleting one needs the host of its URL typed, checked on the server, with the `auth_events` row written first. A delete request deletes at most 2,000 events, within the write budget: while events are left it answers `202`, the webhook is off, and the same request goes on. The admin shows the host of the URL, never the full URL in a list. Each kind of change has its own `auth_events` type, with the host as the target: `webhook_created`, `webhook_renamed`, `webhook_url_changed`, `webhook_events_changed`, `webhook_turned_on`, `webhook_turned_off`, `webhook_secret_made`, `webhook_removed`, and `webhook_disabled` (by the app).
+- Events: `links.created` (admin, REST API, bulk create, YOURLS `shorturl`, never an import; at most 25 links and 64 KB of link text in one event), `links.updated` (`changed` field names, and `previous_destination`; a new destination of a group is one event with every link of the group), `links.deleted` (a main link and its channel links are one event), `link.click_threshold` (made by the daily job when a link passed 100, 1,000, 10,000, 100,000, or 1,000,000 all-time clicks without bots, with the YOURLS offset and imported clicks; numbers only), and `webhook.test` ("Send test event", for one webhook).
+- The request follows Standard Webhooks: `POST` with a JSON body `{ "type", "timestamp", "domain", "data" }` and the headers `webhook-id` (the same for every attempt of an event), `webhook-timestamp`, and `webhook-signature` (`v1,` and the base64 of HMAC-SHA-256 over `<webhook-id>.<webhook-timestamp>.<body>`). The server makes the secret (`whsec_` and 32 random bytes) and shows it one time. A link in a body has a fixed list of fields, never the private note. A body over 256 KB is not sent (`too_large`).
+- Outbox: a change writes the rows of its event (`webhook_deliveries`, one for each webhook that is on and has the event) in the same batch, so an event exists exactly when its change was saved. The body is made from the link rows at each attempt.
+- The first attempt runs in `ctx.waitUntil()` after the response: at most 4 sends for one request with a write budget (the Workers Free plan values, for the CPU time of the request), and at most 20, with at most 4 to one webhook, without one. Then retries after 1 minute, 10 minutes, 1 hour, 6 hours, and 24 hours, at most 6 attempts, sent by the next change on the domain that has an event or by the daily job (section 13). An event fails as `expired` 3 days after its first attempt. An event that was never sent does not expire.
+- An answer from `200` to `299` is a success. Every other answer, a redirect, a timeout (5 seconds), and a network error is a failure. A failure stores the HTTP status or a fixed code (`timeout`, `network`, `redirect`, `blocked_url`, `too_large`, `secret_error`, `expired`, `webhook_off`, `link_deleted`, `not_sent`), never a body or an error message. A `410` turns the webhook off, and so do failures for 3 days and at least 5 in a row (a `webhook_disabled` audit row). Failures are in a row only while the attempts are at most 25 hours apart.
+- A round claims its rows in one statement. The next attempt of a claimed row counts from the real clock at the claim, and a round starts a send only in the 50 seconds after its claim, so no second round takes a row that is still being sent. Before a send, a round reads `active` and `updated_at` of its webhooks again when its last read is more than 1 second old: a webhook that was turned off, deleted, or changed gets no more sends of that round. Rows that a round claimed and did not send for one of these reasons go back without a counted attempt.
+- A webhook that is off gets no send. Turning a webhook off (the owner, a `410`, or the failure rule) or on writes no row for its events: no round takes an event of a webhook that is off, or an event from before the webhook was last turned on (`active_since`). The daily job ends those events with `webhook_off`, in limited steps (section 13).
+- A `webhook.test` event is taken only by the claim of the request that made it. A `link.click_threshold` event of a link that was deleted before the send ends with `link_deleted`, without a send.
+- The sends of a request count in `write_usage.api_rows` (5 rows each), and wait for the daily job when the full `D1_WRITE_BUDGET` is used.
+- The URL rules and the privacy rules are in section 9.
 
 ## 12. Admin interface
 
@@ -268,7 +328,8 @@ Screens (see `docs/design/`):
 | New link | `Create.dc.html` |
 | Sign in | `Login.dc.html` |
 | YOURLS import | `Import.dc.html` |
-| Domains and API | `Domains.dc.html` |
+| Domains and API (with the "Webhooks" card of each domain, owner only) | `Domains.dc.html` |
+| UTM templates (`/admin/templates`: the channels and templates of the active domain) | No mockup. Cards in the style of `Domains.dc.html`. |
 | Cloudflare (owner only, needs `CF_API_TOKEN`) | No mockup. Cards in the style of `Domains.dc.html`. |
 | Users (owner only: users, roles for each domain, and invites) | No mockup. Cards and tables in the style of `Domains.dc.html`. |
 | Accept an invite (`/admin/invite`, no session) | No mockup. One card in the style of `Login.dc.html`. |
@@ -277,8 +338,12 @@ Screens (see `docs/design/`):
 Rules:
 - The domain switcher in the sidebar sets the active domain. All screens show data for the active domain. "All domains" is read-only.
 - The search box is directly above the links table. It searches the active domain only.
-- ⌘K (Ctrl+K) opens a command palette: jump to a link, make a link, switch domain.
+- ⌘K (Ctrl+K) opens a command palette: jump to a link, make a link, switch domain. ⌘K works on Apple platforms and Ctrl+K on the others. A "Jump to" button in the sidebar opens it too. The palette jumps to links whose slug starts with the typed text (at most 8, a range on the slug index), and has "Search links for …" for the full search of the links list. For an editor or the owner, a typed `http` or `https` URL gives "Shorten …", which opens the new-link form with that destination. It also opens the screens that the user can use.
+- The links list has "Quick shorten" (`Main.dc.html`): a URL, an optional slug, a template ("None" or a template of the domain), and "Shorten and copy". It makes one link and copies its short URL. The slug is random when the field is empty. The app does not fetch the page title.
 - The new-link form has three UTM modes: none, template, manual. Manual has `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`, and one or more custom parameters. Values are made lowercase. Fields suggest values used before on the domain.
+- The template and manual modes have "Also make one link for each channel", with a checkbox for each channel of the domain (a template selects its channels). "Links to create" lists the short URL and the final URL of each link before the save, made with the server's own rules. Manual has "Save as template". A link is edited with the modes none and manual.
+- Channel links fold under their main link in the links list ("4 channel links"), with a filter that shows only channel links. Link analytics has a "Channel links" card with the clicks of each link of the group, its share, and the total, and "Add channel" for editors. Deleting a main link names the channel links that go with it.
+- Each link has a QR code, made in the browser from the short URL (no request leaves the browser): a dialog with "Download SVG", "Download PNG", and "Customize" (error correction, PNG size, quiet zone of at least 4 modules). Always black on white, with no colors and no logo. On the new-link form, the code is a preview, and its downloads work only after the save. The authenticator code on the Account screen uses the same drawing with no download.
 - The slug field shows "Available" or the reason it is not (taken, reserved).
 - All screens work at phone width.
 - Accessible: real buttons, links, and labels; keyboard use; 4.5:1 text contrast.
@@ -308,20 +373,24 @@ The job runs each day at 06:17 UTC. Run these steps in order. Do heavy work in S
    - Bot clicks are not counted in the breakdowns. A click with no value counts as `''`.
    - For `referrer_host`, a link and day keeps the 20 hosts with the most clicks. The other hosts are one row with the value `(other)`. Clicks with no referrer (`''`) keep their own row.
    - After the uniques are counted, set `visitor_hash` to NULL on the raw clicks of the day, in the same transaction.
-   - Write budget: before each domain-day, estimate its rows: 9 for each raw click, plus 3. When that does not fit in what is left of `D1_WRITE_BUDGET` after the reserve of 5,000 rows, count the rows that the day really writes. When that does not fit either, skip that domain for the rest of the run (its days go in order) and go on with the other domains. The step gets the code `budget`. "What is left" also keeps the rows that today's clicks can still need (the click limit minus the clicks counted today), as the import gate does, so the job never takes a row that a click of the same day needs.
+   - A domain with a webhook that is on and has `link.click_threshold` also gets the click-threshold events of the day, in the same transaction: one outbox row for each link, threshold, and webhook where the link's all-time clicks (`link_totals.sort_clicks`, with the day's clicks from `daily_link_stats`) passed the threshold on that day. At most 100 rows for a domain-day. A cut (an event is left that got no row) is counted in `thresholds_capped`. A day with exactly 100 events is not a cut. A second run of the same day makes no second row.
+   - Write budget: before each domain-day, estimate its rows: 9 for each raw click, plus 3, plus 300 for the click-threshold events when the domain has such a webhook. When that does not fit in what is left of `D1_WRITE_BUDGET` after the reserve of 5,000 rows, count the rows that the day really writes. When that does not fit either, skip that domain for the rest of the run (its days go in order) and go on with the other domains. The step gets the code `budget`. "What is left" also keeps the rows that today's clicks can still need (the click limit minus the clicks counted today), as the import gate does, so the job never takes a row that a click of the same day needs.
 4. Delete raw clicks older than `RAW_CLICK_RETENTION_DAYS` (with 90, day `today - 90` stays and day `today - 91` goes). Delete only days up to the domain's `rollup_day`. Take the oldest days first, while they fit in the budget.
 5. Storage guard: when the database is larger than `STORAGE_GUARD_MB`, store `storage_warning` for the admin. Delete the oldest rolled-up day of raw clicks of each domain, never one of the last 7 days. When no raw clicks older than 7 days are left and the size is still above the guard, delete the oldest day of `daily_dim_stats` rows of each domain. Never delete link or domain totals. Stay within the budget.
-6. Housekeeping: delete expired sessions, trusted browsers, and sign-in challenges, invites that expired more than 30 days ago (section 10), and `write_usage` rows older than 35 days. Insert the `link_totals` row of links made in the last 3 days that have none (a link that the Worker of an older release made during an update), for each domain, within the budget.
-7. Check link health for up to 40 links (oldest `health_checked_at` first). The Free plan limits subrequests for each invocation. Record the final status and redirect chain length.
-8. If Fathom is configured: pull yesterday's aggregation for each domain's Fathom site, grouped by `utm_campaign` and `utm_source`. Store in `fathom_daily`.
-9. Send webhook events that are due (for example click thresholds).
-10. Write `cron_status`: the end time, the last time that every step ended with `ok`, the largest lag in days over all domains, and one code for each step: `ok`, `budget` (stopped at the write budget), `calls` (stopped at the call limit), or `d1_error`. Store only these fixed codes, never an error message.
+6. Send the webhook events that are due (section 11, "Webhooks"), and the click-threshold events of step 3. One claim for the whole install, oldest first over all domains, so no loop over domains is needed.
+   - A round is 3 D1 calls (claim, read, results). With a write budget (the Workers Free plan values), the run makes one round of at most 4 sends. Each send costs CPU time in the Worker (two AES-GCM decrypts, the body, and the HMAC signature), and the Free plan allows 10 ms of CPU. Without a budget (`D1_WRITE_BUDGET=0`), up to 5 rounds of 40 sends while D1 calls are left. A round sends at most 10 events to one webhook. A round starts only in the first 8 minutes of the run. A round that reads the state of its webhooks again (section 11) uses one more D1 call for each read, while the run has calls left. Without a call, the sends that are left wait.
+   - Each send counts 5 rows in the budget. The first round also sets events whose first attempt is more than 3 days old to `failed` with the code `expired`, and ends the open events of webhooks that are off, and the events from before a webhook was turned on again, with the code `webhook_off`. Each of the two statements has a limit of 1,000 rows and stays within the budget.
+   - All claims of a run compare with the start time of the run, so an event that only the job sends gets 4 attempts on 4 days. The next attempt of a claimed row counts from the clock of the run at the claim.
+7. Housekeeping: delete expired sessions, trusted browsers, and sign-in challenges, invites that expired more than 30 days ago (section 10), `write_usage` rows older than 35 days, and webhook events 7 days after they finished. Insert the `link_totals` row of links made in the last 3 days that have none (a link that the Worker of an older release made during an update), for each domain, within the budget.
+8. Check link health for up to 40 links (oldest `health_checked_at` first). The Free plan limits subrequests for each invocation. Record the final status and redirect chain length. (Phase 4. It shares the subrequests and the CPU time of the run with step 6.)
+9. If Fathom is configured: pull yesterday's aggregation for each domain's Fathom site, grouped by `utm_campaign` and `utm_source`. Store in `fathom_daily`. (Phase 4.)
+10. Write `cron_status`: the end time, the last time that every step ended with `ok`, the largest lag in days over all domains, one code for each step, and three numbers: `webhooks_due` (events still due after the run), `webhooks_failed` (events that failed for good in the run), and `thresholds_capped` (domain-days that reached the limit of 100 click-threshold events). The codes are `ok`, `budget` (stopped at the write budget), `calls` (stopped at the call limit), `late` (only for the webhook step: due events are left after its rounds), or `d1_error`. Store only these fixed codes and numbers, never an error message.
 
 Every D1 call adds the rows that the job wrote to `write_usage.cron_rows`. Each step has its own error handling: a failed step gets its code, and the next step runs. Pruning and the storage guard never delete raw clicks of a day that is not rolled up. The job logs nothing.
 
-The admin shows the owner a warning when the last run in which every step ended with `ok` is more than 36 hours old, when a domain is more than one day behind, or when a step of the last run did not end with `ok`. A domain that stays behind at the write budget gets this warning only. There is no stronger alert.
+The admin shows the owner a warning when the last run in which every step ended with `ok` is more than 36 hours old, when a domain is more than one day behind, when a step of the last run did not end with `ok`, or when one of the three webhook numbers is more than 0. A domain that stays behind at the write budget gets this warning only. There is no stronger alert.
 
-With `D1_WRITE_BUDGET=0` (Workers Paid plan), the job has no write budget. It still makes at most 40 D1 calls, so one run rolls up at most 150 domain-days.
+With `D1_WRITE_BUDGET=0` (Workers Paid plan), the job has no write budget. It still makes at most 40 D1 calls, so one run rolls up at most 140 domain-days. It sends up to 200 webhook events, and a request sends up to 20.
 
 ## 14. Reports
 
@@ -330,7 +399,7 @@ With `D1_WRITE_BUDGET=0` (Workers Paid plan), the job has no write budget. It st
 - Link analytics also has the last 24 hours by hour, from the raw clicks, and the destination history as a list.
 - Breakdowns: referrer host, country, device, browser, OS.
 - Links list: the all-time clicks of each link (`link_totals.sort_clicks` plus the raw clicks after the last rolled-up day, without bots) and a 14-day sparkline. Sort by "Newest" or "Clicks, all time".
-- Channel links: clicks and conversions for each link in a group.
+- Channel links: clicks for each link in a group, and the total of the group. Each link keeps its own numbers: the report of a main link does not add the clicks of its channel links. Conversions come with the Fathom funnel (Phase 4).
 - Fathom funnel: clicks → Fathom visits → conversions, matched by `utm_campaign`.
 - CSV export for any report. A cell that starts with `=`, `+`, `-`, `@`, a tab, or a carriage return gets a `'` in front, so a spreadsheet does not run a referrer as a formula. PDF export in a later phase.
 
@@ -376,7 +445,7 @@ Bitly CSV and a generic CSV (`slug,destination,title,tags,created_at`).
 
 Each phase ends with tests that pass, updated docs, and a working `wrangler dev`.
 
-Phases 1 and 2 are built. Phase 3 is next.
+Phases 1, 2, and 3 are built. Phase 4 is next.
 
 ### Phase 1: Core (built)
 
@@ -403,12 +472,14 @@ Phases 1 and 2 are built. Phase 3 is next.
 
 After Phase 2, `clck.io` can move from YOURLS to CLCK.
 
-### Phase 3: Campaigns
+### Phase 3: Campaigns (built)
 
 - UTM templates, channel links, destination groups.
 - QR codes.
 - EmDash contract (uses the Phase 1 `external_key`), bulk create, webhooks.
 - Command palette.
+- Added from the mockups: "Quick shorten" on the links list (section 12).
+- Not in Phase 3: conversions in the "Channel links" card and the EmDash panel (Phase 4, Fathom), the slug styles "From title" and "Words" of `Create.dc.html`, and "Restore" in the destination history.
 
 ### Phase 4: Link rules and integrations
 

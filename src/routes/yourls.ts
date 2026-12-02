@@ -13,6 +13,7 @@ import {
   runParts,
   statsLinksPart,
 } from "../reports/service";
+import { deliverAfterResponse } from "../webhooks/deliver";
 
 /**
  * YOURLS-compatible API (spec section 11): `shorturl`, `expand`, `url-stats`, `stats`, and
@@ -170,6 +171,7 @@ async function shorturl(
   domain: DomainRow,
   p: URLSearchParams,
   base: string,
+  ctx: ExecutionContext,
 ): Promise<Output> {
   let url = (p.get("url") ?? "").trim();
   // Like YOURLS: a URL without a scheme gets http://.
@@ -206,12 +208,14 @@ async function shorturl(
     };
   }
   try {
-    const { link } = await createLink(
+    const { link, outbox } = await createLink(
       env.DB,
       domain,
       { destination, slug: keyword || null, title: title || null },
       { userId: null, source: "api" },
     );
+    // The `links.created` event of the link goes out after the response.
+    deliverAfterResponse(ctx, env, domain.id, outbox);
     return {
       url: {
         keyword: link.slug,
@@ -394,7 +398,13 @@ async function dbStats(env: AppEnv, domain: DomainRow): Promise<Output> {
   return { "db-stats": totals, statusCode: 200, simple: NEED_FORMAT, message: "success" };
 }
 
-type Action = (env: AppEnv, domain: DomainRow, p: URLSearchParams, base: string) => Promise<Output>;
+type Action = (
+  env: AppEnv,
+  domain: DomainRow,
+  p: URLSearchParams,
+  base: string,
+  ctx: ExecutionContext,
+) => Promise<Output>;
 
 /**
  * The actions and their scopes (spec section 11). One scope of the list is enough. The
@@ -438,5 +448,5 @@ export async function yourlsApi(
   }
   if (!action) return output(format, UNKNOWN_ACTION);
   const base = domainBaseUrl(env, new URL(request.url), domain);
-  return output(format, await action.run(env, domain, p, base));
+  return output(format, await action.run(env, domain, p, base, ctx));
 }

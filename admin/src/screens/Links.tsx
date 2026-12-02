@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { dayOf, formatDay, parseDay } from "../../../shared/day";
-import { apiFetch, apiReport, errorMessage } from "../api/client";
+import { checkDestination } from "../../../shared/link-rules";
+import { SLUG_PROBLEM_TEXT, slugProblem } from "../../../shared/slug";
+import { ApiError, apiFetch, apiReport, errorMessage } from "../api/client";
 import { Sparkline, type Stat, StatCards, sparklineLabel } from "../components/charts";
-import { CopyButton } from "../components/copy";
+import { CopyButton, copyWhenReady } from "../components/copy";
 import { ConfirmDialog } from "../components/dialog";
+import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { QrDialog, type QrTarget } from "../components/qr";
 import { TableWrap } from "../components/table";
-import { type LinkItem, SOURCE_LABELS } from "../links";
+import { focusSoon } from "../focus";
+import { type LinkItem, type MadeLinks, makeLinksMessage, SOURCE_LABELS } from "../links";
 import {
   changeText,
   type DomainStats,
@@ -17,7 +22,8 @@ import {
   type UsageNotes,
   UTC_NOTE,
 } from "../reports";
-import { useApp } from "../state";
+import { type DomainInfo, useApp } from "../state";
+import { loadTemplates, type TemplateItem } from "../templates";
 
 const SEARCH_MIN = 2;
 
@@ -34,17 +40,28 @@ function isTyping(target: EventTarget | null): boolean {
 
 type Sort = "newest" | "clicks";
 
+/** How the list shows channel links (Q92): under their main link, only them, or every link. */
+type ChannelsMode = "fold" | "only" | "all";
+
+/** "4 channel links". */
+function channelLinksText(n: number): string {
+  return `${n} channel ${n === 1 ? "link" : "links"}`;
+}
+
 /**
  * Links list (Main.dc.html within Phase 2): the totals cards of the active domain, the
  * owner's notes, search directly above the table, and for each link its all-time clicks
  * and a 14-day sparkline.
  */
 export function Links() {
-  const { me, active, domain, canEditLinks, toast } = useApp();
+  const { me, active, domain, canEditLinks, toast, handoff, setHandoff } = useApp();
   const [q, setQ] = useState("");
   const [tag, setTag] = useState("");
   const [source, setSource] = useState("");
   const [sort, setSort] = useState<Sort>("newest");
+  const [channelsMode, setChannelsMode] = useState<ChannelsMode>("fold");
+  // Goes up when a link is made here, so the list reads again.
+  const [version, setVersion] = useState(0);
   const [items, setItems] = useState<LinkItem[]>([]);
   const [next, setNext] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -55,6 +72,8 @@ export function Links() {
   const requestId = useRef(0);
   const [failed, setFailed] = useState<string | null>(null);
   const [toDelete, setToDelete] = useState<LinkItem | null>(null);
+  // The link whose QR code the dialog shows (Main.dc.html).
+  const [qrFor, setQrFor] = useState<QrTarget | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const all = active === "all";
   const query = q.trim().length >= SEARCH_MIN ? q.trim() : "";
@@ -66,6 +85,7 @@ export function Links() {
     if (!all && tag.trim()) params.set("tag", tag.trim());
     if (!all && source) params.set("source", source);
     if (!all && sort !== "newest") params.set("sort", sort);
+    if (!all && channelsMode !== "fold") params.set("channels", channelsMode);
     if (cursor) params.set("cursor", cursor);
     if (all) return `/links?scope=all${params.size ? `&${params}` : ""}`;
     return `/domains/${active}/links${params.size ? `?${params}` : ""}`;
@@ -96,7 +116,16 @@ export function Links() {
       query ? 250 : 0,
     );
     return () => clearTimeout(timer);
-  }, [active, query, tag, source, sort]);
+  }, [active, query, tag, source, sort, channelsMode, version]);
+
+  // "Search links for …" in the command palette: the search comes in memory, and the focus
+  // goes to the search box.
+  useEffect(() => {
+    if (handoff?.kind !== "search") return;
+    setQ(handoff.value);
+    setHandoff(null);
+    searchRef.current?.focus();
+  }, [handoff]);
 
   // "/" moves focus to the search box.
   useEffect(() => {
@@ -131,10 +160,19 @@ export function Links() {
     const link = toDelete;
     setToDelete(null);
     if (!link || all) return;
+    // Deleting a main link deletes its channel links too, in one batch (Q98).
+    const channelLinks = link.channel ? 0 : (link.channel_links ?? 0);
+    const inGroup = (l: LinkItem) =>
+      channelLinks > 0 && l.group_id === link.group_id && Boolean(l.channel);
     try {
       await apiFetch(`/domains/${active}/links/${link.id}`, { method: "DELETE" });
-      setItems((list) => list.filter((l) => l.id !== link.id));
-      toast(`Deleted /${link.slug}. Its slug stays taken.`);
+      setItems((list) => list.filter((l) => l.id !== link.id && !inGroup(l)));
+      focusSoon("links-list", "page-title");
+      toast(
+        channelLinks > 0
+          ? `Deleted /${link.slug} and its ${channelLinksText(channelLinks)}. Their slugs stay taken.`
+          : `Deleted /${link.slug}. Its slug stays taken.`,
+      );
     } catch (error) {
       toast(errorMessage(error));
     }
@@ -168,7 +206,12 @@ export function Links() {
           is read only. Choose a domain to change links and to see clicks.
         </p>
       ) : (
-        <Overview domainId={active} />
+        <>
+          {canEditLinks && domain ? (
+            <QuickShorten key={domain.id} domain={domain} onMade={() => setVersion((v) => v + 1)} />
+          ) : null}
+          <Overview domainId={active} />
+        </>
       )}
 
       <search>
@@ -232,6 +275,25 @@ export function Links() {
                   ))}
                 </select>
               </div>
+              <div class="field grow-1">
+                <label for="channels-filter">Channel links</label>
+                <select
+                  id="channels-filter"
+                  class="select"
+                  value={channelsMode}
+                  aria-describedby="channels-filter-hint"
+                  onChange={(e) =>
+                    setChannelsMode((e.currentTarget as HTMLSelectElement).value as ChannelsMode)
+                  }
+                >
+                  <option value="fold">Under main link</option>
+                  <option value="only">Only channel links</option>
+                  <option value="all">Every link</option>
+                </select>
+                <span id="channels-filter-hint" class="visually-hidden">
+                  A search always finds channel links.
+                </span>
+              </div>
             </>
           )}
         </form>
@@ -255,7 +317,7 @@ export function Links() {
       ) : null}
 
       {items.length > 0 ? (
-        <TableWrap label="Links">
+        <TableWrap label="Links" id="links-list">
           <table class={all ? undefined : "links-table"}>
             <caption class="visually-hidden">Links</caption>
             <thead>
@@ -294,7 +356,27 @@ export function Links() {
                           /{link.slug}
                         </a>
                       )}
-                      <CopyButton text={link.short_url} label="Copy" small />
+                      <div class="cluster-sm">
+                        <CopyButton text={link.short_url} label="Copy" small />
+                        <button
+                          type="button"
+                          class="button small"
+                          aria-haspopup="dialog"
+                          onClick={() => setQrFor({ url: link.short_url, slug: link.slug })}
+                        >
+                          QR code<span class="visually-hidden"> for /{link.slug}</span>
+                        </button>
+                      </div>
+                      {link.channel ? (
+                        <span class="small muted">Channel link: {link.channel}</span>
+                      ) : null}
+                      {!all && !link.channel && (link.channel_links ?? 0) > 0 ? (
+                        // Its channel links and their clicks are in its analytics (Q92).
+                        <a class="small" href={`/admin/links/${link.id}/stats`}>
+                          {channelLinksText(link.channel_links ?? 0)}
+                          <span class="visually-hidden"> of /{link.slug}</span>
+                        </a>
+                      ) : null}
                     </div>
                   </td>
                   <td>
@@ -351,6 +433,8 @@ export function Links() {
         </button>
       ) : null}
 
+      <QrDialog link={qrFor} onClose={() => setQrFor(null)} />
+
       <ConfirmDialog
         open={toDelete !== null}
         title={`Delete /${toDelete?.slug ?? ""}?`}
@@ -360,8 +444,184 @@ export function Links() {
         onClose={() => setToDelete(null)}
       >
         <p>The short link stops working. Its slug stays taken and cannot be used again.</p>
+        {toDelete && !toDelete.channel && (toDelete.channel_links ?? 0) > 0 ? (
+          <p>
+            <strong>This also deletes {channelLinksText(toDelete.channel_links ?? 0)}.</strong>
+          </p>
+        ) : null}
       </ConfirmDialog>
     </section>
+  );
+}
+
+/** Which quick-shorten field a server error code belongs to. */
+function quickFieldFor(code: string): string | null {
+  if (code.startsWith("slug_")) return "quick-slug";
+  if (code === "invalid_destination") return "quick-url";
+  if (code === "unknown_template") return "quick-template";
+  return null;
+}
+
+/**
+ * "Quick shorten" (Main.dc.html, Q90): a long URL, an optional slug, and a template. It
+ * makes one link and copies its short URL. The slug is random when the field is empty.
+ * The app never fetches the page, so it does not suggest a slug from its title.
+ */
+function QuickShorten(props: { domain: DomainInfo; onMade: (link: LinkItem) => void }) {
+  const { toast } = useApp();
+  const { domain } = props;
+  const [url, setUrl] = useState("");
+  const [slug, setSlug] = useState("");
+  const [templateId, setTemplateId] = useState("");
+  const [templates, setTemplates] = useState<TemplateItem[]>([]);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [problems, setProblems] = useState<Problem[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    loadTemplates(domain.id)
+      .then((r) => {
+        if (live) setTemplates(r.templates);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [domain.id]);
+
+  const fail = (list: Problem[]) => {
+    const found: Record<string, string> = {};
+    for (const p of list) if (p.field && !found[p.field]) found[p.field] = p.message;
+    setErrors(found);
+    setProblems(list);
+  };
+
+  const submit = async (e: Event) => {
+    e.preventDefault();
+    if (busy) return;
+    const list: Problem[] = [];
+    const destination = url.trim();
+    if (!destination) {
+      list.push({ field: "quick-url", message: "Paste the long URL." });
+    } else {
+      try {
+        checkDestination(destination);
+      } catch (error) {
+        list.push({ field: "quick-url", message: (error as Error).message });
+      }
+    }
+    const wanted = slug.trim();
+    const problem = wanted ? slugProblem(wanted) : null;
+    if (problem) list.push({ field: "quick-slug", message: SLUG_PROBLEM_TEXT[problem] });
+    if (list.length > 0) {
+      fail(list);
+      return;
+    }
+    fail([]);
+    const body: Record<string, unknown> = { destination };
+    if (wanted) body.slug = wanted;
+    if (templateId) body.template = Number(templateId);
+    setBusy(true);
+    const made = apiFetch<MadeLinks>(`/domains/${domain.id}/links`, { body });
+    // The copy starts in the click, so Safari allows it. The text comes with the answer.
+    const copied = copyWhenReady(made.then((r) => r.link.short_url));
+    try {
+      const res = await made;
+      const ok = await copied;
+      setUrl("");
+      setSlug("");
+      toast(
+        ok
+          ? `Copied ${res.link.short_url}`
+          : `Made ${res.link.short_url}. Copying did not work: copy it from the list.`,
+      );
+      props.onMade(res.link);
+    } catch (error) {
+      await copied;
+      const field = error instanceof ApiError ? quickFieldFor(error.code) : null;
+      fail([{ field, message: makeLinksMessage(error, errorMessage) }]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form class="card stack" onSubmit={submit} noValidate aria-labelledby="quick-title">
+      <h2 id="quick-title">Quick shorten</h2>
+      <ErrorSummary problems={problems} />
+      <div class="quick-shorten">
+        <div class="grow-3">
+          <Field id="quick-url" label="Long URL" error={errors["quick-url"]}>
+            {(aria) => (
+              <input
+                {...aria}
+                {...codeInputProps}
+                class="input"
+                type="url"
+                inputmode="url"
+                autocomplete="off"
+                placeholder="https://"
+                value={url}
+                onInput={(e) => setUrl((e.currentTarget as HTMLInputElement).value)}
+              />
+            )}
+          </Field>
+        </div>
+        <div class="field grow-1">
+          <label for="quick-slug">Slug (optional)</label>
+          <div class="input-group">
+            <span class="prefix" aria-hidden="true">
+              {domain.hostname}/
+            </span>
+            <input
+              id="quick-slug"
+              {...codeInputProps}
+              class="input"
+              type="text"
+              maxLength={100}
+              autocomplete="off"
+              aria-describedby={`quick-hint${errors["quick-slug"] ? " quick-slug-error" : ""}`}
+              aria-invalid={errors["quick-slug"] ? "true" : "false"}
+              value={slug}
+              onInput={(e) => setSlug((e.currentTarget as HTMLInputElement).value)}
+            />
+          </div>
+          {errors["quick-slug"] ? (
+            <p id="quick-slug-error" class="error-text">
+              <span class="visually-hidden">Error: </span>
+              {errors["quick-slug"]}
+            </p>
+          ) : null}
+        </div>
+        <div class="grow-1">
+          <Field id="quick-template" label="UTM template" error={errors["quick-template"]}>
+            {(aria) => (
+              <select
+                {...aria}
+                class="select"
+                value={templateId}
+                onChange={(e) => setTemplateId((e.currentTarget as HTMLSelectElement).value)}
+              >
+                <option value="">None</option>
+                {templates.map((t) => (
+                  <option key={t.id} value={String(t.id)}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+        </div>
+        <button type="submit" class="button primary" aria-disabled={busy ? "true" : undefined}>
+          Shorten and copy
+        </button>
+      </div>
+      <p id="quick-hint" class="hint">
+        Makes one link and copies its short URL. The slug is random when you leave it empty. For
+        channel links and more options, use the <a href="/admin/links/new">full new-link form</a>.
+      </p>
+    </form>
   );
 }
 
@@ -461,6 +721,8 @@ const JOB_LATE_MS = 36 * 60 * 60 * 1000;
  * - the last good run is more than 36 hours ago,
  * - a domain is more than one day behind (`lag_days` > 1),
  * - a step of the last run has a code that is not `ok`,
+ * - webhook events were still due after the last run, failed for good in it, or a day of a
+ *   domain reached the limit of click-threshold events (Phase 3, Task 10),
  * - the job never ran, but there are clicks of a day before yesterday, which the job
  *   should have rolled up. (A new install with no clicks gets no warning.)
  */
@@ -497,6 +759,22 @@ export function jobProblems(
     const when = status.ended_at ? ` (${dateTime(status.ended_at)})` : "";
     const list = failed.map(([step, code]) => `${step}: ${code}`).join(", ");
     out.push(`In its last run${when}, these steps did not end with ok: ${list}.`);
+  }
+  const events = (n: number) => `${formatNumber(n)} webhook ${n === 1 ? "event" : "events"}`;
+  if (status.webhooks_due) {
+    out.push(`After its last run, ${events(status.webhooks_due)} still waited to be sent.`);
+  }
+  if (status.webhooks_failed) {
+    const n = status.webhooks_failed;
+    out.push(
+      `In its last run, ${events(n)} failed for good. ${n === 1 ? "It is" : "They are"} not sent again.`,
+    );
+  }
+  if (status.thresholds_capped) {
+    const n = status.thresholds_capped;
+    out.push(
+      `In its last run, ${formatNumber(n)} ${n === 1 ? "day" : "days"} of a domain reached the limit of 100 click-threshold events. No more events were made for ${n === 1 ? "that day" : "those days"}.`,
+    );
   }
   return out;
 }

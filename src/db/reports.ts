@@ -153,6 +153,162 @@ export function linkRawRows(
   );
 }
 
+/*
+ * The numbers of a destination group (docs/plan-phase-3.md, Task 5, Q93): each link of the
+ * group of the link `?2`, with its own clicks. The group is read inside each statement from
+ * the link row, and only links of the domain `?1` that are not deleted are in it. The links
+ * of a group are found by the index `links_group_channel`.
+ */
+/**
+ * `FROM … WHERE …` of the links of the group of the link `?2` (as `l`), with more joins
+ * after them. Each join string has its own `domain_id` condition.
+ */
+function groupFrom(joins: string): string {
+  return `FROM links m
+     CROSS JOIN links l
+       ON l.domain_id = ?1 AND l.group_id = m.group_id AND l.deleted_at IS NULL
+     ${joins}
+     WHERE m.domain_id = ?1 AND m.id = ?2`;
+}
+
+const JOIN_CHANNEL = "LEFT JOIN channels c ON c.domain_id = ?1 AND c.key = l.channel";
+const JOIN_DAILY = `CROSS JOIN daily_link_stats s
+       ON s.domain_id = ?1 AND s.link_id = l.id AND s.day BETWEEN ?3 AND ?4`;
+const JOIN_RAW_DAYS = `CROSS JOIN days d
+     CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.day AND c.link_id = l.id`;
+const JOIN_RAW_HOURS = `CROSS JOIN json_each(?5) d
+     CROSS JOIN clicks c ON c.domain_id = ?1 AND c.day = d.value AND c.link_id = l.id
+       AND c.ts >= ?3 AND c.ts < ?4`;
+
+/** A link of a group, with the name of its channel (null when the channel was deleted). */
+export interface GroupLinkRow {
+  group_id: number;
+  id: number;
+  slug: string;
+  channel: string | null;
+  channel_name: string | null;
+  utm_source: string | null;
+  utm_medium: string | null;
+}
+
+/** The links of the group of a link, the main link first, then by channel key. */
+export function groupLinkRows(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT l.group_id, l.id, l.slug, l.channel, c.name AS channel_name, l.utm_source,
+       l.utm_medium
+     ${groupFrom(JOIN_CHANNEL)}
+     ORDER BY ifnull(l.channel, ''), l.id`,
+    domainId,
+    linkId,
+  );
+}
+
+/**
+ * The channel keys of the deleted channel links of the group of the link `?2`, in key
+ * order. The server never makes a deleted channel link again (Q76), so "Add channel" does
+ * not offer these channels.
+ */
+export function groupDeletedChannels(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT l.channel FROM links m
+     CROSS JOIN links l
+       ON l.domain_id = ?1 AND l.group_id = m.group_id AND l.channel IS NOT NULL
+         AND l.deleted_at IS NOT NULL
+     WHERE m.domain_id = ?1 AND m.id = ?2
+     ORDER BY l.channel`,
+    domainId,
+    linkId,
+  );
+}
+
+/** Clicks and bot clicks of one link of a group. */
+export interface GroupClicksRow {
+  link_id: number;
+  clicks: number;
+  bots: number;
+}
+
+/** For each link of the group of a link: its live clicks in `daily_link_stats`, `?3` to `?4`. */
+export function groupDailyRows(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT s.link_id,
+       SUM(CASE WHEN s.day <= ${ROLLUP} THEN s.clicks ELSE 0 END) AS clicks,
+       SUM(CASE WHEN s.day <= ${ROLLUP} THEN s.bots ELSE 0 END) AS bots
+     ${groupFrom(JOIN_DAILY)}
+     GROUP BY s.link_id`,
+    domainId,
+    linkId,
+    from,
+    to,
+  );
+}
+
+/**
+ * For each link of the group of a link: its raw clicks on the days from `?3` to `?4` that
+ * are after `rollup_day`. Each day and link is one seek.
+ */
+export function groupRawRows(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  from: number,
+  to: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `WITH RECURSIVE ${rawDays("?3", "?4")}
+     SELECT c.link_id, SUM(c.is_bot = 0) AS clicks, SUM(c.is_bot) AS bots
+     ${groupFrom(JOIN_RAW_DAYS)}
+     GROUP BY c.link_id`,
+    domainId,
+    linkId,
+    from,
+    to,
+  );
+}
+
+/**
+ * For each link of the group of a link: its raw clicks from `start` to `end` (`range=24h`).
+ * The hours touch at most three UTC days, given in `days`.
+ */
+export function groupHourRows(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  start: number,
+  end: number,
+  days: number[],
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT c.link_id, SUM(c.is_bot = 0) AS clicks, SUM(c.is_bot) AS bots
+     ${groupFrom(JOIN_RAW_HOURS)}
+     GROUP BY c.link_id`,
+    domainId,
+    linkId,
+    start,
+    end,
+    JSON.stringify(days),
+  );
+}
+
 /** A breakdown row: one value of one dimension. */
 export interface DimRow {
   dim: string;

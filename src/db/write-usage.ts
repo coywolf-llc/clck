@@ -1,5 +1,7 @@
+import { type BudgetNumbers, importAllowance } from "../../shared/importers/sql";
 import type { ClickLimits } from "../budget";
 import { run, stmt } from "./query";
+import { outboxRowsSql } from "./webhooks";
 
 /*
  * write_usage: what this app wrote to D1 on one UTC day (src/budget.ts). Not a domain
@@ -29,7 +31,7 @@ export function addClickRows(
        SELECT 1 FROM write_usage
        WHERE day = ?1
          AND ((?3 > 0 AND click_rows >= ?3)
-           OR (?4 > 0 AND click_rows + import_rows + cron_rows >= ?4 - ?5))
+           OR (?4 > 0 AND click_rows + import_rows + cron_rows + api_rows >= ?4 - ?5))
      )
      ON CONFLICT (day) DO UPDATE SET click_rows = click_rows + excluded.click_rows`,
     day,
@@ -67,7 +69,7 @@ export async function markClicksStopped(
     `UPDATE write_usage SET clicks_stopped = 1
      WHERE day = ?1 AND clicks_stopped = 0
        AND ((?2 > 0 AND click_rows >= ?2)
-         OR (?3 > 0 AND click_rows + import_rows + cron_rows >= ?3 - ?4))`,
+         OR (?3 > 0 AND click_rows + import_rows + cron_rows + api_rows >= ?3 - ?4))`,
     day,
     limits.maxClicks,
     limits.budget,
@@ -77,7 +79,11 @@ export async function markClicksStopped(
 
 /** Today's numbers, for the budget of the daily job. No row means nothing was written. */
 export function readUsage(db: D1Database, day: number): D1PreparedStatement {
-  return stmt(db, "SELECT click_rows, import_rows, cron_rows FROM write_usage WHERE day = ?1", day);
+  return stmt(
+    db,
+    "SELECT click_rows, import_rows, cron_rows, api_rows FROM write_usage WHERE day = ?1",
+    day,
+  );
 }
 
 /** Adds rows that the daily job wrote (`meta.rows_written`) to the day's `cron_rows`. */
@@ -94,4 +100,109 @@ export function addCronRows(db: D1Database, day: number, rows: number): D1Prepar
 /** Deletes the rows of days before `beforeDay`. */
 export function deleteOldUsage(db: D1Database, beforeDay: number): D1PreparedStatement {
   return stmt(db, "DELETE FROM write_usage WHERE day < ?1", beforeDay);
+}
+
+/**
+ * The rows of an API write that counts (Q79): a fixed number, and the tags that are copied
+ * inside SQL. A new channel link of a main link that exists gets the tags that the main link
+ * has when the batch runs, so each such tag counts `rows` rows (3 for each new channel link
+ * of that main link). The count is an upper bound: exact or a little high, never low.
+ */
+export interface ApiRows {
+  rows: number;
+  /** The main links that exist and get new channel links: their slugs, and the rows for each tag. */
+  copies: { slug: string; rows: number }[];
+  domainId: number;
+  /**
+   * The rows of the `links.created` outbox for each webhook of the domain that is on and has
+   * the event (3 for each event, Q84). The statements count the webhooks inside SQL.
+   */
+  outbox?: number;
+}
+
+/**
+ * SQL: the rows of the copied tags of `ApiRows.copies`. `d` and `c` are the numbers of the
+ * parameters of the domain and of the JSON list.
+ */
+function copiedRows(d: number, c: number): string {
+  return `COALESCE((SELECT SUM(json_extract(j.value, '$.rows')
+                           * (SELECT COUNT(*) FROM link_tags t
+                              WHERE +t.domain_id = ?${d}
+                                AND t.link_id = (SELECT m.id FROM links m
+                                                 WHERE m.domain_id = ?${d}
+                                                   AND m.slug = json_extract(j.value, '$.slug'))))
+                    FROM json_each(?${c}) j), 0)`;
+}
+
+/**
+ * The budget of a counted API write (Q79):
+ *
+ * - `full`: a request with channel links and "Add channel". It may use the reserve, and it
+ *   is refused only at the full `D1_WRITE_BUDGET`.
+ * - `import`: bulk create. It has the budget of an import (docs/plan-phase-2.md, "Write
+ *   budget"): `D1_WRITE_BUDGET` minus the reserve, minus the rows used today, minus the
+ *   clicks that can still come today, and minus the daily job when it has not run today.
+ *   The same SQL as the import gate (`importAllowance()` in shared/importers/sql.ts).
+ *
+ * `0` means no limit in both.
+ */
+export type ApiBudget =
+  | { kind: "full"; budget: number }
+  | { kind: "import"; limits: BudgetNumbers };
+
+/**
+ * The first statement of a counted API write. It writes nothing while the rows of the write
+ * fit in the budget. Else it tries to write `clicks_stopped = 2`, which the CHECK of that
+ * column refuses, so D1 rolls back the whole batch. No insert of the batch has a budget
+ * condition of its own, so the batch is written as a whole or not at all.
+ */
+export function apiBudgetGate(
+  db: D1Database,
+  day: number,
+  budget: ApiBudget,
+  count: ApiRows,
+): D1PreparedStatement {
+  const copies = JSON.stringify(count.copies);
+  if (budget.kind === "import") {
+    const scope = { domainId: count.domainId, today: day, limits: budget.limits };
+    const a = importAllowance(scope, count.rows);
+    return stmt(
+      db,
+      `INSERT INTO write_usage (day, clicks_stopped)
+       SELECT ?4, 2
+       WHERE ?3 + ${copiedRows(1, 10)} + ${outboxRowsSql(1, count.outbox ?? 0, "links.created")}
+         > ${a.allowed}`,
+      ...a.params,
+      copies,
+    );
+  }
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, clicks_stopped)
+     SELECT ?1, 2
+     WHERE ?2 > 0
+       AND COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+                     FROM write_usage u WHERE u.day = ?1), 0)
+         + ?3 + ${copiedRows(4, 5)} + ${outboxRowsSql(4, count.outbox ?? 0, "links.created")} > ?2`,
+    day,
+    budget.budget,
+    count.rows,
+    count.domainId,
+    copies,
+  );
+}
+
+/** Adds the rows of a counted API write to the day's `api_rows`, in the same batch. */
+export function addApiRows(db: D1Database, day: number, count: ApiRows): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, api_rows)
+     VALUES (?1, CAST(?2 + ${copiedRows(3, 4)}
+                      + ${outboxRowsSql(3, count.outbox ?? 0, "links.created")} AS INTEGER))
+     ON CONFLICT (day) DO UPDATE SET api_rows = api_rows + excluded.api_rows`,
+    day,
+    count.rows,
+    count.domainId,
+    JSON.stringify(count.copies),
+  );
 }

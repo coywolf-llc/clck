@@ -33,7 +33,7 @@ import {
 } from "../../importers/write";
 import { ServiceError } from "../../links/service";
 import type { AdminApp, AdminEnv } from "./index";
-import { requireFresh, requireOwner } from "./index";
+import { readLimitedBody, requireFresh, requireOwner } from "./index";
 
 /**
  * YOURLS import in the admin (docs/plan-phase-2.md, Task 12, Q42, Q54 to Q56, Q64). Owner
@@ -101,33 +101,7 @@ function list(value: unknown, field: string, max: number): unknown[] {
  * in memory beyond it.
  */
 async function body(request: Request): Promise<Record<string, unknown>> {
-  const tooLarge = () => new ServiceError(413, "too_large", "The request is too large.");
-  const declared = request.headers.get("content-length");
-  if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared) > BODY_MAX) {
-    throw tooLarge();
-  }
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const reader = request.body?.getReader();
-  if (reader) {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > BODY_MAX) {
-        await reader.cancel();
-        throw tooLarge();
-      }
-      chunks.push(value);
-    }
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  const raw = new TextDecoder().decode(bytes);
+  const raw = await readLimitedBody(request, BODY_MAX);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);

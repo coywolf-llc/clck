@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/preact";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
@@ -51,7 +51,9 @@ describe("links list", () => {
   it("asks before it deletes a link", async () => {
     const { calls } = mockApi({
       "GET /me": () => ({ body: ME }),
-      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+      "GET /domains/1/links": () => ({
+        body: { links: [LINK, { ...LINK, id: 8, slug: "summer" }], nextCursor: null },
+      }),
       "DELETE /domains/1/links/7": () => ({ status: 204 }),
     });
     render(<App />);
@@ -65,6 +67,11 @@ describe("links list", () => {
       ),
     );
     await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
+    // The row and its Delete button are gone: the focus goes to the links table, not to the
+    // page.
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("table").closest("section")),
+    );
   });
 
   it("shows no change controls and no totals in All domains", async () => {
@@ -262,6 +269,7 @@ describe("daily job warning", () => {
       rollup: "ok",
       prune: "ok",
       storage: "ok",
+      webhooks: "ok",
       housekeeping: "ok",
     } as const,
   };
@@ -297,6 +305,36 @@ describe("daily job warning", () => {
       quiet,
     );
     expect(failed[0]).toMatch(/prune: d1_error\.$/);
+  });
+
+  it("names webhook events that wait, that failed for good, and days at the threshold limit", () => {
+    const late = jobProblems(
+      usage({
+        ...ok,
+        steps: { ...ok.steps, webhooks: "late" },
+        webhooks_due: 20,
+        webhooks_failed: 1,
+        thresholds_capped: 2,
+      }),
+      now,
+      "2026-12-01",
+      quiet,
+    );
+    expect(late).toEqual([
+      expect.stringMatching(/webhooks: late\.$/),
+      "After its last run, 20 webhook events still waited to be sent.",
+      "In its last run, 1 webhook event failed for good. It is not sent again.",
+      "In its last run, 2 days of a domain reached the limit of 100 click-threshold events. No more events were made for those days.",
+    ]);
+    // Zero, or a status from before Phase 3, adds nothing.
+    expect(
+      jobProblems(
+        usage({ ...ok, webhooks_due: 0, webhooks_failed: 0, thresholds_capped: 0 }),
+        now,
+        "2026-12-01",
+        quiet,
+      ),
+    ).toEqual([]);
   });
 
   it("warns when the job never ran but clicks of earlier days wait", () => {
@@ -538,5 +576,258 @@ describe("skip link", () => {
     const skip = await screen.findByRole("link", { name: "Skip to main content" });
     expect(skip.className).toBe("skip-link");
     expect(skip.getAttribute("href")).toBe("#page-title");
+  });
+});
+
+describe("links list: channel links (Q92)", () => {
+  const MAIN = { ...LINK, group_id: 77, channel: null, channel_links: 4 };
+  const CHANNEL = {
+    ...LINK,
+    id: 8,
+    slug: "spring-bs",
+    short_url: "https://links.example.com/spring-bs",
+    group_id: 77,
+    channel: "bluesky",
+    channel_links: 0,
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("folds channel links under their main link, with a link to its analytics", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [MAIN], nextCursor: null } }),
+    });
+    render(<App />);
+    const fold = await screen.findByRole("link", { name: "4 channel links of /spring" });
+    expect(fold.getAttribute("href")).toBe("/admin/links/7/stats");
+  });
+
+  it("shows only channel links with the filter", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [MAIN], nextCursor: null } }),
+      "GET /domains/1/links?stats=1&channels=only": () => ({
+        body: { links: [CHANNEL], nextCursor: null },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    fireEvent.change(screen.getByLabelText("Channel links"), { target: { value: "only" } });
+    expect(await screen.findByRole("link", { name: "/spring-bs" })).toBeTruthy();
+    expect(screen.getByText("Channel link: bluesky")).toBeTruthy();
+    expect(calls.some((c) => c.path === "/domains/1/links?stats=1&channels=only")).toBe(true);
+  });
+
+  it("says that deleting a main link deletes its channel links too (Q98)", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [MAIN], nextCursor: null } }),
+      "DELETE /domains/1/links/7": () => ({ status: 204 }),
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Delete /spring" }));
+    expect(await screen.findByText("This also deletes 4 channel links.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Delete link" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "DELETE")).toBe(true));
+    expect(
+      await screen.findByText("Deleted /spring and its 4 channel links. Their slugs stay taken."),
+    ).toBeTruthy();
+  });
+});
+
+describe("quick shorten (Q90)", () => {
+  const MADE = {
+    ...LINK,
+    id: 30,
+    slug: "abc234",
+    short_url: "https://links.example.com/abc234",
+    group_id: null,
+    channel: null,
+  };
+  const TEMPLATES = {
+    templates: [
+      {
+        id: 3,
+        name: "Newsletter",
+        utm: {
+          source: "newsletter",
+          medium: "email",
+          campaign: null,
+          term: null,
+          content: null,
+          extra: {},
+        },
+        channels: ["bluesky"],
+        created_at: "2026-12-01T00:00:00.000Z",
+        updated_at: "2026-12-01T00:00:00.000Z",
+      },
+    ],
+    channels: [],
+  };
+
+  function routes(me: unknown = ME) {
+    return {
+      "GET /me": () => ({ body: me }),
+      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
+      "GET /domains/1/utm-templates": () => ({ body: TEMPLATES }),
+      "POST /domains/1/links": () => ({
+        status: 201,
+        body: {
+          link: { ...MADE, created: true },
+          links: [{ ...MADE, created: true }],
+          skipped: [],
+        },
+      }),
+    };
+  }
+
+  let clipboard: { writeText: ReturnType<typeof vi.fn>; write?: ReturnType<typeof vi.fn> };
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+    clipboard = { writeText: vi.fn(async () => {}) };
+    Object.defineProperty(navigator, "clipboard", { value: clipboard, configurable: true });
+    // The fallback path: a browser without ClipboardItem copies when the answer is there.
+    vi.stubGlobal("ClipboardItem", undefined);
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("makes one link, copies its short URL, and says Copied in the status region", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    const form = await screen.findByRole("form", { name: "Quick shorten" });
+    fireEvent.input(within(form).getByLabelText("Long URL"), {
+      target: { value: "https://example.com/a-long-article" },
+    });
+    await within(form).findByRole("option", { name: "Newsletter" });
+    fireEvent.change(within(form).getByLabelText("UTM template"), { target: { value: "3" } });
+    const reads = calls.filter(
+      (c) => c.method === "GET" && c.path.startsWith("/domains/1/links?"),
+    ).length;
+    fireEvent.click(within(form).getByRole("button", { name: "Shorten and copy" }));
+    await waitFor(() =>
+      expect(clipboard.writeText).toHaveBeenCalledWith("https://links.example.com/abc234"),
+    );
+    const status = document.querySelector('[role="status"].toast') as HTMLElement;
+    await waitFor(() => expect(status.textContent).toBe("Copied https://links.example.com/abc234"));
+    // One link: the template's values, no channels, and a random slug.
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({
+      destination: "https://example.com/a-long-article",
+      template: 3,
+    });
+    // Only the admin API is called: the app does not fetch the page for its title.
+    expect(calls.every((c) => !c.path.includes("example.com"))).toBe(true);
+    // The list reads again, so the new link shows.
+    await waitFor(() =>
+      expect(
+        calls.filter((c) => c.method === "GET" && c.path.startsWith("/domains/1/links?")).length,
+      ).toBe(reads + 1),
+    );
+    expect((within(form).getByLabelText("Long URL") as HTMLInputElement).value).toBe("");
+  });
+
+  it("starts the copy in the click with a ClipboardItem where the browser has one", async () => {
+    const items: { data: Record<string, Promise<Blob>> }[] = [];
+    vi.stubGlobal(
+      "ClipboardItem",
+      class {
+        data: Record<string, Promise<Blob>>;
+        constructor(data: Record<string, Promise<Blob>>) {
+          this.data = data;
+          items.push(this);
+        }
+      },
+    );
+    clipboard.write = vi.fn(async (list: { data: Record<string, Promise<Blob>> }[]) => {
+      await list[0]?.data["text/plain"];
+    });
+    mockApi(routes());
+    render(<App />);
+    const form = await screen.findByRole("form", { name: "Quick shorten" });
+    fireEvent.input(within(form).getByLabelText("Long URL"), {
+      target: { value: "https://example.com/b" },
+    });
+    fireEvent.input(within(form).getByLabelText("Slug (optional)"), { target: { value: "Mine" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Shorten and copy" }));
+    // The write started before the answer came, in the click.
+    expect(clipboard.write).toHaveBeenCalledTimes(1);
+    const blob = await items[0]?.data["text/plain"];
+    expect(await blob?.text()).toBe("https://links.example.com/abc234");
+    expect(await screen.findByText("Copied https://links.example.com/abc234")).toBeTruthy();
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it("shows an error from the server at its field, and copies nothing", async () => {
+    mockApi({
+      ...routes(),
+      "POST /domains/1/links": () => ({
+        status: 409,
+        body: { error: { code: "slug_taken", message: "This slug is taken." } },
+      }),
+    });
+    render(<App />);
+    const form = await screen.findByRole("form", { name: "Quick shorten" });
+    fireEvent.input(within(form).getByLabelText("Long URL"), {
+      target: { value: "https://example.com/c" },
+    });
+    fireEvent.input(within(form).getByLabelText("Slug (optional)"), {
+      target: { value: "spring" },
+    });
+    fireEvent.click(within(form).getByRole("button", { name: "Shorten and copy" }));
+    const summary = await within(form).findByRole("heading", { name: "There is a problem" });
+    expect(
+      within(summary.parentElement as HTMLElement)
+        .getByRole("link", { name: "This slug is taken." })
+        .getAttribute("href"),
+    ).toBe("#quick-slug");
+    expect(within(form).getByLabelText("Slug (optional)").getAttribute("aria-invalid")).toBe(
+      "true",
+    );
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it("checks the URL and the slug before it sends", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    const form = await screen.findByRole("form", { name: "Quick shorten" });
+    fireEvent.input(within(form).getByLabelText("Long URL"), { target: { value: "ftp://x" } });
+    fireEvent.input(within(form).getByLabelText("Slug (optional)"), { target: { value: "admin" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Shorten and copy" }));
+    expect(await within(form).findAllByText("This is a reserved path.")).toHaveLength(2);
+    expect(
+      within(form).getAllByText("The destination must start with http:// or https://."),
+    ).toHaveLength(2);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("is not there for a viewer, nor in All domains", async () => {
+    mockApi(routes(memberMe({ 1: "viewer" })));
+    render(<App />);
+    await screen.findByText(/viewer, read only/);
+    expect(screen.queryByRole("form", { name: "Quick shorten" })).toBeNull();
+    cleanup();
+
+    localStorage.setItem("clck.activeDomain", "all");
+    mockApi({
+      ...routes(),
+      "GET /links?scope=all": () => ({ body: { links: [], nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByText(/This view shows links of every domain/);
+    expect(screen.queryByRole("form", { name: "Quick shorten" })).toBeNull();
   });
 });

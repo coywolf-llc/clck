@@ -100,13 +100,14 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 ## Update
 
 1. Run `git status`. If there are uncommitted changes, ask the user what to do. For a changed `wrangler.jsonc` (the user's settings), offer to commit it: `git commit -am "My settings"`. Without a commit, `git pull` stops.
-2. Run `git pull`, then `npm install`.
+2. Run `git pull`, then `npm install`. Check that `wrangler.jsonc` still has `"compatibility_flags": ["global_fetch_strictly_public"]`. If a merge removed it, put it back: webhook requests need it.
 3. Check the daily limits. Do this on every update, after the pull: `git pull` can add `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to `wrangler.jsonc` with the Free plan values, also on an install that is on the Workers Paid plan. Read the three vars in `wrangler.jsonc`. If they are missing, or have the Free plan values (`D1_WRITE_BUDGET` `90000`, `MAX_CLICKS_PER_DAY` `7500`, `STORAGE_GUARD_MB` `400`), the app records at most 7,500 clicks each day. Ask the user which Workers plan the account has. Never guess the plan.
    - Paid plan: set the values of "With a Cloudflare API token", step 6, after the user approves. Tell the user to commit `wrangler.jsonc`.
    - Free plan: keep the values. Never set a limit to `0` on the Free plan: at a D1 daily limit, every redirect fails.
    - Other values: the user chose them. Keep them, and tell the user what they are.
 4. Run `npm run deploy`. It applies new D1 migrations before it deploys. It prints a line that starts with `Daily limits:`. Show that line to the user, with any `WARNING` line.
 5. Run `curl -sI https://<primary domain>/_health`. It must return `200`.
+6. If this update is the first one with webhooks (the deploy applied the migration `0009_webhooks.sql`), tell the user to run both parts of "Check after a deploy" in the "Webhooks" section of `docs/setup.md` one time, before they add a webhook of their own. Part A makes and deletes two DNS records with the setup token. Part B needs a receiver of the user that shows request headers, and checks that no webhook request has the user's IP address. The user runs both. Do not run them for the user, and do not say that either was checked.
 
 ## Add a domain
 

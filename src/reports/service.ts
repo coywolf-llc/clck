@@ -7,6 +7,13 @@ import {
   domainDailyRows,
   domainLinkTotals,
   domainRawRows,
+  type GroupClicksRow,
+  type GroupLinkRow,
+  groupDailyRows,
+  groupDeletedChannels,
+  groupHourRows,
+  groupLinkRows,
+  groupRawRows,
   type HistoryRow,
   type HourRow,
   jobSettings,
@@ -376,6 +383,101 @@ export function linkHourPart(
   };
 }
 
+/** A link of a group in the report of a link (Task 5, Q93). */
+export interface GroupLinkNumbers {
+  id: number;
+  slug: string;
+  short_url: string;
+  /** The channel key of a channel link, or null for the main link. */
+  channel: string | null;
+  /** The name of the channel, or null for the main link and for a deleted channel. */
+  channel_name: string | null;
+  utm_source: string | null;
+  utm_medium: string | null;
+  /**
+   * The clicks of this link in the range, as `totals.clicks` of its own report: without bot
+   * clicks (with them for `bots=1`), and without imported clicks.
+   */
+  clicks: number;
+}
+
+/**
+ * The group part of the report of a link in a group: every link of the group that is not
+ * deleted, the main link first, each with its own clicks. The report of a main link does
+ * not add the clicks of its channel links (Q93): the sum is `total_clicks`.
+ */
+export interface GroupNumbers {
+  id: number;
+  links: GroupLinkNumbers[];
+  total_clicks: number;
+  /**
+   * The keys of the channels whose link in this group is deleted. A deleted channel link is
+   * never made again (Q76), so the admin does not offer these channels in "Add channel".
+   */
+  deleted_channels: string[];
+}
+
+/**
+ * The group part of the report of a link (`group`), for the days of `range` or for the
+ * hours of `range=24h`. Days up to `rollup_day` come from `daily_link_stats`, later days
+ * from the raw clicks, as in every report, so the numbers are the same before and after a
+ * rollup. Hours come from the raw clicks. Every statement reads the group from the link
+ * row and filters by `domain_id`, so a group of another domain is never read. Null for a
+ * link without a group: then no statement runs.
+ */
+export function groupPart(
+  db: D1Database,
+  domainId: number,
+  link: { id: number; group_id: number | null },
+  range: DayRange | HourRange,
+  bots: boolean,
+  baseUrl: string,
+): Part<GroupNumbers | null> {
+  if (link.group_id === null) return { statements: [], read: () => null };
+  const linkId = link.id;
+  const statements =
+    "start" in range
+      ? [
+          groupLinkRows(db, domainId, linkId),
+          groupDeletedChannels(db, domainId, linkId),
+          groupHourRows(db, domainId, linkId, range.start, range.end, daysOfHours(range)),
+        ]
+      : [
+          groupLinkRows(db, domainId, linkId),
+          groupDeletedChannels(db, domainId, linkId),
+          groupDailyRows(db, domainId, linkId, range.from, range.to),
+          groupRawRows(db, domainId, linkId, range.from, range.to),
+        ];
+  return {
+    statements,
+    read: ([links, deleted, ...counts]) => {
+      const rows = rowsOf<GroupLinkRow>(links);
+      if (rows.length === 0) return null;
+      const clicks = new Map<number, number>();
+      for (const r of counts.flatMap((c) => rowsOf<GroupClicksRow>(c))) {
+        const n = num(r.clicks) + (bots ? num(r.bots) : 0);
+        clicks.set(r.link_id, (clicks.get(r.link_id) ?? 0) + n);
+      }
+      const out = rows.map((r) => ({
+        id: r.id,
+        slug: r.slug,
+        short_url: `${baseUrl}/${r.slug}`,
+        channel: r.channel,
+        channel_name: r.channel === null ? null : r.channel_name,
+        utm_source: r.utm_source,
+        utm_medium: r.utm_medium,
+        clicks: clicks.get(r.id) ?? 0,
+      }));
+      return {
+        id: num(rows[0]?.group_id),
+        links: out,
+        total_clicks: out.reduce((n, l) => n + l.clicks, 0),
+        deleted_channels: rowsOf<{ channel: string }>(deleted).map((r) => r.channel),
+      };
+    },
+  };
+}
+
 export interface ListStats {
   /** The days of `last_14_days`. */
   from: string;
@@ -516,8 +618,8 @@ export function historyPart(db: D1Database, domainId: number, linkId: number): P
 }
 
 /** The steps of the daily job, as `src/cron/status.ts` writes them. */
-const STEP_NAMES = ["salts", "rollup", "prune", "storage", "housekeeping"] as const;
-const STEP_CODES = ["ok", "budget", "calls", "d1_error"] as const;
+const STEP_NAMES = ["salts", "rollup", "prune", "storage", "webhooks", "housekeeping"] as const;
+const STEP_CODES = ["ok", "budget", "calls", "late", "d1_error"] as const;
 
 /**
  * The usage notes for the owner (Tasks 4 and 7): raw facts, no thresholds. Only known
@@ -535,6 +637,12 @@ export interface UsageNotes {
     last_ok_at: string | null;
     lag_days: number | null;
     steps: Partial<Record<(typeof STEP_NAMES)[number], (typeof STEP_CODES)[number]>>;
+    /** Webhook deliveries that were still due after the run (null before Phase 3). */
+    webhooks_due: number | null;
+    /** Webhook deliveries that expired or failed for the last time in the run. */
+    webhooks_failed: number | null;
+    /** Domain-days whose click-threshold events were cut at 100. */
+    thresholds_capped: number | null;
   } | null;
   /** The last day of this domain whose totals are in the daily tables, or null. */
   rollup_day: string | null;
@@ -600,6 +708,9 @@ export function usagePart(db: D1Database, domainId: number, today: number): Part
             last_ok_at: isoOrNull(v.last_ok_at),
             lag_days: intOrNull(v.lag_days),
             steps,
+            webhooks_due: intOrNull(v.webhooks_due),
+            webhooks_failed: intOrNull(v.webhooks_failed),
+            thresholds_capped: intOrNull(v.thresholds_capped),
           };
         } else if (s.domain_id === domainId && s.key === "rollup_day") {
           const day = Number(s.value);

@@ -4,7 +4,7 @@ import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
 import { resetFirstRoute } from "../src/components/page";
 import { INVITE_NOTE } from "../src/screens/Users";
-import { goTo, ME, memberMe, mockApi } from "./helpers";
+import { goTo, liveRegionText, ME, memberMe, mockApi } from "./helpers";
 
 const TOKEN = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde";
 const LINK = `https://links.example.com/admin/invite#${TOKEN}`;
@@ -124,7 +124,10 @@ describe("Users screen", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Make invite link" }));
 
-    expect(await screen.findByText(LINK)).toBeTruthy();
+    expect(((await screen.findByLabelText(/^Invite link for /)) as HTMLInputElement).value).toBe(
+      LINK,
+    );
+    expect(liveRegionText()).not.toContain(LINK);
     expect(screen.getByText(INVITE_NOTE)).toBeTruthy();
     expect(INVITE_NOTE).toBe(
       "Send this link yourself. CLCK sends no email. It works one time and ends in 7 days.",
@@ -175,7 +178,10 @@ describe("Users screen", () => {
       target: { value: "viewer" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Make invite link" }));
-    expect(await screen.findByText(LINK)).toBeTruthy();
+    expect(((await screen.findByLabelText(/^Invite link for /)) as HTMLInputElement).value).toBe(
+      LINK,
+    );
+    expect(liveRegionText()).not.toContain(LINK);
     expect(await screen.findByText("Try again.")).toBeTruthy();
   });
 

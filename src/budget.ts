@@ -7,18 +7,26 @@ import type { Config } from "./config";
  * runs, so every redirect fails until 00:00 UTC. The app stays under the limit by itself:
  *
  * - `write_usage` has one row for each UTC day. Used today is
- *   `click_rows + import_rows + cron_rows`. `click_rows` is an estimate: 1 click in
- *   `CLICK_USAGE_SAMPLE` adds `CLICK_USAGE_SAMPLE`.
- * - `ADMIN_RESERVE_ROWS` of the budget are kept for the admin and the APIs. Their writes are
- *   small, are not counted, and are never refused by the budget.
+ *   `click_rows + import_rows + cron_rows + api_rows`. `click_rows` is an estimate: 1 click
+ *   in `CLICK_USAGE_SAMPLE` adds `CLICK_USAGE_SAMPLE`.
+ * - `ADMIN_RESERVE_ROWS` of the budget are kept for the admin and the APIs. A small write
+ *   (one link, a change, a sign-in) is not counted and is never refused by the budget.
+ * - An API write of many rows (a main link with channel links, "Add channel", Q79) counts
+ *   its rows before the write and adds them to `api_rows` in the same batch. It may use the
+ *   reserve, and a gate statement refuses it at the full `D1_WRITE_BUDGET`
+ *   (`apiBudgetGate()` in src/db/write-usage.ts).
+ * - Bulk create (`POST /links/bulk`, Q78) counts its rows in `api_rows` too, but it has the
+ *   budget of an import: the gate keeps the reserve, the clicks that can still come today,
+ *   and the daily job (`importAllowance()` in shared/importers/sql.ts).
  * - Clicks stop when `click_rows` reaches the click limit of the day, or when the used rows
  *   reach `D1_WRITE_BUDGET` minus the reserve. Redirects go on. `0` means no limit.
  * - With a budget, the click limit of the day is never above `maxClicksInBudget()`: one
  *   recorded click costs up to `ROWS_PER_CLICK` rows in all (its own row, its rollup, and
  *   its delete), so a day of clicks can always be rolled up inside one day's budget. A
  *   budget with no room for one click (`clicksOff()`) records no click at all.
- * - The daily job checks the budget before each domain-day of the rollup, before pruning,
- *   and before the storage guard deletes (src/cron/). It also keeps the rows that today's
+ * - The daily job checks the budget before each domain-day of the rollup (with its
+ *   click-threshold events), before pruning, before the storage guard deletes, before its
+ *   webhook sends and expiries, and before it deletes old webhook deliveries (src/cron/). It also keeps the rows that today's
  *   clicks can still need (`jobRowsLeft()`), as the import gate does
  *   (shared/importers/sql.ts), so the job never takes a click's row. What does not fit
  *   waits for the next day.
@@ -110,12 +118,28 @@ export interface UsageNumbers {
   click_rows: number;
   import_rows: number;
   cron_rows: number;
+  /** Rows of the API writers that count (Q79, migrations/0008_api_rows.sql). */
+  api_rows: number;
 }
 
 /** The rows that the large writers used today. */
 export function usedRows(usage: UsageNumbers | null | undefined): number {
   if (!usage) return 0;
-  return usage.click_rows + usage.import_rows + usage.cron_rows;
+  return usage.click_rows + usage.import_rows + usage.cron_rows + (usage.api_rows ?? 0);
+}
+
+/**
+ * True when an API write of `rows` rows fits in today's budget (Q79): the used rows plus
+ * `rows` are at most the full `D1_WRITE_BUDGET`, so it may use the reserve. Always true
+ * without a budget. The gate statement of the write makes the same test inside the batch.
+ */
+export function apiRowsFit(
+  config: Pick<Config, "d1WriteBudget">,
+  usage: UsageNumbers | null | undefined,
+  rows: number,
+): boolean {
+  if (config.d1WriteBudget === 0) return true;
+  return usedRows(usage) + rows <= config.d1WriteBudget;
 }
 
 /**
@@ -143,7 +167,93 @@ export function jobRowsLeft(
   return Math.max(0, rowsLeft(config, usedRows(usage) + more) - room);
 }
 
-/** The rows that the rollup of one domain-day may write, from its number of raw clicks. */
-export function rollupEstimate(rawClicks: number): number {
-  return ROLLUP_ROWS_PER_CLICK * rawClicks + ROLLUP_ROWS_PER_DAY;
+/**
+ * The rows that the rollup of one domain-day may write, from its number of raw clicks. With
+ * `thresholds` (the domain has a webhook that is on and has `link.click_threshold`), also
+ * the outbox rows of the click thresholds (`THRESHOLD_ROWS`).
+ */
+export function rollupEstimate(rawClicks: number, thresholds = false): number {
+  return (
+    ROLLUP_ROWS_PER_CLICK * rawClicks + ROLLUP_ROWS_PER_DAY + (thresholds ? THRESHOLD_ROWS : 0)
+  );
+}
+
+/**
+ * The most `link.click_threshold` outbox rows (link, threshold, and webhook) of one domain-day
+ * of the daily job (docs/plan-phase-3.md, section 3, "Delivery", step 10, R46). A cut is
+ * counted in `thresholds_capped` of `cron_status`. (This file imports no values, so the import
+ * command line can load it in Node.js.)
+ */
+export const THRESHOLD_EVENTS_MAX = 100;
+
+/** The rows that the click thresholds of one domain-day may write: each row has two index rows. */
+export const THRESHOLD_ROWS = 3 * THRESHOLD_EVENTS_MAX;
+
+/**
+ * Webhook sends in one round of the daily job without a write budget (`D1_WRITE_BUDGET=0`, the
+ * Workers Paid plan values of docs/setup.md). The job sends in rounds of 3 D1 calls (claim,
+ * read, results), with at most this many sends in each (Q83, R38).
+ */
+export const JOB_WEBHOOK_SENDS = 40;
+
+/**
+ * Webhook sends of the daily job with a write budget (the Workers Free plan values). The Free
+ * plan gives a Cron Trigger 10 ms of CPU time, and a run that passes it stops before it writes
+ * its status. Each send costs CPU time in the Worker: two AES-GCM decrypts (the URL and the
+ * secret of its webhook), the body (up to 25 links), and the HMAC signature. Measured in
+ * Node.js on 2026-12-01 (docs/plan-phase-3.md, "Phase 3 report"): the job's own JavaScript,
+ * with 60 domains of clicks and full-size bodies (about 64 KB, each send to another webhook),
+ * took 0.4 ms with no send, 1.7 ms with 4 sends, and 9.9 ms with 40. Cloudflare's servers can
+ * be 2 to 3 times slower, so the job stays under about 2 ms here. The Free plan also allows
+ * 50 requests to other hosts in one run. Phase 4 adds link health checks and Fathom calls to
+ * the job, and must measure again (R38). The step code `late` and `webhooks_due` in
+ * `cron_status` show when this share is too small.
+ */
+export const JOB_WEBHOOK_SENDS_FREE = 4;
+
+/**
+ * The most sends to one webhook in one round of the daily job. They go one after the other,
+ * and 10 sends of 5 seconds end inside the time in which a round may start a send
+ * (`SEND_WINDOW_MS` in src/webhooks/deliver.ts).
+ */
+export const JOB_SENDS_PER_WEBHOOK = 10;
+
+/**
+ * Webhook sends of one round in a request (the first attempt, in `waitUntil()`), without a
+ * write budget (`D1_WRITE_BUDGET=0`, the Workers Paid plan values).
+ */
+export const REQUEST_WEBHOOK_SENDS = 20;
+
+/**
+ * Webhook sends of one round in a request with a write budget (the Workers Free plan values).
+ * The Free plan gives a request 10 ms of CPU time, and the sends of a round in `waitUntil()`
+ * use the CPU time of the request that started them: two AES-GCM decrypts, the body, and the
+ * HMAC signature for each send. Measured in Node.js on 2026-12-02 (docs/plan-phase-3.md,
+ * "Phase 3 report"): the round's own JavaScript, with full-size bodies (25 links, about 67 KB)
+ * and each send to another webhook, took 0.5 ms with 1 send, 1.2 ms with 4, and 4.4 ms with 20
+ * (the median of warm runs). The first round of a new process took 2.2 ms with 1 send, 3.5 ms
+ * with 4, and 9.0 ms with 20. Cloudflare's servers can be 2 to 3 times slower, so a round
+ * stays under about 2 ms here. The events that are left go with the round of a later request
+ * or with the daily job.
+ */
+export const REQUEST_WEBHOOK_SENDS_FREE = 4;
+
+/** The most sends of one round in a request (see the two numbers above). */
+export function requestSendLimit(config: Pick<Config, "d1WriteBudget">): number {
+  return config.d1WriteBudget === 0 ? REQUEST_WEBHOOK_SENDS : REQUEST_WEBHOOK_SENDS_FREE;
+}
+
+/** The most webhook sends in one round of the daily job (see the two numbers above). */
+export function jobWebhookSends(config: Pick<Config, "d1WriteBudget">): number {
+  return config.d1WriteBudget === 0 ? JOB_WEBHOOK_SENDS : JOB_WEBHOOK_SENDS_FREE;
+}
+
+/**
+ * Rounds of webhook sends in one run of the daily job: one with a write budget (the Free
+ * plan values), and up to 5 without one (`D1_WRITE_BUDGET=0`, the Workers Paid plan values of
+ * docs/setup.md, which allow far more requests to other hosts and more CPU time), while D1
+ * calls are left.
+ */
+export function jobWebhookRounds(config: Pick<Config, "d1WriteBudget">): number {
+  return config.d1WriteBudget === 0 ? 5 : 1;
 }

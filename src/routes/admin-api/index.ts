@@ -6,9 +6,9 @@ import { isFresh, readSession, type SessionWithUser } from "../../auth/sessions"
 import { uaSummary } from "../../auth/ua-summary";
 import type { DomainRole, DomainRow, MemberRole } from "../../db/types";
 import type { AppEnv } from "../../env";
-import { jsonError } from "../../http/errors";
+import { json, jsonError } from "../../http/errors";
 import { checkOrigin } from "../../http/origin";
-import { ServiceError } from "../../links/service";
+import { ItemsError, ServiceError } from "../../links/service";
 
 export type AdminVars = {
   session: SessionWithUser;
@@ -39,8 +39,11 @@ export function createAdminApi(): AdminApp {
 }
 
 export function errorResponse(err: unknown): Response {
+  if (err instanceof ItemsError) {
+    return json({ error: { code: err.code, message: err.message, items: err.items } }, err.status);
+  }
   if (err instanceof ServiceError) {
-    return jsonError(err.status, err.code, err.message);
+    return jsonError(err.status, err.code, err.message, err.headers);
   }
   if (err instanceof ConfigError) {
     return jsonError(500, "config", err.message);
@@ -135,12 +138,52 @@ export const requireFresh = createMiddleware<AdminEnv>(async (c, next) => {
   await next();
 });
 
-/** Reads a JSON body. Throws a ServiceError (400) when it is not a JSON object. */
-export async function jsonBody(request: Request): Promise<Record<string, unknown>> {
+/**
+ * The text of a body of at most `max` bytes. A `Content-Length` over the limit is refused
+ * before any byte is read, and the read stops at the limit, so a body is never held in
+ * memory beyond it. Throws a ServiceError (413, `too_large`).
+ */
+export async function readLimitedBody(request: Request, max: number): Promise<string> {
+  const tooLarge = () => new ServiceError(413, "too_large", "The request is too large.");
+  const declared = request.headers.get("content-length");
+  if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared) > max) {
+    throw tooLarge();
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = request.body?.getReader();
+  if (reader) {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) {
+        await reader.cancel();
+        throw tooLarge();
+      }
+      chunks.push(value);
+    }
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+/**
+ * Reads a JSON body. Throws a ServiceError (400) when it is not a JSON object. With `max`,
+ * a body of more than `max` bytes gets 413 (`readLimitedBody()`).
+ */
+export async function jsonBody(request: Request, max?: number): Promise<Record<string, unknown>> {
   let body: unknown;
   try {
-    body = await request.json();
-  } catch {
+    body =
+      max === undefined ? await request.json() : JSON.parse(await readLimitedBody(request, max));
+  } catch (e) {
+    if (e instanceof ServiceError) throw e;
     throw new ServiceError(400, "invalid_json", "The request body is not valid JSON.");
   }
   if (typeof body !== "object" || body === null || Array.isArray(body)) {

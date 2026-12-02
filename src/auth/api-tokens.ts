@@ -1,4 +1,10 @@
-import { findApiTokenByHash, insertApiToken, touchApiToken } from "../db/api-tokens";
+import {
+  findApiTokenByHash,
+  insertApiToken,
+  insertApiTokenWithAudit,
+  type TokenAudit,
+  touchApiToken,
+} from "../db/api-tokens";
 import type { ApiTokenRow, DomainRow } from "../db/types";
 import { sha256Hex } from "./crypto";
 
@@ -42,9 +48,11 @@ export async function createApiToken(
   db: D1Database,
   domainId: number,
   values: { name: string; scopes: Scope[]; expiresAt: number | null; createdBy: number | null },
+  /** The user who makes the token in the admin: the batch also writes `api_token_created`. */
+  audit: TokenAudit | null = null,
 ): Promise<{ token: string; row: ApiTokenRow }> {
   const token = generateToken();
-  const row = await insertApiToken(db, {
+  const values_ = {
     domain_id: domainId,
     name: values.name,
     prefix: token.slice(0, PREFIX_LENGTH),
@@ -52,8 +60,11 @@ export async function createApiToken(
     scopes: values.scopes.join(" "),
     expires_at: values.expiresAt,
     created_by: values.createdBy,
-    created_at: Date.now(),
-  });
+    created_at: audit?.now ?? Date.now(),
+  };
+  const row = audit
+    ? await insertApiTokenWithAudit(db, values_, audit)
+    : await insertApiToken(db, values_);
   return { token, row };
 }
 

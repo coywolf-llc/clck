@@ -1,6 +1,8 @@
+import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { dayOf } from "../../../shared/day";
-import { ApiError, apiReport, errorMessage } from "../api/client";
+import { ApiError, apiFetch, apiReport, errorMessage } from "../api/client";
+import { ChannelPicker } from "../components/channel-picker";
 import {
   BarChart,
   type BarPoint,
@@ -11,12 +13,23 @@ import {
 } from "../components/charts";
 import { CopyButton } from "../components/copy";
 import { DateRange, presetRange, type RangeChoice } from "../components/date-range";
+import { FormDialog } from "../components/dialog";
+import { ErrorSummary, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
-import { type LinkItem, SOURCE_LABELS } from "../links";
+import { QrDialog, type QrTarget } from "../components/qr";
+import { TableWrap } from "../components/table";
+import {
+  type LinkItem,
+  type MadeLinks,
+  makeLinksMessage,
+  SOURCE_LABELS,
+  shortText,
+} from "../links";
 import {
   changeText,
   dateTime,
   formatNumber,
+  type GroupNumbers,
   longDate,
   type SeriesDay,
   type SeriesHour,
@@ -25,6 +38,7 @@ import {
   UTC_NOTE,
 } from "../reports";
 import { useApp } from "../state";
+import type { ChannelItem } from "../templates";
 
 /** The five breakdowns, in the order of the screen (spec section 14). */
 const DIMS = ["referrer_host", "country", "device", "browser", "os"] as const;
@@ -57,6 +71,8 @@ interface Common {
   totals: Totals;
   breakdowns: Record<Dim, BreakdownRow[]>;
   destination_history: HistoryItem[];
+  /** The links of the group of a link in a group, with their clicks (Q93), or null. */
+  group: GroupNumbers | null;
 }
 
 /** `GET …/links/:id/stats?from&to`. */
@@ -135,7 +151,7 @@ function hostOf(url: string): string {
  * history (Q53, a list), and a CSV for each report. Days are UTC days (Q62).
  */
 export function LinkDetail(props: { id: number }) {
-  const { active, canEditLinks } = useApp();
+  const { active, canEditLinks, toast } = useApp();
   const today = dayOf(Date.now());
   const [choice, setChoice] = useState<RangeChoice>("30d");
   const [custom, setCustom] = useState(() => presetRange("30d", today));
@@ -143,6 +159,10 @@ export function LinkDetail(props: { id: number }) {
   const [bots, setBots] = useState(false);
   const [data, setData] = useState<{ path: string; report: LinkStats } | null>(null);
   const [failed, setFailed] = useState<{ status: number; message: string } | null>(null);
+  // Goes up after "Add channel", so the report reads again (a change clears its memory).
+  const [version, setVersion] = useState(0);
+  // The link whose QR code the dialog shows: this link or a link of its group.
+  const [qrFor, setQrFor] = useState<QrTarget | null>(null);
 
   const base = active === "all" ? null : `/domains/${active}/links/${props.id}`;
   const days = choice === "24h" ? null : choice === "custom" ? custom : presetRange(choice, today);
@@ -174,7 +194,7 @@ export function LinkDetail(props: { id: number }) {
     return () => {
       live = false;
     };
-  }, [path]);
+  }, [path, version]);
 
   if (!base) {
     return (
@@ -192,7 +212,7 @@ export function LinkDetail(props: { id: number }) {
   return (
     <section class="stack" aria-labelledby="page-title">
       <BackLink />
-      <LinkHeader link={report?.link ?? null} canEdit={canEditLinks} />
+      <LinkHeader link={report?.link ?? null} canEdit={canEditLinks} onQr={setQrFor} />
 
       {failed ? (
         <p class="error-text" role="alert">
@@ -234,7 +254,23 @@ export function LinkDetail(props: { id: number }) {
             compare={compare}
             busy={busy}
             csvBase={`/admin/api${base}/stats.csv`}
-          />
+          >
+            {typeof active === "number" ? (
+              <ChannelLinks
+                domainId={active}
+                link={report.link}
+                group={report.group ?? null}
+                canEdit={canEditLinks}
+                period={isHours(report) ? "the last 24 hours" : `these ${report.days} days`}
+                withBots={report.bots_included}
+                onQr={setQrFor}
+                onAdded={(text) => {
+                  setVersion((v) => v + 1);
+                  toast(text);
+                }}
+              />
+            ) : null}
+          </Report>
           <History link={report.link} items={report.destination_history} />
           <p class="muted small">
             {UTC_NOTE} Bot clicks are not counted unless you select Include bots. Breakdowns never
@@ -245,6 +281,7 @@ export function LinkDetail(props: { id: number }) {
       ) : !failed ? (
         <p class="muted">Loading the report…</p>
       ) : null}
+      <QrDialog link={qrFor} onClose={() => setQrFor(null)} />
     </section>
   );
 }
@@ -261,7 +298,11 @@ function BackLink() {
  * The heading and the facts of the link. The heading is one element from the first render
  * on, so focus moves to it one time on a route change, not again when the report arrives.
  */
-function LinkHeader(props: { link: LinkItem | null; canEdit: boolean }) {
+function LinkHeader(props: {
+  link: LinkItem | null;
+  canEdit: boolean;
+  onQr: (link: QrTarget) => void;
+}) {
   const { link } = props;
   if (!link) {
     return (
@@ -295,6 +336,14 @@ function LinkHeader(props: { link: LinkItem | null; canEdit: boolean }) {
       </div>
       <div class="cluster">
         <CopyButton text={link.short_url} label="Copy short link" />
+        <button
+          type="button"
+          class="button"
+          aria-haspopup="dialog"
+          onClick={() => props.onQr({ url: link.short_url, slug: link.slug })}
+        >
+          QR code
+        </button>
         {props.canEdit ? (
           <a class="button primary" href={`/admin/links/${link.id}`}>
             Edit link
@@ -320,7 +369,14 @@ function ExportLink(props: { href: string | null; what: string }) {
   );
 }
 
-function Report(props: { report: LinkStats; compare: boolean; busy: boolean; csvBase: string }) {
+function Report(props: {
+  report: LinkStats;
+  compare: boolean;
+  busy: boolean;
+  csvBase: string;
+  /** Shown after the chart: the channel links card (LinkDetail.dc.html). */
+  children?: ComponentChildren;
+}) {
   const { report: r, compare, busy } = props;
   const hours = isHours(r);
   const period = hours ? "24 hours" : `${r.days} days`;
@@ -419,6 +475,8 @@ function Report(props: { report: LinkStats; compare: boolean; busy: boolean; csv
         />
       </section>
 
+      {props.children}
+
       <div class="report-grid">
         {DIMS.map((dim) => {
           const items: BreakdownItem[] = r.breakdowns[dim].map((row) => ({
@@ -466,6 +524,236 @@ function History(props: { link: LinkItem; items: HistoryItem[] }) {
         ))}
       </ul>
       {items.length === 0 ? <p class="muted small">The destination has not changed.</p> : null}
+    </section>
+  );
+}
+
+/** "A", "A and B", or "A, B, and C". */
+function listText(items: string[]): string {
+  return new Intl.ListFormat("en-US", { style: "long", type: "conjunction" }).format(items);
+}
+
+/** "bluesky / social", "bluesky", or "None". */
+function utmPair(source: string | null, medium: string | null): string {
+  if (source && medium) return `${source} / ${medium}`;
+  return source ?? medium ?? "None";
+}
+
+/**
+ * The "Channel links" card (LinkDetail.dc.html within Phase 3): every link of the group with
+ * its clicks in the range and its share of the group's clicks, and a "Total" row. Each link
+ * has its own clicks: the main link does not add the clicks of its channel links (Q93).
+ * Editors get "Add channel" with the channels that the group does not have yet.
+ * Conversions are Phase 4.
+ */
+function ChannelLinks(props: {
+  domainId: number;
+  link: LinkItem;
+  group: GroupNumbers | null;
+  canEdit: boolean;
+  period: string;
+  withBots: boolean;
+  onQr: (link: QrTarget) => void;
+  onAdded: (text: string) => void;
+}) {
+  const { group, link, canEdit, domainId } = props;
+  // "Add channel" works on the main link of the group.
+  const mainId = group
+    ? (group.links.find((l) => l.channel === null)?.id ?? null)
+    : !link.channel
+      ? link.id
+      : null;
+  const [channels, setChannels] = useState<ChannelItem[] | null>(null);
+  const [open, setOpen] = useState(false);
+  const [picked, setPicked] = useState<string[]>([]);
+  const [problems, setProblems] = useState<Problem[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!canEdit || mainId === null) return;
+    let live = true;
+    apiFetch<{ channels: ChannelItem[] }>(`/domains/${domainId}/channels`)
+      .then((r) => {
+        if (live) setChannels(r.channels);
+      })
+      .catch(() => {
+        if (live) setChannels([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, [canEdit, mainId, domainId]);
+
+  const have = new Set((group?.links ?? []).map((l) => l.channel).filter((c) => c !== null));
+  // A deleted channel link is never made again (Q76), so its channel is not offered. The
+  // card says why, with the channel's name, or its key when the channel is gone too.
+  const deleted = group?.deleted_channels ?? [];
+  const missing = (channels ?? []).filter((c) => !have.has(c.key) && !deleted.includes(c.key));
+  const deletedNames =
+    canEdit && channels !== null
+      ? deleted.map((key) => channels.find((c) => c.key === key)?.name ?? key)
+      : [];
+  const canAdd = canEdit && mainId !== null && missing.length > 0;
+  // A link without a group gets the card only when channels can be added to it.
+  if (!group && !canAdd) return null;
+
+  const add = async () => {
+    if (picked.length === 0) {
+      setProblems([{ field: null, message: "Choose at least one channel." }]);
+      return;
+    }
+    setBusy(true);
+    setProblems([]);
+    try {
+      const res = await apiFetch<MadeLinks>(`/domains/${domainId}/links/${mainId}/channels`, {
+        body: { channels: picked },
+      });
+      const made = res.links.filter((l) => l.created).length;
+      const parts = [`Made ${made} channel ${made === 1 ? "link" : "links"}.`];
+      for (const s of res.skipped) {
+        parts.push(
+          `The ${s.channel} channel link /${s.slug} was deleted before. It is not made again.`,
+        );
+      }
+      setOpen(false);
+      setPicked([]);
+      props.onAdded(parts.join(" "));
+    } catch (error) {
+      setProblems([{ field: null, message: makeLinksMessage(error, errorMessage) }]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const total = group?.total_clicks ?? 0;
+  return (
+    <section class="card report-card" aria-labelledby="channel-links-title">
+      <div class="report-card-head">
+        <h2 id="channel-links-title">Channel links</h2>
+        {canAdd ? (
+          <button
+            type="button"
+            class="button small"
+            onClick={() => {
+              setPicked([]);
+              setProblems([]);
+              setOpen(true);
+            }}
+          >
+            Add channel
+          </button>
+        ) : null}
+      </div>
+      {group ? (
+        <>
+          <TableWrap label="Channel links of this group">
+            <table class="group-table">
+              <thead>
+                <tr>
+                  <th scope="col">Short link</th>
+                  <th scope="col">utm_source / utm_medium</th>
+                  <th scope="col" class="num">
+                    Clicks
+                  </th>
+                  <th scope="col">Share of clicks</th>
+                </tr>
+              </thead>
+              <tbody>
+                {group.links.map((l) => {
+                  const share = total > 0 ? Math.round((l.clicks / total) * 100) : 0;
+                  return (
+                    <tr key={l.id}>
+                      <td>
+                        <div class="stack-sm">
+                          {l.id === link.id ? (
+                            <span class="slug">{shortText(l.short_url)}</span>
+                          ) : (
+                            <a class="slug" href={`/admin/links/${l.id}/stats`}>
+                              {shortText(l.short_url)}
+                            </a>
+                          )}
+                          <span class="small muted">
+                            {l.channel === null ? "Main link" : (l.channel_name ?? l.channel)}
+                            {l.id === link.id ? " · this report" : ""}
+                          </span>
+                          <div>
+                            <button
+                              type="button"
+                              class="button small"
+                              aria-haspopup="dialog"
+                              onClick={() => props.onQr({ url: l.short_url, slug: l.slug })}
+                            >
+                              QR code
+                              <span class="visually-hidden"> for {shortText(l.short_url)}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <code>{utmPair(l.utm_source, l.utm_medium)}</code>
+                      </td>
+                      <td class="num">{formatNumber(l.clicks)}</td>
+                      <td>
+                        <span class="share">
+                          <span class="breakdown-track" aria-hidden="true">
+                            <span
+                              class="breakdown-bar"
+                              style={{ inlineSize: `${Math.max(share > 0 ? 1 : 0, share)}%` }}
+                            />
+                          </span>
+                          <span class="share-value">{total > 0 ? `${share}%` : "–"}</span>
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <th scope="row">Total</th>
+                  <td />
+                  <td class="num">
+                    <strong>{formatNumber(total)}</strong>
+                  </td>
+                  <td>{total > 0 ? "100%" : "–"}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </TableWrap>
+          <p class="muted small">
+            Clicks in {props.period}
+            {props.withBots ? ", with bots" : ""}. Each link counts its own clicks: the main link
+            does not include the clicks of its channel links.
+          </p>
+        </>
+      ) : (
+        <p class="muted">This link has no channel links yet.</p>
+      )}
+      {deletedNames.length > 0 ? (
+        <p class="muted small">
+          The {listText(deletedNames)} channel {deletedNames.length === 1 ? "link" : "links"} of
+          this group {deletedNames.length === 1 ? "was" : "were"} deleted. A deleted channel link is
+          not made again.
+        </p>
+      ) : null}
+      <FormDialog
+        open={open}
+        title="Add channel links"
+        submitLabel="Add links"
+        busy={busy}
+        onSubmit={add}
+        onClose={() => setOpen(false)}
+      >
+        <ErrorSummary problems={problems} />
+        <ChannelPicker
+          idPrefix="add-channel"
+          legend="Channels"
+          hint="Each channel link gets the destination of this group, the channel's utm_source and utm_medium, and the slug of the main link with the channel's ending."
+          channels={missing}
+          selected={picked}
+          onChange={setPicked}
+        />
+      </FormDialog>
     </section>
   );
 }
