@@ -21,6 +21,8 @@ import {
   linksDryRunCsv,
   linksRunReport,
   SAFETY_HASHES_PER_RUN_FREE,
+  SAFETY_HASHES_PER_RUN_PAID,
+  safetyHashesPerRun,
   safetyRuns,
 } from "../../shared/importers/csv/report";
 import { CSV_LIMITS, CsvError, decodeUtf8, readCsv } from "../../shared/importers/csv-reader";
@@ -37,7 +39,11 @@ import {
 import { numberToKeyword } from "../../shared/importers/yourls/keywords";
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { urlExpressions } from "../../shared/safe-browsing";
-import { CHECKS_SAFETY_HASHES_FREE } from "../../src/budget";
+import {
+  CHECKS_SAFETY_HASHES_FREE,
+  CHECKS_SAFETY_HASHES_PAID,
+  checksLimits,
+} from "../../src/budget";
 
 /**
  * The generic CSV importer (shared/importers/csv/, docs/plan-phase-5.md, section 3 and Task 3,
@@ -803,6 +809,43 @@ describe("the write estimate and Safe Browsing (Q149)", () => {
     });
     expect(paid.report.safety.days).toBe(1);
     expect(safetyRuns([], 40)).toEqual({ links: 0, hashes: 0, runs: 0 });
+  });
+
+  it("uses the share of a checks run for the plan values of the install (I5)", async () => {
+    expect(SAFETY_HASHES_PER_RUN_PAID).toBe(CHECKS_SAFETY_HASHES_PAID);
+    // The same rule as the checks run: an install with a write budget has the Free values.
+    for (const budget of [0, 1, 90_000]) {
+      expect(safetyHashesPerRun(budget !== 0)).toBe(
+        checksLimits({ d1WriteBudget: budget }).safety.full,
+      );
+    }
+    // 12,000 new links, 8 hashes each: more than a thousand daily runs with the Free values,
+    // one with the Paid values. Before, a Paid install showed the days of the Free values.
+    const lines = ["slug,destination"];
+    for (let i = 0; i < 12_000; i++) lines.push(`s${i},https://a${i}.example.com/p/q?x=${i}`);
+    const input = fromText(lines.join("\n"));
+    const free = await dryRun(input, settings(), ctx(), {
+      safetyHashesPerRun: safetyHashesPerRun(true),
+    });
+    expect(free.report.safety).toMatchObject({ links: 12_000, hashes: 96_000, hashesPerRun: 40 });
+    expect(free.report.safety.days).toBe(2_400);
+    const paid = await dryRun(input, settings(), ctx(), {
+      safetyHashesPerRun: safetyHashesPerRun(false),
+    });
+    expect(paid.report.safety).toEqual({
+      links: 12_000,
+      hashes: 96_000,
+      hashesPerRun: 100_000,
+      days: 1,
+    });
+    // The Paid share is a ceiling: a file with more hashes than one run takes needs two.
+    const more = lines.concat(
+      Array.from({ length: 1_000 }, (_, i) => `t${i},https://b${i}.example.com/p/q?x=${i}`),
+    );
+    const large = await dryRun(fromText(more.join("\n")), settings(), ctx(), {
+      safetyHashesPerRun: safetyHashesPerRun(false),
+    });
+    expect(large.report.safety).toMatchObject({ hashes: 104_000, days: 2 });
   });
 });
 

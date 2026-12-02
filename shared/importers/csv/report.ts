@@ -329,10 +329,30 @@ export const DEFAULT_ROWS_PER_DAY = 75_000;
  */
 export const SAFETY_HASHES_PER_RUN_FREE = 40;
 
+/**
+ * The same with the Paid plan values (`CHECKS_SAFETY_HASHES_PAID` of src/budget.ts; a test
+ * checks that both are the same): a ceiling, which only a very large file reaches.
+ */
+export const SAFETY_HASHES_PER_RUN_PAID = 100_000;
+
+/**
+ * The Safe Browsing share of one checks run for the plan values of the install, for the
+ * estimate of a dry run. `freePlanValues`: the install has a write budget (`D1_WRITE_BUDGET`
+ * is not 0), as `checksLimits()` of src/budget.ts decides it. Before, every dry run used the
+ * Free share, so 15,000 new links showed "about 1,154 days" on a Paid install, where one
+ * checks run checks them (Phase 5 review, I5).
+ */
+export function safetyHashesPerRun(freePlanValues: boolean): number {
+  return freePlanValues ? SAFETY_HASHES_PER_RUN_FREE : SAFETY_HASHES_PER_RUN_PAID;
+}
+
 export interface LinksLimits {
   /** Rows that the write budget allows in one day, for the days estimate. */
   rowsPerDay?: number;
-  /** Safe Browsing hashes of one daily checks run. 0: no share (the Paid plan values). */
+  /**
+   * Safe Browsing hashes of one daily checks run (`safetyHashesPerRun()`): the Free share by
+   * default. 0: no share, so every link is in one run.
+   */
   safetyHashesPerRun?: number;
 }
 

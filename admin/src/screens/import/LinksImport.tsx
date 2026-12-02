@@ -96,6 +96,8 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
   const resetAnswer = useRef<((typed: string | null) => void) | null>(null);
   const pauseAsked = useRef(false);
   const zones = useMemo(timeZones, []);
+  // The plan values of the install (`GET /me`): the estimates of the dry run use them.
+  const freePlan = me.freePlanValues !== false;
 
   const worker = (): ImportSession => {
     session.current ??= new ImportSession();
@@ -229,6 +231,7 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
         existing,
         hostname: domain.hostname,
         reservation: state?.yourls ?? null,
+        freePlanValues: freePlan,
       });
       // The key of the settings that this dry run used. A first dry run that finds case
       // collisions blocks the import: the owner picks for each group, and runs it again.
@@ -598,6 +601,7 @@ export function LinksImport(props: SourceProps & { kind: LinkImportKind }) {
               form={form}
               caseSensitive={domain.caseSensitive}
               safeBrowsing={me.safeBrowsing === true}
+              freePlan={freePlan}
               disabled={disabled}
               onChange={update}
             />

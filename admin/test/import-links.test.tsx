@@ -412,6 +412,38 @@ describe("Import screen: CSV and Bitly", () => {
     });
   });
 
+  it("estimates the days and the Safe Browsing checks with the plan values of the install (I5)", async () => {
+    const lines = ["slug,destination"];
+    for (let i = 0; i < 60; i++) lines.push(`p${i},https://a${i}.example.com/p/q?x=${i}`);
+    const csv = lines.join("\n");
+    const dryRunOf = async (me: Record<string, unknown>) => {
+      cleanup();
+      clearReportCache();
+      mockApi(routes({ "GET /me": () => ({ body: me }) }));
+      goTo("/admin/import");
+      render(<App />);
+      await chooseSource(/CSV file/);
+      await chooseFile("CSV file", file(csv));
+      await screen.findByText(/Columns that are read:/);
+      await submitDryRun();
+      await dryRunDone();
+      return (screen.getByRole("heading", { name: "Rows and days" }).parentElement as HTMLElement)
+        .textContent as string;
+    };
+    // The Free plan values: a write budget, and a share of 40 hashes in a daily checks run.
+    const free = await dryRunOf({ ...ME, safeBrowsing: true, freePlanValues: true });
+    expect(free).toContain("With the Free plan values");
+    expect(free).toMatch(/that takes about \d\d days with the Free plan values\./);
+    // The Paid plan values: no write budget, and one checks run for these links.
+    const paid = await dryRunOf({ ...ME, safeBrowsing: true, freePlanValues: false });
+    expect(paid).toContain("The write budget is off (the Workers Paid plan values)");
+    expect(paid).toContain("the import has no daily limit");
+    expect(paid).toContain(
+      "that takes about 1 checks run with the Paid plan values (one run a day).",
+    );
+    expect(paid).not.toContain("Free plan values");
+  });
+
   it("shows where the click count of a Bitly row goes when its custom back-half is not imported", async () => {
     mockApi(routes());
     render(<App />);
@@ -790,6 +822,7 @@ describe("the import engine for CSV and Bitly files", () => {
       now: Date.UTC(2026, 11, 2),
       hostname: "brand.example",
       reservation: null,
+      freePlanValues: true,
     });
     if (dry.type !== "linksDryRunDone") throw new Error(JSON.stringify(dry));
     const imported = await ask({ type: "import", skipTotalsRows: 0 });

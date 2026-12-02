@@ -46,6 +46,7 @@ import {
   linksRunReport,
   reasonText,
   SAFETY_NOTE,
+  safetyHashesPerRun,
 } from "../shared/importers/csv/report.ts";
 import { CsvError, decodeUtf8 } from "../shared/importers/csv-reader.ts";
 import { DayOrderConflict } from "../shared/importers/dates.ts";
@@ -540,7 +541,9 @@ export function printLinksReport(io, dry, { noDailyLimit = false } = {}) {
   );
   if (r.safety.links > 0) {
     p(
-      `If the Worker has a Safe Browsing key: ${SAFETY_NOTE} For the ${count(r.safety.links, "new link", "new links")} of this file, that takes about ${count(r.safety.days, "day", "days")} with the Free plan values.`,
+      noDailyLimit
+        ? `If the Worker has a Safe Browsing key: ${SAFETY_NOTE} For the ${count(r.safety.links, "new link", "new links")} of this file, that takes about ${count(r.safety.days, "checks run", "checks runs")} with the Paid plan values (one run a day).`
+        : `If the Worker has a Safe Browsing key: ${SAFETY_NOTE} For the ${count(r.safety.links, "new link", "new links")} of this file, that takes about ${count(r.safety.days, "day", "days")} with the Free plan values.`,
     );
   }
   if (r.blockers.length > 0) {
@@ -638,15 +641,21 @@ export async function runImport(argv, deps) {
     };
     const rowsPerDay =
       o.maxRows > 0 ? Math.min(o.maxRows, DEFAULT_ROWS_PER_DAY) : DEFAULT_ROWS_PER_DAY;
+    // The plan values of wrangler.jsonc: with no write budget (D1_WRITE_BUDGET is 0), the
+    // Safe Browsing estimate uses the share of a checks run with the Paid plan values.
+    const dryLimits = {
+      rowsPerDay,
+      safetyHashesPerRun: safetyHashesPerRun(limits.d1WriteBudget !== 0),
+    };
     let settings = settingsOf(o, clicks, bitlyHost, {});
-    let { dry, fingerprint } = await readDryRun(o, settings, context, { rowsPerDay });
+    let { dry, fingerprint } = await readDryRun(o, settings, context, dryLimits);
     if (dry.collisions.length > 0) {
       const { chosen, unused } = collisionChoices(dry.collisions, picks, o);
       for (const k of unused) io.warn(`--collisions: ${safe(k)} is not a case collision group.`);
       if (Object.keys(chosen).length > 0) {
         settings = settingsOf(o, clicks, bitlyHost, chosen);
         io.print("Reading the file again with the case collision choices.");
-        ({ dry, fingerprint } = await readDryRun(o, settings, context, { rowsPerDay }));
+        ({ dry, fingerprint } = await readDryRun(o, settings, context, dryLimits));
       }
     } else if (picks.size > 0 || o.keepFirst) {
       io.warn("The file has no case collisions, so --collisions and --keep-first change nothing.");

@@ -27,6 +27,8 @@ export function LinksDryRunResult(props: {
   form: LinksForm;
   caseSensitive: boolean;
   safeBrowsing: boolean;
+  /** The install has a write budget (the Free plan values). Else: the Paid plan values. */
+  freePlan: boolean;
   disabled: boolean;
   onChange: (patch: Partial<LinksForm>) => void;
 }) {
@@ -362,17 +364,27 @@ export function LinksDryRunResult(props: {
 
       <section class="card stack" aria-labelledby="writes-title">
         <h2 id="writes-title">Rows and days</h2>
-        <p>
-          About {count(r.writes.rows, "row", "rows")} to write. With the Free plan values, before
-          the domain has clicks, that is about{" "}
-          {count(Math.max(1, r.writes.daysOnFreePlan), "day", "days")} of the write budget (
-          {n(r.writes.rowsPerDay)} rows a day). A run that reaches the limit of a day pauses, and
-          you select Resume the next day.
-        </p>
+        {props.freePlan ? (
+          <p>
+            About {count(r.writes.rows, "row", "rows")} to write. With the Free plan values, before
+            the domain has clicks, that is about{" "}
+            {count(Math.max(1, r.writes.daysOnFreePlan), "day", "days")} of the write budget (
+            {n(r.writes.rowsPerDay)} rows a day). A run that reaches the limit of a day pauses, and
+            you select Resume the next day.
+          </p>
+        ) : (
+          <p>
+            About {count(r.writes.rows, "row", "rows")} to write. The write budget is off (the
+            Workers Paid plan values), so the import has no daily limit.
+          </p>
+        )}
         {props.safeBrowsing && r.safety.links > 0 ? (
           <p>
             {SAFETY_NOTE} For the {count(r.safety.links, "new link", "new links")} of this file,
-            that takes about {count(r.safety.days, "day", "days")} with the Free plan values.
+            that takes about{" "}
+            {props.freePlan
+              ? `${count(r.safety.days, "day", "days")} with the Free plan values.`
+              : `${count(r.safety.days, "checks run", "checks runs")} with the Paid plan values (one run a day).`}
           </p>
         ) : null}
       </section>

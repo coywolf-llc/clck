@@ -20,6 +20,7 @@ import {
   type LinksRunReport,
   linksDryRunCsv,
   linksRunReport,
+  safetyHashesPerRun,
 } from "../../../shared/importers/csv/report";
 import { CSV_LIMITS, CsvError, decodeUtf8 } from "../../../shared/importers/csv-reader";
 import { DayOrderConflict } from "../../../shared/importers/dates";
@@ -128,6 +129,11 @@ export type ToWorker =
       /** The hostname of the domain: the default short domain of a Bitly file. */
       hostname: string;
       reservation: ReservationText | null;
+      /**
+       * The install has a write budget (`freePlanValues` of `GET /me`): the Safe Browsing
+       * estimate uses the share of a checks run with the Free plan values, else the Paid one.
+       */
+      freePlanValues: boolean;
     }
   | { type: "csv" }
   | { type: "import"; skipTotalsRows: number }
@@ -334,11 +340,13 @@ export function createEngine(post: (message: FromWorker) => void) {
           // The fingerprint is the chain over the bytes of this one read, and the settings.
           let result: LinksDryRun;
           let fpSettings: unknown;
+          // The estimate of the Safe Browsing checks, with the plan values of this install.
+          const limits = { safetyHashesPerRun: safetyHashesPerRun(message.freePlanValues) };
           if (settings.kind === "csv") {
-            result = await csvDryRun(input, settings.settings, context);
+            result = await csvDryRun(input, settings.settings, context, limits);
             fpSettings = csvFingerprintSettings(settings.settings, context);
           } else {
-            result = await bitlyDryRun(input, settings.settings, context);
+            result = await bitlyDryRun(input, settings.settings, context, limits);
             fpSettings = bitlyFingerprintSettings(settings.settings, context);
           }
           const fingerprint = await fp.digest(fpSettings);

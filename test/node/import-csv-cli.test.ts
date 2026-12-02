@@ -699,6 +699,36 @@ describe("the dry run", () => {
     expect(again.text()).toContain("exists");
   });
 
+  it("estimates the Safe Browsing checks with the plan values of wrangler.jsonc (I5)", async () => {
+    const lines = ["slug,destination"];
+    for (let i = 0; i < 60; i++) lines.push(`p${i},https://a${i}.example.com/p/q?x=${i}`);
+    const args = [
+      "--file",
+      file("plan.csv", `${lines.join("\n")}\n`),
+      "--domain",
+      HOST,
+      "--format",
+      "csv",
+      "--dry-run",
+    ];
+    // The Free values (the defaults of wrangler.jsonc): a share of 40 hashes a day.
+    const free = await runCsv(args);
+    expect(free.code, free.text()).toBe(0);
+    expect(free.text()).toMatch(
+      /For the 60 new links of this file, that takes about \d\d days with the Free plan values\./,
+    );
+    // The Paid values (no write budget): one checks run, and no daily limit.
+    const paid = await runCsv(args, {
+      configPath: configWith({ D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0" }),
+    });
+    expect(paid.code, paid.text()).toBe(0);
+    expect(paid.text()).toContain(
+      "For the 60 new links of this file, that takes about 1 checks run with the Paid plan values (one run a day).",
+    );
+    expect(paid.text()).toContain("the import has no daily limit");
+    expect(paid.text()).not.toContain("Free plan values");
+  });
+
   it("prints no control, bidirectional, or zero-width character of the file", async () => {
     const path = file(
       "odd.csv",

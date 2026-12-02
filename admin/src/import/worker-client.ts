@@ -144,6 +144,7 @@ export class ImportSession {
     existing: Map<string, ExistingLink>;
     hostname: string;
     reservation: ReservationText | null;
+    freePlanValues: boolean;
   }): Promise<LinksDryRunDone> {
     const answer = await this.run(
       {
@@ -156,6 +157,7 @@ export class ImportSession {
         now: Date.now(),
         hostname: o.hostname,
         reservation: o.reservation,
+        freePlanValues: o.freePlanValues,
       },
       "linksDryRunDone",
     );
