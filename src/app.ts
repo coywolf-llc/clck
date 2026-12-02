@@ -32,6 +32,7 @@ import { notFound } from "./routes/not-found";
 import { lookupRedirect, redirectResponse } from "./routes/redirect";
 import { favicon, robotsTxt } from "./routes/reserved-files";
 import { root } from "./routes/root";
+import { wellKnown } from "./routes/well-known";
 import { yourlsApi } from "./routes/yourls";
 import { safetyKey } from "./safety/service";
 
@@ -113,14 +114,18 @@ export async function handleRequest(
     return redirect(`${path}${url.search}`, 302);
   }
 
-  // 3. Sign-in and admin: on the primary domain only.
+  // 3. The OAuth metadata (Phase 6). Every other path under `/.well-known` is the plain 404,
+  //    never the not-found behavior of the domain. An unknown host gets the plain 404 too.
+  if (reserved === ".well-known") return wellKnown(env, hostname, method);
+
+  // 4. Sign-in and admin: on the primary domain only.
   if (reserved === "login" || reserved === "admin") {
     if (isPrimary) return admin(info, reserved, rest);
     if (!(await findDomainByHostname(env.DB, hostname))) return plainNotFound();
     return redirect(primaryUrl(env, url), 302);
   }
 
-  // 7. Link redirect: the hot path. One query finds the domain and the link. A `POST` is the
+  // 8. Link redirect: the hot path. One query finds the domain and the link. A `POST` is the
   //    password form of a link (Phase 4).
   if (segment !== "" && !reserved) {
     if (method === "POST") return linkPost(info, segment, rest);
@@ -136,13 +141,13 @@ export async function handleRequest(
   const domain = await findDomainByHostname(env.DB, hostname);
   if (!domain) return plainNotFound();
 
-  // 4. REST API for this domain.
+  // 5. REST API, MCP endpoint, and OAuth token endpoints for this domain.
   if (reserved === "api") {
     requestDomain.set(request, domain);
     return apiV1.fetch(request, env, ctx);
   }
 
-  // 5. YOURLS-compatible API for this domain.
+  // 6. YOURLS-compatible API for this domain.
   if (reserved === "yourls-api.php") {
     if (rest !== "") return notFound(env.DB, domain, null);
     if (method !== "GET" && method !== "POST") return methodNotAllowed("GET, POST");
@@ -151,14 +156,14 @@ export async function handleRequest(
 
   if (!isRead(method)) return methodNotAllowed("GET, HEAD");
 
-  // 6. Root of the domain.
+  // 7. Root of the domain.
   if (segment === "") return root(env, domain, url);
 
   // Reserved files.
   if (reserved === "robots.txt" && rest === "") return robotsTxt();
   if (reserved === "favicon.ico") return favicon();
 
-  // 8. Else: the not-found behavior of the domain.
+  // 9. Else: the not-found behavior of the domain.
   return notFound(env.DB, domain, null);
 }
 
@@ -198,7 +203,7 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
     config.uniqueVisitors,
   );
   if (found.kind === "unknown_host") return plainNotFound();
-  // 8. No link: the not-found behavior of the domain.
+  // 9. No link: the not-found behavior of the domain.
   if (found.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
 
   // A link with a password: the grant in the cookie is one HMAC in memory, no query (Q104).

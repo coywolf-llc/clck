@@ -94,17 +94,18 @@ Order of checks for each request:
 
 1. `/_health` → `200` with body `ok`, on every host, before the host check. No database read.
 2. `/admin/assets/*` → static assets.
-   - Only this folder is served without the Worker. The build puts a Web Worker file in `/admin/workers/` instead, and the Worker serves it on `PRIMARY_DOMAIN` (step 3) with `Content-Security-Policy: default-src 'none'` and `X-Content-Type-Options: nosniff`. A worker takes its CSP from the response of its own file, not from the page. The import worker reads the raw dump, so it may load nothing and send nothing.
-3. `/login`, `/admin`, `/admin/*`:
+   - Only this folder is served without the Worker. The build puts a Web Worker file in `/admin/workers/` instead, and the Worker serves it on `PRIMARY_DOMAIN` (step 4) with `Content-Security-Policy: default-src 'none'` and `X-Content-Type-Options: nosniff`. A worker takes its CSP from the response of its own file, not from the page. The import worker reads the raw dump, so it may load nothing and send nothing.
+3. `/.well-known/*` → the OAuth metadata of section 11. Every other path under it is `404`, never the not-found behavior of the domain.
+4. `/login`, `/admin`, `/admin/*`:
    - On `PRIMARY_DOMAIN`: the admin interface and the admin API (`/admin/api/*`).
    - On other domains: `302` to the same path on `PRIMARY_DOMAIN`.
-4. `/api/*` → REST API for this domain.
-5. `/yourls-api.php` → YOURLS-compatible API for this domain.
-6. `/` → the domain's root setting (section 7).
-7. `/<slug>` and `/<slug>/<rest>` → link redirect (section 8), also with `~` after the slug (`/<slug>~`, the preview page). `GET` and `HEAD` only, except a `POST` that answers the password form of a link with a password; other methods and other links get `405`.
-8. Else → the domain's not-found behavior.
+5. `/api/*` → REST API for this domain (`/api/v1`), the MCP endpoint of this domain (`/api/mcp`), and on `PRIMARY_DOMAIN` the OAuth token endpoints (`/api/oauth/*`).
+6. `/yourls-api.php` → YOURLS-compatible API for this domain.
+7. `/` → the domain's root setting (section 7).
+8. `/<slug>` and `/<slug>/<rest>` → link redirect (section 8), also with `~` after the slug (`/<slug>~`, the preview page). `GET` and `HEAD` only, except a `POST` that answers the password form of a link with a password; other methods and other links get `405`.
+9. Else → the domain's not-found behavior.
 
-**Reserved paths** (compare without case): `/`, `/login`, `/admin`, `/api`, `/yourls-api.php`, `/_health`. Also reserve `/robots.txt` and `/favicon.ico`. These are never slugs. Check this in the UI, the API, and the importers.
+**Reserved paths** (compare without case): `/`, `/login`, `/admin`, `/api`, `/yourls-api.php`, `/_health`, `/.well-known`. Also reserve `/robots.txt` and `/favicon.ico`. These are never slugs. Check this in the UI, the API, and the importers.
 
 - A request for a reserved path in another case (for example `/Admin`) gets a `302` to the lowercase path.
 - `/robots.txt` allows all, but disallows `/admin`, `/login`, `/api`, and `/yourls-api.php`.

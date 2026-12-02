@@ -11,6 +11,9 @@ export const RESERVED_SEGMENTS = [
   "_health",
   "robots.txt",
   "favicon.ico",
+  // Phase 6 (Q151): the OAuth metadata. The OAuth paths are under /api and /admin, and the
+  // MCP endpoint is /api/mcp, so no other segment is reserved for them.
+  ".well-known",
 ] as const;
 
 /** The reserved paths as users see them, for help text in the admin. */
@@ -23,6 +26,7 @@ export const RESERVED_PATHS = [
   "/_health",
   "/robots.txt",
   "/favicon.ico",
+  "/.well-known",
 ] as const;
 
 /** The canonical (lowercase) reserved segment that matches, or undefined. */

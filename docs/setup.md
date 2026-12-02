@@ -383,6 +383,7 @@ These paths are used by the app on every domain. You cannot use them as slugs.
 | `/_health` | Health check. It returns `200`. |
 | `/robots.txt` | Tells search engines not to crawl `/admin`, `/login`, `/api`, and `/yourls-api.php` |
 | `/favicon.ico` | Returns `404` |
+| `/.well-known/*` | For the metadata of apps that connect with OAuth. Every other path under it returns `404`. |
 
 The admin and the sign-in page work only on the primary domain. On other domains, `/login` and `/admin` redirect to the same path on the primary domain.
 
@@ -1910,6 +1911,23 @@ A link that is made while the update runs can be missing from the order **Clicks
 The update to link rules and checks applies six migrations (`0011` to `0016`) before the deploy. They add columns to `links`, `clicks`, `domains`, and `write_usage`, and the tables `fathom_daily`, `bio_pages`, and `bio_items`. No row of `links` or `clicks` is rewritten: each new column has NULL or `0`, also on a link that the old Worker makes while the update runs. Three partial indexes read every link one time. The update also adds `LINK_HEALTH` (`on`) to `vars` in `wrangler.jsonc`. A missing value is `on`. A later update adds `0017`: one column on `bio_items`, with NULL on every row.
 
 The update to Bitly and CSV import, PDF reports, and the MCP script applies one migration, `0018_import_kind.sql`, before the deploy. It adds one column to `links` (`import_kind`) with NULL on every row, so no row of `links` is rewritten, also on a link that the old Worker makes while the update runs. It adds no variable, no secret, and no Cron Trigger, and `npm install` adds no package that the Worker or the admin uses. After it, read [Checks after the update with Bitly and CSV import, PDF reports, and MCP](#checks-after-the-update-with-bitly-and-csv-import-pdf-reports-and-mcp).
+
+The update to apps (OAuth) and the hosted MCP endpoint makes `/.well-known` a reserved path. A link with the slug `.well-known` stops working after it. So the update checks for such a link first, and stops before the new Worker is sent. Before you update, run this check with the setup token in `CLOUDFLARE_API_TOKEN`. It only reads:
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT d.hostname, l.slug FROM links l JOIN domains d ON d.id = l.domain_id WHERE lower(l.slug) = '.well-known' AND l.deleted_at IS NULL"
+```
+
+- No row: update.
+- A row: the slug of a link cannot change. In the admin, delete that link. If you still need it, make a new link with another slug. Then update. A deleted link keeps its slug taken, and does not stop the update.
+
+If you update without the check and such a link exists, `npm run deploy` stops at the migration `0019_reserved_check.sql`. Wrangler prints this error (seen on a local database; the text around the name can differ on Cloudflare's servers):
+
+```text
+✘ [ERROR] CHECK constraint failed: a_link_uses_the_reserved_path_well_known_see_docs_setup_md: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_CHECK)
+```
+
+The new Worker was not sent, and the old Worker goes on with every link. The failed migration changed nothing. Delete the link as above, and run `npm run deploy` again.
 
 **Each version has a mark.** `npm run deploy` gives each new version of the Worker a tag with the number of its last migration, for example `clck-schema-0018`. `npm run cf -- versions list` shows it. A rollback reads it: see [Roll back](#roll-back).
 

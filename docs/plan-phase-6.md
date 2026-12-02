@@ -1142,3 +1142,21 @@ The Phase 5 review changed the core that this phase reuses. Task 9 reads the cor
 4. `create_link` over MCP has no `external_key` (S4); each call makes new links. The hosted endpoint keeps that.
 
 Other Phase 5 fixes that the endpoint inherits from the core: a text is cut at 2,048 characters, and `truncated_fields` lists what was cut. The 256 KB result limit is measured on the escaped JSON. A `list_links` page is never cut; when it does not fit, the answer is `result_too_large` with the largest `limit` that fits. Keys are cut at 200 characters, and only the script or the endpoint sets `truncated`. `create_link` has no `external_key`.
+
+## Build notes
+
+Facts that the build found, for the later tasks. Each task adds its own part.
+
+### Task 1
+
+- **Migration numbers.** The last migration on `phase-6` at `8040c5a` is `0018_import_kind.sql`. So the Phase 6 files are `0019_reserved_check.sql` and `0020_oauth.sql`, as section 1 says.
+- **The check migration on the local D1** (Wrangler 4.170.0, `wrangler d1 migrations apply DB --local` with a live link `.Well-Known`): the command ends with exit code 1, so `npm run deploy` stops before `wrangler deploy`. Wrangler prints `✘ [ERROR] CHECK constraint failed: a_link_uses_the_reserved_path_well_known_see_docs_setup_md: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_CHECK)`. The failed file is rolled back: no `phase6_reserved_check` table is left, and the file is not in `d1_migrations`. A second run fails the same way. After a soft delete of the link, the next run applies it. `applyD1Migrations()` of the test pool runs a file as one `batch()`, which is rolled back the same way, so `test/worker/migrations.test.ts` checks all of this.
+- **The Phase 5 MCP core** is the folder `shared/mcp/`, six files with no runtime API:
+  - `api.ts`: `ApiRequest` (`GET`, `POST`, `PATCH` only), `ApiAnswer`, `ApiClient`, `ApiFailure`, `LimitAnswer`, `CallLimiter` (`take()`), `CallLimits`, `DEFAULT_LIMITS`, `LIMIT_RANGES`, `CallCount`, `parseCallCount`, `CallRefusal`, `takeCall`.
+  - `check.ts`: `JsonSchema`, `assertKnownKeywords`, `isObject`, `checkValue` (the argument checker).
+  - `lines.ts`: the stdio line reader and `encodeMessage` (the script's transport; the endpoint does not need it).
+  - `protocol.ts`: `MODERN_VERSIONS` (`2026-07-28`), `LEGACY_VERSIONS` (`2025-11-25`, `2025-06-18`), `SERVED_VERSIONS`, the JSON-RPC codes, `CACHE_TTL_MS`, `SERVER_INFO`, `INSTRUCTIONS`, `Message`, `SessionOptions`, `Session`, `errorMessage`, `parseErrorMessage`, `parseMessage`, `createSession`. The legacy form is kept inside one `Session` (`legacy` is set by `initialize`): Task 9 adds the per-request option of "Inputs from the Phase 5 review", item 1.
+  - `text.ts`: the escape (`escapeJsonText`, `hasHidden`), the cuts (`cutText`, `TEXT_FIELD_MAX` 2,048, `KEY_MAX` 200, `RESULT_MAX_BYTES` 256 KB, `MESSAGE_MAX` 500), `project`, `shapeResult`, `cleanMessage`.
+  - `tools.ts`: `ToolSwitches`, `ToolListing`, `ToolResult`, `UnknownToolError`, `DATA_NOTE`, `LIST_MAX` 50, `SEARCH_MAX` 20, `UPDATE_FIELDS` (`title`, `note`, `tags`), `TOOL_NAMES`, `redact`, `ToolHostOptions` (`api`, `limiter`, `switches`, `secrets`), `ToolHost`, `createToolHost`. A tool sends an `ApiRequest` through the injected `ApiClient`. So the endpoint can give a client that calls the services in the Worker, and a `CallLimiter` that is the limit of section 3.
+- **What changed since `45024c6`** (32 commits): Phase 5 Tasks 10 to 12 (the MCP script and `shared/mcp/`, the docs), the merge of `phase-4` with its two review rounds (`0016_password_caps.sql`, `0017_bio_url_checks.sql`, the password share of the budget, Safe Browsing validity, the import-graph test of `src/routes/`), the Phase 5 review fixes of rounds A and B, and the merge of the YOURLS read fix (`1f915c9`). `scripts/mcp.mjs` is committed. Nothing in it changes a decision of this plan.
+- **Spec numbering.** Edit S4 makes `/.well-known/*` step 3 of spec section 5, so the old steps 3 to 8 are 4 to 9 there and in the comments of `src/app.ts`. This plan keeps its own names ("Step 2b", "Step 3: admin", "Step 4: `/api/*`").

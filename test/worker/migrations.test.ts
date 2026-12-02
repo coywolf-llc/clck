@@ -1044,3 +1044,96 @@ describe("migrations over a database with data", () => {
     ]);
   });
 });
+
+describe("the check before the Phase 6 migration (0019_reserved_check.sql, Q152)", () => {
+  const CHECK = "0019_reserved_check.sql";
+  const NAME = "a_link_uses_the_reserved_path_well_known_see_docs_setup_md";
+  const index = migrations.findIndex((m) => m.name === CHECK);
+  const before = migrations.slice(0, index);
+  const check = migrations[index] as Migration;
+
+  afterEach(async () => {
+    await applyD1Migrations(env.DB, migrations);
+    await resetDb();
+  });
+
+  /** The database of an install before the update, with one link of the given slug. */
+  async function installWith(slug: string, deletedAt: number | null): Promise<void> {
+    await dropEveryTable();
+    await applyD1Migrations(env.DB, before);
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO domains (id, hostname, case_sensitive, created_at) VALUES (1, 'a.example', 1, 0)",
+      ),
+      env.DB.prepare(
+        `INSERT INTO links (id, domain_id, slug, destination, status_code, created_at, updated_at,
+           deleted_at)
+         VALUES (1, 1, ?, 'https://example.com/', 301, 0, 0, ?)`,
+      ).bind(slug, deletedAt),
+      env.DB.prepare(
+        `INSERT INTO links (id, domain_id, slug, destination, status_code, created_at, updated_at)
+         VALUES (2, 1, 'well-known', 'https://example.com/2', 301, 0, 0)`,
+      ),
+    ]);
+  }
+
+  const leftTables = async () =>
+    (
+      await env.DB.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'phase6%'").all<{
+        name: string;
+      }>()
+    ).results.map((r) => r.name);
+
+  const applied = async () =>
+    (
+      await env.DB.prepare("SELECT name FROM d1_migrations ORDER BY id").all<{ name: string }>()
+    ).results.map((r) => r.name);
+
+  it("is the migration after 0018", () => {
+    expect(migrations[index - 1]?.name).toBe("0018_import_kind.sql");
+  });
+
+  it("stops while a live link has the slug in any case, and leaves no table", async () => {
+    for (const slug of [".Well-Known", ".well-known", ".WELL-KNOWN"]) {
+      await installWith(slug, null);
+      // Two runs: the second finds no table of the first, and fails the same way.
+      for (let run = 0; run < 2; run++) {
+        await expect(applyD1Migrations(env.DB, [check]), slug).rejects.toThrow(
+          `CHECK constraint failed: ${NAME}`,
+        );
+        expect(await leftTables(), slug).toEqual([]);
+        expect(await applied(), slug).not.toContain(CHECK);
+      }
+      // The later migrations do not run: the deploy stops at the check.
+      expect(await applied()).toEqual(before.map((m) => m.name));
+      // The links are still there, unchanged.
+      const links = await env.DB.prepare("SELECT id, slug FROM links ORDER BY id").all();
+      expect(links.results, slug).toEqual([
+        { id: 1, slug },
+        { id: 2, slug: "well-known" },
+      ]);
+      // After the owner deletes the link (a soft delete keeps the slug), the update goes on.
+      await env.DB.prepare("UPDATE links SET deleted_at = 1 WHERE id = 1").run();
+      await applyD1Migrations(env.DB, migrations);
+      expect(await applied()).toEqual(migrations.map((m) => m.name));
+      expect(await leftTables()).toEqual([]);
+    }
+  });
+
+  it("does not stop for a deleted link with the slug", async () => {
+    await installWith(".well-known", 5);
+    await applyD1Migrations(env.DB, migrations);
+    expect(await applied()).toEqual(migrations.map((m) => m.name));
+    expect(await leftTables()).toEqual([]);
+    expect((await env.DB.prepare("SELECT count(*) AS n FROM links").first<number>("n")) ?? 0).toBe(
+      2,
+    );
+  });
+
+  it("works on a database where a run left its table", async () => {
+    await installWith("other", null);
+    await env.DB.prepare("CREATE TABLE phase6_reserved_check (slug TEXT)").run();
+    await applyD1Migrations(env.DB, [check]);
+    expect(await leftTables()).toEqual([]);
+  });
+});
