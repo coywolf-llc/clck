@@ -111,8 +111,8 @@ export function refusalOf(
   limits: CallLimits | null,
 ): Omit<RefusedCall, "ok" | "grant"> | null {
   const now = needs.now;
+  if (!g) return { refusal: "invalid_token" };
   if (
-    !g ||
     g.oauth_on !== 1 ||
     (g.current_ok !== 1 && g.previous_ok !== 1) ||
     g.expires_at <= now ||
