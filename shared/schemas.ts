@@ -1,4 +1,5 @@
 import * as v from "valibot";
+import { CHANNELS_MAX } from "./channels.ts";
 import { DESTINATION_MAX, NOTE_MAX, TITLE_MAX } from "./link-rules.ts";
 
 /** Request schemas shared by the Worker and the admin interface. */
@@ -52,6 +53,43 @@ export const LinkPatchSchema = v.partial(v.omit(LinkCreateSchema, ["slug", "exte
 
 export type LinkCreateInput = v.InferOutput<typeof LinkCreateSchema>;
 export type LinkPatchInput = v.InferOutput<typeof LinkPatchSchema>;
+
+/**
+ * A channel of a domain (Q71). The values are checked by `checkChannel()` in
+ * shared/channels.ts: these schemas only check the types, and keep long texts out.
+ */
+const shortText = v.pipe(v.string(), v.maxLength(500));
+
+export const ChannelCreateSchema = v.object({
+  key: shortText,
+  name: shortText,
+  source: shortText,
+  medium: v.optional(v.nullable(shortText)),
+  suffix: shortText,
+  position: v.optional(v.nullable(v.number())),
+});
+
+/** A change to a channel. The key cannot change. */
+export const ChannelPatchSchema = v.partial(v.omit(ChannelCreateSchema, ["key"]));
+
+/**
+ * A UTM template of a domain. The values are checked by `checkTemplate()` in
+ * shared/templates.ts. `channels` lists channel keys. Only keys of channels that exist are
+ * kept.
+ */
+export const TemplateCreateSchema = v.object({
+  name: shortText,
+  utm: v.optional(v.nullable(UtmSchema)),
+  channels: v.optional(v.nullable(v.pipe(v.array(v.string()), v.maxLength(CHANNELS_MAX)))),
+});
+
+/** A change to a template. Only the fields in the request change. */
+export const TemplatePatchSchema = v.partial(TemplateCreateSchema);
+
+export type ChannelCreateInput = v.InferOutput<typeof ChannelCreateSchema>;
+export type ChannelPatchInput = v.InferOutput<typeof ChannelPatchSchema>;
+export type TemplateCreateInput = v.InferOutput<typeof TemplateCreateSchema>;
+export type TemplatePatchInput = v.InferOutput<typeof TemplatePatchSchema>;
 
 /** A short message for the first problem in a valibot result. */
 export function firstIssue(issues: [v.BaseIssue<unknown>, ...v.BaseIssue<unknown>[]]): {

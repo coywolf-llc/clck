@@ -401,8 +401,8 @@ The owner can give other people access to the admin. Each user has a role on eac
 
 | Role | What the user can do on the domain |
 |---|---|
-| Viewer | See the links, the reports, and the CSV exports. |
-| Editor | Also make, change, and delete links. |
+| Viewer | See the links, the reports, the CSV exports, and the UTM templates and channels. |
+| Editor | Also make, change, and delete links, UTM templates, and channels. |
 | No access | Nothing. The domain does not show for the user. A new domain has no members. |
 
 Only the owner manages domains, API tokens, domain settings, users and invites, imports, and the **Cloudflare** screen. Every user manages their own passkeys, password, recovery codes, and sessions in **Account**. There is one owner. An invite cannot make another owner.
@@ -496,14 +496,45 @@ These changes need you to type the name first (or `--confirm <NAME>` without a t
 
 Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 
+## UTM templates and channels
+
+Each domain has its own UTM templates and channels. Editors of the domain and the owner change them. Viewers can read them.
+
+A **channel** is a place where you share a link, for example Bluesky. It has:
+
+| Field | Rule |
+|---|---|
+| Key | 1 to 30 lowercase letters, digits, and hyphens (`-`), not at the start or the end. It never changes. EmDash uses it in its keys, so choose it with care. |
+| Name | What the admin shows, for example `Bluesky`. At most 80 characters. |
+| `utm_source` | Required. Made lowercase. |
+| `utm_medium` | Optional. Made lowercase. |
+| Slug ending | 1 to 10 lowercase letters and digits. A channel link gets the slug `<main slug>-<ending>`, for example `emdash-review-bs`. |
+
+The key and the slug ending are unique on the domain. A new domain has no channels. CLCK can add six suggested channels at once: Bluesky (`bluesky / social`, `bs`), Mastodon (`mastodon / social`, `ma`), Newsletter (`newsletter / email`, `nl`), LinkedIn (`linkedin / social`, `li`), Threads (`threads / social`, `th`), and Print / QR (`print / qr`, `qr`).
+
+A **UTM template** has a name (unique on the domain, without case), the five UTM values, custom parameters, and a list of channels. All values are made lowercase. Type `{slug}` in a value to use the slug of the link. For example, `utm_campaign` = `{slug}` gives the link `emdash-review` the campaign `emdash-review`. Its channel links get the same value. `{slug}` is the only text in braces that a value can have.
+
+How a link gets its UTM values:
+
+- The template's values are copied when the link is made. A later change of the template, or of a channel, changes no link that exists. Deleting a template or a channel changes no link either.
+- UTM values that you type for the link win over the template's values, field by field.
+- A channel link gets the channel's `utm_source`, and its `utm_medium` when the channel has one. These win over the template and over the values that you typed.
+- The channel list of a template only selects channels in the admin form. An API request makes channel links only for the channels that it names.
+
+A domain can have at most 20 channels and 50 templates. When you delete a channel, the templates stop listing it.
+
+The REST API lists the templates and channels of a domain at `GET https://<domain>/api/v1/utm-templates`. The token needs the `links:read` scope.
+
 ## Connect EmDash (Coywolf Pack)
 
 1. In the admin, go to **Domains and API** and select **Settings** for the domain.
-2. In **API tokens**, type a name, select the scopes `links:write` and `stats:read`, and select **Create token**. Copy the token. You cannot see it again.
+2. In **API tokens**, type a name, select the scopes `links:read`, `links:write`, and `stats:read`, and select **Create token**. Copy the token. You cannot see it again.
 3. In EmDash, open the Coywolf Pack settings.
 4. Set the API base URL to `https://<domain>/api/v1`.
 5. Paste the token.
 6. Add the domain as an allowed network host for the plugin.
+
+The `links:read` scope lets the plugin read the links, and the UTM templates and channels of the domain (`GET /api/v1/utm-templates`). The `links:write` scope lets it make and change links.
 
 The `stats:read` scope lets the plugin read click numbers:
 

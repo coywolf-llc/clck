@@ -58,6 +58,46 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       },
     },
   };
+  const channel = {
+    type: "object",
+    description:
+      "A channel of the domain, for example Bluesky. A channel link gets its utm_source and utm_medium, and the slug <main slug>-<suffix>.",
+    properties: {
+      key: {
+        type: "string",
+        description:
+          "a-z, 0-9, and -. It never changes. A channel link's external_key ends in :<key>.",
+      },
+      name: { type: "string" },
+      source: { type: "string", description: "utm_source, lowercase" },
+      medium: { type: ["string", "null"], description: "utm_medium, lowercase" },
+      suffix: { type: "string", description: "The slug ending of a channel link" },
+      position: { type: "integer", description: "The order in lists" },
+      created_at: { type: "string", format: "date-time" },
+    },
+  };
+  const template = {
+    type: "object",
+    description:
+      "A UTM template of the domain. Its values are copied into a link when the link is made. A later change of the template changes no link.",
+    properties: {
+      id: { type: "integer" },
+      name: { type: "string" },
+      utm: {
+        ...utm,
+        description:
+          "Lowercase values. {slug} in a value becomes the slug of the main link. Values in the utm of a request win over the template, field by field.",
+      },
+      channels: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Keys of channels that the admin form selects for this template. A request makes channel links only for the channels that it names.",
+      },
+      created_at: { type: "string", format: "date-time" },
+      updated_at: { type: "string", format: "date-time" },
+    },
+  };
   const error = {
     type: "object",
     properties: {
@@ -203,6 +243,8 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         Totals: totals,
         Report: report,
         LinkReport: linkReport,
+        Channel: channel,
+        Template: template,
       },
     },
     security: [{ bearer: [] }],
@@ -312,6 +354,32 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
               description: "The report",
               content: {
                 "application/json": { schema: { $ref: "#/components/schemas/Report" } },
+              },
+            },
+            ...errors,
+          },
+        },
+      },
+      "/utm-templates": {
+        get: {
+          summary: "The UTM templates and the channels of the domain",
+          description: "Scope: links:read",
+          responses: {
+            "200": {
+              description: "Every template and every channel",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      templates: {
+                        type: "array",
+                        items: { $ref: "#/components/schemas/Template" },
+                      },
+                      channels: { type: "array", items: { $ref: "#/components/schemas/Channel" } },
+                    },
+                  },
+                },
               },
             },
             ...errors,

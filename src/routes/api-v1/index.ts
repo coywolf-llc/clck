@@ -13,6 +13,7 @@ import {
   searchLinks,
   toView,
 } from "../../links/service";
+import { templatesAndChannels } from "../../links/templates";
 import { errorResponse, jsonBody } from "../admin-api/index";
 import { openApiDocument } from "./openapi";
 import { statsRoutes } from "./stats";
@@ -106,6 +107,11 @@ export function createApiV1(): Hono<ApiEnv> {
   app.delete("/links/:id", requireScope("links:write"), async (c) => {
     await removeLink(c.env.DB, c.get("domain").id, linkId(c.req.param("id")));
     return new Response(null, { status: 204 });
+  });
+
+  // The UTM templates and the channels of this domain (Q80: links:read only).
+  app.get("/utm-templates", requireScope("links:read"), async (c) => {
+    return json(await templatesAndChannels(c.env.DB, c.get("domain").id));
   });
 
   statsRoutes(app, requireScope, linkId);

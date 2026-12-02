@@ -150,6 +150,93 @@ describe("REST API", () => {
     expect(Object.keys(doc.paths["/links/{id}/stats"] ?? {})).toEqual(["get"]);
     expect(Object.keys(doc.paths["/stats"] ?? {})).toEqual(["get"]);
     expect(JSON.stringify(doc.paths["/stats"])).toContain("stats:read");
+    expect(Object.keys(doc.paths["/utm-templates"] ?? {})).toEqual(["get"]);
+    expect(JSON.stringify(doc.paths["/utm-templates"])).toContain("Scope: links:read");
+  });
+
+  describe("GET /utm-templates", () => {
+    beforeEach(async () => {
+      const now = Date.now();
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO channels (domain_id, key, name, source, medium, suffix, position, created_at)
+           VALUES (?, 'bluesky', 'Bluesky', 'bluesky', 'social', 'bs', 0, ?)`,
+        ).bind(aId, now),
+        env.DB.prepare(
+          `INSERT INTO utm_templates (domain_id, name, source, campaign, extra, channels,
+             created_at, updated_at)
+           VALUES (?, 'Article launch', 'emdash', '{slug}', '{"promo":"x"}',
+             '["bluesky","gone"]', ?, ?)`,
+        ).bind(aId, now, now),
+        env.DB.prepare(
+          `INSERT INTO utm_templates (domain_id, name, created_at, updated_at)
+           VALUES (?, 'Only B', ?, ?)`,
+        ).bind(bId, now, now),
+      ]);
+    });
+
+    it("lists the templates and the channels of the token's domain with links:read (Q80)", async () => {
+      const tok = await token(aId, ["links:read"]);
+      const res = await call(A, "/utm-templates", tok);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        templates: { name: string; utm: unknown; channels: string[] }[];
+        channels: { key: string }[];
+      };
+      expect(body.templates).toHaveLength(1);
+      expect(body.templates[0]).toMatchObject({
+        name: "Article launch",
+        utm: {
+          source: "emdash",
+          medium: null,
+          campaign: "{slug}",
+          term: null,
+          content: null,
+          extra: { promo: "x" },
+        },
+        // A key whose channel is gone is dropped.
+        channels: ["bluesky"],
+      });
+      expect(body.channels).toEqual([
+        {
+          key: "bluesky",
+          name: "Bluesky",
+          source: "bluesky",
+          medium: "social",
+          suffix: "bs",
+          position: 0,
+          created_at: expect.any(String),
+        },
+      ]);
+    });
+
+    it("gives 403 to a token of another domain (spec section 17)", async () => {
+      const tokA = await token(aId, ["links:read", "links:write", "stats:read"]);
+      const res = await call(B, "/utm-templates", tokA);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: { code: "wrong_domain" } });
+      // Domain B's own token sees only domain B.
+      const tokB = await token(bId, ["links:read"]);
+      const own = (await (await call(B, "/utm-templates", tokB)).json()) as {
+        templates: { name: string }[];
+        channels: unknown[];
+      };
+      expect(own.templates.map((t) => t.name)).toEqual(["Only B"]);
+      expect(own.channels).toEqual([]);
+    });
+
+    it("gives 403 to a token with only stats:read or only links:write, and 401 without a token", async () => {
+      for (const scopes of [
+        ["stats:read"],
+        ["links:write"],
+        ["links:write", "stats:read"],
+      ] as Scope[][]) {
+        const res = await call(A, "/utm-templates", await token(aId, scopes));
+        expect(res.status, scopes.join(" ")).toBe(403);
+        expect(await res.json()).toMatchObject({ error: { code: "missing_scope" } });
+      }
+      expect((await call(A, "/utm-templates", null)).status).toBe(401);
+    });
   });
 
   it("answers 400 for a body that is not JSON", async () => {

@@ -9,6 +9,7 @@ import { createAdminApi } from "./index";
 import { manageRoutes } from "./manage";
 import { reportRoutes } from "./reports";
 import { setupRoutes } from "./setup";
+import { templateRoutes } from "./templates";
 import { userRoutes } from "./users";
 
 /** The admin API with all of its routes. */
@@ -27,3 +28,5 @@ cloudflareRoutes(adminApi);
 userRoutes(adminApi);
 // After manageRoutes(): the import routes are under /domains/:domainId.
 importRoutes(adminApi);
+// After manageRoutes(): UTM templates and channels are under /domains/:domainId.
+templateRoutes(adminApi);
