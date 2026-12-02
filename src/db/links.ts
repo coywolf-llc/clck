@@ -536,8 +536,15 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
   if (f.channels === "fold") where.push("channel IS NULL");
   if (f.channels === "only") where.push("channel IS NOT NULL");
   if (f.tag) {
+    // One search of the primary key of `link_tags` (`link_id`, `tag`) for each link that the
+    // list reaches. `id IN (SELECT link_id … WHERE tag = ?)` with the domain of the outer
+    // link is a correlated list: SQLite builds it again for each link, from the index on
+    // (`domain_id`, `tag`), so it read every row of the tag once for each link: 6.4 million
+    // rows for one page on a domain with 5,000 links and 2,500 links with the tag. The `+`
+    // keeps SQLite off that index.
     where.push(
-      "id IN (SELECT link_id FROM link_tags WHERE domain_id = links.domain_id AND tag = ?)",
+      `EXISTS (SELECT 1 FROM link_tags lt
+               WHERE lt.link_id = links.id AND lt.tag = ? AND +lt.domain_id = links.domain_id)`,
     );
     params.push(f.tag);
   }
