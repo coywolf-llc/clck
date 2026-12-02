@@ -228,17 +228,89 @@ describe("report view of a link", () => {
   });
 
   it("sets the document title while it is open, and puts the old one back after it", async () => {
+    // The view of the test before puts its old title back a moment after it is gone.
+    await new Promise((done) => setTimeout(done, 20));
+    // A title that no screen sets, so only the restore of the view can bring it back.
+    document.title = "Before – CLCK";
     goTo(`/admin/links/7/report?${RANGE}`);
-    mockApi({ ...linkRoutes(), "GET /domains/1/links/7/stats": () => ({ body: linkReport() }) });
+    mockApi(linkRoutes());
     render(<App />);
     await screen.findByRole("heading", { level: 2, name: "Totals" });
     await waitFor(() =>
       expect(document.title).toBe(`CLCK report: links.example.com/spring, ${day(-6)} to ${day(0)}`),
     );
-    // Back to link analytics: the view goes away.
-    fireEvent.click(screen.getByRole("link", { name: "Back to link analytics" }));
-    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
-    await waitFor(() => expect(document.title).toBe("Link report – CLCK"));
+    // The view goes away, and no other page heading comes after it.
+    cleanup();
+    await waitFor(() => expect(document.title).toBe("Before – CLCK"));
+  });
+
+  it("keeps the focus on Show this range while the new report loads, then moves it to the heading and says the range (F1)", async () => {
+    goTo(`/admin/links/7/report?${RANGE}`);
+    const other = `from=${day(-20)}&to=${day(-10)}`;
+    let release: (() => void) | undefined;
+    const held = new Promise<void>((ok) => {
+      release = ok;
+    });
+    mockApi({
+      ...linkRoutes(),
+      [`GET /domains/1/links/7/stats?${other}`]: async () => {
+        await held;
+        return { body: linkReport({ from: day(-20), to: day(-10), days: 11 }) };
+      },
+    });
+    render(<App />);
+    await screen.findByRole("heading", { level: 2, name: "Totals" });
+    // One live region for the range, outside the printed part, and empty at first.
+    const status = document.querySelector(".report-toolbar [role=status]") as HTMLElement;
+    expect(status).toBeTruthy();
+    expect(doc().contains(status)).toBe(false);
+    expect(status.textContent).toBe("");
+    const from = screen.getByLabelText("From (UTC)") as HTMLInputElement;
+    fireEvent.input(from, { target: { value: day(-20) } });
+    fireEvent.input(screen.getByLabelText("To (UTC)"), { target: { value: day(-10) } });
+    const button = screen.getByRole("button", { name: "Show this range" });
+    button.focus();
+    fireEvent.click(button);
+    await screen.findByText("Loading the report…", { selector: "article p" });
+    expect(location.search).toBe(`?${other}`);
+    // The toolbar is the same one: the button is on the page and has the focus.
+    expect(button.isConnected).toBe(true);
+    expect(document.activeElement).toBe(button);
+    expect(screen.getByLabelText("From (UTC)")).toBe(from);
+    await waitFor(() => expect(status.textContent).toBe("Loading the report…"));
+    release?.();
+    await screen.findByRole("heading", { level: 2, name: "Totals" });
+    const h1 = screen.getByRole("heading", { level: 1 });
+    await waitFor(() => expect(document.activeElement).toBe(h1));
+    expect(h1.id).toBe("page-title");
+    expect(status.textContent).toBe("The report of Nov 11, 2026 to Nov 21, 2026 is shown.");
+    expect(document.querySelectorAll(".report-toolbar [role=status]")).toHaveLength(1);
+  });
+
+  it("the fields of the toolbar follow the range of the address (F1)", async () => {
+    goTo(`/admin/links/7/report?${RANGE}`);
+    const other = `from=${day(-20)}&to=${day(-10)}&bots=1`;
+    mockApi({
+      ...linkRoutes(),
+      [`GET /domains/1/links/7/stats?${other}`]: () => ({
+        body: linkReport({ from: day(-20), to: day(-10), days: 11, bots_included: true }),
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("heading", { level: 2, name: "Totals" });
+    const from = screen.getByLabelText("From (UTC)") as HTMLInputElement;
+    expect(from.value).toBe(day(-6));
+    // A change of the address that is not from the form, as back and forward are.
+    window.history.pushState({}, "", `/admin/links/7/report?${other}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await waitFor(() => expect(from.value).toBe(day(-20)));
+    expect((screen.getByLabelText("To (UTC)") as HTMLInputElement).value).toBe(day(-10));
+    expect((screen.getByLabelText("Include bots") as HTMLInputElement).checked).toBe(true);
+    await waitFor(() =>
+      expect(document.querySelector(".report-toolbar [role=status]")?.textContent).toBe(
+        "The report of Nov 11, 2026 to Nov 21, 2026 is shown, with bot clicks.",
+      ),
+    );
   });
 
   it("prints with the button of the toolbar, which is outside the document part", async () => {

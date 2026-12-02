@@ -6,13 +6,16 @@
  * - There is no tool that deletes a link, and no bulk tool. `update_link` changes only
  *   `title`, `note`, and `tags`: its schema has no other key, so every other field is refused
  *   before a request is sent, and its `PATCH` body is built from those three keys only.
- * - `create_link` has no `password`: a link password must not pass through a model. The
- *   server's Safe Browsing check and write budget apply, as for every `POST /links`.
+ * - `create_link` has no `password`: a link password must not pass through a model. It has
+ *   no `external_key`: with it, a model could make the link that another integration (EmDash)
+ *   later gets back as its own. The server's Safe Browsing check and write budget apply, as
+ *   for every `POST /links`.
  * - Every tool checks its arguments with its schema (check.ts) before the call limit and
  *   before any request. The REST API then checks them again.
  * - A result is JSON only: `structuredContent` has the REST answer with only the fields of the
  *   tool's `outputSchema`, and one text block has the same JSON (text.ts has the escapes and
- *   the cuts). The script adds no sentence of its own around the data. An API error is a
+ *   the cuts). A page of `list_links` is never cut: a page that does not fit is an error that
+ *   names the `limit` that fits, so `next_cursor` never skips a link. The script adds no sentence of its own around the data. An API error is a
  *   result with `isError: true`, its HTTP status, its code, and its message (cut, escaped).
  *
  * No runtime API. The REST client and the call limit are injected (api.ts).
@@ -27,6 +30,9 @@ import {
 } from "./api.ts";
 import { checkValue, isObject, type JsonSchema } from "./check.ts";
 import { cleanMessage, cutText, escapeJsonText, shapeResult } from "./text.ts";
+
+/** What `shapeResult` needs of a tool. */
+type Shape = Pick<ToolDefinition, "outputSchema" | "page">;
 
 /** Which tools that change links are on. Both are off by default. */
 export interface ToolSwitches {
@@ -58,6 +64,11 @@ interface ToolDefinition extends ToolListing {
   needs: keyof ToolSwitches | null;
   /** The request of a call, from arguments that passed the schema. */
   request(args: Record<string, unknown>): ApiRequest;
+  /**
+   * For a tool with pages: the key of the list in the answer. Its result is never cut to fit,
+   * and an answer that is too large names the `limit` to ask again with.
+   */
+  page?: string;
 }
 
 export interface TextContent {
@@ -113,7 +124,10 @@ const tags = {
 const utmValue = { type: ["string", "null"], maxLength: 200 } as const;
 const variantId = { type: "string", pattern: "^[a-z0-9]{1,8}$" } as const;
 
-/** The input of `create_link`: the fields of `POST /links` without `password` (Q144). */
+/**
+ * The input of `create_link`: the fields of `POST /links` without `password` (Q144) and
+ * without `external_key`.
+ */
 const createInput: JsonSchema = {
   type: "object",
   additionalProperties: false,
@@ -154,13 +168,6 @@ const createInput: JsonSchema = {
     status_code: { enum: [301, 302, 307, 308] },
     query_mode: { enum: ["pass", "drop"] },
     note: { type: "string", maxLength: 1000 },
-    external_key: {
-      type: "string",
-      minLength: 1,
-      maxLength: 200,
-      description:
-        "Makes the call idempotent: the same key returns the existing link and changes nothing.",
-    },
     template: {
       type: "integer",
       minimum: 1,
@@ -258,8 +265,9 @@ const noInput: JsonSchema = { type: "object", additionalProperties: false };
 
 /*
  * The output schemas: the fields of the REST answers (openapi.ts), with their types only.
- * A test compares them with openApiDocument(), and runs every tool against the Worker. A
- * nested object without `properties` is kept as the API gives it.
+ * A test compares them with openApiDocument(), at every level, and runs every tool against
+ * the Worker. Only `utm.extra` has no `properties`: its keys are the custom parameter names
+ * of the link. Its values are kept as the API gives them, with each key and text cut.
  */
 const str = { type: "string" } as const;
 const strOrNull = { type: ["string", "null"] } as const;
@@ -268,7 +276,50 @@ const intOrNull = { type: ["integer", "null"] } as const;
 const bool = { type: "boolean" } as const;
 const truncated = {
   type: "boolean",
-  description: "True when a text was cut at 2,000 characters, or a list to fit 256 KB.",
+  description:
+    "True when a text was cut at 2,048 characters, a key at 200, or a list to fit 256 KB. Only then the result has this field.",
+} as const;
+const truncatedFields = {
+  type: "array",
+  items: str,
+  description:
+    "With truncated: the places of the cuts, for example link.title or series. A text there is partial, and a list there has fewer items than the API gave. At most 20 places are named.",
+} as const;
+/** The two fields that only the script sets, in every output. */
+const marks = { truncated, truncated_fields: truncatedFields } as const;
+
+const utmOutput = {
+  type: "object",
+  properties: {
+    source: strOrNull,
+    medium: strOrNull,
+    campaign: strOrNull,
+    term: strOrNull,
+    content: strOrNull,
+    extra: { type: ["object", "null"] },
+  },
+} as const;
+
+const targetingOutput = {
+  type: ["object", "null"],
+  properties: {
+    rules: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: str,
+          countries: { type: "array", items: str },
+          devices: { type: "array", items: str },
+          destination: str,
+        },
+      },
+    },
+    split: {
+      type: "array",
+      items: { type: "object", properties: { id: str, weight: int, destination: strOrNull } },
+    },
+  },
 } as const;
 
 const linkOutput: JsonSchema = {
@@ -281,17 +332,7 @@ const linkOutput: JsonSchema = {
     title: strOrNull,
     status_code: int,
     query_mode: str,
-    utm: {
-      type: "object",
-      properties: {
-        source: strOrNull,
-        medium: strOrNull,
-        campaign: strOrNull,
-        term: strOrNull,
-        content: strOrNull,
-        extra: { type: ["object", "null"] },
-      },
-    },
+    utm: utmOutput,
     tags: { type: "array", items: str },
     note: strOrNull,
     source: str,
@@ -307,7 +348,7 @@ const linkOutput: JsonSchema = {
     has_password: bool,
     preview: bool,
     path_passthrough: bool,
-    targeting: { type: ["object", "null"] },
+    targeting: targetingOutput,
     active: bool,
     inactive_reason: strOrNull,
     health: {
@@ -332,7 +373,7 @@ const linkOutput: JsonSchema = {
   },
 };
 
-const oneLink: JsonSchema = { type: "object", properties: { link: linkOutput, truncated } };
+const oneLink: JsonSchema = { type: "object", properties: { link: linkOutput, ...marks } };
 
 const madeLinks: JsonSchema = {
   type: "object",
@@ -344,21 +385,54 @@ const madeLinks: JsonSchema = {
         properties: { ...(linkOutput.properties as Record<string, JsonSchema>), created: bool },
       },
     },
-    skipped: { type: "array", items: { type: "object" } },
-    truncated,
+    skipped: {
+      type: "array",
+      items: { type: "object", properties: { channel: str, id: int, slug: str, reason: str } },
+    },
+    ...marks,
   },
 };
+
+const totalsFields = {
+  clicks: int,
+  estimated_uniques: int,
+  bots: int,
+  imported: int,
+  imported_bots: int,
+} as const;
+const totals = { type: "object", properties: totalsFields } as const;
+const series = {
+  type: "array",
+  items: { type: "object", properties: { date: str, ...totalsFields } },
+} as const;
+const fathomFields = {
+  event: strOrNull,
+  through: strOrNull,
+  code: strOrNull,
+  from: strOrNull,
+  to: strOrNull,
+  days: int,
+  clicks: int,
+  visits: int,
+  conversions: int,
+} as const;
+const breakdown = {
+  type: "array",
+  items: { type: "object", properties: { value: str, clicks: int, imported: int } },
+} as const;
 
 const reportFields = {
   from: str,
   to: str,
   days: int,
   bots_included: bool,
-  totals: { type: "object" },
-  series: { type: "array", items: { type: "object" } },
-  previous: { type: "object" },
-  fathom: { type: ["object", "null"] },
-  truncated,
+  totals,
+  series,
+  previous: {
+    type: "object",
+    properties: { from: str, to: str, days: int, totals, series },
+  },
+  ...marks,
 } as const;
 
 const linkReport: JsonSchema = {
@@ -366,17 +440,82 @@ const linkReport: JsonSchema = {
   properties: {
     link_id: int,
     ...reportFields,
-    breakdowns: { type: "object" },
-    variants: { type: "array", items: { type: "object" } },
-    group: { type: ["object", "null"] },
+    fathom: {
+      type: ["object", "null"],
+      properties: {
+        ...fathomFields,
+        campaign: strOrNull,
+        source: strOrNull,
+        group: bool,
+        by_source: {
+          type: "array",
+          items: { type: "object", properties: { source: str, visits: int, conversions: int } },
+        },
+      },
+    },
+    breakdowns: {
+      type: "object",
+      properties: {
+        referrer_host: breakdown,
+        country: breakdown,
+        device: breakdown,
+        browser: breakdown,
+        os: breakdown,
+      },
+    },
+    variants: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          variant: str,
+          kind: str,
+          id: str,
+          name: strOrNull,
+          destination: strOrNull,
+          removed: bool,
+          clicks: int,
+        },
+      },
+    },
+    group: {
+      type: ["object", "null"],
+      properties: {
+        id: int,
+        links: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: int,
+              slug: str,
+              short_url: str,
+              channel: strOrNull,
+              channel_name: strOrNull,
+              utm_source: strOrNull,
+              utm_medium: strOrNull,
+              clicks: int,
+            },
+          },
+        },
+        total_clicks: int,
+        deleted_channels: { type: "array", items: str },
+      },
+    },
   },
 };
 
-const domainReport: JsonSchema = { type: "object", properties: { ...reportFields } };
+const domainReport: JsonSchema = {
+  type: "object",
+  properties: {
+    ...reportFields,
+    fathom: { type: ["object", "null"], properties: fathomFields },
+  },
+};
 
 const linkPage: JsonSchema = {
   type: "object",
-  properties: { links: { type: "array", items: linkOutput }, next_cursor: strOrNull, truncated },
+  properties: { links: { type: "array", items: linkOutput }, next_cursor: strOrNull, ...marks },
 };
 
 const templates: JsonSchema = {
@@ -389,7 +528,7 @@ const templates: JsonSchema = {
         properties: {
           id: int,
           name: str,
-          utm: { type: "object" },
+          utm: utmOutput,
           channels: { type: "array", items: str },
           created_at: str,
           updated_at: str,
@@ -411,7 +550,7 @@ const templates: JsonSchema = {
         },
       },
     },
-    truncated,
+    ...marks,
   },
 };
 
@@ -431,7 +570,7 @@ const TOOLS: readonly ToolDefinition[] = [
   {
     name: "list_links",
     title: "List links",
-    description: `List the links of the CLCK domain, newest first, or search them with q (slug, destination, title, campaign, source, and note). At most ${LIST_MAX} links a call, and at most ${SEARCH_MAX} with q: a search reads every link of the domain. Use next_cursor as cursor for the next page. ${DATA_NOTE}`,
+    description: `List the links of the CLCK domain, newest first, or search them with q (slug, destination, title, campaign, source, and note). At most ${LIST_MAX} links a call, and at most ${SEARCH_MAX} with q. A call with q, tag, campaign, source, state, or health (but not health broken) can read every link of the domain, so use these filters only when you need them. A call with no filter reads only its page. Use next_cursor as cursor for the next page. A page is never cut: when its links do not fit in a result, the error names the limit to ask again with. ${DATA_NOTE}`,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -460,6 +599,7 @@ const TOOLS: readonly ToolDefinition[] = [
     outputSchema: linkPage,
     annotations: READ,
     needs: null,
+    page: "links",
     request(args) {
       const search = typeof args.q === "string" && args.q.trim() !== "";
       const asked = typeof args.limit === "number" ? args.limit : LIST_DEFAULT;
@@ -528,7 +668,7 @@ const TOOLS: readonly ToolDefinition[] = [
   {
     name: "create_link",
     title: "Make a link",
-    description: `Make a short link on the CLCK domain, and a channel link for each channel. With external_key, the same key returns the existing link. A destination that Google Safe Browsing lists is refused when the domain has a Safe Browsing key. A link cannot get a password here. ${DATA_NOTE}`,
+    description: `Make a short link on the CLCK domain, and a channel link for each channel. Each call makes new links: there is no external key here. A destination that Google Safe Browsing lists is refused when the domain has a Safe Browsing key. A link cannot get a password here. ${DATA_NOTE}`,
     inputSchema: createInput,
     outputSchema: madeLinks,
     annotations: {
@@ -608,11 +748,16 @@ function errorResult(error: Record<string, unknown>, secrets: readonly string[])
   };
 }
 
+/** The limit to ask again with, in an error of a tool with pages. */
+function limitHint(limit: number): string {
+  return `Ask again with limit ${limit}.`;
+}
+
 /**
  * A result of a call that worked: `structuredContent` with the fields of the output schema,
  * cut and without the secrets, and the same JSON in the text block, escaped one time.
  */
-function dataResult(body: unknown, schema: JsonSchema, secrets: readonly string[]): ToolResult {
+function dataResult(body: unknown, tool: Shape, secrets: readonly string[]): ToolResult {
   if (!isObject(body)) {
     return errorResult(
       {
@@ -622,19 +767,25 @@ function dataResult(body: unknown, schema: JsonSchema, secrets: readonly string[
       secrets,
     );
   }
-  const shaped = shapeResult(body, schema, (text) => redact(text, secrets));
-  if (!shaped) {
-    return errorResult(
-      {
-        code: "result_too_large",
-        message: "The answer of the API does not fit in a result of 256 KB.",
-      },
-      secrets,
-    );
+  const shaped = shapeResult(body, tool.outputSchema, {
+    clean: (text) => redact(text, secrets),
+    page: tool.page,
+  });
+  if (!shaped.ok) {
+    const error: Record<string, unknown> = {
+      code: "result_too_large",
+      message: "The answer of the API does not fit in a result of 256 KB.",
+    };
+    if (shaped.fits !== undefined && shaped.fits >= 1) {
+      // A page is never cut: its cursor would skip the links that were dropped.
+      error.message = `The links of this page do not fit in a result of 256 KB. ${limitHint(shaped.fits)}`;
+      error.limit = shaped.fits;
+    }
+    return errorResult(error, secrets);
   }
   return {
-    content: [{ type: "text", text: escapeJsonText(JSON.stringify(shaped)) }],
-    structuredContent: shaped,
+    content: [{ type: "text", text: shaped.json }],
+    structuredContent: shaped.value,
   };
 }
 
@@ -693,12 +844,20 @@ export function createToolHost(options: ToolHostOptions): ToolHost {
       }
       // 3. The request.
       let answer: ApiAnswer;
+      const request = tool.request(args);
       try {
-        answer = await options.api.request(tool.request(args), signal);
+        answer = await options.api.request(request, signal);
       } catch (err) {
         signal.throwIfAborted();
         if (err instanceof ApiFailure) {
-          return errorResult({ code: err.code, message: err.message }, options.secrets);
+          const error: Record<string, unknown> = { code: err.code, message: err.message };
+          // A page that the client could not read: half of its links are likely to fit.
+          const asked = Number(request.query?.limit);
+          if (err.code === "too_large" && tool.page !== undefined && asked >= 2) {
+            error.limit = Math.floor(asked / 2);
+            error.message = `${err.message} ${limitHint(error.limit as number)}`;
+          }
+          return errorResult(error, options.secrets);
         }
         return errorResult(
           { code: "request_failed", message: "The request to the API failed." },
@@ -709,7 +868,7 @@ export function createToolHost(options: ToolHostOptions): ToolHost {
       if (answer.status < 200 || answer.status > 299) {
         return errorResult(apiError(answer), options.secrets);
       }
-      return dataResult(answer.body, tool.outputSchema, options.secrets);
+      return dataResult(answer.body, tool, options.secrets);
     },
   };
 }

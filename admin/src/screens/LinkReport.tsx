@@ -16,6 +16,7 @@ import {
   readReportRange,
   reportQuery,
   TotalsTable,
+  useRangeShown,
 } from "../components/report-doc";
 import { ruleNotes, shortText } from "../links";
 import {
@@ -49,7 +50,7 @@ const DIM_COLUMNS: Record<Dim, string> = {
  */
 export function LinkReport(props: { id: number }) {
   const { active } = useApp();
-  const { query, url } = useLocation();
+  const { query } = useLocation();
   const today = dayOf(Date.now());
   const { range, problem } = readReportRange(query, today);
   const path =
@@ -80,16 +81,17 @@ export function LinkReport(props: { id: number }) {
   }, [path]);
 
   const current = data && data.path === path ? data : null;
+  const status = useRangeShown(path, current?.path ?? null, range);
   const host = current ? shortText(current.report.link.short_url) : null;
   return (
     <div class="report-view stack">
       <ReportToolbar
-        key={url}
         back={{ href: `/admin/links/${props.id}/stats`, label: "Back to link analytics" }}
         range={range}
         today={today}
         problem={problem}
         ready={current !== null}
+        status={status}
       />
       <article class="report-doc stack" aria-labelledby="page-title">
         <PageHeading

@@ -90,28 +90,46 @@ export function parseCallCount(value: unknown): CallCount | null {
 
 const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
+/** A refusal of `takeCall`. `store` is the count to store, when the clock went back. */
+export type CallRefusal = Extract<LimitAnswer, { code: "call_limit" }> & { store?: CallCount };
+
 /**
  * Takes one call from a count: the new count, or the refusal with the seconds until the next
- * call can run. A time in the future (a clock that went back) stays in the minute, so the
- * limit never gets looser.
+ * call can run.
+ *
+ * A clock that went back: a stored time in the future counts as `now`, so the calls still
+ * count for one full minute and never longer. A refusal then has the count with those times
+ * in `store`, and the caller stores it: without that, the times would count as `now` again at
+ * every call, until the old time is reached. A stored day that is later than today keeps its
+ * count and its day, so the day limit does not get looser.
  */
 export function takeCall(
   count: CallCount | null,
   now: number,
   limits: CallLimits,
-): { ok: true; count: CallCount } | Extract<LimitAnswer, { code: "call_limit" }> {
-  const day = dayOf(now);
-  const sameDay = count !== null && count.day === day;
-  const used = sameDay ? count.count : 0;
-  const recent = (count?.recent ?? []).filter((t) => t > now - MINUTE).sort((a, b) => a - b);
+): { ok: true; count: CallCount } | CallRefusal {
+  const today = dayOf(now);
+  // Days in the form YYYY-MM-DD compare as texts.
+  const counted = count !== null && count.day >= today;
+  const day = counted ? count.day : today;
+  const used = counted ? count.count : 0;
+  const stored = count?.recent ?? [];
+  const recent = stored
+    .map((t) => Math.min(t, now))
+    .filter((t) => t > now - MINUTE)
+    .sort((a, b) => a - b);
+  const store: { store?: CallCount } = stored.some((t) => t > now)
+    ? { store: { v: 1, day, count: used, recent } }
+    : {};
   if (used >= limits.perDay) {
-    const next = Date.parse(`${day}T00:00:00Z`) + 24 * 60 * MINUTE;
+    const next = Date.parse(`${today}T00:00:00Z`) + 24 * 60 * MINUTE;
     const seconds = Math.max(1, Math.ceil((next - now) / 1000));
     return {
       ok: false,
       code: "call_limit",
       message: `The MCP script allows ${limits.perDay} calls a day (UTC), and they are used. The next call can run after 00:00 UTC, in ${seconds} seconds. This is a courtesy limit of the script.`,
       retryAfterSeconds: seconds,
+      ...store,
     };
   }
   if (recent.length >= limits.perMinute) {
@@ -122,6 +140,7 @@ export function takeCall(
       code: "call_limit",
       message: `The MCP script allows ${limits.perMinute} calls a minute, and they are used. The next call can run in ${seconds} seconds. This is a courtesy limit of the script.`,
       retryAfterSeconds: seconds,
+      ...store,
     };
   }
   return { ok: true, count: { v: 1, day, count: used + 1, recent: [...recent, now] } };

@@ -180,6 +180,46 @@ describe("the MCP script in the source", () => {
     }
   });
 
+  it("the docs name every start code of the script, the sign of an old Node.js, and the real limits (M4, M5, M6, F5)", () => {
+    const setup = readFileSync(join("docs", "setup.md"), "utf8");
+    const start = setup.indexOf("## Connect an AI tool (MCP)");
+    const section = setup.slice(start, setup.indexOf("\n## ", start + 10));
+    // Every code that the script can write to stderr has a row in the table of codes.
+    const codes = new Set(
+      [...code(readFileSync(SCRIPT, "utf8")).matchAll(/["'](E_[A-Z_]+)["']/g)].map((m) => m[1]),
+    );
+    expect(codes).toContain("E_TOKEN_FILE_SIZE");
+    expect(codes).toContain("E_START");
+    const table = section.slice(section.indexOf("| Code | What to do |"));
+    const rows = new Set([...table.matchAll(/`(E_[A-Z_]+)`/g)].map((m) => m[1]));
+    expect([...rows].sort()).toEqual([...codes].sort());
+    // The line of a Node.js older than 22.12 is not a line of the script.
+    expect(section).toContain("`node: bad option: --experimental-strip-types`");
+    expect(section).toMatch(/Node\.js older than 22\.12/);
+    // The limits of the code, and the filters that read like a search.
+    const text = readFileSync(join(CORE, "text.ts"), "utf8");
+    expect(text).toContain("export const TEXT_FIELD_MAX = 2_048;");
+    expect(text).toContain("export const KEY_MAX = 200;");
+    expect(text).toContain("export const RESULT_MAX_BYTES = 256 * 1024;");
+    expect(section).toContain("A text is cut at 2,048 characters, a name of a field at 200");
+    expect(section).toContain("always under 1 MB");
+    expect(section).not.toContain("2,000 characters");
+    expect(section).not.toContain("A list without `q` reads only");
+    expect(section).toContain(
+      "A list with `tag`, `campaign`, `source`, `state`, or `health` can read every link of the domain too",
+    );
+    const tools = readFileSync(join(CORE, "tools.ts"), "utf8");
+    expect(tools).toContain(
+      "A call with q, tag, campaign, source, state, or health (but not health broken) can read every link of the domain",
+    );
+    // The owner checks write nothing: no step is a test import.
+    const checks = setup.slice(
+      setup.indexOf("### Checks after the update with Bitly and CSV import"),
+    );
+    expect(checks).toContain("Nothing in them writes to your database.");
+    expect(setup).not.toContain("except the test import");
+  });
+
   it("removes CLCK_API_TOKEN from its environment after it read it", () => {
     expect(code(readFileSync(SCRIPT, "utf8"))).toContain("delete env.CLCK_API_TOKEN;");
   });

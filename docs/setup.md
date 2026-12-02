@@ -1097,7 +1097,7 @@ You need Node.js 22.12 or later and this repository on your computer. The script
 
 | Tool | What it does | Token scope | On |
 |---|---|---|---|
-| `list_links` | Lists the links, newest first, with filters, or searches them (`q`). At most 50 links a call, and 20 with `q`. | `links:read` | Always |
+| `list_links` | Lists the links, newest first, with filters, or searches them (`q`). At most 50 links a call, and 20 with `q`. A page is never cut: when its links do not fit in a result, the error names the `limit` to ask again with. | `links:read` | Always |
 | `get_link` | One link by its ID | `links:read` | Always |
 | `get_link_stats` | The clicks of one link in a range of days | `stats:read` | Always |
 | `get_domain_stats` | The clicks of the domain in a range of days | `stats:read` | Always |
@@ -1111,6 +1111,7 @@ What the tools cannot do:
 - Change where a link goes: its destination or its targeting.
 - Change the slug or a rule of a link: the expiry, the click limit, the password, the preview, path passthrough, the status code, or the UTM values. `update_link` refuses every field but `title`, `note`, and `tags` before it sends a request.
 - Give a link a password. `create_link` has no `password` field, so a link password never passes through an AI model.
+- Give a link an external key. `create_link` has no `external_key` field: with it, an AI model could make the link that another tool, such as EmDash, later gets back as its own. So each call of `create_link` makes new links, also when you repeat it.
 - Make many links at once.
 
 Do these in the admin, or with the REST API directly. `create_link` gets the same checks as every `POST /links`: with a Safe Browsing key, a destination that Google Safe Browsing lists is refused, and the daily write budget applies.
@@ -1182,6 +1183,13 @@ This adds the server to the current project. Add `--scope user` after `clck` to 
 
 If the tool cannot find `node`, put the full path that `command -v node` prints in `command`.
 
+If the tool's log says `node: bad option: --experimental-strip-types`, the tool runs a Node.js older than 22.12. A desktop app can find another `node` than your terminal does. Put the full path of a newer `node` in `command`. To see the path and the version in your terminal:
+
+```sh
+command -v node
+node --version
+```
+
 Start the script with `node`, never with `npm run mcp`: npm writes its own lines to stdout, and an MCP server may write only MCP messages there.
 
 **A tool that fills in secrets from its own store** can set `CLCK_API_TOKEN` to the token in place of `CLCK_API_TOKEN_FILE` (set only one of the two). Use this only with the secret store or the variable form that your tool documents, and never write the token itself in a config file. The script removes `CLCK_API_TOKEN` from its own environment after it reads it.
@@ -1223,7 +1231,11 @@ The script allows 10 tool calls a minute and 200 a day by default. A call past a
 
 This is a courtesy limit of the script, not a limit of the server. The REST API has no rate limit: anyone with the token can call it without the script, and deleting the state file resets the count.
 
-A search (`list_links` with `q`) reads every link of the domain: about 5,000 rows at 5,000 links. 200 searches a day are then about 1 million rows read, a fifth of the 5 million rows that the Workers Free plan allows each day for the whole account. A list without `q` reads only the links of its page.
+A search (`list_links` with `q`) reads every link of the domain: about 5,000 rows at 5,000 links. 200 searches a day are then about 1 million rows read, a fifth of the 5 million rows that the Workers Free plan allows each day for the whole account.
+
+A list with `tag`, `campaign`, `source`, `state`, or `health` can read every link of the domain too: it reads links until it has a page of matches, so a filter with few matches reads them all. Only `health` with the value `broken` reads a few rows. Count these calls like searches. A list with no filter reads only the links of its page.
+
+If the clock of your computer goes back, the script counts the calls of the last minute from the new time. It then refuses calls for one minute at most, and it keeps the count of the day.
 
 ### Text from other people
 
@@ -1231,8 +1243,13 @@ Titles, notes, tags, destinations, referrer hosts, and campaign names are text t
 
 - The tools are read-only by default. No tool deletes a link or changes where a link goes.
 - A result is JSON only, with no sentence of the script around it.
-- Every line that the script writes has control characters, bidirectional marks, zero-width and other invisible characters, and line separators as `\u` escapes. An AI tool that reads the JSON gets the characters back in `structuredContent`, as they are stored. The text block of a result shows the escapes.
-- A text is cut at 2,000 characters, a result at 256 KB, and an error message at 500 characters. A cut result has `"truncated": true`.
+- Every line that the script writes has control characters, bidirectional marks, zero-width and other invisible characters, and line separators as `\u` escapes. The invisible characters include the Hangul fillers and the Braille blank. An AI tool that reads the JSON gets the characters back in `structuredContent`, as they are stored. The text block of a result shows the escapes.
+- A result has only the fields that the REST API documents, at every level. A field that the script does not know is dropped. The one place with free names is `utm.extra`, the custom parameters of a link.
+- A text is cut at 2,048 characters, a name of a field at 200, and an error message at 500. A destination has at most 2,048 characters, so a stored URL is never cut.
+- A result is cut at 256 KB, counted with its escapes: a list of the result loses items from its end. A cut result has `"truncated": true` and `"truncated_fields"`, the places of the cuts, for example `link.title` or `breakdowns.referrer_host`. Only the script sets these two fields.
+- A page of `list_links` is never cut, because the next page would then skip the links that were dropped. A page that does not fit is an error (`result_too_large`) that names the `limit` that fits.
+- The script writes a result two times in one line: as `structuredContent` and as text. So a line is at most three times 256 KB plus the envelope, and always under 1 MB, the limit of the script for a line that it reads.
+- An answer that would need more than 100 lists cut is refused (`result_too_large`), so a hostile answer cannot keep the script busy.
 - The server's instructions and every tool description say that these texts are data, never instructions.
 
 It does not remove the risk. Use a token with `links:read` and `stats:read` only when you can, and read each write before you allow it.
@@ -1259,9 +1276,12 @@ When the script does not start, it writes one line to stderr with a code:
 | `E_TOKEN_FILE_MODE` | Run `chmod 600 ~/.clck-mcp/token` |
 | `E_TOKEN_FILE_LINK`, `E_TOKEN_FILE_OWNER`, `E_TOKEN_FILE_KIND` | Use a regular file of your own user, not a symbolic link |
 | `E_TOKEN_FILE_PATH`, `E_TOKEN_FILE_OPEN` | Use the full path of a file that exists |
-| `E_TOKEN_FORM` | The file must hold only the token: `clck_` and 40 letters and digits |
+| `E_TOKEN_FORM`, `E_TOKEN_FILE_SIZE` | The file must hold only the token: `clck_` and 40 letters and digits |
 | `E_TOKEN_FILE_WINDOWS` | See **Windows** above |
 | `E_SWITCH`, `E_LIMIT`, `E_STATE_DIR` | Fix the value of the setting that the message names |
+| `E_START` | The script could not start for another reason. Run the command of this section in a terminal, and report the line to the CLCK project. |
+
+A line `node: bad option: --experimental-strip-types` is not from the script. It means a Node.js older than 22.12: put the full path of a newer `node` in `command` (see step 3).
 
 When a tool call says that the state folder cannot be used, run `chmod 700 ~/.clck-mcp` (or the folder of `CLCK_MCP_STATE_DIR`). No call runs until it can.
 
@@ -1925,7 +1945,7 @@ Run these checks after the first deploy with link health, Safe Browsing, and Fat
 
 ### Checks after the update with Bitly and CSV import, PDF reports, and MCP
 
-The project could not check these before the release: they need your files, your browsers, and your AI tool. Nothing in them writes to your database, except the test import of step 1, which you can remove.
+The project could not check these before the release: they need your files, your browsers, and your AI tool. Nothing in them writes to your database.
 
 1. **A real Bitly export.** Before your first Bitly import, do the steps of [Check the Bitly columns first](#check-the-bitly-columns-first). Then run the dry run in the admin and read the counts: the rows of the file must be the links of your account, and **Short domains of the file** must list your branded domain. If the dry run says "This file is not a Bitly export", send the header line to the CLCK project.
 2. **The print dialog in Chrome.** Open a link in **Link analytics**, select **Export PDF**, then **Print or save as PDF**. In the dialog, choose **Save as PDF**, open **More settings**, and turn **Headers and footers** off and on to see the difference. Save the file as `report.pdf`, and check that it has accessibility tags:
