@@ -47,7 +47,16 @@ export function PageHeading(props: {
   );
 }
 
-/** Test helper: makes the next PageHeading behave like a route change. */
+/** True until the first PageHeading of the page load is on the page. */
+export function isFirstRoute(): boolean {
+  return firstRoute;
+}
+
+/**
+ * Makes the next PageHeading behave like the first one of a page load (it keeps the focus
+ * where it is), or with `false` like a route change. For a screen that shows a heading while
+ * its code loads (lazy.tsx), and for tests.
+ */
 export function resetFirstRoute(value = true): void {
   firstRoute = value;
 }

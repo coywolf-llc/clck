@@ -14,6 +14,7 @@ import {
   readReportRange,
   reportQuery,
   TotalsTable,
+  useRangeShown,
 } from "../components/report-doc";
 import {
   type DomainStats,
@@ -35,7 +36,7 @@ import { useApp } from "../state";
  */
 export function DomainReport() {
   const { active, domain } = useApp();
-  const { query, url } = useLocation();
+  const { query } = useLocation();
   const today = dayOf(Date.now());
   const { range, problem } = readReportRange(query, today);
   const path =
@@ -62,16 +63,17 @@ export function DomainReport() {
   }, [path]);
 
   const current = data && data.path === path ? data : null;
+  const status = useRangeShown(path, current?.path ?? null, range);
   const host = active === "all" ? null : (domain?.hostname ?? null);
   return (
     <div class="report-view stack">
       <ReportToolbar
-        key={url}
         back={{ href: "/admin/links", label: "Back to links" }}
         range={range}
         today={today}
         problem={problem}
         ready={current !== null}
+        status={status}
       />
       <article class="report-doc stack" aria-labelledby="page-title">
         <PageHeading

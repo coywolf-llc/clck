@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useId, useState } from "preact/hooks";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
 import { formatDay } from "../../../shared/day";
 import { type AllTime, formatNumber, longDate, type Totals } from "../reports";
@@ -53,8 +53,46 @@ export function rangeText(from: string, to: string): string {
 }
 
 /**
+ * What a report view says after "Show this range", and where the focus goes.
+ *
+ * The view stays on the page when the range changes: only the address and the report change.
+ * So no route change moves the focus or names the new page. When the report of a new range
+ * is on the page, the focus moves to the heading (`#page-title`), as on a route change, and
+ * the returned text names the range. The toolbar shows it in a `role="status"` region, which
+ * is not in the printed part. The first report of the view says nothing: the route change
+ * that opened the view moved the focus already.
+ *
+ * `path` is the request of the range that the address asks for (null when there is none), and
+ * `shown` the request whose report is on the page (null while it loads, or after an error).
+ */
+export function useRangeShown(path: string | null, shown: string | null, range: ReportRange) {
+  const opened = useRef(path);
+  const changed = useRef(false);
+  const said = useRef<string | null>(null);
+  const [text, setText] = useState("");
+  useEffect(() => {
+    if (path === opened.current) return;
+    opened.current = path;
+    changed.current = true;
+    if (path !== null) setText("Loading the report…");
+  }, [path]);
+  useEffect(() => {
+    if (shown === null || !changed.current || said.current === shown) return;
+    said.current = shown;
+    setText(
+      `The report of ${rangeText(range.from, range.to)} is shown${range.bots ? ", with bot clicks" : ""}.`,
+    );
+    document.getElementById("page-title")?.focus();
+  }, [shown, range.from, range.to, range.bots]);
+  return text;
+}
+
+/**
  * The toolbar of a report view: back to the screen, the range, and the print button with a
  * note on "Save as PDF". `@media print` hides it (styles/print.css).
+ *
+ * It stays mounted when the range changes, so "Show this range" keeps the focus until the
+ * new report is there. Its fields follow the range of the address.
  */
 export function ReportToolbar(props: {
   back: { href: string; label: string };
@@ -63,6 +101,8 @@ export function ReportToolbar(props: {
   problem: string | null;
   /** The report is on the page, so it can be printed. */
   ready: boolean;
+  /** The text of `useRangeShown`. */
+  status: string;
 }) {
   const id = useId();
   const { path, route } = useLocation();
@@ -70,6 +110,18 @@ export function ReportToolbar(props: {
   const [to, setTo] = useState(props.range.to);
   const [bots, setBots] = useState(props.range.bots);
   const [problem, setProblem] = useState<string | null>(null);
+  // The range of the address changed (this form, or back and forward in the browser). Not
+  // when the toolbar opens: its fields have the range already, and may be typed in by now.
+  const address = `${props.range.from} ${props.range.to} ${props.range.bots}`;
+  const synced = useRef(address);
+  useEffect(() => {
+    if (synced.current === address) return;
+    synced.current = address;
+    setFrom(props.range.from);
+    setTo(props.range.to);
+    setBots(props.range.bots);
+    setProblem(null);
+  }, [address, props.range.from, props.range.to, props.range.bots]);
   const shown = problem ?? props.problem;
   const errorId = `${id}-error`;
   const hintId = `${id}-hint`;
@@ -142,6 +194,10 @@ export function ReportToolbar(props: {
           Print or save as PDF
         </button>
       </div>
+      {/* Always on the page, and empty at first, so that a change of its text is announced. */}
+      <p class="visually-hidden" role="status">
+        {props.status}
+      </p>
       <p id={hintId} class="muted small">
         In the print dialog, choose Save as PDF as the destination. To leave out the date, the
         address, and the page numbers at the top and bottom of each page, turn off Headers and
