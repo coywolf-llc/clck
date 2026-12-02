@@ -744,11 +744,19 @@ export function PasswordLockNote(props: LockProps & { canEdit: boolean }) {
   if (lock.locked_until) {
     return (
       <div class="note warn stack-sm">
-        <p>
-          <strong>The password form is locked</strong> until {dateTime(lock.locked_until)}, after{" "}
-          {formatNumber(lock.fails)} wrong passwords in a row. Visitors who typed the right password
-          in the last 24 hours can still open the link.
-        </p>
+        {lock.daily_limit ? (
+          <p>
+            <strong>The password form is locked</strong> until {dateTime(lock.locked_until)}, after
+            100 tries today that were not the right password. Visitors who typed the right password
+            in the last 24 hours can still open the link.
+          </p>
+        ) : (
+          <p>
+            <strong>The password form is locked</strong> until {dateTime(lock.locked_until)}, after{" "}
+            {formatNumber(lock.fails)} wrong passwords in a row. Visitors who typed the right
+            password in the last 24 hours can still open the link.
+          </p>
+        )}
         {props.canEdit ? (
           <div>
             <button

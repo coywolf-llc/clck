@@ -1,5 +1,6 @@
 import * as v from "valibot";
 import { FINAL_URL_MAX, finalUrl } from "../../shared/build-url";
+import { DAY_MS, dayOf } from "../../shared/day";
 import {
   HEALTH_FILTERS,
   HEALTH_REASONS,
@@ -55,7 +56,10 @@ import {
   listLinks,
   listLinksByClicks,
   type NewLink,
+  PASSWORD_DAY_MAX,
   type PasswordAudit,
+  type PasswordLockRow,
+  passwordLockOf,
   SAFETY_FILTERS,
   type SafetyFilter,
   type SafetyWrite,
@@ -364,23 +368,58 @@ export function toView(
   };
 }
 
+/** The lock of a link password in the admin answers (`passwordLockView()`). */
+export interface PasswordLockView {
+  /** The end of the lock while the form is locked, else null. */
+  locked_until: string | null;
+  /** The wrong passwords in a row. */
+  fails: number;
+  /**
+   * True while the form is locked until 00:00 UTC because the checks of the day that did not
+   * end with the right password reached `PASSWORD_DAY_MAX` (Phase 4 review, S1).
+   */
+  daily_limit: boolean;
+}
+
 /**
  * The lock of a link password for the admin (docs/plan-phase-4.md, Q103): `locked_until`
- * while the form of the link is locked, and `fails`, the wrong passwords in a row. Null for a
- * link without a password. Only in the admin answers: the REST API and webhooks have
- * `has_password` only, and no answer has the password or its hash.
+ * while the form of the link is locked, `fails`, the wrong passwords in a row, and
+ * `daily_limit`. `row` is the lock row of the link (`passwordLockOf()` in src/db/links.ts), so
+ * a link of a group shows the lock of the group. Null for a link without a password. Only in
+ * the admin answers: the REST API and webhooks have `has_password` only, and no answer has the
+ * password or its hash.
  */
 export function passwordLockView(
-  row: Pick<LinkRow, "password_hash" | "password_fails" | "password_locked_until">,
+  row: PasswordLockRow,
   now: number = Date.now(),
-): { locked_until: string | null; fails: number } | null {
+): PasswordLockView | null {
   if (row.password_hash === null) return null;
+  const day = dayOf(now);
+  const daily = row.password_day === day && row.password_day_tries >= PASSWORD_DAY_MAX;
   const until = row.password_locked_until;
-  if (until !== null && until > now) {
-    return { locked_until: new Date(until).toISOString(), fails: row.password_fails };
+  const locked = until !== null && until > now;
+  if (locked || daily) {
+    const end = Math.max(locked ? (until as number) : 0, daily ? (day + 1) * DAY_MS : 0);
+    // A lock that has ended starts the count of wrong passwords again at the next check.
+    const fails = until === null || locked ? row.password_fails : 0;
+    return { locked_until: new Date(end).toISOString(), fails, daily_limit: daily };
   }
-  // A lock that has ended starts the count again at the next check.
-  return { locked_until: null, fails: until === null ? row.password_fails : 0 };
+  return { locked_until: null, fails: until === null ? row.password_fails : 0, daily_limit: false };
+}
+
+/**
+ * The lock of a link for the admin answers: read from its lock row, so a channel link shows the
+ * lock of its group (Phase 4 review, S2). One small read, only for a link with a password.
+ */
+export async function passwordLockFor(
+  db: D1Database,
+  domainId: number,
+  link: Pick<LinkRow, "id" | "password_hash">,
+  now: number = Date.now(),
+): Promise<PasswordLockView | null> {
+  if (link.password_hash === null) return null;
+  const row = await passwordLockOf(db, domainId, link.id);
+  return row ? passwordLockView(row, now) : null;
 }
 
 /** A rule error of shared/link-rules.ts as a 400 answer. */

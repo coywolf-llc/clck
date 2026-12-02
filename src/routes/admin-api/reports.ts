@@ -3,7 +3,7 @@ import { checksOn } from "../../cron/checks";
 import { findLinkById } from "../../db/links";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
-import { getLink, passwordLockView, toView } from "../../links/service";
+import { getLink, passwordLockFor, toView } from "../../links/service";
 import { last24Hours, parseBots, parseRange } from "../../reports/range";
 import {
   type BreakdownDim,
@@ -115,7 +115,7 @@ export function reportRoutes(app: AdminApp): void {
     const link = toView(found.link, found.tags, base, now);
     // The lock of a link password (Q103), as in the answer of one link: the screen shows it
     // with "Unlock now" for editors. Never the password or its hash.
-    const lock = passwordLockView(found.link, now);
+    const lock = await passwordLockFor(c.env.DB, domain.id, found.link, now);
     const group = (range: Parameters<typeof groupPart>[3]) =>
       groupPart(c.env.DB, domain.id, found.link, range, bots, base);
     if (rangeParam === "24h") {

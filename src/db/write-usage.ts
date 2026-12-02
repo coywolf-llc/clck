@@ -105,12 +105,61 @@ export async function markClicksStopped(
   );
 }
 
-/** Today's numbers, for the budget of the daily job. No row means nothing was written. */
+/**
+ * Today's numbers, for the budget of the daily job. No row means nothing was written.
+ * `attempt_rows` is in `api_rows` too (migrations/0016_password_caps.sql).
+ */
 export function readUsage(db: D1Database, day: number): D1PreparedStatement {
   return stmt(
     db,
-    "SELECT click_rows, import_rows, cron_rows, api_rows FROM write_usage WHERE day = ?1",
+    `SELECT click_rows, import_rows, cron_rows, api_rows, attempt_rows
+     FROM write_usage WHERE day = ?1`,
     day,
+  );
+}
+
+/** The numbers of the gate of a visitor password check (`attemptBudgetGate()`). */
+export interface AttemptLimits {
+  /** `D1_WRITE_BUDGET`. `0` means no limit. */
+  budget: number;
+  /** The reserve of the admin (`ADMIN_RESERVE_ROWS`). */
+  reserve: number;
+  /** The share of password checks of a day (`attemptRowsPerDay()`). Not used without a budget. */
+  share: number;
+}
+
+/**
+ * The first statement of a visitor password check (Phase 4 review, S1). It writes nothing
+ * while `rows` fit. Else it tries to write `clicks_stopped = 2`, which the CHECK of that column
+ * refuses, so D1 rolls back the whole batch and nothing of the check is written. `rows` do not
+ * fit when:
+ *
+ * - today's `attempt_rows` plus `rows` are more than the share of password checks, or
+ * - the used rows of the day plus `rows` are more than `D1_WRITE_BUDGET` minus the reserve,
+ *   where clicks stop.
+ *
+ * With `D1_WRITE_BUDGET=0` (the Workers Paid plan values) there is no limit.
+ */
+export function attemptBudgetGate(
+  db: D1Database,
+  day: number,
+  limits: AttemptLimits,
+  rows: number,
+): D1PreparedStatement {
+  const share = Number.isFinite(limits.share) ? limits.share : 0;
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, clicks_stopped)
+     SELECT ?1, 2
+     WHERE ?2 > 0
+       AND (COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?1), 0) + ?3 > ?5
+         OR COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+                      FROM write_usage u WHERE u.day = ?1), 0) + ?3 > ?2 - ?4)`,
+    day,
+    limits.budget,
+    rows,
+    limits.reserve,
+    share,
   );
 }
 

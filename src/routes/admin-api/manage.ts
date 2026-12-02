@@ -58,7 +58,7 @@ import {
   LINK_SORTS,
   type LinkSort,
   linkPasswordHasher,
-  passwordLockView,
+  passwordLockFor,
   removeLink,
   ServiceError,
   searchLinks,
@@ -577,7 +577,7 @@ export function manageRoutes(app: AdminApp): void {
     if (!found) return jsonError(404, "not_found", "There is no such link on this domain.");
     const b = base(c, domain);
     const link = toView(found.link, found.tags, b);
-    const lock = passwordLockView(found.link);
+    const lock = await passwordLockFor(c.env.DB, domain.id, found.link);
     if (found.link.group_id === null) return json({ link, group: null, password_lock: lock });
     const rows = await groupLinks(c.env.DB, domain.id, found.link.group_id);
     const tags = await tagsForLinks(
@@ -635,7 +635,7 @@ export function manageRoutes(app: AdminApp): void {
     const tags = (await tagsForLinks(c.env.DB, domain.id, [id])).get(id) ?? [];
     return json({
       link: toView(row, tags, base(c, domain), now),
-      password_lock: passwordLockView(row, now),
+      password_lock: await passwordLockFor(c.env.DB, domain.id, row, now),
     });
   });
 

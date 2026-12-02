@@ -97,12 +97,15 @@ export type InactiveReason = "expired" | "limit_reached";
 
 /**
  * The lock of a link password (Q103), in the admin answers of one link and of its report:
- * `locked_until` while the password form is locked, and `fails`, the wrong passwords in a
- * row. Null for a link without a password.
+ * `locked_until` while the password form is locked, `fails`, the wrong passwords in a row, and
+ * `daily_limit`, true while the form is locked until 00:00 UTC after 100 checks of the day that
+ * did not end with the right password. A link of a group shows the lock of its group: the links
+ * with one password share it. Null for a link without a password.
  */
 export interface PasswordLock {
   locked_until: string | null;
   fails: number;
+  daily_limit: boolean;
 }
 
 /** One note about the rules of a link, for the links list and link analytics. */

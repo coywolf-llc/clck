@@ -1,7 +1,7 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dayStart } from "../../shared/day";
-import { ADMIN_RESERVE_ROWS } from "../../src/budget";
+import { ADMIN_RESERVE_ROWS, attemptRowsPerDay } from "../../src/budget";
 import { type ChecksRuntime, runChecks } from "../../src/cron/checks";
 import { healthListStatement } from "../../src/db/links";
 import type { AppEnv } from "../../src/env";
@@ -509,9 +509,12 @@ describe("the health step of the checks run", () => {
   it("stops at the write budget and writes no row over it", async () => {
     for (let i = 0; i < 20; i++) await seedLink(domainId, `b${i}`, `https://b${i}.example.org/`);
     const budget = 6_000;
-    // One click of room is used, and the rows of the day leave about 12 rows for the run.
-    await env.DB.prepare("INSERT INTO write_usage (day, click_rows, api_rows) VALUES (?, 1, ?)")
-      .bind(T, budget - ADMIN_RESERVE_ROWS - 1 - 12)
+    // One click of room is used, and the rows of the day leave about 12 rows for the run. The
+    // password checks of the day used their share (review S1), so the job keeps no room for them.
+    await env.DB.prepare(
+      "INSERT INTO write_usage (day, click_rows, api_rows, attempt_rows) VALUES (?, 1, ?, ?)",
+    )
+      .bind(T, budget - ADMIN_RESERVE_ROWS - 1 - 12, attemptRowsPerDay({ d1WriteBudget: budget }))
       .run();
     const { result } = await run(() => new Response(null, { status: 404 }), {
       D1_WRITE_BUDGET: String(budget),

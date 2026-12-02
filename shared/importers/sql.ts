@@ -71,6 +71,13 @@ export const CLEARING = "clearing";
  */
 export const CRON_ROWS_PER_CLICK = 10;
 
+/**
+ * The share of visitor password checks: 1 row in this many of the budget after the reserve
+ * (src/budget.ts, `ATTEMPT_SHARE_DIVISOR`, Phase 4 review S1). An import keeps the part of the
+ * share that today's checks have not used. A test checks that the two numbers are the same.
+ */
+export const ATTEMPT_SHARE_DIVISOR = 40;
+
 /** Written rows, measured on the local D1 (docs/plan-phase-2.md, Q52). */
 export const ROWS = {
   /** The link row, its two index rows, its `link_totals` row and that row's index row. */
@@ -138,8 +145,10 @@ const RUN_MAX = `(SELECT CAST(json_extract(m.settings, '$.maxRowsPerDay') AS INT
 /**
  * The rows that an import may still write today (docs/plan-phase-2.md, "Write budget"):
  * `D1_WRITE_BUDGET` minus the reserve, minus the rows used today, minus the clicks that can
- * still come today (`MAX_CLICKS_PER_DAY - click_rows`), and minus `CRON_ROWS_PER_CLICK` (10)
- * rows for each click of yesterday when the daily job has not run today. With
+ * still come today (`MAX_CLICKS_PER_DAY - click_rows`), minus the part of the share of
+ * visitor password checks that today's checks have not used (`ATTEMPT_SHARE_DIVISOR`, Phase 4
+ * review S1), and minus `CRON_ROWS_PER_CLICK` (10) rows for each click of yesterday when the
+ * daily job has not run today. With
  * `D1_WRITE_BUDGET = 0` there is no budget. The run's own limit (Q64, `maxRowsPerDay` in its
  * settings; 0 or none: no limit) counts the import rows of the day. Can be below 0.
  *
@@ -154,6 +163,8 @@ const ALLOWED = `MIN(
       - CASE WHEN ?9 > 0
           THEN MAX(0, ?9 - COALESCE((SELECT u.click_rows FROM write_usage u WHERE u.day = ?4), 0))
           ELSE 0 END
+      - MAX(0, (?7 - ?8) / ${ATTEMPT_SHARE_DIVISOR}
+               - COALESCE((SELECT u.attempt_rows FROM write_usage u WHERE u.day = ?4), 0))
       - CASE WHEN COALESCE((SELECT CASE WHEN json_valid(c.value)
                                    THEN json_extract(c.value, '$.ended_at') END
                             FROM settings c WHERE c.domain_id = 0 AND c.key = 'cron_status'), 0) >= ?6
@@ -1139,7 +1150,7 @@ export function domainByHostnameStatement(hostname: string): SqlStatement {
 /** Today's `write_usage` numbers. Not a domain table: the budget is for the whole install. */
 export function usageReadStatement(today: number): SqlStatement {
   return {
-    sql: "SELECT click_rows, import_rows, cron_rows, api_rows FROM write_usage WHERE day = ?1",
+    sql: "SELECT click_rows, import_rows, cron_rows, api_rows, attempt_rows FROM write_usage WHERE day = ?1",
     params: [today],
   };
 }

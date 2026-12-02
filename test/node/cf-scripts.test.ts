@@ -564,12 +564,12 @@ describe("npm run cf", () => {
       ).toBe(0);
       return io.out.join("\n");
     };
-    // 50,000 - 5,000 reserved pay for 4,090 clicks at 11 rows. MAX_CLICKS_PER_DAY is 7,500.
+    // 50,000 - 5,000 reserved - 1,125 for password checks pay for 3,988 clicks at 11 rows.
     const low = await set("D1_WRITE_BUDGET", "50000");
-    expect(low).toMatch(/WARNING: .*D1_WRITE_BUDGET \(50000\) pays for 4090 clicks a day/);
-    expect(low).toContain("records at most 4090 clicks a day");
+    expect(low).toMatch(/WARNING: .*D1_WRITE_BUDGET \(50000\) pays for 3988 clicks a day/);
+    expect(low).toContain("records at most 3988 clicks a day");
     // A click limit that the budget pays for: no warning.
-    expect(await set("MAX_CLICKS_PER_DAY", "4000")).not.toContain("WARNING");
+    expect(await set("MAX_CLICKS_PER_DAY", "3900")).not.toContain("WARNING");
     // No click limit with a budget: the budget sets one.
     expect(await set("MAX_CLICKS_PER_DAY", "0")).toMatch(/MAX_CLICKS_PER_DAY is 0 \(no limit\)/);
     // A budget at or under the reserve: no click is recorded.

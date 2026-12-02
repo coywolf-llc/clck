@@ -4,7 +4,7 @@ import { dayStart } from "../../shared/day";
 import { checkTargeting } from "../../shared/targeting";
 import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
-import { ADMIN_RESERVE_ROWS } from "../../src/budget";
+import { ADMIN_RESERVE_ROWS, attemptRowsPerDay } from "../../src/budget";
 import { type ChecksRuntime, runChecks } from "../../src/cron/checks";
 import type { AppEnv } from "../../src/env";
 import { PAGE_CSP } from "../../src/http/security-headers";
@@ -999,8 +999,11 @@ describe("the Safe Browsing step of the checks run (Q116)", () => {
   it("stops at the write budget, and counts its rows in cron_rows", async () => {
     for (let i = 0; i < 20; i++) await seedLink(domainId, `w${i}`, `https://w${i}.example/`);
     const budget = 6_000;
-    await env.DB.prepare("INSERT INTO write_usage (day, click_rows, api_rows) VALUES (?, 1, ?)")
-      .bind(T, budget - ADMIN_RESERVE_ROWS - 1 - 12)
+    // The password checks of the day used their share (review S1): no room is kept for them.
+    await env.DB.prepare(
+      "INSERT INTO write_usage (day, click_rows, api_rows, attempt_rows) VALUES (?, 1, ?, ?)",
+    )
+      .bind(T, budget - ADMIN_RESERVE_ROWS - 1 - 12, attemptRowsPerDay({ d1WriteBudget: budget }))
       .run();
     const { result } = await run({
       vars: { D1_WRITE_BUDGET: String(budget), MAX_CLICKS_PER_DAY: "1" },

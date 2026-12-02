@@ -165,6 +165,8 @@ export async function writeUsage(day: number) {
     click_rows: number;
     import_rows: number;
     cron_rows: number;
+    api_rows: number;
+    attempt_rows: number;
     clicks_stopped: number;
   }>();
 }

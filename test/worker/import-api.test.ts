@@ -22,7 +22,12 @@ import {
 import { RESERVED_SEGMENTS } from "../../shared/reserved";
 import { handleRequest } from "../../src/app";
 import { createSession } from "../../src/auth/sessions";
-import { ADMIN_RESERVE_ROWS, clickLimits, ROLLUP_ESTIMATE_PER_CLICK } from "../../src/budget";
+import {
+  ADMIN_RESERVE_ROWS,
+  attemptRowsPerDay,
+  clickLimits,
+  ROLLUP_ESTIMATE_PER_CLICK,
+} from "../../src/budget";
 import { readConfig } from "../../src/config";
 import { runDailyJob } from "../../src/cron/index";
 import type { DomainRow } from "../../src/db/types";
@@ -1388,12 +1393,15 @@ describe("YOURLS import through the admin API", () => {
       (await client.ok<{ budget: { allowed: number | null; resetsAt: string } }>("GET", "/runs"))
         .budget;
     // The click limit of the day is the one of the click statements (src/budget.ts): 100,
-    // but a budget of 1,000 rows after the reserve pays for 90 clicks at 11 rows each.
-    expect(clickLimits(readConfig(limits)).maxClicks).toBe(90);
-    // 6,000 - 5,000 reserved - 42 used today (4 of them by the API writers, Q79) - 58 clicks
-    // that can still come today - 10 rows for each of the 16 clicks of yesterday (the daily
-    // job has not run today).
-    const expected = 6000 - ADMIN_RESERVE_ROWS - 42 - (90 - 32) - CRON_ROWS_PER_CLICK * 16;
+    // but a budget of 1,000 rows after the reserve, minus 25 for password checks (review S1),
+    // pays for 88 clicks at 11 rows each.
+    const tries = attemptRowsPerDay(readConfig(limits));
+    expect(tries).toBe(25);
+    expect(clickLimits(readConfig(limits)).maxClicks).toBe(88);
+    // 6,000 - 5,000 reserved - 42 used today (4 of them by the API writers, Q79) - 56 clicks
+    // that can still come today - 25 rows for the password checks that can still come today -
+    // 10 rows for each of the 16 clicks of yesterday (the daily job has not run today).
+    const expected = 6000 - ADMIN_RESERVE_ROWS - 42 - (88 - 32) - tries - CRON_ROWS_PER_CLICK * 16;
     expect(await budget()).toEqual({
       allowed: expected,
       resetsAt: new Date(dayStart(today + 1)).toISOString(),

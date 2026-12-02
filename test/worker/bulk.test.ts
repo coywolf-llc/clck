@@ -5,7 +5,7 @@ import { dayOf, dayStart } from "../../shared/day";
 import { CRON_ROWS_PER_CLICK } from "../../shared/importers/sql";
 import { handleRequest } from "../../src/app";
 import { createApiToken, type Scope } from "../../src/auth/api-tokens";
-import { ADMIN_RESERVE_ROWS, clickLimits } from "../../src/budget";
+import { ADMIN_RESERVE_ROWS, attemptRowsPerDay, clickLimits } from "../../src/budget";
 import { insertClick } from "../../src/db/clicks";
 import { findDomainById } from "../../src/db/domains";
 import type { DomainRow } from "../../src/db/types";
@@ -514,9 +514,15 @@ describe("the budget of bulk create (Q79)", () => {
   });
 
   it("has the budget of an import: it keeps room for today's clicks and the daily job", async () => {
-    // 20,000 - 5,000 reserved - 1,000 clicks that can still come - 10 rows for each of the
-    // 500 clicks of yesterday (the daily job has not run today) = 9,000, minus the rows used.
-    const room = config.d1WriteBudget - ADMIN_RESERVE_ROWS - 1_000 - CRON_ROWS_PER_CLICK * 500;
+    // 20,000 - 5,000 reserved - 1,000 clicks that can still come - 375 rows for the password
+    // checks that can still come (review S1) - 10 rows for each of the 500 clicks of yesterday
+    // (the daily job has not run today) = 8,625, minus the rows used.
+    const room =
+      config.d1WriteBudget -
+      ADMIN_RESERVE_ROWS -
+      1_000 -
+      attemptRowsPerDay(config) -
+      CRON_ROWS_PER_CLICK * 500;
     await usage({ click_rows: 500 }, today - 1);
     await usage({ import_rows: room - cost + 1 });
     const before = await linkTableCounts(a.id);
@@ -548,7 +554,7 @@ describe("the budget of bulk create (Q79)", () => {
   });
 
   it("refuses it in the batch when the rows were used after the read, and has no other budget test", async () => {
-    const room = config.d1WriteBudget - ADMIN_RESERVE_ROWS - 1_000;
+    const room = config.d1WriteBudget - ADMIN_RESERVE_ROWS - 1_000 - attemptRowsPerDay(config);
     await usage({ import_rows: room - cost });
     const before = await linkTableCounts(a.id);
     // The read sees room, then another writer uses a row: the gate fails the whole batch.

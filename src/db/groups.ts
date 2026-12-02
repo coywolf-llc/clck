@@ -220,7 +220,8 @@ export function groupForMainsStatements(
  * hashes it one time, and every link of the group has the same hash. The Safe Browsing result
  * of the main link is copied too: the channel link has the same destinations, so it is
  * covered by the same check (and "Add channel" makes no request). A channel link gets its
- * own count of clicks for the limit, and its own password lock. The channel sets
+ * own count of clicks for the limit. Its password lock is the lock of its group: the oldest
+ * link of the group with the same hash holds it (src/db/links.ts). The channel sets
  * `utm_source`, and `utm_medium` when it has one. Inserts nothing for a main link that is not
  * a main link in a group or is deleted: `channelLinksGate` then fails the batch.
  */

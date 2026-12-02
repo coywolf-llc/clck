@@ -20,6 +20,12 @@ import type { Config } from "./config";
  *   and the daily job (`importAllowance()` in shared/importers/sql.ts).
  * - Clicks stop when `click_rows` reaches the click limit of the day, or when the used rows
  *   reach `D1_WRITE_BUDGET` minus the reserve. Redirects go on. `0` means no limit.
+ * - Visitor password checks (Phase 4, src/auth/link-password.ts) have their own share of each
+ *   day (`attemptRowsPerDay()`, Phase 4 review S1): 2,125 rows with the Free plan values. They
+ *   count their rows in `api_rows` and in `attempt_rows`, and stop at the share. The click
+ *   limit of a day (`maxClicksInBudget()`), the daily job (`jobRowsLeft()`), and imports
+ *   (`importAllowance()` in shared/importers/sql.ts) leave the share free, so the checks never
+ *   take the rows of clicks or of the daily job.
  * - With a budget, the click limit of the day is never above `maxClicksInBudget()`: one
  *   recorded click costs up to `ROWS_PER_CLICK` rows in all (its own row, its rollup, and
  *   its delete), so a day of clicks can always be rolled up inside one day's budget. A
@@ -84,12 +90,52 @@ export const ROWS_PER_CLICK = 1 + ROLLUP_ROWS_PER_CLICK + 1;
 type LimitVars = Pick<Config, "maxClicksPerDay" | "d1WriteBudget">;
 
 /**
- * The most clicks of one day that a budget can pay for: the budget minus the reserve,
- * divided by `ROWS_PER_CLICK`. `Infinity` when there is no budget.
+ * The share of visitor password checks (Phase 4 review, S1): 1 row in this many of the budget
+ * after the reserve. With the Free plan values that is 85,000 / 40 = 2,125 rows (about 2.4% of
+ * the budget, 708 checks). The 7,500 clicks of the Free values (82,500 rows over their life)
+ * and the share leave 375 rows for the 3 rows of each domain-day of the rollup
+ * (`ROLLUP_ROWS_PER_DAY`), so a full day of clicks is still rolled up and pruned in one day.
+ * (1/34, 2,500 rows, filled the 85,000 rows exactly and left no room for those.)
+ * shared/importers/sql.ts and scripts/lib/limits.mjs repeat this number (a test compares them).
+ */
+export const ATTEMPT_SHARE_DIVISOR = 40;
+
+/**
+ * The rows that visitor password checks may write in one UTC day (`write_usage.attempt_rows`):
+ * `D1_WRITE_BUDGET` minus the reserve, divided by `ATTEMPT_SHARE_DIVISOR`. 2,125 with the Free
+ * plan values, 708 checks of 3 rows. `Infinity` when there is no budget (the Workers Paid
+ * plan values): then the checks have no share. A check is refused at the share, and also where
+ * clicks stop (`D1_WRITE_BUDGET` minus the reserve), as before.
+ */
+export function attemptRowsPerDay(config: Pick<Config, "d1WriteBudget">): number {
+  if (config.d1WriteBudget === 0) return Number.POSITIVE_INFINITY;
+  return Math.max(
+    0,
+    Math.floor((config.d1WriteBudget - ADMIN_RESERVE_ROWS) / ATTEMPT_SHARE_DIVISOR),
+  );
+}
+
+/**
+ * The rows of the share of password checks that today's checks have not used yet: the room that
+ * the daily job and imports keep for them. 0 when there is no budget.
+ */
+export function attemptRoom(
+  config: Pick<Config, "d1WriteBudget">,
+  usage: Pick<UsageNumbers, "attempt_rows"> | null | undefined,
+): number {
+  if (config.d1WriteBudget === 0) return 0;
+  return Math.max(0, attemptRowsPerDay(config) - (usage?.attempt_rows ?? 0));
+}
+
+/**
+ * The most clicks of one day that a budget can pay for: the budget minus the reserve and minus
+ * the share of password checks (`attemptRowsPerDay()`), divided by `ROWS_PER_CLICK`. `Infinity`
+ * when there is no budget.
  */
 export function maxClicksInBudget(config: Pick<Config, "d1WriteBudget">): number {
   if (config.d1WriteBudget === 0) return Number.POSITIVE_INFINITY;
-  return Math.max(0, Math.floor((config.d1WriteBudget - ADMIN_RESERVE_ROWS) / ROWS_PER_CLICK));
+  const forClicks = config.d1WriteBudget - ADMIN_RESERVE_ROWS - attemptRowsPerDay(config);
+  return Math.max(0, Math.floor(forClicks / ROWS_PER_CLICK));
 }
 
 /**
@@ -196,6 +242,11 @@ export interface UsageNumbers {
   cron_rows: number;
   /** Rows of the API writers that count (Q79, migrations/0008_api_rows.sql). */
   api_rows: number;
+  /**
+   * The rows of visitor password checks (migrations/0016_password_caps.sql). They are in
+   * `api_rows` too, so `usedRows()` does not add them again.
+   */
+  attempt_rows?: number;
 }
 
 /** The rows that the large writers used today. */
@@ -229,9 +280,10 @@ export function rowsLeft(config: Pick<Config, "d1WriteBudget">, used: number): n
 
 /**
  * The rows that the daily job may still write today: `rowsLeft()` minus the rows that
- * today's clicks can still need (the click limit minus the clicks counted so far). The
- * click insert stops at the same line as the job, so without this room every row that the
- * job takes is a click that is lost later that day.
+ * today's clicks can still need (the click limit minus the clicks counted so far), and minus
+ * the rows that today's password checks can still need (`attemptRoom()`). The click insert
+ * stops at the same line as the job, so without this room every row that the job takes is a
+ * click that is lost later that day.
  */
 export function jobRowsLeft(
   config: LimitVars,
@@ -240,7 +292,7 @@ export function jobRowsLeft(
 ): number {
   if (config.d1WriteBudget === 0) return Number.POSITIVE_INFINITY;
   const room = Math.max(0, effectiveMaxClicks(config) - (usage?.click_rows ?? 0));
-  return Math.max(0, rowsLeft(config, usedRows(usage) + more) - room);
+  return Math.max(0, rowsLeft(config, usedRows(usage) + more) - room - attemptRoom(config, usage));
 }
 
 /**

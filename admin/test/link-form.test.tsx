@@ -759,7 +759,9 @@ describe("redirect rules of a link that exists (Task 6)", () => {
     calls.find((c) => c.method === "PATCH")?.body as Record<string, unknown> | undefined;
 
   it("shows a link with a date and a limit, and sends no rule that did not change", async () => {
-    const { calls } = mockApi(editRoutes(LIMITED, { locked_until: null, fails: 2 }));
+    const { calls } = mockApi(
+      editRoutes(LIMITED, { locked_until: null, fails: 2, daily_limit: false }),
+    );
     render(<App />);
     const both = (await screen.findByLabelText(
       "On a date or after a number of clicks",
@@ -799,7 +801,9 @@ describe("redirect rules of a link that exists (Task 6)", () => {
   });
 
   it("removes rules with null, and changes the limit and the password", async () => {
-    const { calls } = mockApi(editRoutes(LIMITED, { locked_until: null, fails: 0 }));
+    const { calls } = mockApi(
+      editRoutes(LIMITED, { locked_until: null, fails: 0, daily_limit: false }),
+    );
     render(<App />);
     fireEvent.click(await screen.findByLabelText("After a number of clicks"));
     fireEvent.input(screen.getByLabelText("Click limit"), { target: { value: "200" } });
@@ -836,10 +840,13 @@ describe("redirect rules of a link that exists (Task 6)", () => {
     const { calls } = mockApi(
       editRoutes(
         LIMITED,
-        { locked_until: until, fails: 5 },
+        { locked_until: until, fails: 5, daily_limit: false },
         {
           "POST /domains/1/links/10/unlock": () => ({
-            body: { link: LIMITED, password_lock: { locked_until: null, fails: 0 } },
+            body: {
+              link: LIMITED,
+              password_lock: { locked_until: null, fails: 0, daily_limit: false },
+            },
           }),
         },
       ),
@@ -857,6 +864,23 @@ describe("redirect rules of a link that exists (Task 6)", () => {
     expect(post?.body).toEqual({});
     // Unlock is its own request: the link is not saved.
     expect(patched(calls)).toBeUndefined();
+  });
+
+  it("says when the password form is locked for the rest of the day (review S1)", async () => {
+    mockApi(
+      editRoutes(LIMITED, {
+        locked_until: "2026-12-03T00:00:00.000Z",
+        fails: 2,
+        daily_limit: true,
+      }),
+    );
+    render(<App />);
+    expect(await screen.findByText(/The password form is locked/)).toBeTruthy();
+    expect(
+      screen.getByText(/until Dec 3, 00:00 UTC, after 100 tries today that were not the right/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/wrong passwords in a row/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Unlock now" })).toBeTruthy();
   });
 
   it("says that an expired link expired, and keeps its expiry when it is not changed", async () => {

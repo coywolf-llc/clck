@@ -417,7 +417,7 @@ describe("link analytics: link rules (Task 6)", () => {
       clicks: 2,
     },
   ];
-  const LOCK = { locked_until: "2026-12-01T12:10:00.000Z", fails: 5 };
+  const LOCK = { locked_until: "2026-12-01T12:10:00.000Z", fails: 5, daily_limit: false };
 
   function ruleRoutes(me: unknown, link: unknown, extra: Record<string, unknown> = {}) {
     const report = (base: Record<string, unknown>) => ({
@@ -434,7 +434,7 @@ describe("link analytics: link rules (Task 6)", () => {
       }),
       "GET /domains/1/links/7/stats?range=24h": () => ({ body: report(hourReport()) }),
       "POST /domains/1/links/7/unlock": () => ({
-        body: { link, password_lock: { locked_until: null, fails: 0 } },
+        body: { link, password_lock: { locked_until: null, fails: 0, daily_limit: false } },
       }),
     };
   }
