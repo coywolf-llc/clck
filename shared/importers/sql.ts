@@ -653,19 +653,32 @@ const ADD_TAGS = `COALESCE((SELECT json_extract(m.settings, '$.addTags') FROM im
       WHERE m.domain_id = ?1 AND m.id = ?5 AND json_valid(m.settings)), 0) IS 1`;
 
 /**
- * The link `l` has at most 20 tags after the batch: the tags that it has, and the tags of the
- * batch link `j` that it does not have yet (the tags of a batch link are distinct).
+ * The matched links of the batch that can get tags (`m`), only with "Add tags to links that
+ * exist": for each one, the number of tags that it has (`had`) and the tags of the batch link
+ * that it does not have yet (`missing`, a JSON array; the tags of a batch link are distinct).
+ *
+ * It is a materialized CTE, so the tags of a matched link are read one time: a count of the
+ * tags that it has, and one lookup for each tag of the file. The 20-tag rule and both lists of
+ * the plan then read `m` only. Without it, each use ran the subqueries again, and a batch of
+ * 100 links with 20 tags read about 9,500 rows (Phase 5 review, I2).
  */
-const TAGS_FIT = `(SELECT COUNT(*) FROM link_tags y WHERE +y.domain_id = ?1 AND y.link_id = l.id)
-      + (SELECT COUNT(*) FROM json_each(json_extract(j.value, '$.tags')) u
-        WHERE NOT EXISTS (SELECT 1 FROM link_tags z
-          WHERE +z.domain_id = ?1 AND z.link_id = l.id AND z.tag = u.value)) <= ${TAGS_MAX}`;
+const MATCHED_TAGS = `m AS MATERIALIZED (
+        SELECT l.slug AS slug, l.destination AS destination,
+          (SELECT COUNT(*) FROM link_tags y
+            WHERE +y.domain_id = ?1 AND y.link_id = l.id) AS had,
+          json((SELECT json_group_array(t.value)
+            FROM json_each(json_extract(j.value, '$.tags')) t
+            WHERE NOT EXISTS (SELECT 1 FROM link_tags x
+              WHERE +x.domain_id = ?1 AND x.link_id = l.id AND x.tag = t.value))) AS missing
+        FROM ${BATCH_LINKS}
+        WHERE ${ADD_TAGS} AND ${MATCHED}
+          AND json_array_length(json_extract(j.value, '$.tags')) > 0)`;
+/** A link of `m` has at most 20 tags after the batch (Q138). */
+const TAGS_FIT = `m.had + json_array_length(m.missing) <= ${TAGS_MAX}`;
 
-/** The tags of the batch link `j` that the link `l` does not have yet, as a JSON array. */
-const MISSING_TAGS = `json((SELECT json_group_array(t.value)
-        FROM json_each(json_extract(j.value, '$.tags')) t
-        WHERE NOT EXISTS (SELECT 1 FROM link_tags x
-          WHERE +x.domain_id = ?1 AND x.link_id = l.id AND x.tag = t.value)))`;
+/** A slug of the batch (`j`) that is no link of the domain. */
+const NEW_SLUG = `NOT EXISTS (SELECT 1 FROM links l
+            WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))`;
 
 /** What a links batch changes: the numbers for `linkBatchRows`. */
 export interface LinkPlan {
@@ -679,6 +692,11 @@ export interface LinkPlan {
   created_links: number;
   /** Older open runs of the domain with the same fingerprint, which the batch stops. */
   other_runs: number;
+  /**
+   * JSON `[slug, …]`: the slugs of the batch that are no link of the domain. The batch makes
+   * the `link_totals` row of these links only, so the rows counted are the rows written.
+   */
+  new_slugs: string;
   /** JSON `[{slug, destination, tags}, …]`: the tags of the links that the batch makes. */
   new_tags: string;
   /**
@@ -702,13 +720,12 @@ export function linkPlanStatement(
   target: Pick<KindTarget, "source" | "importKind">,
 ): SqlStatement {
   return {
-    sql: `SELECT
+    sql: `WITH ${MATCHED_TAGS}
+      SELECT
         (SELECT COUNT(*) FROM json_each(?2) j
-          WHERE ${LIVE_ITEM} AND NOT EXISTS (SELECT 1 FROM links l
-            WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_links,
+          WHERE ${LIVE_ITEM} AND ${NEW_SLUG}) AS new_links,
         (SELECT COUNT(*) FROM json_each(?2) j
-          WHERE ${TOMBSTONE_ITEM} AND NOT EXISTS (SELECT 1 FROM links l
-            WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_tombstones,
+          WHERE ${TOMBSTONE_ITEM} AND ${NEW_SLUG}) AS new_tombstones,
         (SELECT COUNT(*) FROM ${BATCH_LINKS}
           WHERE ${MATCHED} AND ${OFFSET_CHANGES}) AS changed_links,
         (SELECT COUNT(*) FROM ${BATCH_LINKS}
@@ -717,20 +734,18 @@ export function linkPlanStatement(
           WHERE r.domain_id = ?1 AND r.id <> ?5 AND r.status IN ('running', 'paused')
             AND r.fingerprint = (SELECT k.fingerprint FROM import_runs k
               WHERE k.domain_id = ?1 AND k.id = ?5)) AS other_runs,
+        (SELECT json_group_array(json_extract(j.value, '$.slug')) FROM json_each(?2) j
+          WHERE ${NEW_SLUG}) AS new_slugs,
         (SELECT json_group_array(json_object('slug', json_extract(j.value, '$.slug'),
             'destination', json_extract(j.value, '$.destination'),
             'tags', json(json_extract(j.value, '$.tags'))))
           FROM json_each(?2) j
           WHERE ${LIVE_ITEM} AND json_array_length(json_extract(j.value, '$.tags')) > 0
-            AND NOT EXISTS (SELECT 1 FROM links l
-              WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_tags,
-        (SELECT json_group_array(json_object('slug', l.slug, 'destination', l.destination,
-            'tags', ${MISSING_TAGS}))
-          FROM ${BATCH_LINKS}
-          WHERE ${ADD_TAGS} AND ${MATCHED} AND ${TAGS_FIT}
-            AND json_array_length(${MISSING_TAGS}) > 0) AS matched_tags,
-        (SELECT json_group_array(l.slug) FROM ${BATCH_LINKS}
-          WHERE ${ADD_TAGS} AND ${MATCHED} AND NOT (${TAGS_FIT})) AS tags_over`,
+            AND ${NEW_SLUG}) AS new_tags,
+        (SELECT json_group_array(json_object('slug', m.slug, 'destination', m.destination,
+            'tags', json(m.missing)))
+          FROM m WHERE ${TAGS_FIT} AND json_array_length(m.missing) > 0) AS matched_tags,
+        (SELECT json_group_array(m.slug) FROM m WHERE NOT (${TAGS_FIT})) AS tags_over`,
     params: [domainId, linksJson, target.source, target.importKind, runId],
   };
 }
@@ -849,16 +864,25 @@ const byslug = (table: string, field: "offset" | "created_at") =>
  * `created_at` of a matched link is the date of the link in the file, as this dry run read it.
  * So a second import with the right time zone corrects the dates of the links.
  *
+ * The `link_totals` row is made only for the slugs that were no link when the plan was read
+ * (`newSlugsJson`, the `new_slugs` of the plan): the links that the batch makes. An older link
+ * without the row (made by the Worker of an older release during an update) gets it from the
+ * daily job, and the batch writes no row that its plan did not count (Phase 5 review, I9).
+ *
+ * `linksJson` is the JSON text of `links`, made one time by the caller, which also gives it
+ * to the plan (I8).
+ *
  * Parameters: ?1 to ?4 (above); the updates: ?5 the batch by slug; the insert: ?5 the user,
- * ?6 the time of the batch, ?7 the run.
+ * ?6 the time of the batch, ?7 the run; the `link_totals` insert: ?2 the new slugs.
  */
 export function linkWriteStatements(
   domainId: number,
   links: readonly LinkRowJson[],
   target: Pick<KindTarget, "source" | "importKind">,
   run: { runId: number; createdBy: number | null; now: number },
+  json: { linksJson: string; newSlugsJson: string },
 ): SqlStatement[] {
-  const linksJson = JSON.stringify(links);
+  const { linksJson } = json;
   const own: SqlParam[] = [domainId, linksJson, target.source, target.importKind];
   const update = [...own, bySlugJson(links)];
   return [
@@ -912,11 +936,11 @@ export function linkWriteStatements(
     },
     {
       sql: `INSERT INTO link_totals (domain_id, link_id, sort_clicks)
-        SELECT l.domain_id, l.id, l.imported_click_offset FROM links l
-        WHERE l.domain_id = ?1
-          AND l.slug IN (SELECT json_extract(j.value, '$.slug') FROM json_each(?2) j)
+        SELECT l.domain_id, l.id, l.imported_click_offset
+        FROM json_each(?2) n CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = n.value
+        WHERE true
         ON CONFLICT (domain_id, link_id) DO NOTHING`,
-      params: [domainId, linksJson],
+      params: [domainId, json.newSlugsJson],
     },
   ];
 }
@@ -926,8 +950,11 @@ export function linkWriteStatements(
  * on the link of its slug when that link is of the run's own kind, live, and has the
  * destination of the entry (a link that the batch made is such a link), and only when the
  * link then has at most 20 tags. A tag that is there already writes nothing. So the rows
- * written are at most the rows counted. SQLite reads every row of the `SELECT` before it
- * inserts one, so the count of 20 is the count before the batch, for every tag.
+ * written are at most the rows counted.
+ *
+ * The entries that pass are a materialized CTE: the test of a link (its kind, and its count
+ * of 20) runs one time for each entry, before any tag is inserted, not one time for each tag.
+ * So the count of 20 is the count before the batch, for every tag.
  *
  * Parameters: ?1, ?3, ?4 (above; ?2 is not used), ?5 the entries.
  */
@@ -937,17 +964,19 @@ export function tagWriteStatement(
   entriesJson: string,
 ): SqlStatement {
   return {
-    sql: `INSERT INTO link_tags (domain_id, link_id, tag)
-      SELECT ?1, l.id, t.value
-      FROM json_each(?5) p
-      CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(p.value, '$.slug')
-      CROSS JOIN json_each(json_extract(p.value, '$.tags')) t
-      WHERE l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
-        AND l.destination = json_extract(p.value, '$.destination')
-        AND (SELECT COUNT(*) FROM link_tags y WHERE +y.domain_id = ?1 AND y.link_id = l.id)
-          + (SELECT COUNT(*) FROM json_each(json_extract(p.value, '$.tags')) u
-            WHERE NOT EXISTS (SELECT 1 FROM link_tags z
-              WHERE +z.domain_id = ?1 AND z.link_id = l.id AND z.tag = u.value)) <= ${TAGS_MAX}
+    sql: `WITH e AS MATERIALIZED (
+        SELECT l.id AS id, json_extract(p.value, '$.tags') AS tags
+        FROM json_each(?5) p
+        CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(p.value, '$.slug')
+        WHERE l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+          AND l.destination = json_extract(p.value, '$.destination')
+          AND (SELECT COUNT(*) FROM link_tags y WHERE +y.domain_id = ?1 AND y.link_id = l.id)
+            + (SELECT COUNT(*) FROM json_each(json_extract(p.value, '$.tags')) u
+              WHERE NOT EXISTS (SELECT 1 FROM link_tags z
+                WHERE +z.domain_id = ?1 AND z.link_id = l.id AND z.tag = u.value)) <= ${TAGS_MAX})
+      INSERT INTO link_tags (domain_id, link_id, tag)
+      SELECT ?1, e.id, t.value FROM e CROSS JOIN json_each(e.tags) t
+      WHERE true
       ON CONFLICT DO NOTHING`,
     params: [domainId, null, target.source, target.importKind, entriesJson],
   };

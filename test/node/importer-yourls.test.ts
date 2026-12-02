@@ -3,7 +3,14 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { dayOf } from "../../shared/day";
-import { linkBatches, splitBatches, totalsBatches } from "../../shared/importers/batches";
+import {
+  BATCH_MAX_CHARS,
+  LINKS_JSON_MAX,
+  linkBatches,
+  splitBatches,
+  totalsBatches,
+} from "../../shared/importers/batches";
+import { emptyUtm } from "../../shared/importers/map";
 import { type DumpEvent, readDump } from "../../shared/importers/mysqldump";
 import {
   CLEAR_TABLES,
@@ -1176,6 +1183,22 @@ describe("YOURLS importer: writing", () => {
   it("splits batches by size too", () => {
     expect(splitBatches(["a", "b", "c"], 10, 8).map((b) => b.length)).toEqual([2, 1]);
     expect(linkBatches([])).toEqual([]);
+    // A links batch stays under 250,000 JSON characters (Phase 5 review, I8), far below what
+    // the write step takes: the Worker's own CPU time of a batch grows with its text.
+    expect(BATCH_MAX_CHARS).toBe(250_000);
+    expect(LINKS_JSON_MAX).toBeGreaterThan(BATCH_MAX_CHARS + 100 * 1_000);
+    const big = Array.from({ length: 100 }, (_, i) => ({
+      slug: `s${i}`,
+      destination: `https://example.com/${"p".repeat(4_000)}`,
+      title: null,
+      utm: emptyUtm(),
+      created_at: 1,
+      imported_click_offset: 0,
+    }));
+    const sized = linkBatches(big);
+    expect(sized.flat()).toHaveLength(100);
+    expect(sized.length).toBeGreaterThan(1);
+    for (const b of sized) expect(JSON.stringify(b).length).toBeLessThanOrEqual(BATCH_MAX_CHARS);
     const days = Array.from({ length: 5 }, (_, d) => ({
       link: 1,
       day: d,
@@ -1336,7 +1359,13 @@ function yourlsSqlText(): string {
   add("stopOtherRunsStatement", stopOtherRunsStatement(7, 11, 1));
   add(
     "linkWriteStatements",
-    linkWriteStatements(7, JSON.parse(links), yourls, { runId: 11, createdBy: 3, now: 1 }),
+    linkWriteStatements(
+      7,
+      JSON.parse(links),
+      yourls,
+      { runId: 11, createdBy: 3, now: 1 },
+      { linksJson: links, newSlugsJson: '["a"]' },
+    ),
   );
   add("totalsWriteStatements", totalsWriteStatements(7, "[]", "[]"));
   add("totalsPlanStatement", totalsPlanStatement(7, "[]", "[]"));

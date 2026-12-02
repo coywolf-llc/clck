@@ -1,5 +1,5 @@
 import { dayOf, dayStart } from "../../shared/day.ts";
-import { totalsBatchProblem } from "../../shared/importers/batches.ts";
+import { LINKS_JSON_MAX, totalsBatchProblem } from "../../shared/importers/batches.ts";
 import {
   CLEAR_ROWS_PER_STEP,
   CLEAR_TABLES,
@@ -277,8 +277,27 @@ export async function beginRun(
 // ---------------------------------------------------------------------------------------
 // Links
 
-/** A links batch that the run's kind does not take: tags or tombstones for a YOURLS run. */
+/**
+ * A links batch that the write step does not take: tags or tombstones for a YOURLS run, or a
+ * batch whose JSON text is over `LINKS_JSON_MAX`.
+ */
 export class LinkBatchError extends RangeError {}
+
+/**
+ * The JSON text of a links batch. A batch over `LINKS_JSON_MAX` characters is refused before
+ * its plan is read and before any write: the importers send at most `BATCH_MAX_CHARS`
+ * (shared/importers/batches.ts), so a larger one is not theirs, and its text is what the CPU
+ * time of the step grows with.
+ */
+function linksText(links: readonly LinkRowJson[]): string {
+  const text = JSON.stringify(links);
+  if (text.length > LINKS_JSON_MAX) {
+    throw new LinkBatchError(
+      "The links of this batch are too large together. Send fewer links in one batch. Nothing of this batch was written.",
+    );
+  }
+  return text;
+}
 
 /**
  * Writes one batch of links that passed the link rules. Returns one result for each link,
@@ -297,13 +316,16 @@ export async function writeLinkBatch(
 ): Promise<LinkWriteResult[]> {
   const slugsJson = JSON.stringify(links.map((l) => l.slug));
   let sent: readonly LinkRowJson[] = links;
-  let linksJson = JSON.stringify(sent);
+  // The JSON text of the batch is made one time, for the plan and for every write statement
+  // (Phase 5 review, I8: it was made three times, and it is the largest text of the request).
+  let linksJson: string;
   let state: RunStateRow | undefined;
   let plan: LinkPlan | undefined;
   let target: Readonly<KindTarget>;
   if (ctx.kind === "yourls") {
     // The caller knows the kind: the run and the plan in one call, as before Phase 5.
     const wanted = KIND_YOURLS;
+    linksJson = linksText(sent);
     const [stateResult, planResult] = await ctx.db.batch([
       prep(ctx.db, runStateStatement(scopeOf(ctx))),
       prep(ctx.db, linkPlanStatement(ctx.domainId, ctx.runId, linksJson, wanted)),
@@ -319,8 +341,8 @@ export async function writeLinkBatch(
       // The stored click-count setting decides the offsets (Q132), not the batch.
       const clicks = clickCountsOf(state.settings);
       sent = links.map((l) => ({ ...l, offset: offsetFor(l.offset, clicks) }));
-      linksJson = JSON.stringify(sent);
     }
+    linksJson = linksText(sent);
     plan =
       (await prep(
         ctx.db,
@@ -338,11 +360,13 @@ export async function writeLinkBatch(
   const rows = linkBatchRows(plan, !target.linkOnly && state.holder === null);
   check(ctx, state, rows, mode);
 
-  const write = linkWriteStatements(ctx.domainId, sent, target, {
-    runId: ctx.runId,
-    createdBy,
-    now: ctx.now,
-  });
+  const write = linkWriteStatements(
+    ctx.domainId,
+    sent,
+    target,
+    { runId: ctx.runId, createdBy, now: ctx.now },
+    { linksJson, newSlugsJson: plan.new_slugs || "[]" },
+  );
   const statements: SqlStatement[] = [
     progressStatement(ctx.domainId, ctx.runId, {
       rows,

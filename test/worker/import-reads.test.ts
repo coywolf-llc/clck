@@ -1,10 +1,12 @@
 import { env } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import { dayOf } from "../../shared/day";
+import { LINKS_JSON_MAX } from "../../shared/importers/batches";
 import { checkImportLink, type ImportLinkInput } from "../../shared/importers/link-row";
 import type { LinkRowJson } from "../../shared/importers/sql";
 import type { DayTotal, DimTotal } from "../../shared/importers/types";
 import {
+  LinkBatchError,
   type StepContext,
   startRun,
   writeLinkBatch,
@@ -340,7 +342,7 @@ async function linkOnlyAt(size: number) {
   return {
     links: step,
     check,
-    tagsStatement: write.find((s) => s.sql.startsWith("INSERT INTO link_tags")),
+    tagsStatement: write.find((s) => s.sql.includes("INSERT INTO link_tags")),
   };
 }
 
@@ -393,9 +395,8 @@ describe("rows read by a links batch of a CSV import (link-only)", () => {
   });
 
   it("reads the links and the tags of the batch, not every link or tag of the domain", () => {
-    // The plan reads the tags of each matched link a few times (the missing tags, and the
-    // count of 20), and the tags statement the tags of each entry: about 1,700 and 1,100 rows
-    // for this batch, on both domains.
+    // The plan reads the tags of each matched link one time, and the tags statement the tags
+    // of each entry: about 1,300 and 1,200 rows for this batch, on both domains.
     expectSameReads(small.links, large.links, 2_000);
     for (const r of [small, large]) {
       // The tags statement ran (a link-only batch has no holder).
@@ -416,5 +417,190 @@ describe("rows read by a links batch of a CSV import (link-only)", () => {
       // The rows counted before the batch are the rows that D1 wrote.
       expect(r.links.counted).toBe(r.links.written);
     }
+  });
+});
+
+/**
+ * A domain with 5,000 links of a CSV import, each with the tags `t0` to `t<stored - 1>`, and
+ * one batch of 100 of these links with the same offset and date and the tags `t0` to
+ * `t<sent - 1>`, in a run with "Add tags to links that exist". `admin` (optional): the slug
+ * `s1` is a link made in the admin, with no `link_totals` row.
+ */
+async function tagsAt(stored: number, sent: number, admin = false) {
+  await resetDb();
+  const owner = await setupOwner();
+  const domainId = (await env.DB.prepare("SELECT id FROM domains WHERE hostname = ?")
+    .bind(HOST)
+    .first<number>("id")) as number;
+  await env.DB.prepare(
+    `WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+     INSERT INTO links (domain_id, slug, destination, status_code, source, import_kind,
+       created_at, updated_at)
+     SELECT ?1, 's' || i, 'https://example.com/' || i, 301,
+       CASE WHEN ?3 = 1 AND i = 1 THEN 'admin' ELSE 'csv-import' END,
+       CASE WHEN ?3 = 1 AND i = 1 THEN NULL ELSE 'csv' END, ?2, ?2
+     FROM n`,
+  )
+    .bind(domainId, T0, admin ? 1 : 0)
+    .run();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO link_totals (domain_id, link_id, sort_clicks)
+       SELECT domain_id, id, 0 FROM links WHERE domain_id = ? AND source = 'csv-import'`,
+    ).bind(domainId),
+    env.DB.prepare(
+      `WITH RECURSIVE t (k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM t WHERE k < ?2 - 1)
+       INSERT INTO link_tags (domain_id, link_id, tag)
+       SELECT l.domain_id, l.id, 't' || CAST(t.k AS INTEGER) FROM links l, t
+       WHERE l.domain_id = ?1 AND ?2 > 0`,
+    ).bind(domainId, stored),
+  ]);
+  const run = await startRun(env.DB, {
+    domainId,
+    kind: "csv",
+    source: "admin",
+    fingerprint: "c".repeat(64),
+    settingsJson: JSON.stringify({ maxRowsPerDay: 0, addTags: true, clicks: "import" }),
+    reportJson: null,
+    linksTotal: 100,
+    totalsTotal: 0,
+    createdBy: owner.userId,
+    now: T0,
+    nextId: null,
+    convert: 36,
+  });
+  const links = Array.from({ length: 100 }, (_, k) =>
+    rowOf({
+      slug: `s${k + 1}`,
+      destination: `https://example.com/${k + 1}`,
+      title: null,
+      created_at: T0,
+      imported_click_offset: 0,
+      tags: Array.from({ length: sent }, (_, t) => `t${t}`),
+    }),
+  );
+  const m = meter();
+  const ctx: StepContext = { db: m.db, config: NO_LIMIT, now: T0 + 1, domainId, runId: run.id };
+  const results = await writeLinkBatch(ctx, links, links.length, owner.userId);
+  const step = stepOf(m, 0, await rowsWritten(run.id));
+  const tags = (await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM link_tags WHERE domain_id = ? AND link_id <= 100",
+  )
+    .bind(domainId)
+    .first<number>("n")) as number;
+  const totals = (await env.DB.prepare("SELECT COUNT(*) AS n FROM link_totals WHERE domain_id = ?")
+    .bind(domainId)
+    .first<number>("n")) as number;
+  return {
+    results,
+    step,
+    tags,
+    totals,
+    plan: step.statements.find((s) => s.sql.startsWith("WITH m AS MATERIALIZED")),
+    tagsStatement: step.statements.find((s) => s.sql.includes("INSERT INTO link_tags")),
+  };
+}
+
+describe("rows read for the tags of matched links (Phase 5 review, I2)", () => {
+  // The plan reads the tags of a matched link one time: a count of the tags that it has, and
+  // one lookup for each tag of the file (a tag that is there is one more row). Before, the
+  // plan ran these subqueries up to five times for each link: 17,503 rows for 100 links with
+  // 20 tags, and 15,503 rows with 10 of 20 tags stored.
+  const cap = (stored: number, sent: number) =>
+    100 * (stored + sent + Math.min(stored, sent)) + 1_700;
+
+  it("reads the 20 tags of each matched link one time", async () => {
+    const r = await tagsAt(20, 20);
+    expect(r.results.every((x) => x.status === "matched")).toBe(true);
+    expect(r.plan?.read).toBeLessThanOrEqual(cap(20, 20));
+    // No tag is missing: the batch writes its two counter rows only.
+    expect(r.step.counted).toBe(2);
+    expect(r.step.written).toBe(2);
+    expect(r.tags).toBe(2_000);
+  });
+
+  it("reads the stored tags and the tags of the file, and adds the 10 that are missing", async () => {
+    const r = await tagsAt(10, 20);
+    expect(r.plan?.read).toBeLessThanOrEqual(cap(10, 20));
+    expect(r.tagsStatement?.written).toBe(1_000 * 3);
+    expect(r.step.counted).toBe(r.step.written);
+    expect(r.tags).toBe(2_000);
+  });
+
+  it("reads only the tags of the file for links that have none", async () => {
+    const r = await tagsAt(0, 20);
+    expect(r.plan?.read).toBeLessThanOrEqual(cap(0, 20));
+    expect(r.step.counted).toBe(r.step.written);
+    expect(r.tags).toBe(2_000);
+  });
+});
+
+describe("the link_totals rows of a links batch (Phase 5 review, I9)", () => {
+  it("writes no row for a link that the batch did not make: counted 0, written 0", async () => {
+    // `s1` is a link made in the admin by an older release, with no `link_totals` row. The
+    // batch keeps it. Before, the batch made its row (2 written rows) and did not count it.
+    const r = await tagsAt(0, 0, true);
+    expect(r.results[0]).toMatchObject({ slug: "s1", status: "kept", id: null });
+    expect(r.results.filter((x) => x.status === "matched")).toHaveLength(99);
+    // Only the two counter rows of the call (`write_usage` and the run).
+    expect(r.step.counted).toBe(2);
+    expect(r.step.written).toBe(2);
+    // The 4,999 rows of the CSV links, and none for `s1`: the daily job makes it.
+    expect(r.totals).toBe(4_999);
+  });
+});
+
+describe("the size of a links batch (Phase 5 review, I8)", () => {
+  it("refuses a batch whose JSON text is over the limit, before the plan and any write", async () => {
+    await resetDb();
+    const owner = await setupOwner();
+    const domainId = (await env.DB.prepare("SELECT id FROM domains WHERE hostname = ?")
+      .bind(HOST)
+      .first<number>("id")) as number;
+    const run = await startRun(env.DB, {
+      domainId,
+      kind: "csv",
+      source: "admin",
+      fingerprint: "d".repeat(64),
+      settingsJson: JSON.stringify({ clicks: "import" }),
+      reportJson: null,
+      linksTotal: 100,
+      totalsTotal: 0,
+      createdBy: owner.userId,
+      now: T0,
+      nextId: null,
+      convert: 36,
+    });
+    // 100 valid links, each with a destination of about 2,000 characters and a long note.
+    const links = Array.from({ length: 100 }, (_, k) =>
+      rowOf({
+        slug: `big${k}`,
+        destination: `https://example.com/${"p".repeat(2_000)}/${k}`,
+        title: "t".repeat(200),
+        note: "n".repeat(1_000),
+        utm: { source: "s".repeat(100), medium: "m".repeat(100), campaign: "c".repeat(100) },
+        created_at: T0,
+        imported_click_offset: 1,
+        tags: Array.from({ length: 20 }, (_, t) => `${"g".repeat(36)}${t}`),
+      }),
+    );
+    expect(JSON.stringify(links).length).toBeGreaterThan(LINKS_JSON_MAX);
+    const m = meter();
+    const ctx: StepContext = { db: m.db, config: NO_LIMIT, now: T0, domainId, runId: run.id };
+    await expect(writeLinkBatch(ctx, links, 100, owner.userId)).rejects.toBeInstanceOf(
+      LinkBatchError,
+    );
+    // Only the run was read (its click-count setting decides the offsets of the text).
+    expect(m.batches.flat().map((x) => x.sql.slice(0, 11))).toEqual(["SELECT r.id"]);
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE domain_id = ?")
+        .bind(domainId)
+        .first<number>("n"),
+    ).toBe(0);
+    // The same links in the batches that an importer makes are all under the limit.
+    const half = links.slice(0, 50);
+    expect(JSON.stringify(half).length).toBeLessThan(LINKS_JSON_MAX);
+    const results = await writeLinkBatch(ctx, half, 50, owner.userId);
+    expect(results.every((x) => x.status === "created")).toBe(true);
   });
 });

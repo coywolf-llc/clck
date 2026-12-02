@@ -208,6 +208,20 @@ ORDER BY j.key
 params: [7,"[\"a\"]"]
 
 ## linkPlanStatement
+WITH m AS MATERIALIZED (
+SELECT l.slug AS slug, l.destination AS destination,
+(SELECT COUNT(*) FROM link_tags y
+WHERE +y.domain_id = ?1 AND y.link_id = l.id) AS had,
+json((SELECT json_group_array(t.value)
+FROM json_each(json_extract(j.value, '$.tags')) t
+WHERE NOT EXISTS (SELECT 1 FROM link_tags x
+WHERE +x.domain_id = ?1 AND x.link_id = l.id AND x.tag = t.value))) AS missing
+FROM json_each(?2) j
+CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+WHERE COALESCE((SELECT json_extract(m.settings, '$.addTags') FROM import_runs m
+WHERE m.domain_id = ?1 AND m.id = ?5 AND json_valid(m.settings)), 0) IS 1 AND l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
+AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.value, '$.deleted') IS NOT 1
+AND json_array_length(json_extract(j.value, '$.tags')) > 0)
 SELECT
 (SELECT COUNT(*) FROM json_each(?2) j
 WHERE json_extract(j.value, '$.deleted') IS NOT 1 AND NOT EXISTS (SELECT 1 FROM links l
@@ -227,6 +241,9 @@ AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.va
 WHERE r.domain_id = ?1 AND r.id <> ?5 AND r.status IN ('running', 'paused')
 AND r.fingerprint = (SELECT k.fingerprint FROM import_runs k
 WHERE k.domain_id = ?1 AND k.id = ?5)) AS other_runs,
+(SELECT json_group_array(json_extract(j.value, '$.slug')) FROM json_each(?2) j
+WHERE NOT EXISTS (SELECT 1 FROM links l
+WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_slugs,
 (SELECT json_group_array(json_object('slug', json_extract(j.value, '$.slug'),
 'destination', json_extract(j.value, '$.destination'),
 'tags', json(json_extract(j.value, '$.tags'))))
@@ -234,31 +251,10 @@ FROM json_each(?2) j
 WHERE json_extract(j.value, '$.deleted') IS NOT 1 AND json_array_length(json_extract(j.value, '$.tags')) > 0
 AND NOT EXISTS (SELECT 1 FROM links l
 WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_tags,
-(SELECT json_group_array(json_object('slug', l.slug, 'destination', l.destination,
-'tags', json((SELECT json_group_array(t.value)
-FROM json_each(json_extract(j.value, '$.tags')) t
-WHERE NOT EXISTS (SELECT 1 FROM link_tags x
-WHERE +x.domain_id = ?1 AND x.link_id = l.id AND x.tag = t.value)))))
-FROM json_each(?2) j
-CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-WHERE COALESCE((SELECT json_extract(m.settings, '$.addTags') FROM import_runs m
-WHERE m.domain_id = ?1 AND m.id = ?5 AND json_valid(m.settings)), 0) IS 1 AND l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
-AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.value, '$.deleted') IS NOT 1 AND (SELECT COUNT(*) FROM link_tags y WHERE +y.domain_id = ?1 AND y.link_id = l.id)
-+ (SELECT COUNT(*) FROM json_each(json_extract(j.value, '$.tags')) u
-WHERE NOT EXISTS (SELECT 1 FROM link_tags z
-WHERE +z.domain_id = ?1 AND z.link_id = l.id AND z.tag = u.value)) <= 20
-AND json_array_length(json((SELECT json_group_array(t.value)
-FROM json_each(json_extract(j.value, '$.tags')) t
-WHERE NOT EXISTS (SELECT 1 FROM link_tags x
-WHERE +x.domain_id = ?1 AND x.link_id = l.id AND x.tag = t.value)))) > 0) AS matched_tags,
-(SELECT json_group_array(l.slug) FROM json_each(?2) j
-CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-WHERE COALESCE((SELECT json_extract(m.settings, '$.addTags') FROM import_runs m
-WHERE m.domain_id = ?1 AND m.id = ?5 AND json_valid(m.settings)), 0) IS 1 AND l.source = ?3 AND l.import_kind IS ?4 AND l.deleted_at IS NULL
-AND l.destination = json_extract(j.value, '$.destination') AND json_extract(j.value, '$.deleted') IS NOT 1 AND NOT ((SELECT COUNT(*) FROM link_tags y WHERE +y.domain_id = ?1 AND y.link_id = l.id)
-+ (SELECT COUNT(*) FROM json_each(json_extract(j.value, '$.tags')) u
-WHERE NOT EXISTS (SELECT 1 FROM link_tags z
-WHERE +z.domain_id = ?1 AND z.link_id = l.id AND z.tag = u.value)) <= 20)) AS tags_over
+(SELECT json_group_array(json_object('slug', m.slug, 'destination', m.destination,
+'tags', json(m.missing)))
+FROM m WHERE m.had + json_array_length(m.missing) <= 20 AND json_array_length(m.missing) > 0) AS matched_tags,
+(SELECT json_group_array(m.slug) FROM m WHERE NOT (m.had + json_array_length(m.missing) <= 20)) AS tags_over
 params: [7,"[{\"slug\":\"a\"}]","yourls-import",null,11]
 
 ## stopOtherRunsStatement
@@ -324,11 +320,11 @@ params: [7,"[{\"slug\":\"a\"}]","yourls-import",null,3,1,11]
 
 ## linkWriteStatements [4]
 INSERT INTO link_totals (domain_id, link_id, sort_clicks)
-SELECT l.domain_id, l.id, l.imported_click_offset FROM links l
-WHERE l.domain_id = ?1
-AND l.slug IN (SELECT json_extract(j.value, '$.slug') FROM json_each(?2) j)
+SELECT l.domain_id, l.id, l.imported_click_offset
+FROM json_each(?2) n CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = n.value
+WHERE true
 ON CONFLICT (domain_id, link_id) DO NOTHING
-params: [7,"[{\"slug\":\"a\"}]"]
+params: [7,"[\"a\"]"]
 
 ## totalsWriteStatements [0]
 INSERT INTO daily_link_stats (domain_id, link_id, day, imported, imported_bots)
