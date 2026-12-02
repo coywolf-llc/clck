@@ -603,7 +603,7 @@ Check a few links in the links list and their reports. Then point the domain to 
 
 ### Remove imported clicks
 
-**Import** shows **Remove imported clicks** when a domain has imported clicks. Type the domain name to confirm. Every imported click number of the domain becomes 0. The imported links stay, and the clicks that CLCK recorded stay.
+**Import** shows **Remove imported clicks** when a domain has imported clicks. Type the domain name to confirm. Every imported click number of the domain becomes 0: the daily click totals, and the part of the YOURLS click counter that an imported link kept as its starting number. So an imported link then shows only the clicks that CLCK recorded. The imported links stay, and the clicks that CLCK recorded stay. To get the numbers back, import the same file again.
 
 ### Import on the command line
 

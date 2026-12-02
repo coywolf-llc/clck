@@ -32,7 +32,12 @@ import { dayStart } from "../day.ts";
  *   `daily_domain_stats` from `daily_link_stats`. It sets values; it does not add to them.
  * - `clear` sets the `imported` numbers of the domain to 0 (and takes `imported` out of
  *   `sort_clicks`), in steps, inside the budget. A row that then holds no number at all is
- *   deleted.
+ *   deleted. It also sets the `imported_click_offset` of the `yourls-import` links to 0 (the
+ *   remainder of the YOURLS counter is an imported number too), and takes it out of
+ *   `sort_clicks` in the same batch.
+ * - The steps of `clear` have an order that the database checks, not the client: the first
+ *   step sets the domain's `import_fingerprint` to `clearing`, every later step needs that
+ *   value in its gate, and the last step also needs that no imported number is left.
  *
  * Numbers are bound as JavaScript numbers. D1 binds them as REAL, which compares as the same
  * value. A number that is stored goes through `CAST(… AS INTEGER)`.
@@ -189,18 +194,30 @@ export function runStateStatement(scope: RunScope): SqlStatement {
   };
 }
 
-/** Why a run cannot write, or null when it can. The same test as `gateStatement`. */
-export type GateProblem = "no_run" | "not_open" | "clear_needed" | "budget";
+/**
+ * What a batch is, for its gate:
+ * - `write`: links, totals, and `finish`.
+ * - `clear`: the first step of `clear`.
+ * - `clearing`: a later step of `clear`. The first step must have run.
+ * - `clear_end`: the last step of `clear`. Also, no imported number may be left.
+ */
+export type GateMode = "write" | "clear" | "clearing" | "clear_end";
 
-export function gateProblem(
-  state: RunStateRow,
-  rows: number,
-  mode: "write" | "clear",
-): GateProblem | null {
+/** Why a run cannot write, or null when it can. The same test as `gateStatement`. */
+export type GateProblem = "no_run" | "not_open" | "clear_needed" | "not_clearing" | "budget";
+
+/**
+ * The problem that the state shows. For `clear_end` it cannot show imported numbers that are
+ * left: `clearLeftStatement` reads that.
+ */
+export function gateProblem(state: RunStateRow, rows: number, mode: GateMode): GateProblem | null {
   if (state.id === null) return "no_run";
   if (mode === "write") {
     if (!(OPEN_STATUSES as readonly (string | null)[]).includes(state.status)) return "not_open";
     if (state.holder !== null && state.holder !== state.fingerprint) return "clear_needed";
+  }
+  if ((mode === "clearing" || mode === "clear_end") && state.holder !== CLEARING) {
+    return "not_clearing";
   }
   if (rows > state.allowed) return "budget";
   return null;
@@ -213,24 +230,29 @@ export function gateProblem(
  *
  * `write`: the run is on the domain, it is open, the domain holds no other import (no
  * `clear` needed and none going on), and `rows` fit in today's budget. `clear`: the run is on
- * the domain, and `rows` fit.
+ * the domain, and `rows` fit. `clearing`: also, the domain is in `clearing` (the first step
+ * of `clear` ran, with its audit event). `clear_end`: also, no row of the domain has an
+ * imported number. So a client cannot skip a step with a position that it made up.
  */
-export function gateStatement(
-  scope: RunScope,
-  rows: number,
-  mode: "write" | "clear",
-): SqlStatement {
+export function gateStatement(scope: RunScope, rows: number, mode: GateMode): SqlStatement {
   const open =
     mode === "write"
       ? `AND g.status IN ('running', 'paused')
          AND NOT EXISTS (SELECT 1 FROM settings f
            WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint' AND f.value <> g.fingerprint)`
       : "";
+  const clearing =
+    mode === "clearing" || mode === "clear_end"
+      ? `AND EXISTS (SELECT 1 FROM settings f
+           WHERE f.domain_id = ?1 AND f.key = 'import_fingerprint' AND f.value = '${CLEARING}')`
+      : "";
+  const nothingLeft = mode === "clear_end" ? CLEAR_NOTHING_LEFT : "";
   return {
     sql: `INSERT INTO write_usage (day, clicks_stopped)
       SELECT ?4, 2
       WHERE NOT (
         EXISTS (SELECT 1 FROM import_runs g WHERE g.domain_id = ?1 AND g.id = ?2 ${open})
+        ${clearing} ${nothingLeft}
         AND ?3 <= ${ALLOWED})`,
     params: scopeParams(scope, rows),
   };
@@ -785,9 +807,12 @@ export function eventStatement(
 // ---------------------------------------------------------------------------------------
 // Clear
 
-/** A table that `clear` sets to 0, with its key after `domain_id` (its primary key). */
+/**
+ * A table that `clear` sets to 0, with the key that orders its rows inside the domain (its
+ * primary key after `domain_id`; for `links`, the ID).
+ */
 export interface ClearTable {
-  name: "daily_dim_stats" | "daily_link_stats" | "link_totals" | "daily_domain_stats";
+  name: "daily_dim_stats" | "daily_link_stats" | "link_totals" | "daily_domain_stats" | "links";
   key: readonly string[];
   /** The key types, to check a cursor. */
   keyTypes: readonly ("int" | "text")[];
@@ -838,7 +863,33 @@ export const CLEAR_TABLES: readonly ClearTable[] = [
     set: "imported = 0, imported_bots = 0",
     rowsEach: 1,
   },
+  {
+    // The remainder of the YOURLS counter of an imported link (the counter minus the log
+    // rows). Its step also takes it out of `sort_clicks` (`clearStepStatements`).
+    name: "links",
+    key: ["id"],
+    keyTypes: ["int"],
+    nonzero: "(imported_click_offset <> 0 AND source = 'yourls-import')",
+    empty: null,
+    set: "imported_click_offset = 0",
+    rowsEach: ROWS.changedOffset,
+  },
 ];
+
+/** True in SQL when one row of the domain (?1) still has an imported number. */
+const CLEAR_LEFT = CLEAR_TABLES.map(
+  (t) => `EXISTS (SELECT 1 FROM ${t.name} WHERE domain_id = ?1 AND ${t.nonzero})`,
+).join(" OR ");
+/** For the gate of the last `clear` step. */
+const CLEAR_NOTHING_LEFT = `AND NOT (${CLEAR_LEFT})`;
+
+/** Whether a row of the domain still has an imported number (`left` is 1 or 0). */
+export function clearLeftStatement(domainId: number): SqlStatement {
+  return {
+    sql: `SELECT (${CLEAR_LEFT}) AS left`,
+    params: [domainId],
+  };
+}
 
 /** A key that is lower than every key of the table: the start of a clear. */
 export function firstKey(table: ClearTable): SqlParam[] {
@@ -883,6 +934,17 @@ export function clearStepStatements(
       AND ${tuple(table.key)} <= ${placeholders(n + 2, n)} AND ${table.nonzero}`;
   const params = [domainId, ...after, ...upTo];
   const out: SqlStatement[] = [];
+  if (table.name === "links") {
+    // Before the offset becomes 0: `sort_clicks` loses it, so the sum stays right (Q52).
+    out.push({
+      sql: `UPDATE link_totals SET sort_clicks = sort_clicks - (
+          SELECT l.imported_click_offset FROM links l
+          WHERE l.domain_id = ?1 AND l.id = link_totals.link_id)
+        WHERE domain_id = ?1 AND link_id IN (
+          SELECT id FROM links WHERE domain_id = ?1 AND ${range})`,
+      params,
+    });
+  }
   if (table.empty !== null) {
     out.push({
       sql: `DELETE FROM ${table.name} WHERE domain_id = ?1 AND ${range} AND ${table.empty}`,
@@ -935,11 +997,14 @@ export function clearStartStatements(domainId: number, runId: number, now: numbe
   ];
 }
 
-/** The last `clear` step: the domain holds no import. */
+/**
+ * The last `clear` step: the domain holds no import. Only from `clearing`: the gate of the
+ * step (`clear_end`) has checked it, and that no imported number is left.
+ */
 export function clearEndStatement(domainId: number): SqlStatement {
   return {
-    sql: "DELETE FROM settings WHERE domain_id = ?1 AND key = 'import_fingerprint'",
-    params: [domainId],
+    sql: "DELETE FROM settings WHERE domain_id = ?1 AND key = 'import_fingerprint' AND value = ?2",
+    params: [domainId, CLEARING],
   };
 }
 

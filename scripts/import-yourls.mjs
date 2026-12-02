@@ -838,7 +838,7 @@ export async function runImport(argv, deps) {
     }
     if (needsClear) {
       io.print(
-        `${o.host} holds the imported clicks of another import (another file, or other settings). They are removed first: every imported click number of ${o.host} becomes 0. The links stay.`,
+        `${o.host} holds the imported clicks of another import (another file, or other settings). They are removed first: every imported click number of ${o.host} becomes 0, also the YOURLS click count of each imported link. The links stay.`,
       );
     }
     const left = printBudget(io, limits, budget, o.maxRows, report.writes.rows, now());

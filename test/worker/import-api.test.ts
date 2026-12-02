@@ -1088,10 +1088,43 @@ describe("YOURLS import through the admin API", () => {
   it("removes imported clicks (Q56): the links stay, every imported number is 0", async () => {
     const client = new Client(owner.cookie, primaryId);
     const { run } = await client.importAll(BASIC, settings());
+    // The YOURLS counter remainder of the imported links, and a link that is not imported.
+    const offsets = () =>
+      rows<{ slug: string; offset: number }>(
+        `SELECT slug, imported_click_offset AS offset FROM links
+         WHERE domain_id = ? AND imported_click_offset <> 0 ORDER BY slug`,
+        primaryId,
+      );
+    const imported = await offsets();
+    expect(imported.length).toBeGreaterThan(0);
+    const own = await seedLink(primaryId, "own", "https://example.com/own");
+    await env.DB.batch([
+      env.DB.prepare("UPDATE links SET imported_click_offset = 5 WHERE id = ?").bind(own),
+      env.DB.prepare("UPDATE link_totals SET sort_clicks = sort_clicks + 5 WHERE link_id = ?").bind(
+        own,
+      ),
+    ]);
+    expect(await sortClicksErrors()).toEqual([]);
     const links = await sums(primaryId);
     expect(links.days).toBeGreaterThan(0);
     const res = await client.clear(run.id, PRIMARY);
     expect(res.status).toBe(200);
+    // The remainder is an imported number too: it is 0 now, and sort_clicks went down with
+    // it. A link that the import did not make keeps its number.
+    expect(await offsets()).toEqual([{ slug: "own", offset: 5 }]);
+    expect(
+      await rows(
+        `SELECT t.link_id FROM link_totals t JOIN links l ON l.domain_id = t.domain_id AND l.id = t.link_id
+         WHERE t.domain_id = ? AND l.source = 'yourls-import' AND t.sort_clicks <> t.clicks`,
+        primaryId,
+      ),
+    ).toEqual([]);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE links SET imported_click_offset = 0 WHERE id = ?").bind(own),
+      env.DB.prepare("UPDATE link_totals SET sort_clicks = sort_clicks - 5 WHERE link_id = ?").bind(
+        own,
+      ),
+    ]);
     expect(await sums(primaryId)).toEqual({ ...links, days: 0, totals: 0, domain: 0, bots: 0 });
     expect(await rows("SELECT * FROM daily_link_stats WHERE domain_id = ?", primaryId)).toEqual([]);
     expect(await rows("SELECT * FROM daily_dim_stats WHERE domain_id = ?", primaryId)).toEqual([]);
@@ -1106,6 +1139,68 @@ describe("YOURLS import through the admin API", () => {
     const again = await client.importAll(BASIC, settings());
     expect(again.run.id).not.toBe(run.id);
     expect((await sums(primaryId)).days).toBe(again.dry.report.counts.logRowsImported);
+    expect(await offsets()).toEqual(imported);
+    expect(await sortClicksErrors()).toEqual([]);
+  });
+
+  it("takes no clear step out of order: no end without a start, and no end with numbers left", async () => {
+    const client = new Client(owner.cookie, primaryId);
+    const first = await client.importAll(BASIC, settings());
+    const other = settings({ phpTimeZone: "America/Chicago" });
+    const { dry, fp } = await client.dryRun(BASIC, other);
+    const { run } = (await (await client.start(dry, fp, other)).json()) as { run: RunView };
+    const before = await snapshot(primaryId);
+    const holder = () =>
+      one<{ value: string } | null>(
+        "SELECT value FROM settings WHERE domain_id = ? AND key = 'import_fingerprint'",
+        primaryId,
+      );
+    const events = () => rows("SELECT type FROM auth_events WHERE type = 'import_cleared'");
+    const cursorOf = (value: unknown) =>
+      btoa(JSON.stringify(value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const step = (cursor: string | null) =>
+      client.call("POST", `/runs/${run.id}/clear`, { confirm: PRIMARY, cursor });
+
+    // A cursor that a client made up: the end, or a table position, with no first step. No
+    // number changes, the domain keeps its import, and its run stays done.
+    for (const cursor of ["end", cursorOf([0, [-1, -1, "", ""]]), cursorOf([2, [-1]])]) {
+      const res = await step(cursor);
+      expect(res.status, cursor).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: "invalid_cursor" } });
+    }
+    expect(await snapshot(primaryId)).toBe(before);
+    expect(await holder()).toEqual({ value: first.fp });
+    expect(await events()).toEqual([]);
+    expect(await one("SELECT status FROM import_runs WHERE id = ?", first.run.id)).toEqual({
+      status: "done",
+    });
+    // The new run still cannot write on top of the old numbers.
+    await expect(writeImport(dry, client.writer(run.id))).rejects.toMatchObject({ status: 409 });
+
+    // The first step, with its audit event. Then the end at once: numbers are left, so the
+    // domain stays in `clearing` and no run can write.
+    const started = await step(null);
+    expect(started.status).toBe(200);
+    expect(await events()).toHaveLength(1);
+    expect(await holder()).toEqual({ value: "clearing" });
+    const early = await step("end");
+    expect(early.status).toBe(400);
+    expect(await early.json()).toMatchObject({ error: { code: "invalid_cursor" } });
+    expect(await holder()).toEqual({ value: "clearing" });
+    expect((await sums(primaryId)).days).toBeGreaterThan(0);
+    await expect(writeImport(dry, client.writer(run.id))).rejects.toMatchObject({ status: 409 });
+    // A skipped table is found at the end too.
+    const skipped = await step(cursorOf([3, [-1]]));
+    expect(skipped.status).toBe(200);
+    expect((await step("end")).status).toBe(400);
+
+    // The whole clear, in order.
+    expect((await client.clear(run.id, PRIMARY)).status).toBe(200);
+    expect(await holder()).toBeNull();
+    expect(await sums(primaryId)).toMatchObject({ days: 0, totals: 0, domain: 0 });
+    expect(await sortClicksErrors()).toEqual([]);
+    await writeImport(dry, client.writer(run.id));
+    expect((await client.finish(run.id)).status).toBe(200);
     expect(await sortClicksErrors()).toEqual([]);
   });
 

@@ -816,8 +816,9 @@ export function Import() {
       >
         {confirm === "remove" ? (
           <p>
-            Every imported click number of this domain becomes 0. The imported links stay, and
-            clicks that CLCK recorded stay. You can import again later.
+            Every imported click number of this domain becomes 0, also the click count that an
+            imported link brought from YOURLS. The imported links stay, and clicks that CLCK
+            recorded stay. You can import again later.
           </p>
         ) : (
           <p>

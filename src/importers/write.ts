@@ -5,6 +5,7 @@ import {
   CLEAR_TABLES,
   type ClearTable,
   clearEndStatement,
+  clearLeftStatement,
   clearPlanStatement,
   clearRunsPlanStatement,
   clearStartStatements,
@@ -17,6 +18,7 @@ import {
   finishLinksStatement,
   finishPlanStatement,
   firstKey,
+  type GateMode,
   type GateProblem,
   gateProblem,
   gateStatement,
@@ -63,12 +65,18 @@ import type { ImportRunRow } from "../db/types.ts";
  * and this file uses only `prepare().bind()`, `first()`, `run()`, and `batch()` of D1.
  */
 
+/**
+ * Why a step did not write. `bad_cursor`: the position of a `finish` or `clear` step is not
+ * valid, or a `clear` step came out of order.
+ */
+export type StopProblem = Exclude<GateProblem, "not_clearing"> | "bad_cursor";
+
 /** Why a step did not write. The route turns it into an answer. */
 export class ImportStop extends Error {
-  readonly problem: GateProblem | "bad_cursor";
+  readonly problem: StopProblem;
   /** For `budget`: the next 00:00 UTC, in ms. */
   readonly retryAt: number | null;
-  constructor(problem: GateProblem | "bad_cursor", retryAt: number | null = null) {
+  constructor(problem: StopProblem, retryAt: number | null = null) {
     super(problem);
     this.problem = problem;
     this.retryAt = retryAt;
@@ -114,6 +122,8 @@ export async function readRunState(ctx: StepContext): Promise<RunStateRow> {
 }
 
 function stopFor(problem: GateProblem, now: number): ImportStop {
+  // A later `clear` step without the first one: the client made up its position.
+  if (problem === "not_clearing") return new ImportStop("bad_cursor");
   return new ImportStop(problem, problem === "budget" ? nextMidnight(now) : null);
 }
 
@@ -125,7 +135,7 @@ function stopFor(problem: GateProblem, now: number): ImportStop {
 async function guardedBatch(
   ctx: StepContext,
   rows: number,
-  mode: "write" | "clear",
+  mode: GateMode,
   statements: SqlStatement[],
 ): Promise<D1Result[]> {
   const scope = scopeOf(ctx);
@@ -140,7 +150,7 @@ async function guardedBatch(
 }
 
 /** Throws an ImportStop when the run cannot write `rows` rows now. */
-function check(ctx: StepContext, state: RunStateRow, rows: number, mode: "write" | "clear"): void {
+function check(ctx: StepContext, state: RunStateRow, rows: number, mode: GateMode): void {
   const problem = gateProblem(state, rows, mode);
   if (problem) throw stopFor(problem, ctx.now);
 }
@@ -400,6 +410,11 @@ function keyOf(table: ClearTable, row: Record<string, unknown>): SqlParam[] {
  * One step of `clear`. The first step stops the other runs and marks the domain as
  * `clearing`. Then each step sets the imported numbers of up to 2,000 rows of one table to 0.
  * The last step removes `import_fingerprint`, so a new run can write.
+ *
+ * The cursor comes from the client, so it decides nothing alone. A step after the first one
+ * runs only while the domain is `clearing` (the first step set it, after its audit event),
+ * and the last step only when no imported number is left. Both are checked in the gate of
+ * the batch. A step out of order writes nothing and stops with `bad_cursor`.
  */
 export async function clearStep(ctx: StepContext, cursor: ClearCursor): Promise<StepResult> {
   if (cursor.phase === "start") {
@@ -444,8 +459,8 @@ export async function clearStep(ctx: StepContext, cursor: ClearCursor): Promise<
       }
       const upTo = keyOf(table, last);
       const rows = plan.length * table.rowsEach + ROWS.call;
-      check(ctx, state, rows, "clear");
-      await guardedBatch(ctx, rows, "clear", [
+      check(ctx, state, rows, "clearing");
+      await guardedBatch(ctx, rows, "clearing", [
         progressStatement(ctx.domainId, ctx.runId, { rows, now: ctx.now }),
         ...clearStepStatements(ctx.domainId, table, after, upTo),
       ]);
@@ -463,13 +478,20 @@ export async function clearStep(ctx: StepContext, cursor: ClearCursor): Promise<
     }
   }
 
-  // The end: the domain holds no import.
+  // The end: the domain holds no import. The gate refuses it while a number is left.
   const state = await readRunState(ctx);
   const rows = ROWS.setting + ROWS.call;
-  check(ctx, state, rows, "clear");
-  await guardedBatch(ctx, rows, "clear", [
-    progressStatement(ctx.domainId, ctx.runId, { rows, now: ctx.now }),
-    clearEndStatement(ctx.domainId),
-  ]);
+  check(ctx, state, rows, "clear_end");
+  try {
+    await guardedBatch(ctx, rows, "clear_end", [
+      progressStatement(ctx.domainId, ctx.runId, { rows, now: ctx.now }),
+      clearEndStatement(ctx.domainId),
+    ]);
+  } catch (error) {
+    if (error instanceof ImportStop) throw error;
+    const left = await prep(ctx.db, clearLeftStatement(ctx.domainId)).first<{ left: number }>();
+    if (left?.left) throw new ImportStop("bad_cursor");
+    throw error;
+  }
   return { done: true, cursor: null };
 }
