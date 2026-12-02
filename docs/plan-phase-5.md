@@ -964,3 +964,71 @@ Open questions:
 2. **Tags in Firefox and Safari PDFs.** Firefox 157 wrote none. If Firefox 158 or Safari writes none, the docs keep naming Chrome only; the tables keep every number as text.
 3. **"Run the dry run" is off until a file is chosen** (from Phase 2, for every source). The owner's web rules prefer a button that stays on and says what is missing. Small, and not changed here.
 4. **Still not verified** (section 6, "Not verified"): a real Bitly export and its older two-column form, the dialog of each browser, Claude Code with the script and the `${CLCK_API_TOKEN}` form of a client, file modes on Windows (the script refuses a token file there), CPU time of a links batch with tags on Cloudflare, and production D1 row counts.
+
+## Review fixes, round A (importers)
+
+Written on 2026-12-02. An independent review of Phase 5 (importer correctness and D1 cost; conformance; privacy and security) found the problems below. Round A fixes the importers: findings I1 to I9, F2, F6, the queued item of the Phase 5 report ("Run the dry run"), and the command-line part of S3. Round B fixes the MCP script, the report views, and the MCP docs. Each fix has a test that failed before it (each was run one time with the fix taken out).
+
+| Commit | Findings | What it does |
+|---|---|---|
+| `f9595b9` | I2, I8, I9 | The plan of a links batch reads the tags of a matched link one time. The JSON text of a batch is made one time, and a batch is smaller. A batch makes a `link_totals` row only for the links that it makes. |
+| `0128a7e` | I1, I7 | A run that goes on does not send the batches again that it wrote. The links of the domain are read with their tags only for a dry run that uses them. |
+| `f23e8f6` | I3, I4, I6 | The click count of a Bitly row is not lost. A tombstone is never renamed, and a renamed link that the owner deleted stays deleted. `reset` reaches a link whose destination was changed. |
+| `1a3da1e` | I5 | The estimates of a dry run use the plan values of the install. |
+| `292691e` | F6, queued item | A new import worker after a worker error. "Run the dry run" stays on and says what is missing. |
+| `45ae87a` | F2, S3 (`safe()`) | Export files are ignored by git, and the docs keep them outside the repository. The command line escapes every invisible character. |
+
+What each fix does:
+
+- **I1, a resumed run.** `writeLinksImport()` (`shared/importers/csv/index.ts`) and `writeImport()` (`shared/importers/yourls/index.ts`) do not send a links batch when the dry run found every link of it as imported with nothing to change: the same offset, the same date, and no tag to add (`LinksDryRun.unchanged`, `YourlsDryRun.unchanged`). Its links count as `matched`. The admin and both commands use these two functions, so the rule is the same everywhere. For a YOURLS run, the click totals of such a link go to the link ID that the dry run read (`ExistingLink.id`; the totals statements still check that the link is a live `yourls-import` link of the domain). A value that the reader of the links did not give is never "the same", and a link over the tag limit is sent, so the import still says which links keep their tags.
+  - **The last batch is always sent** (a choice of the fix round). It sets `links_done` and the status of the run row, and stops an older open run of the same file. So a second import of a finished file costs one batch, not none, and the run row never shows less progress than the import made.
+  - The command line prints how many batches were not sent.
+- **I7, the tags of every link.** `existingLinksStatement()` has a `tags` option, `GET …/import/links` a `tags=1` parameter, and the readers ask for the tags only for a CSV dry run with "Add tags to links that exist". The page now also has the ID of each link (for I1).
+- **I2, the tags in the plan.** `linkPlanStatement()` has a materialized CTE with the matched links that can get tags: for each one, the count of its tags and the tags of the file that it does not have. The 20-tag rule and both lists read the CTE. D1 runs it as one evaluation (measured below). `tagWriteStatement()` tests each entry one time in a materialized CTE, not one time for each tag.
+- **I8, the JSON of a batch.** `writeLinkBatch()` makes the JSON text one time and gives it to the plan and to `linkWriteStatements()`. `BATCH_MAX_CHARS` is 250,000 (was 900,000), for links and for totals. The write step also refuses the links of a batch over 400,000 characters as stored (`LINKS_JSON_MAX`; `400` in the admin, a stop on the command line): a larger batch is not one of the importers. This refusal is more than the lead's choice asked for.
+- **I9, uncounted rows.** The plan returns the slugs of the batch that are no link (`new_slugs`), and the `link_totals` insert makes a row for these slugs only. The daily job's step 6 makes the row of an older link without one.
+- **I3, the Bitly count.** The Bitly importer links the two drafts of a row (`RowDraft.countOn`). `planLinksFile()` decides after the slug plan: the custom link has the count when the import sends it; else the other link of the row gets it; and when neither is sent and the count is above 0, the row is in the new list `clicksNotImported` of the report (the admin, the command line, and the CSV of the dry run show it).
+- **I4, renames.** `planSlugs()` never renames a tombstone: with "rename" it is skipped with the reason of its key (`reserved`, `invalid_slug`, or `case_collision`). For a live row, `rename()` finds the link of an earlier import of the key (the run's own kind and the same destination) also when it is deleted: the row is then `keep` with the reason `deleted`, and no `-2` is made. This holds for YOURLS too.
+- **I6, `reset`.** With the click counts set to 0, `planSlugs()` matches a live link of the run's own kind also when its destination is another one (`anyDestination`; the reason `other_destination` is in the list of the dry run). The plan and the two offset statements of the batch then use `MATCHED_ANY_DESTINATION` (`reset` in `linkPlanStatement()` and `linkWriteStatements()`, from the stored setting of the run). Only the offset and `sort_clicks` of such a link change: its date, its tags, and its destination stay. The typed hostname and the `import_offsets_reset` row are as before, and the reset dialog lists these links.
+- **I5, the plan values** (fixed differently in one number). The admin passes `freePlanValues` of `GET /me` to the worker, and the command line reads `D1_WRITE_BUDGET` of `wrangler.jsonc`. With the Paid values, the Safe Browsing estimate uses the Paid share of a checks run, 100,000 hashes (`SAFETY_HASHES_PER_RUN_PAID`, the same number as `CHECKS_SAFETY_HASHES_PAID`; a test holds both), not 0 as the reviewer proposed: the checks run has that ceiling, so a file with more hashes needs more than one run. The texts say "no daily limit" and "checks runs with the Paid plan values".
+- **F6, a dead worker.** `ImportSession` marks itself as dead in `onerror`, and a dead session rejects every step at once. `useImportSession()` (`admin/src/screens/import/shared.tsx`), used by both screens, ends a session after a failure with the code `worker` and makes a new one for the next step. After a second failure in a row the text is "The file could not be read again. Reload the page, then choose the file again."
+- **"Run the dry run".** On both screens the button is never `disabled`. It is `aria-disabled` while a step runs, and the handler ignores a press then. With no file, a press shows "Choose a file first." as the error of the file field and moves the focus to the field.
+- **F2, export files.** `.gitignore` has `*-dry-run.csv`, `bitly*.csv`, `links*.csv`, and `/*.csv` (`git ls-files '*.csv'` shows only test fixtures). `docs/setup.md` says to keep an export outside the repository folder, and its commands use `~/Downloads/` paths.
+- **S3, `safe()`.** The pattern of `scripts/lib/import-run.mjs` also has `\p{Default_Ignorable_Code_Point}` and U+2800. `shared/mcp/text.ts` is round B's.
+
+Measured on the local D1 after the fixes (`test/worker/import-reads.test.ts` holds the bounds):
+
+| What | Before | After |
+|---|---|---|
+| A links batch that changes nothing, in a run that goes on | 3 D1 calls, 2,822 rows read, 2 rows written (19,322 rows read with 20 tags and "Add tags") | Not sent: 0 calls, 0 rows |
+| Day 2 of a file of 450 links (2 batches written on day 1) | 15 D1 calls | 9 D1 calls and 8,816 rows read, all for the 3 batches with new links |
+| A finished file of 450 links, imported again | 15 D1 calls, about 14,000 rows read | 3 D1 calls, 1,871 rows read, 2 rows written (the last batch) |
+| The plan of a batch: 100 matched links, 20 tags stored, the same 20 in the file | 17,503 rows read | 7,602 |
+| The same with 10 of the 20 tags stored | 15,503 | 5,602 |
+| The same with no tag stored | 9,303 | 3,502 |
+| A page of 1,000 links with 20 tags, for a dry run | 22,022 rows read | 1,001 (22,022 only with `tags=1`) |
+| A kept admin link without a `link_totals` row in a batch | Counted 2 rows, written 4 | Counted 2, written 2 |
+
+The plan reads, for each matched link, one row for each tag that it has, one for each tag of the file, and one more for each tag of the file that it has, plus about 1,100 rows for a batch of 100 links. That is above the target "stored tags plus sent tags" by the tags that are in both. With I1, a batch whose tags are all there is not sent at all.
+
+With these numbers the table of I1 changes: on day `d` of a large import on the Free values, the `150 × (d − 1)` batches of the days before cost no read. A day reads about what its own 150 batches read.
+
+The CPU time of the Worker's own JavaScript for one links batch request of the admin, in Node.js with a `node:sqlite` D1 shim, the time in SQLite taken out, 10 requests each:
+
+| Request | Before (the review) | After |
+|---|---|---|
+| 100 plain new links (12 KB) | 0.5 to 1.7 ms | 0.30 to 0.56 ms |
+| The largest batch that an importer sends (247 KB: 47 links with the longest valid fields and 20 tags) | 1.5 to 4.7 ms (525 KB, 100 such links) | 0.66 to 1.73 ms |
+| The largest batch that the write step takes (383 KB, 73 such links) | The same 525 KB | 0.94 to 1.54 ms |
+| 100 such links in one request (525 KB), now refused with `400` | 1.5 to 4.7 ms | 0.86 to 1.93 ms |
+| `GET …/import/links`, a page of 1,000 links with 20 tags | 1.5 to 2.9 ms, 6.3 ms for the first request (496 KB) | 0.61 to 0.88 ms, 4.2 ms for the first request (194 KB) |
+
+The import worker is 94.3 KB (92.3 KB before this round; the target of 80 KB was already not met), and the import chunk 71.5 KB (69.6 KB). The main script did not change (308.3 KB).
+
+Changed outside the code: `docs/spec.md` section 15 (a run that goes on, the tags of a dry run, tombstones and renamed links, `reset` and a changed destination, and the Bitly count), `docs/setup.md` (the import sections and one troubleshooting row), and `test/fixtures/yourls/sql.txt` (the plan statement, the `link_totals` insert, and the read of the domain's links). The spec said already that `reset` sets every link of the file of the run's own kind to 0; I6 makes the code do it.
+
+Open after round A:
+
+1. **A links batch of an older client over 250,000 characters.** An admin tab that was open before the update sends batches of up to 900,000 characters. A batch of it over 400,000 stored characters is refused with `400`. Reload the page.
+2. **`reset` on the server** reaches every live link of the run's kind that a batch names, with any destination. The dry run of the same release lists them. A client that sends other links than its dry run listed could set more counts to 0, but only of links of that kind, as the owner, with the typed hostname.
+3. **An emoji with a variation selector** (U+FE0F) in a title prints as the emoji and `?` on the command line. The stored title does not change.
