@@ -248,6 +248,76 @@ describe("invites", () => {
     expect(await count("SELECT COUNT(*) AS n FROM users")).toBe(1);
   });
 
+  it("an invite that lost all its domains is revoked with the domain, and cannot be accepted (S3)", async () => {
+    // One invite for domain b only, one for a and b.
+    const only = await invite("only@example.com", [{ id: b, role: "editor" }]);
+    const both = await invite("both@example.com", [
+      { id: a, role: "viewer" },
+      { id: b, role: "editor" },
+    ]);
+    // The accept step of the first invite has started: it has a challenge.
+    const auth = await SoftAuthenticator.create();
+    const start = await options(only.token);
+    const { options: opts } = (await start.json()) as { options: Options };
+    const response = await auth.register(opts, PRIMARY);
+
+    const removed = await api(`/domains/${b}`, {
+      method: "DELETE",
+      body: { confirm: "b.example.net" },
+      cookie: owner.cookie,
+    });
+    expect(removed.status).toBe(204);
+
+    // The invite with no domain left is revoked, with an audit event of the owner.
+    expect(
+      await env.DB.prepare(
+        "SELECT email, revoked_at IS NOT NULL AS revoked, challenge FROM invites ORDER BY email",
+      ).all(),
+    ).toMatchObject({
+      results: [
+        { email: "both@example.com", revoked: 0 },
+        { email: "only@example.com", revoked: 1, challenge: null },
+      ],
+    });
+    expect(
+      (
+        await env.DB.prepare(
+          "SELECT user_id, target FROM auth_events WHERE type = 'invite_revoked'",
+        ).all()
+      ).results,
+    ).toEqual([{ user_id: owner.userId, target: "only@example.com" }]);
+    // It cannot be accepted, also not with the step that had started.
+    const verify = await api("/auth/invite/verify", {
+      body: { token: only.token, response, name: "My key" },
+    });
+    expect(verify.status).toBe(404);
+    expect((await options(only.token)).status).toBe(404);
+    expect(await count("SELECT COUNT(*) AS n FROM users WHERE email = 'only@example.com'")).toBe(0);
+    // The other invite keeps its other domain and works.
+    const ok = await accept(both.token);
+    expect(ok.res.status).toBe(201);
+    expect(
+      (await env.DB.prepare("SELECT domain_id, role FROM user_domains WHERE role = 'viewer'").all())
+        .results,
+    ).toEqual([{ domain_id: a, role: "viewer" }]);
+  });
+
+  it("an open invite with no domain row cannot be accepted, whatever removed the rows (S3)", async () => {
+    const made = await invite("gone@example.com", [{ id: b, role: "editor" }]);
+    const auth = await SoftAuthenticator.create();
+    const { options: opts } = (await (await options(made.token)).json()) as { options: Options };
+    const response = await auth.register(opts, PRIMARY);
+    // The rows go between the start of the accept step and its end, with no revoke.
+    await env.DB.prepare("DELETE FROM invite_domains WHERE invite_id = ?").bind(made.id).run();
+    const verify = await api("/auth/invite/verify", {
+      body: { token: made.token, response, name: "My key" },
+    });
+    expect(verify.status).toBe(404);
+    expect(await count("SELECT COUNT(*) AS n FROM users WHERE email = 'gone@example.com'")).toBe(0);
+    expect(await count("SELECT COUNT(*) AS n FROM passkeys")).toBe(1);
+    expect((await options(made.token)).status).toBe(404);
+  });
+
   it("revokes the open invite when a new one is made for the same address", async () => {
     const first = await invite("same@example.com", [{ id: a, role: "editor" }]);
     const second = await invite("SAME@example.com", [{ id: b, role: "viewer" }]);

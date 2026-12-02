@@ -336,7 +336,7 @@ These paths are used by the app on every domain. You cannot use them as slugs.
 |---|---|
 | `/` | The root setting of the domain |
 | `/login` | Sign-in page. It redirects to `/admin` after sign-in. |
-| `/admin` and `/admin/*` | Admin interface, including its files in `/admin/assets/*` |
+| `/admin` and `/admin/*` | Admin interface, including its files in `/admin/assets/*` and `/admin/workers/*` |
 | `/api/*` | API for the domain |
 | `/yourls-api.php` | YOURLS-compatible API |
 | `/_health` | Health check. It returns `200`. |
@@ -431,7 +431,9 @@ In **Users**:
 
 To make an invite, change roles, or remove a user, you must have signed in in the last 15 minutes. A role change applies to the user's next request. When you remove a user, their sessions end at once, and their passkeys and roles are deleted. Their links stay.
 
-The daily job deletes an invite 30 days after it ended. The audit log keeps a row for each invite and each change, with the email address. It never stores the link.
+An invite gives a role on at least one domain. When you remove a domain from CLCK, an open invite for only that domain is revoked, and the audit log gets a row for it. Make a new invite for another domain.
+
+The daily job deletes an invite 30 days after its 7 days are over, also when it was used or revoked earlier. The audit log keeps a row for each invite and each change, with the email address. It never stores the link.
 
 ## Manage Cloudflare from the admin (optional)
 

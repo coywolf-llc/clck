@@ -7,7 +7,7 @@ import type { DryRunDone, FromWorker, ToWorker, WriteFailure, WriteRequest } fro
  * The page side of the import worker: one method for each operation, and the batches that
  * the worker asks the page to send. The worker is a module Web Worker from the same origin
  * (`new Worker(new URL(…, import.meta.url), { type: "module" })`), which Vite builds to a file
- * of /admin/assets/.
+ * of /admin/workers/, served by the Worker with its own CSP (src/routes/admin-shell.ts).
  */
 
 export function createImportWorker(): Worker {

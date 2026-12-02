@@ -244,7 +244,8 @@ export function manageRoutes(app: AdminApp): void {
     if ((typeof body.confirm === "string" ? body.confirm.trim() : "") !== domain.hostname) {
       return jsonError(400, "confirm_mismatch", `To confirm, type ${domain.hostname} exactly.`);
     }
-    if (!(await deleteDomainWithoutLinks(c.env.DB, domain.id))) {
+    const actor = { userId: c.get("session").user_id, now: Date.now(), ua: c.get("ua") };
+    if (!(await deleteDomainWithoutLinks(c.env.DB, domain.id, actor))) {
       return jsonError(
         409,
         "has_links",

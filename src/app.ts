@@ -7,7 +7,7 @@ import { requestDomain } from "./http/context";
 import { methodNotAllowed, plainNotFound, redirect } from "./http/errors";
 import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
 import { adminApi } from "./routes/admin-api/app";
-import { adminShell } from "./routes/admin-shell";
+import { adminShell, adminWorkerFile, WORKER_FILES_PREFIX } from "./routes/admin-shell";
 import { apiV1 } from "./routes/api-v1/index";
 import { health } from "./routes/health";
 import { notFound } from "./routes/not-found";
@@ -132,6 +132,10 @@ async function admin(info: RequestInfo, reserved: string, rest: string): Promise
     return adminApi.fetch(request, env, info.ctx);
   }
   if (!isRead(request.method)) return methodNotAllowed("GET, HEAD");
+  // The Web Worker files of the admin build get their own headers (CSP for a worker).
+  if (url.pathname.startsWith(WORKER_FILES_PREFIX)) {
+    return adminWorkerFile(env, url, request.method);
+  }
   return adminShell(env, url, request.method);
 }
 

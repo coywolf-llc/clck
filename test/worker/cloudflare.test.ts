@@ -1259,6 +1259,7 @@ describe("removing a domain", () => {
         .bind(id)
         .run();
     }
+    const ACTOR = { userId: null, now: Date.now(), ua: null };
     // The link arrives after the "has no links" check and before the batch.
     await seedLink(raced, "late", "https://example.com/", { deleted_at: Date.now() });
     const count = (table: string, column: string, id: number) =>
@@ -1266,7 +1267,7 @@ describe("removing a domain", () => {
         .bind(id)
         .first<number>("n");
     for (const id of [raced, primaryId]) {
-      await env.DB.batch(deleteDomainStatements(env.DB, id));
+      await env.DB.batch(deleteDomainStatements(env.DB, id, ACTOR));
       expect(await count("api_tokens", "domain_id", id)).toBe(1);
       expect(await count("settings", "domain_id", id)).toBe(1);
       expect(await count("domains", "id", id)).toBe(1);
@@ -1276,7 +1277,7 @@ describe("removing a domain", () => {
     await env.DB.prepare("INSERT INTO settings (domain_id, key, value) VALUES (?, 'k', 'v')")
       .bind(spare)
       .run();
-    await env.DB.batch(deleteDomainStatements(env.DB, spare));
+    await env.DB.batch(deleteDomainStatements(env.DB, spare, ACTOR));
     expect(await count("settings", "domain_id", spare)).toBe(0);
     expect(await count("domains", "id", spare)).toBe(0);
   });

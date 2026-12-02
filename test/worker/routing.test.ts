@@ -63,6 +63,40 @@ describe("routing", () => {
       }
     });
 
+    it("serves the import Web Worker through the Worker, with its own CSP (S2)", async () => {
+      // A worker takes its CSP from its own response, not from the page. The file reads
+      // raw dump bytes (IP columns too), so it may load and send nothing.
+      const path = "/admin/workers/import-worker-Test_0-1.js";
+      for (const method of ["GET", "HEAD"]) {
+        const res = await get(`${PRIMARY}${path}`, { method });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("Content-Type")).toBe("text/javascript; charset=utf-8");
+        expect(res.headers.get("Content-Security-Policy")).toBe("default-src 'none'");
+        expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+        expect(res.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
+        expect(await res.text()).toBe(
+          method === "GET" ? "self.onmessage = (e) => self.postMessage(e.data);\n" : "",
+        );
+      }
+      // Only a worker file of the build: no other name, no other folder, no path tricks.
+      for (const bad of [
+        "/admin/workers/other.js",
+        "/admin/workers/import-worker-nope.js",
+        "/admin/workers/import-worker-Test_0-1.js/x",
+        "/admin/workers/import-worker-..%2Findex.js",
+        "/admin/workers/",
+      ]) {
+        const res = await get(`${PRIMARY}${bad}`);
+        expect(res.headers.get("Content-Type") ?? "", bad).not.toMatch(/javascript/);
+      }
+      expect((await get(`${PRIMARY}/admin/workers/import-worker-nope.js`)).status).toBe(404);
+      expect((await get(`${PRIMARY}${path}`, { method: "POST" })).status).toBe(405);
+      // The file is not in /admin/assets/, the only folder that is served without the Worker.
+      expect((await get(`${PRIMARY}/admin/assets/import-worker-Test_0-1.js`)).status).toBe(404);
+      // Another domain has no admin files.
+      expect((await get(`${OTHER}${path}`)).status).toBe(302);
+    });
+
     it("serves the shell before a primary domain row exists (first run)", async () => {
       await resetDb();
       expect((await get(`${PRIMARY}/admin/setup`)).status).toBe(200);

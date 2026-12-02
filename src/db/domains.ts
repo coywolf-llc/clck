@@ -143,8 +143,19 @@ export async function domainHasLinks(db: D1Database, domainId: number): Promise<
  * arrives between the check and the batch, nothing is deleted: not the tokens, not the
  * settings, not the memberships and invite roles, and not the domain. The domain row goes
  * last, so the guards before it hold.
+ *
+ * An invite must give a role on at least one domain. So an open invite that has no
+ * `invite_domains` row left after this domain's rows are deleted is revoked in the same
+ * batch, with an `invite_revoked` audit event of `actor` (written before the revoke).
  */
-export function deleteDomainStatements(db: D1Database, domainId: number): D1PreparedStatement[] {
+export function deleteDomainStatements(
+  db: D1Database,
+  domainId: number,
+  actor: { userId: number | null; now: number; ua: string | null },
+): D1PreparedStatement[] {
+  const orphan = (alias: string) =>
+    `${alias}.accepted_at IS NULL AND ${alias}.revoked_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM invite_domains idm WHERE idm.invite_id = ${alias}.id)`;
   const guard = `EXISTS (SELECT 1 FROM domains WHERE id = ? AND is_primary = 0)
        AND NOT EXISTS (SELECT 1 FROM links WHERE domain_id = ?)`;
   return [
@@ -159,6 +170,25 @@ export function deleteDomainStatements(db: D1Database, domainId: number): D1Prep
       db,
       `DELETE FROM invite_domains WHERE domain_id = ? AND ${guard}`,
       domainId,
+      domainId,
+      domainId,
+    ),
+    stmt(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT ?, 'invite_revoked', ?, ?, i.email FROM invites i
+       WHERE ${orphan("i")} AND ${guard}`,
+      actor.userId,
+      actor.now,
+      actor.ua,
+      domainId,
+      domainId,
+    ),
+    stmt(
+      db,
+      `UPDATE invites SET revoked_at = ?, challenge = NULL, challenge_expires_at = NULL
+       WHERE ${orphan("invites")} AND ${guard}`,
+      actor.now,
       domainId,
       domainId,
     ),
@@ -189,10 +219,16 @@ export function deleteDomainStatements(db: D1Database, domainId: number): D1Prep
 
 /**
  * Deletes a domain that has no links (deleted links count too): its API tokens, its
- * settings, its memberships and invite roles, its import runs, and the domain row. Returns false when the domain has links or is primary.
+ * settings, its memberships and invite roles, its import runs, and the domain row. An open
+ * invite that has no other domain is revoked. Returns false when the domain has links or is
+ * primary.
  */
-export async function deleteDomainWithoutLinks(db: D1Database, domainId: number): Promise<boolean> {
+export async function deleteDomainWithoutLinks(
+  db: D1Database,
+  domainId: number,
+  actor: { userId: number | null; now: number; ua: string | null },
+): Promise<boolean> {
   if (await domainHasLinks(db, domainId)) return false;
-  await db.batch(deleteDomainStatements(db, domainId));
+  await db.batch(deleteDomainStatements(db, domainId, actor));
   return (await findDomainById(db, domainId)) === null;
 }

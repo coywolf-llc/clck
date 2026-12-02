@@ -9,7 +9,14 @@ import type { InviteRow, MemberRole } from "./types";
 /** The SQL condition for an open invite. `?` is the time now. */
 const OPEN = "accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?";
 
-/** An open invite with this token hash, or null. */
+/**
+ * An invite must give a role on at least one domain. `alias` is the name of the `invites`
+ * row in the statement. An invite whose last domain was removed does not work.
+ */
+const hasDomain = (alias: string) =>
+  `EXISTS (SELECT 1 FROM invite_domains idm WHERE idm.invite_id = ${alias}.id)`;
+
+/** An open invite with this token hash and at least one domain, or null. */
 export function findOpenInvite(
   db: D1Database,
   tokenHash: string,
@@ -17,7 +24,7 @@ export function findOpenInvite(
 ): Promise<InviteRow | null> {
   return first<InviteRow>(
     db,
-    `SELECT * FROM invites WHERE token_hash = ? AND ${OPEN}`,
+    `SELECT * FROM invites WHERE token_hash = ? AND ${OPEN} AND ${hasDomain("invites")}`,
     tokenHash,
     now,
   );
@@ -209,7 +216,9 @@ export function deleteOldInvites(db: D1Database, before: number): D1PreparedStat
 
 /**
  * The statements of the accept step, in one batch (Q45), like the setup batch of Phase 1.
- * Every insert has the guard "this invite is open, not expired, and has this challenge":
+ * Every insert has the guard "this invite is open, not expired, has this challenge, and
+ * gives a role on at least one domain" (an invite whose last domain was removed makes no
+ * user: the passkey insert then fails, and the batch is rolled back):
  * - The user insert makes the user only while the guard holds. A `UNIQUE` error on
  *   `users.email` (an account made after the invite) fails the batch.
  * - The passkey insert takes the user ID through the same guard. When a second accept of
@@ -244,7 +253,8 @@ export function acceptInviteStatements(
 ): D1PreparedStatement[] {
   const { now } = a;
   const guard = `i.id = ? AND i.token_hash = ? AND i.accepted_at IS NULL AND i.revoked_at IS NULL
-       AND i.expires_at > ? AND i.challenge = ? AND i.challenge_expires_at > ?`;
+       AND i.expires_at > ? AND i.challenge = ? AND i.challenge_expires_at > ?
+       AND ${hasDomain("i")}`;
   const g = [a.inviteId, a.tokenHash, now, a.challenge, now] as const;
   const user = "(SELECT id FROM users WHERE webauthn_user_id = ?)";
   return [
