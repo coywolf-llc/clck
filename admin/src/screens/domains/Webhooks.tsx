@@ -7,7 +7,7 @@ import {
   WEBHOOKS_MAX,
   type WebhookEvent,
 } from "../../../../shared/webhook-events";
-import { checkWebhookUrl } from "../../../../shared/webhook-url";
+import { checkWebhookUrl, sameZoneHost } from "../../../../shared/webhook-url";
 import { ApiError, apiFetch, errorMessage } from "../../api/client";
 import { ConfirmDialog, FormDialog, TypedConfirmDialog } from "../../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../../components/forms";
@@ -76,6 +76,7 @@ const CODE_TEXT: Record<string, string> = {
   secret_error: "The secret or the URL cannot be read",
   expired: "Expired 3 days after the first attempt",
   webhook_off: "Ended: the webhook was off",
+  link_deleted: "Not sent: the link was deleted",
   not_sent: "Not sent",
 };
 
@@ -85,6 +86,17 @@ export function codeText(code: string | null): string {
   if (/^\d{3}$/.test(code)) return `HTTP ${code}`;
   const text = CODE_TEXT[code];
   return text ? `${text} (${code})` : code;
+}
+
+/**
+ * The warning for a URL whose host seems to be in the same Cloudflare zone as a domain of
+ * this install, or null. Cloudflare does not run WAF rules on a request from a Worker to its
+ * own zone.
+ */
+export function zoneWarning(url: string, installHosts: readonly string[]): string | null {
+  const own = sameZoneHost(url, installHosts);
+  if (!own) return null;
+  return `This host seems to be in the same Cloudflare zone as ${own}. Cloudflare does not run the WAF custom rules and managed rules of a zone on requests from this app to that zone, so do not rely on them to protect this receiver. Check the signature of each request in the receiver.`;
 }
 
 const STATUS_TEXT: Record<DeliveryItem["status"], string> = {
@@ -102,6 +114,9 @@ export function offReason(h: Pick<WebhookItem, "active" | "disabled_reason">): s
   }
   return null;
 }
+
+/** The most delete requests for one webhook in a row: 100,000 events. */
+const DELETE_STEPS_MAX = 50;
 
 /** The form values of a webhook. */
 interface Draft {
@@ -176,6 +191,7 @@ function WebhookFields(props: {
         id={f.url}
         label={props.urlOptional ? "New URL (optional)" : "URL"}
         hint={props.urlOptional ? `Leave it empty to keep the URL. ${URL_HINT}` : URL_HINT}
+        note={errors.url ? null : zoneWarning(draft.url, props.installHosts)}
         error={errors.url}
       >
         {(aria) => (
@@ -482,6 +498,7 @@ export function Webhooks(props: { domain: DomainInfo }) {
           installHosts={installHosts}
           run={run}
           onSecret={(s) => setSecret({ name: selected.name, secret: s })}
+          reload={load}
           onRemoved={() => {
             setSelectedId(null);
             focusSoon(`webhook-list-${d.id}`, `webhooks-title-${d.id}`);
@@ -534,6 +551,8 @@ function WebhookPanel(props: {
   run: Run;
   onSecret: (secret: string) => void;
   onRemoved: () => void;
+  /** Reads the list again, after a delete that stopped before its end. */
+  reload: () => Promise<void>;
 }) {
   const h = props.hook;
   const path = `${props.base}/${h.id}`;
@@ -625,9 +644,24 @@ function WebhookPanel(props: {
   const remove = async (typed: string) => {
     setConfirm(null);
     const error = await act(async () => {
-      await apiFetch(path, { method: "DELETE", body: { confirm: typed } });
+      // A request deletes a limited number of events. While the server says that events are
+      // left (202), the same request goes again.
+      for (let step = 0; step < DELETE_STEPS_MAX; step++) {
+        const answer = await apiFetch<{ removed?: boolean } | undefined>(path, {
+          method: "DELETE",
+          body: { confirm: typed },
+        });
+        if (answer?.removed !== false) return;
+      }
+      throw new ApiError(
+        409,
+        "events_left",
+        "The webhook is off, and many of its events are deleted, but some are left. Delete it again to go on.",
+      );
     }, `Deleted the webhook ${h.name}.`);
     if (!error) props.onRemoved();
+    // A delete that stopped (for example at the write budget) has turned the webhook off.
+    else await props.reload().catch(() => {});
   };
 
   const saveChange = async () => {
@@ -861,7 +895,10 @@ function WebhookPanel(props: {
         onConfirm={remove}
         onClose={() => setConfirm(null)}
       >
-        <p>The webhook and its events are deleted. This cannot be undone.</p>
+        <p>
+          The webhook and its events are deleted. This cannot be undone. A webhook with many events
+          is turned off first, and its events are deleted in steps.
+        </p>
       </TypedConfirmDialog>
     </section>
   );

@@ -147,3 +147,43 @@ export function checkWebhookUrl(
   if (own.has(host)) return problem("install_host");
   return { ok: true, url: url.href, host };
 }
+
+/**
+ * Second-level names under a two-letter country domain that are registries, not owners, such
+ * as `co.uk` and `com.au`: the name that someone owns has three labels there.
+ */
+const REGISTRY_LABELS = ["co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go"];
+
+/** The likely name of the DNS zone of a hostname: its last two labels, or three under `co.uk`. */
+function likelyZone(hostname: string): string {
+  const labels = hostname.trim().toLowerCase().replace(/\.$/, "").split(".");
+  const tld = labels[labels.length - 1] ?? "";
+  const second = labels[labels.length - 2] ?? "";
+  const n = tld.length === 2 && REGISTRY_LABELS.includes(second) ? 3 : 2;
+  return labels.slice(-n).join(".");
+}
+
+/**
+ * The hostname of this install whose Cloudflare zone a webhook URL seems to be in too, or
+ * null. It is a guess from the names (the same last labels), for a warning in the admin form,
+ * never a rule: the app does not know the zones.
+ *
+ * Why a warning: Cloudflare does not run the WAF custom rules and managed rules of a zone on
+ * a request that a Worker sends to a hostname of its own zone. The owner must not rely on WAF
+ * rules to protect such a receiver from the webhook requests (docs/setup.md, "Webhooks").
+ */
+export function sameZoneHost(input: unknown, installHosts: readonly string[]): string | null {
+  if (typeof input !== "string" || input.trim() === "") return null;
+  let host: string;
+  try {
+    host = new URL(input.trim()).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (!host.includes(".")) return null;
+  const zone = likelyZone(host);
+  for (const own of installHosts) {
+    if (own.includes(".") && likelyZone(own) === zone) return own.trim().toLowerCase();
+  }
+  return null;
+}

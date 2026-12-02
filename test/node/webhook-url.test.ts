@@ -2,7 +2,12 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CLICK_THRESHOLDS, parseWebhookEvents, WEBHOOK_EVENTS } from "../../shared/webhook-events";
-import { checkWebhookUrl, LOCAL_SUFFIXES, WEBHOOK_URL_TEXT } from "../../shared/webhook-url";
+import {
+  checkWebhookUrl,
+  LOCAL_SUFFIXES,
+  sameZoneHost,
+  WEBHOOK_URL_TEXT,
+} from "../../shared/webhook-url";
 import { INSTALL_HOSTS, WEBHOOK_URL_CASES } from "../fixtures/webhook-url";
 
 describe("webhook URL rules (Q85)", () => {
@@ -17,6 +22,24 @@ describe("webhook URL rules (Q85)", () => {
         message: WEBHOOK_URL_TEXT[c.expect.code],
       });
     }
+  });
+
+  it("names the install hostname whose zone a URL seems to share, for the warning of the form (W5)", () => {
+    const hosts = ["go.example.com", "clck.io", "links.shop.co.uk"];
+    expect(sameZoneHost("https://hooks.example.com/in", hosts)).toBe("go.example.com");
+    expect(sameZoneHost("https://a.b.EXAMPLE.com/", hosts)).toBe("go.example.com");
+    expect(sameZoneHost("https://example.com/", hosts)).toBe("go.example.com");
+    expect(sameZoneHost("https://api.clck.io/h", hosts)).toBe("clck.io");
+    expect(sameZoneHost("https://hooks.shop.co.uk/", hosts)).toBe("links.shop.co.uk");
+    // Another owner under the same registry name, and other zones: no warning.
+    expect(sameZoneHost("https://other.co.uk/", hosts)).toBeNull();
+    expect(sameZoneHost("https://hooks.zapier.com/", hosts)).toBeNull();
+    expect(sameZoneHost("https://example.org/", hosts)).toBeNull();
+    expect(sameZoneHost("https://notexample.com/", hosts)).toBeNull();
+    expect(sameZoneHost("not a url", hosts)).toBeNull();
+    expect(sameZoneHost("", hosts)).toBeNull();
+    expect(sameZoneHost(undefined, hosts)).toBeNull();
+    expect(sameZoneHost("https://hooks.example.com/", [])).toBeNull();
   });
 
   it("has a case for every rule and every local ending", () => {

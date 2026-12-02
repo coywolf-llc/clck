@@ -5,6 +5,11 @@ export interface FieldProps {
   id: string;
   label: string;
   hint?: ComponentChildren;
+  /**
+   * A warning about the value that does not stop the form, below the input. It is part of the
+   * field's description while it shows.
+   */
+  note?: string | null | undefined;
   error?: string | null | undefined;
   children: (aria: {
     id: string;
@@ -19,8 +24,9 @@ export interface FieldProps {
  */
 export function Field(props: FieldProps) {
   const hintId = props.hint ? `${props.id}-hint` : null;
+  const noteId = props.note ? `${props.id}-note` : null;
   const errorId = props.error ? `${props.id}-error` : null;
-  const described = [hintId, errorId].filter(Boolean).join(" ");
+  const described = [hintId, noteId, errorId].filter(Boolean).join(" ");
   return (
     <div class="field">
       <label for={props.id}>{props.label}</label>
@@ -34,6 +40,12 @@ export function Field(props: FieldProps) {
         ...(described ? { "aria-describedby": described } : {}),
         "aria-invalid": props.error ? "true" : "false",
       })}
+      {props.note ? (
+        <p id={noteId ?? undefined} class="hint">
+          <strong>Warning: </strong>
+          {props.note}
+        </p>
+      ) : null}
       {props.error ? (
         <p id={errorId ?? undefined} class="error-text">
           <span class="visually-hidden">Error: </span>

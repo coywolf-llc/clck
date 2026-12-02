@@ -365,6 +365,51 @@ describe("Webhooks card", () => {
     );
   });
 
+  it("sends the delete again while the server answers 202 (W8)", async () => {
+    let n = 0;
+    const { calls } = mockApi(
+      routes([ZAPIER], {
+        "DELETE /domains/1/webhooks/11": () =>
+          ++n < 3 ? { status: 202, body: { removed: false } } : { status: 204 },
+      }),
+    );
+    render(<App />);
+    const panel = await manage("Zapier");
+    fireEvent.click(within(panel).getByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete the webhook Zapier?" });
+    fireEvent.input(within(dialog).getByLabelText(/To confirm, type/), {
+      target: { value: "hooks.zapier.com" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete webhook" }));
+    await waitFor(() => expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(3));
+    expect(
+      calls
+        .filter((c) => c.method === "DELETE")
+        .every((c) => {
+          return JSON.stringify(c.body) === JSON.stringify({ confirm: "hooks.zapier.com" });
+        }),
+    ).toBe(true);
+    await waitFor(() => expect(liveRegionText()).toContain("Deleted the webhook Zapier."));
+  });
+
+  it("warns, without an error, about a URL that seems to be in the Cloudflare zone of the install (W5)", async () => {
+    mockApi(routes([]));
+    render(<App />);
+    const url = (await screen.findByLabelText("URL")) as HTMLInputElement;
+    // links.example.com is a domain of the install: hooks.example.com is likely in its zone.
+    fireEvent.input(url, { target: { value: "https://hooks.example.com/in" } });
+    const note = await screen.findByText(/seems to be in the same Cloudflare zone as/);
+    expect(note.textContent).toContain("Warning: ");
+    expect(note.textContent).toContain("do not rely on them");
+    expect(url.getAttribute("aria-describedby")).toContain(note.id);
+    expect(url.getAttribute("aria-invalid")).toBe("false");
+    // Another zone: no warning.
+    fireEvent.input(url, { target: { value: "https://hooks.zapier.com/in" } });
+    await waitFor(() =>
+      expect(screen.queryByText(/seems to be in the same Cloudflare zone as/)).toBeNull(),
+    );
+  });
+
   it("lists the last events with status codes and fixed codes only", async () => {
     mockApi(routes([ZAPIER]));
     render(<App />);
