@@ -860,7 +860,10 @@ function bigFile(rows: number): Uint8Array {
   return new TextEncoder().encode(`﻿${lines.join("\r\n")}\r\n`);
 }
 
-describe("the same file and settings give the same batches and fingerprint", () => {
+// A file of 12,000 rows, read several times, can take more than 5 seconds on a slow CI runner.
+describe("the same file and settings give the same batches and fingerprint", {
+  timeout: 30_000,
+}, () => {
   it("with the chunks of the browser (1 MiB), of Node.js, and of any size", async () => {
     const bytes = bigFile(12_000);
     expect(bytes.length).toBeGreaterThan(1024 * 1024);
@@ -935,7 +938,9 @@ describe("a second import of the same file", () => {
   });
 });
 
-describe("hostile files", () => {
+// A file at the row limit takes about a second here, and can take more than 5 on a slow CI
+// runner.
+describe("hostile files", { timeout: 30_000 }, () => {
   it("stops at a broken quote and names the line", async () => {
     const bytes = readFileSync(join(FIXTURES, "broken-quote.csv"));
     expect(await errorOf(dryRun(fromBytes(bytes), settings(), ctx()))).toMatchObject({

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
 // @ts-expect-error plain JavaScript module without types
 import * as cli from "../../scripts/import-csv.mjs";
@@ -39,6 +39,10 @@ import { isReservedSlug } from "../../shared/reserved";
  * database, and one test compares it, table by table, with an import of the same file through
  * the Worker's admin API.
  */
+
+// Each local D1 and each run of the CLI starts a process. A slow CI runner can take more than
+// the default 5 seconds for a test (or 10 for a hook).
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 const HOST = "links.example.com";
 const TOKEN = "setup-token-SECRET-0123456789abcdef";

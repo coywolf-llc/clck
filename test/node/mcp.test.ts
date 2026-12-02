@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error plain JavaScript module without types
 import { createRestClient, createStateLimiter } from "../../scripts/mcp.mjs";
 import { DESTINATION_MAX } from "../../shared/link-rules";
@@ -48,6 +48,10 @@ import {
  * forms, notifications and cancel, the settings and the token file, the call limit and its
  * state file, and what the script writes.
  */
+
+// Most tests start the script as a process, some of them several times. A slow CI runner can
+// take more than the default 5 seconds for a test (or 10 for a hook).
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 let api: FakeApi;
 let setup: ReturnType<typeof tempSetup>;

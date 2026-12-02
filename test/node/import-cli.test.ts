@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
 // @ts-expect-error plain JavaScript module without types
 import * as cli from "../../scripts/import-yourls.mjs";
@@ -35,6 +35,10 @@ import { LINK_RULE_CASES } from "../fixtures/link-rules";
  * statements and their answers are real. `--local` writes to a local D1 database, and one test
  * compares it with an import of the same dump through the Worker's admin API.
  */
+
+// Each local D1 and each run of the CLI starts a process. A slow CI runner can take more than
+// the default 5 seconds for a test (or 10 for a hook).
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 const HOST = "links.example.com";
 const TOKEN = "setup-token-SECRET-0123456789abcdef";
