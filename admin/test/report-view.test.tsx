@@ -372,6 +372,40 @@ describe("report view of a link", () => {
     expect(within(doc()).queryAllByRole("button")).toHaveLength(0);
   });
 
+  it("names the parts of the all-time clicks in the totals, as text (Phase 5)", async () => {
+    goTo(`/admin/links/7/report?${RANGE}`);
+    mockApi(
+      linkRoutes(
+        ME,
+        linkReport({ all_time: { clicks: 108, imported: 7, offset: 40, total: 155 } }),
+      ),
+    );
+    render(<App />);
+    const table = await screen.findByRole("table", {
+      name: "All-time clicks without bots, as in the links list",
+    });
+    const rows = [...table.querySelectorAll("tbody tr, tfoot tr")].map((r) =>
+      [...r.children].map((c) => c.textContent),
+    );
+    expect(rows).toEqual([
+      ["Counted by CLCK since the link was made", "108"],
+      ["Imported from the YOURLS click log", "7"],
+      ["From before the import (CSV, Bitly, or YOURLS counter)", "40"],
+      ["Clicks, all time", "155"],
+    ]);
+    // It is in the Totals part, after the table of the period.
+    const totals = screen.getByRole("heading", { level: 2, name: "Totals" }).closest("section");
+    expect(totals?.contains(table)).toBe(true);
+  });
+
+  it("has no all-time table when the answer has none", async () => {
+    goTo(`/admin/links/7/report?${RANGE}`);
+    mockApi(linkRoutes());
+    render(<App />);
+    await screen.findByRole("heading", { level: 2, name: "Totals" });
+    expect(screen.queryByRole("table", { name: /^All-time clicks/ })).toBeNull();
+  });
+
   it("can be opened by a viewer", async () => {
     goTo(`/admin/links/7/report?${RANGE}`);
     mockApi(linkRoutes(memberMe({ 1: "viewer" })));

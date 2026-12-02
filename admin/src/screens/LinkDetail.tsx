@@ -35,6 +35,8 @@ import {
   shortText,
 } from "../links";
 import {
+  type AllTime,
+  allTimeParts,
   changeText,
   countryName,
   dateTime,
@@ -95,6 +97,8 @@ interface Common {
    * the range is the last 24 hours.
    */
   fathom?: FathomLinkNumbers | null;
+  /** The all-time clicks without bots (Phase 5), or null for the last 24 hours. */
+  all_time?: AllTime | null;
 }
 
 /** `GET …/links/:id/stats?from&to`. The report view of a link reads it too. */
@@ -481,6 +485,15 @@ function Report(props: {
       sub: "From the YOURLS import",
     });
   }
+  // "Clicks, all time", as in the links list, with the clicks from before CLCK named (Phase 5).
+  const allTime = !hours && r.all_time ? r.all_time : null;
+  if (allTime) {
+    stats.push({
+      label: "Clicks, all time",
+      value: formatNumber(allTime.total),
+      sub: allTimeParts(allTime) ?? "Since the link was made, without bots",
+    });
+  }
   // The Fathom cards (LinkDetail.dc.html, Q118): on the days that Fathom numbers are stored for.
   const fathom = !hours && r.fathom && r.fathom.campaign && r.fathom.days > 0 ? r.fathom : null;
   if (fathom) {
@@ -513,7 +526,11 @@ function Report(props: {
 
   return (
     <>
-      <StatCards stats={stats} label={`Totals of the last ${period}`} busy={busy} />
+      <StatCards
+        stats={stats}
+        label={`Totals of the last ${period}${allTime ? ", and all-time clicks" : ""}`}
+        busy={busy}
+      />
 
       <section class="card report-card" aria-labelledby="chart-title">
         <div class="report-card-head">

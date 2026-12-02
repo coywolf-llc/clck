@@ -2,7 +2,7 @@ import type { ComponentChildren } from "preact";
 import { useId, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
 import { formatDay } from "../../../shared/day";
-import { formatNumber, longDate, type Totals } from "../reports";
+import { type AllTime, formatNumber, longDate, type Totals } from "../reports";
 import { customRangeProblem, presetRange } from "./date-range";
 import { TableWrap } from "./table";
 
@@ -312,6 +312,38 @@ export function TotalsTable(props: {
         { label: "Change", num: true },
       ]}
       rows={rows}
+    />
+  );
+}
+
+/**
+ * The all-time clicks of a link without bots, by where they come from (Phase 5): the clicks
+ * that CLCK counted, the YOURLS click log, and the clicks from before the import. The two
+ * imported rows are there only when they are not 0.
+ */
+export function AllTimeTable(props: { allTime: AllTime }) {
+  const a = props.allTime;
+  const n = formatNumber;
+  const rows: DocRow[] = [
+    { key: "clicks", cells: ["Counted by CLCK since the link was made", n(a.clicks)] },
+    ...(a.imported > 0
+      ? [{ key: "imported", cells: ["Imported from the YOURLS click log", n(a.imported)] }]
+      : []),
+    ...(a.offset > 0
+      ? [
+          {
+            key: "offset",
+            cells: ["From before the import (CSV, Bitly, or YOURLS counter)", n(a.offset)],
+          },
+        ]
+      : []),
+  ];
+  return (
+    <DocTable
+      caption="All-time clicks without bots, as in the links list"
+      columns={[{ label: "Clicks" }, { label: "Number", num: true }]}
+      rows={rows}
+      foot={["Clicks, all time", n(a.total)]}
     />
   );
 }

@@ -12,6 +12,30 @@ export interface Totals {
   imported_bots: number;
 }
 
+/**
+ * The all-time clicks of a link without bots, by where they come from (link analytics,
+ * Phase 5). `total` is "Clicks, all time" of the links list.
+ */
+export interface AllTime {
+  /** Clicks counted by CLCK since the link was made. */
+  clicks: number;
+  /** Clicks of the YOURLS click log. */
+  imported: number;
+  /** Clicks from before the import that have no day: the CSV or Bitly count, or the rest of the YOURLS counter. */
+  offset: number;
+  total: number;
+}
+
+/** The parts of an all-time number that are not counted by CLCK, in words, or null. */
+export function allTimeParts(a: AllTime): string | null {
+  const parts = [
+    ...(a.imported > 0 ? [`${formatNumber(a.imported)} from the YOURLS click log`] : []),
+    ...(a.offset > 0 ? [`${formatNumber(a.offset)} from before the import`] : []),
+  ];
+  if (parts.length === 0) return null;
+  return `${formatNumber(a.clicks)} counted by CLCK, ${parts.join(", ")}`;
+}
+
 export interface SeriesDay extends Totals {
   /** `YYYY-MM-DD` (UTC). */
   date: string;

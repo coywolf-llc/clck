@@ -6,6 +6,7 @@ import { BarChart, barSummary, dayPoints } from "../components/charts";
 import { fathomDaysText, matchText } from "../components/funnel";
 import { PageHeading } from "../components/page";
 import {
+  AllTimeTable,
   BreakdownTable,
   DocTable,
   ReportFacts,
@@ -147,6 +148,7 @@ function LinkDocument(props: { report: DayStats; made: string }) {
           previous={r.previous.totals}
           botsIncluded={r.bots_included}
         />
+        {r.all_time ? <AllTimeTable allTime={r.all_time} /> : null}
       </ReportPart>
       <ReportPart id="days" title="Clicks per day">
         {r.totals.imported > 0 || r.previous.totals.imported > 0 ? (

@@ -34,8 +34,10 @@ import {
   type HistoryRow,
   type HourRow,
   jobSettings,
+  type LinkAllTimeRow,
   type LinkRawDayRow,
   type LinkTotalRow,
+  linkAllTimeRow,
   linkDailyDims,
   linkDailyRows,
   linkHourDims,
@@ -167,6 +169,21 @@ export interface DayReport {
 export interface LinkDayReport extends DayReport {
   breakdowns: Breakdowns;
   variants: VariantNumbers[];
+}
+
+/**
+ * The all-time clicks of a link without bots, by where they come from (link analytics and its
+ * report view, docs/plan-phase-5.md, Task 12). `total` is the number of "Clicks, all time" in
+ * the links list.
+ */
+export interface AllTime {
+  /** Clicks counted by CLCK since the link was made. */
+  clicks: number;
+  /** Clicks of the YOURLS click log (the daily totals of the import). */
+  imported: number;
+  /** Clicks from before the import that have no day (`links.imported_click_offset`). */
+  offset: number;
+  total: number;
 }
 
 export interface HourReport {
@@ -398,7 +415,28 @@ export function linkReportPart(
   link: ReportLink,
   range: DayRange,
   bots: boolean,
-): Part<LinkDayReport> {
+): Part<LinkDayReport>;
+/**
+ * The same, with `all_time` (the admin's link analytics): `offset` is the link's
+ * `imported_click_offset`. One more statement, which reads the `link_totals` row of the link
+ * and only the raw clicks that the report does not read itself (`linkAllTimeRow`).
+ */
+export function linkReportPart(
+  db: D1Database,
+  domainId: number,
+  link: ReportLink,
+  range: DayRange,
+  bots: boolean,
+  allTime: { offset: number },
+): Part<LinkDayReport & { all_time: AllTime }>;
+export function linkReportPart(
+  db: D1Database,
+  domainId: number,
+  link: ReportLink,
+  range: DayRange,
+  bots: boolean,
+  allTime?: { offset: number },
+): Part<LinkDayReport & { all_time?: AllTime }> {
   const from = previousRange(range).from;
   const linkId = link.id;
   return {
@@ -408,13 +446,27 @@ export function linkReportPart(
       linkDailyDims(db, domainId, linkId, range.from, range.to),
       linkRawDims(db, domainId, linkId, range.from, range.to, TOP_REFERRER_HOSTS, OTHER_HOSTS),
       linkRawVariants(db, domainId, linkId, range.from, range.to),
+      ...(allTime ? [linkAllTimeRow(db, domainId, linkId, from, range.to)] : []),
     ],
-    read: ([daily, raw, dailyDims, rawDims, rawVariants]) => {
+    read: ([daily, raw, dailyDims, rawDims, rawVariants, total]) => {
       const dims = [...rowsOf<DimRow>(dailyDims), ...rowsOf<DimRow>(rawDims)];
-      return {
-        ...buildDays(range, rowsOf<DailyRow>(daily), rowsOf<RawDayRow>(raw), bots),
+      const rawRows = rowsOf<RawDayRow>(raw);
+      const report = {
+        ...buildDays(range, rowsOf<DailyRow>(daily), rawRows, bots),
         breakdowns: buildBreakdowns(dims),
         variants: buildVariants([...dims, ...rowsOf<DimRow>(rawVariants)], link.targeting),
+      };
+      if (!allTime) return report;
+      const t = rowsOf<LinkAllTimeRow>(total)[0];
+      // The raw clicks of the days that the report read (`linkRawRows` counts clicks
+      // without bots in `clicks`), and those of the other days after `rollup_day`.
+      const live =
+        num(t?.clicks) + num(t?.raw) + rawRows.reduce((sum, row) => sum + num(row.clicks), 0);
+      const imported = num(t?.imported);
+      const offset = num(allTime.offset);
+      return {
+        ...report,
+        all_time: { clicks: live, imported, offset, total: live + imported + offset },
       };
     },
   };
