@@ -733,3 +733,45 @@ export function endGrantSetStatements(
     addApiRows(db, budget.day, rows),
   ];
 }
+
+/** A domain with grants of one app, and how many (the steps that end an app's grants). */
+export interface DomainGrantCount {
+  domain_id: number;
+  hostname: string;
+  n: number;
+}
+
+/**
+ * The domains that have grants of an app, each with its count, in the order of their IDs. One
+ * read of the domains and of the app's own grants (the index `oauth_grants_client_domain`).
+ */
+export function domainsWithClientGrants(
+  db: D1Database,
+  clientId: number,
+): Promise<DomainGrantCount[]> {
+  return all<DomainGrantCount>(
+    db,
+    `SELECT d.id AS domain_id, d.hostname, COUNT(g.id) AS n
+     FROM domains d JOIN oauth_grants g ON g.domain_id = d.id AND g.client_id = ?1
+     GROUP BY d.id ORDER BY d.id`,
+    clientId,
+  );
+}
+
+/**
+ * The ID and the redirect URI of each grant of an app on one domain (the removal of a redirect
+ * URI: the code matches each with the loopback rule of `matchRedirectUri()`). Never shown.
+ */
+export function grantRedirects(
+  db: D1Database,
+  domainId: number,
+  clientId: number,
+): Promise<{ id: number; redirect_uri: string }[]> {
+  return all<{ id: number; redirect_uri: string }>(
+    db,
+    `SELECT g.id, g.redirect_uri FROM oauth_grants g
+     WHERE g.domain_id = ?1 AND g.client_id = ?2 ORDER BY g.id`,
+    domainId,
+    clientId,
+  );
+}

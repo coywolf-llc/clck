@@ -9,6 +9,7 @@ import { fathomRoutes } from "./fathom";
 import { importRoutes } from "./import";
 import { createAdminApi } from "./index";
 import { manageRoutes } from "./manage";
+import { oauthRoutes } from "./oauth";
 import { reportRoutes } from "./reports";
 import { setupRoutes } from "./setup";
 import { templateRoutes } from "./templates";
@@ -39,3 +40,5 @@ templateRoutes(adminApi);
 webhookRoutes(adminApi);
 // After manageRoutes(): the link-in-bio page is under /domains/:domainId (Q124).
 bioRoutes(adminApi);
+// Phase 6: the app registry and the switches (owner only), under /oauth.
+oauthRoutes(adminApi);

@@ -1191,3 +1191,29 @@ The rules are in `shared/oauth.ts` (scopes, resources, redirect URIs, client ID 
 - **Formats.** Every code, token, client ID, and client secret is letters and digits only (no `-` or `_` after the prefix), so `tokenKind()` tells every kind apart by its exact form, an API token included. The hash texts are `clck-oauth-ac:`, `clck-oauth-at:`, `clck-oauth-at-handle:`, `clck-oauth-rt:`, `clck-oauth-rt-handle:`, and `clck-oauth-cs:`.
 - **Answers.** Every OAuth answer has `Cache-Control: no-store`, `Pragma: no-cache`, and `X-Content-Type-Options: nosniff`. `error_description` and every quoted value of `WWW-Authenticate` keep only the characters of RFC 6749 section 5.2, cut at 200.
 - **Small changes to earlier code.** `src/auth/crypto.ts` types its keys with the two secrets it reads, not with `AppEnv`, so Node.js can load its pure helpers. `SwitchKey` is in `shared/oauth.ts`.
+
+### Task 4
+
+The owner's routes are in `src/routes/admin-api/oauth.ts` (all behind `requireSession("owner")`; every change behind `requireFresh`; strict bodies), the steps in `src/oauth/grants.ts`, the read of a document in `src/oauth/document.ts` (the one sender of the kind `client_document`), and the switches in `src/db/oauth-settings.ts`. The answers, for Task 13:
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /oauth/apps` | — | `{ apps: [{ id, clientId, kind, name, redirectUris, redirectHosts, confidential, members, disabled, documentReadAt, createdAt, updatedAt, lastUsedAt, grants }], max }` |
+| `POST /oauth/apps` | `{ name, redirect_uris, confidential, members? }` | `201 { app, secret }` (`secret` null for a public app). `409 too_many_apps` at 50. |
+| `PATCH /oauth/apps/:appId` | `{ name?, redirect_uris?, members?, disabled? }`; `disabled` is required with `redirect_uris` | `200 { app }`, or `202 { done: false, grantsLeft }` while grants of a removed URI are left. `409 document_app` for the name or the URIs of a document app. |
+| `POST /oauth/apps/:appId/secret` | none | `{ secret }`. `409 not_confidential` for an app without a secret. |
+| `DELETE /oauth/apps/:appId` | `{ confirm: <name> }` | `204`, or `202 { done: false, grantsLeft }`. `400 confirm_mismatch`, `429 budget_reached`. |
+| `POST /oauth/apps/document/read` | `{ url }` | `{ clientId, host, name, redirectHosts, hash, appId }`. `400 invalid_url` (no request sent), `422 invalid_document`, `502 document_unavailable`. |
+| `POST /oauth/apps/document` | `{ url, hash, confirm }`, or for "Read again" `{ url, hash, confirm, id, disabled }` | `201 { app }`, or `200 { app }` / `202` for "Read again". `409 document_changed`, `409 app_exists`. |
+| `GET /oauth/settings` | — | `{ oauth, domains: [{ id, hostname, mcp, mcpCreate, mcpUpdate }] }` |
+| `PUT /oauth/settings` | `{ key, on, domainId? }` (`domainId` for a domain's switch only) | `{ key, domainId, on, changed }` |
+
+Choices that the plan left open (each the most secure one):
+
+- **The removal of an app** writes `oauth_app_removed` first in every request of the removal (each request is the owner's confirmed action with the typed name), then disables the app (`oauth_app_disabled` when it was on), then ends at most 100 grants of the first domain that has some, and deletes the app row in the same batch when no grant is left. A request that does not fit in the budget rolls back as a whole: `429`, nothing changes, also not the disable.
+- **The removal of a redirect URI** (a `PATCH`, or "Read again" of a document app) needs no state between the requests: the stored URIs stay as they were until the last step, so each request finds the grants of the removed URIs again (matched with the loopback rule, and not matched by a URI that stays). The app is disabled during the steps. The last request writes the change, and the app ends on or off as the body's `disabled` says. `disabled` is required with `redirect_uris` (and with "Read again") because the server cannot know, after the first step, whether the owner had the app off before.
+- **A new secret** is only for a registered app that has one. A public app stays public: the owner registers a new confidential app (so no grant of a public app becomes a grant whose refresh needs a secret it never had).
+- **A document app's name and redirect URIs** change only through "Read again". `members` and `disabled` change with `PATCH`.
+- **The read of a document** sends no request for a URL that fails `clientIdUrlProblem()`. A `3xx` is an error, not followed. Only `200` is a document (the draft). The `Content-Type` of the answer is not checked, because the sender reads no header but `Location`; the body must be a JSON object. The hash is the SHA-256 (hex) of the bytes as read. "Allow" writes `oauth_app_allowed` (target: the host of the document) before it reads again, so a failed allow is in the audit log too.
+- **Switches** write their audit row only when the state changes (`<key>_turned_on` or `_turned_off`, the hostname as target for a domain's switch, none for `oauth`).
+- **Not built here:** the routes of "Connected apps" (`GET /domains/:domainId/oauth/grants`, with `mine=1`, and the revoke route). The database functions are there (`listUserGrants()`, `listDomainGrants()`, `revokeGrant()` in `src/db/oauth-grants.ts`). Task 6 or Task 13 adds the routes.

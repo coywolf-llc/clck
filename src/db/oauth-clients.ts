@@ -213,3 +213,38 @@ export function deleteClientStatement(db: D1Database, id: number): D1PreparedSta
     id,
   );
 }
+
+/**
+ * Disables an app that is on, with an `oauth_app_disabled` row first, for the caller's batch.
+ * An app that is off already changes nothing and writes no row.
+ */
+export function disableClientStatements(
+  db: D1Database,
+  id: number,
+  audit: AppAudit,
+): D1PreparedStatement[] {
+  return [
+    stmt(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT ?2, 'oauth_app_disabled', ?3, ?4, substr(c.name, 1, 200) FROM oauth_clients c
+       WHERE c.id = ?1 AND c.disabled_at IS NULL`,
+      id,
+      audit.userId,
+      audit.now,
+      audit.ua,
+    ),
+    stmt(
+      db,
+      `UPDATE oauth_clients SET disabled_at = ?2, updated_at = ?2
+       WHERE id = ?1 AND disabled_at IS NULL`,
+      id,
+      audit.now,
+    ),
+  ];
+}
+
+/** The number of apps of the install (at most `MAX_APPS`). */
+export async function countClients(db: D1Database): Promise<number> {
+  return (await first<{ n: number }>(db, "SELECT COUNT(*) AS n FROM oauth_clients"))?.n ?? 0;
+}

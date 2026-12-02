@@ -685,3 +685,96 @@ describe("roles for each domain", () => {
     expect(res.status).toBe(403);
   });
 });
+
+describe("the app registry and the switches (Phase 6, Task 4)", () => {
+  /** Every route of the admin API under `/oauth/apps` and `/oauth/settings`, from the router. */
+  function oauthOwnerRoutes(): { method: string; path: string }[] {
+    const seen = new Set<string>();
+    const out: { method: string; path: string }[] = [];
+    for (const r of adminApi.routes) {
+      if (r.method === "ALL") continue;
+      const path = r.path.replace(/^\/admin\/api/, "");
+      if (!/^\/oauth\/(apps|settings)(\/|$)/.test(path)) continue;
+      const key = `${r.method} ${path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ method: r.method, path });
+    }
+    return out;
+  }
+
+  it("gives 403 to an editor and a viewer on every route, reads too, and changes nothing", async () => {
+    await resetDb();
+    owner = await setupOwner();
+    a = (await env.DB.prepare("SELECT id FROM domains WHERE is_primary = 1").first<number>(
+      "id",
+    )) as number;
+    const routes = oauthOwnerRoutes();
+    expect(routes.map((r) => `${r.method} ${r.path}`).sort()).toEqual(
+      [
+        "GET /oauth/apps",
+        "POST /oauth/apps",
+        "POST /oauth/apps/document/read",
+        "POST /oauth/apps/document",
+        "PATCH /oauth/apps/:appId",
+        "POST /oauth/apps/:appId/secret",
+        "DELETE /oauth/apps/:appId",
+        "GET /oauth/settings",
+        "PUT /oauth/settings",
+      ].sort(),
+    );
+    const now = Date.now();
+    const appId = await env.DB.prepare(
+      `INSERT INTO oauth_clients (client_id, kind, name, redirect_uris, secret_hash, members,
+         created_at, updated_at)
+       VALUES ('clck_app_AAAAAAAAAAAAAAAAAAAAAA', 'registered', 'Seeded',
+         '["https://app.example.com/cb"]', 'hash', 1, ?, ?) RETURNING id`,
+    )
+      .bind(now, now)
+      .first<number>("id");
+    const before = JSON.stringify([
+      (await env.DB.prepare("SELECT * FROM oauth_clients").all()).results,
+      (await env.DB.prepare("SELECT * FROM settings").all()).results,
+    ]);
+    const editor = await memberSession("ed@example.com", { [a]: "editor" });
+    const viewer = await memberSession("vi@example.com", { [a]: "viewer" });
+    const bodies: Record<string, unknown> = {
+      "POST /oauth/apps": {
+        name: "x",
+        redirect_uris: ["https://app.example.com/x"],
+        confidential: true,
+      },
+      "PATCH /oauth/apps/:appId": { members: false },
+      "DELETE /oauth/apps/:appId": { confirm: "Seeded" },
+      "PUT /oauth/settings": { key: "oauth", on: true },
+      "POST /oauth/apps/document/read": { url: "https://client.example.com/c.json" },
+    };
+    for (const user of [editor, viewer]) {
+      for (const r of routes) {
+        const key = `${r.method} ${r.path}`;
+        const res = await call(
+          r.method,
+          r.path.replace(":appId", String(appId)),
+          user.cookie,
+          bodies[key],
+        );
+        expect(res.status, key).toBe(403);
+        expect(await res.json(), key).toMatchObject({ error: { code: "forbidden" } });
+      }
+    }
+    expect(
+      JSON.stringify([
+        (await env.DB.prepare("SELECT * FROM oauth_clients").all()).results,
+        (await env.DB.prepare("SELECT * FROM settings").all()).results,
+      ]),
+    ).toBe(before);
+    // Without a session: 401.
+    for (const r of routes) {
+      const res = await api(r.path.replace(":appId", String(appId)), {
+        method: r.method,
+        ...(MUTATING.has(r.method) ? { body: {} } : {}),
+      });
+      expect(res.status, `${r.method} ${r.path}`).toBe(401);
+    }
+  });
+});
