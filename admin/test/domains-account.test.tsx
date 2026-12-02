@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/preact";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RESERVED_PATHS } from "../../shared/reserved";
 import { App } from "../src/app";
@@ -84,7 +84,9 @@ describe("Domains and API", () => {
       },
     });
     render(<App />);
-    fireEvent.input(await screen.findByLabelText("Name"), { target: { value: "EmDash" } });
+    // The token form, not the webhook form of the same screen.
+    const form = await screen.findByRole("form", { name: "Create token" });
+    fireEvent.input(within(form).getByLabelText("Name"), { target: { value: "EmDash" } });
     fireEvent.click(screen.getByRole("button", { name: "Create token" }));
     expect(await screen.findByText("clck_AbCdE0123456789012345678901234567890xyz")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy token" })).toBeTruthy();

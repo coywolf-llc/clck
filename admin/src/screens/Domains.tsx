@@ -9,6 +9,7 @@ import { TableWrap } from "../components/table";
 import { shortBase } from "../links";
 import { type DomainInfo, useApp } from "../state";
 import { type CfZone, Command, type DomainCheckResult, DomainChecks } from "./Cloudflare";
+import { Webhooks } from "./domains/Webhooks";
 
 interface Token {
   id: number;
@@ -35,7 +36,7 @@ function rootText(d: DomainInfo): string {
   return "Not found (404)";
 }
 
-/** Domains and API (Domains.dc.html, Phase 1 parts). */
+/** Domains and API (Domains.dc.html, Phase 1 parts, and the webhooks of a domain, Phase 3). */
 export function Domains() {
   const { me, active, isOwner, refresh, toast } = useApp();
   const primary = me.domains.find((d) => d.isPrimary) ?? me.domains[0];
@@ -123,6 +124,7 @@ export function Domains() {
         />
       ) : null}
       {selected && isOwner ? <Tokens key={`t${selected.id}`} domain={selected} /> : null}
+      {selected && isOwner ? <Webhooks key={`w${selected.id}`} domain={selected} /> : null}
       {selected && isOwner && !selected.isPrimary ? (
         <RemoveDomain
           key={`r${selected.id}`}

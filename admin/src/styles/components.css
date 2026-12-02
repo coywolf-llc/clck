@@ -57,7 +57,15 @@
     opacity: 0.6;
     cursor: not-allowed;
   }
-  .button:hover:not(:disabled) {
+  /* Off, but still in the Tab order so its hint is read (aria-disabled). The text keeps its
+     contrast; the dashed border and the sunk background show that it is off. */
+  .button[aria-disabled="true"] {
+    cursor: not-allowed;
+    color: var(--text-muted);
+    background: var(--surface-sunk);
+    border-style: dashed;
+  }
+  .button:hover:not(:disabled, [aria-disabled="true"]) {
     background: var(--surface-sunk);
     color: var(--text);
   }
@@ -436,6 +444,21 @@
      squeezing the email addresses. */
   .users-table {
     min-inline-size: 40rem;
+  }
+  /* Webhooks (Domains and API): the tables scroll inside .table-wrap at phone width. A very
+     long host name may wrap, so nothing is cut off, but a short one keeps its column wide. */
+  .webhooks-table {
+    min-inline-size: 48rem;
+  }
+  .deliveries-table {
+    min-inline-size: 36rem;
+  }
+  .host {
+    overflow-wrap: break-word;
+  }
+  .webhook-panel {
+    padding-block-start: var(--space-4);
+    border-block-start: 1px solid var(--border);
   }
   /* An email address in a table cell: a very long one may wrap, so nothing is cut off. */
   .email {

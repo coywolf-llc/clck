@@ -68,7 +68,9 @@ export interface TypedConfirmProps {
 
 /**
  * A confirm dialog for destructive changes: the owner types a name before the change.
- * The server checks the typed text too. Cancel has focus first; no light dismiss.
+ * The server checks the typed text too. Cancel has focus first; no light dismiss. The
+ * confirm button is off (`aria-disabled`, so it stays in the Tab order) until the typed text
+ * is the name; selected before that, it says what to type.
  */
 export function TypedConfirmDialog(props: TypedConfirmProps) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -138,7 +140,11 @@ export function TypedConfirmDialog(props: TypedConfirmProps) {
           <button type="button" class="button" autofocus onClick={() => props.onClose()}>
             Cancel
           </button>
-          <button type="submit" class="button danger">
+          <button
+            type="submit"
+            class="button danger"
+            aria-disabled={typed.trim() === props.expected ? undefined : "true"}
+          >
             {props.confirmLabel}
           </button>
         </div>

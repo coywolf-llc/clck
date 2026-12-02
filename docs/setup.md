@@ -701,9 +701,27 @@ Each `stats` or `db-stats` call reads about two rows for each link of the domain
 
 ## Webhooks
 
-A webhook sends a signed `POST` request to a URL of your choice when links change, for example to Zapier, n8n, or your own server. Only the owner manages webhooks. Each domain can have at most 5.
+A webhook sends a signed `POST` request to a URL of your choice when links change or pass a click threshold, for example to Zapier, n8n, or your own server. Only the owner manages webhooks. Each domain can have at most 5.
 
-The owner manages them in the admin API, under `/admin/api/domains/<domain id>/webhooks`:
+### In the admin
+
+Open **Domains and API**, and select **Settings** for a domain. The card **Webhooks for <domain>** lists the webhooks of the domain: name, host of the URL, events, last result, and on or off. It never shows the full URL or the secret.
+
+- **Add a webhook**: type a name and the URL, and choose the events. The URL field checks the [URL rules](#url-rules) when you leave it, and the server checks them again. After you add it, the screen shows the secret with **Copy secret** and the text "Copy this secret now. You cannot see it again." Put it in your receiver, then select **Done**.
+- **Manage** opens one webhook:
+  - **Send test event** sends `webhook.test` now and shows the result, for example "Test event delivered: HTTP 200." It is off while the webhook is off.
+  - **Show the URL** shows the full URL until you choose another webhook or select **Hide the URL**.
+  - **Change**: the name, the events, or a new URL. Leave the URL empty to keep it.
+  - **New secret** makes a new secret and shows it one time. The old secret stops at once.
+  - **Turn off** ends the open events of the webhook, and **Turn on** turns it on again.
+  - **Delete** asks you to type the host of the URL. **Delete webhook** stays off until the text is the host.
+  - **Last 20 events**: the event, when it was made, the attempts, the status, and the last result (an HTTP status or a code from [Retries and order](#retries-and-order)). Never a body.
+- When the app turned a webhook off (a `410` answer, or failures for 3 days), the card shows a warning with the reason.
+- Adding a webhook, **Show the URL**, **New secret**, a new URL or new events, and **Turn on** need a sign-in in the last 15 minutes. When the session is older, the card says "For your security, sign in again to make this change." Select **Sign in again**.
+
+### In the admin API
+
+The same actions are in the admin API, under `/admin/api/domains/<domain id>/webhooks`:
 
 | Method and path | Use |
 |---|---|
@@ -822,9 +840,9 @@ Run this check one time after you deploy webhooks. It shows what Cloudflare does
    done
    ```
 
-3. Add a webhook for `https://clck-check-private.<your zone>/` and one for `https://clck-check-loopback.<your zone>/`, each with any event.
-4. Send a test event to each. The result must be the code `network` or `timeout`. It must never be an HTTP status, such as `200` or `404`.
-5. Delete both webhooks. Then delete the two DNS records:
+3. In the admin, open **Domains and API**, select **Settings** for a domain of that zone, and in **Webhooks for <domain>**, use **Add a webhook** two times: one for `https://clck-check-private.<your zone>/` and one for `https://clck-check-loopback.<your zone>/`, each with any event.
+4. For each webhook, select **Manage**, then **Send test event**. The result must be "Test event not delivered" with the code `network` or `timeout`. It must never be an HTTP status, such as `HTTP 200` or `HTTP 404`.
+5. Delete both webhooks: **Manage**, **Delete**, type the host, and **Delete webhook**. Then delete the two DNS records:
 
    ```sh
    for HOST in clck-check-private clck-check-loopback; do

@@ -89,8 +89,11 @@ export type WebhookUrlCheck =
     }
   | { ok: false; code: WebhookUrlProblem; message: string };
 
-/** One label of a DNS name: letters, digits, and hyphens, 1 to 63, no hyphen at an end. */
-const LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
+/**
+ * One label of a DNS name: letters, digits, and hyphens, 1 to 63, no hyphen at an end. No
+ * lookbehind: the admin bundle loads this file, and Safari before 16.4 cannot parse one.
+ */
+const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 const problem = (code: WebhookUrlProblem): WebhookUrlCheck => ({
   ok: false,
