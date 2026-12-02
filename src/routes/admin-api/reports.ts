@@ -1,4 +1,5 @@
 import { dayOf, formatDay } from "../../../shared/day";
+import { checksOn } from "../../cron/checks";
 import { findLinkById } from "../../db/links";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
@@ -65,7 +66,7 @@ export function reportRoutes(app: AdminApp): void {
     }
     const [r, usage] = await runParts(c.env.DB, [
       report,
-      usagePart(c.env.DB, domain.id, today),
+      usagePart(c.env.DB, domain.id, today, { now: Date.now(), checksOn: checksOn(c.env) }),
     ] as const);
     return json({ ...r, today: formatDay(today), usage });
   });

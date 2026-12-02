@@ -1,6 +1,8 @@
+import { CHECKS_CRON, MAIN_CRON } from "../../shared/crons.mjs";
 import { dayOf } from "../../shared/day";
 import { readConfig } from "../config";
 import type { AppEnv } from "../env";
+import { checksRuntime, runChecks } from "./checks";
 import { housekeeping } from "./housekeeping";
 import { CallLimitReached, Job, type StepCode } from "./job";
 import { prune } from "./prune";
@@ -107,13 +109,24 @@ export function runClock(scheduledTime: number, realNow: () => number = Date.now
 }
 
 /**
- * The `scheduled` handler. The run starts at the scheduled time and its clock moves with
- * real time, so `createScheduledController({ scheduledTime })` sets the day in tests.
+ * The `scheduled` handler. Two Cron Triggers (docs/plan-phase-4.md, Q99): `controller.cron` is
+ * compared with the two expressions of `wrangler.jsonc` exactly (shared/crons.mjs). `17 6 * * *`
+ * starts the main run (`runDailyJob()`), `47 6 * * *` starts the checks run (`runChecks()`, the
+ * requests to other hosts). Any other text, an empty one, or one with other spaces starts
+ * nothing and writes nothing. The admin warns when a status is missing or old, so a trigger
+ * that never fires is seen.
+ *
+ * A run starts at the scheduled time and its clock moves with real time, so
+ * `createScheduledController({ scheduledTime, cron })` sets the day and the run in tests.
  */
 export async function runScheduled(
   controller: ScheduledController,
   env: AppEnv,
   _ctx: ExecutionContext,
 ): Promise<void> {
-  await runDailyJob(env, runClock(controller.scheduledTime));
+  if (controller.cron === MAIN_CRON) {
+    await runDailyJob(env, runClock(controller.scheduledTime));
+  } else if (controller.cron === CHECKS_CRON) {
+    await runChecks(env, checksRuntime(runClock(controller.scheduledTime)));
+  }
 }

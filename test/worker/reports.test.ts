@@ -664,6 +664,9 @@ describe("reports", () => {
         thresholds_capped: null,
       },
       rollup_day: d(T - 3),
+      // The checks run (Phase 4) never ran, and link health is on (Task 7).
+      checks_status: null,
+      checks_warnings: ["never_ran"],
     });
     const fresh = await get<Report & { usage: unknown }>(`/domains/${otherId}/stats`);
     expect(fresh.usage).toMatchObject({ clicks_stopped: true, rollup_day: null });

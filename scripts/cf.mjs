@@ -149,6 +149,9 @@ export function varProblem(name, value, config) {
   if (name === "UNIQUE_VISITORS" && value !== "on" && value !== "off") {
     return "UNIQUE_VISITORS is on or off.";
   }
+  if (name === "LINK_HEALTH" && value !== "on" && value !== "off") {
+    return "LINK_HEALTH is on or off.";
+  }
   // The same ranges as src/config.ts. The Worker uses the default for any other value.
   if (name === "RAW_CLICK_RETENTION_DAYS") {
     const n = Number(value);

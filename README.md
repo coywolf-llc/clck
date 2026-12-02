@@ -48,7 +48,7 @@ Not built yet: Fathom, Safe Browsing, link health checks, link-in-bio pages, the
 
 ## Cost
 
-The app runs on the Cloudflare Workers Free plan and on the Workers Paid plan. It uses one Worker, one D1 database, and one Cron Trigger.
+The app runs on the Cloudflare Workers Free plan and on the Workers Paid plan. It uses one Worker, one D1 database, and two Cron Triggers (the daily job, and the checks run for the requests to other hosts). A Workers Free account allows 5 Cron Triggers in all.
 
 The Free plan has daily limits. The D1 limits are for the whole account: when the account reaches one, no D1 query runs until 00:00 UTC, so redirects stop too. The app stops recording clicks before the limit, so redirects go on. The limit is shared by every D1 database in the account. On the Free plan, the app records about 7,500 clicks each day, and a large YOURLS import takes several days.
 

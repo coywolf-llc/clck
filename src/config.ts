@@ -24,7 +24,7 @@ export const CONFIG_RANGES = {
 export type NumberVar = keyof typeof CONFIG_DEFAULTS;
 
 /** The vars that this file reads. `AppEnv` fits this type. */
-export type ConfigVars = Partial<Record<NumberVar | "UNIQUE_VISITORS", unknown>>;
+export type ConfigVars = Partial<Record<NumberVar | "UNIQUE_VISITORS" | "LINK_HEALTH", unknown>>;
 
 export interface Config {
   /** Days of raw clicks to keep. 2 to 3650. */
@@ -37,6 +37,12 @@ export interface Config {
   storageGuardMb: number;
   /** True only when UNIQUE_VISITORS is `on`. Any other value means off, so no IP use. */
   uniqueVisitors: boolean;
+  /**
+   * False only when LINK_HEALTH is `off` (docs/plan-phase-4.md, Q128). Then the app sends no
+   * request to a link destination at all. Any other value, and a missing var, mean on,
+   * because the spec has the daily health check.
+   */
+  linkHealth: boolean;
 }
 
 /**
@@ -53,11 +59,13 @@ export function numberVar(name: NumberVar, value: unknown): number {
 
 export function readConfig(vars: ConfigVars): Config {
   const unique = vars.UNIQUE_VISITORS;
+  const health = vars.LINK_HEALTH;
   return {
     rawClickRetentionDays: numberVar("RAW_CLICK_RETENTION_DAYS", vars.RAW_CLICK_RETENTION_DAYS),
     d1WriteBudget: numberVar("D1_WRITE_BUDGET", vars.D1_WRITE_BUDGET),
     maxClicksPerDay: numberVar("MAX_CLICKS_PER_DAY", vars.MAX_CLICKS_PER_DAY),
     storageGuardMb: numberVar("STORAGE_GUARD_MB", vars.STORAGE_GUARD_MB),
     uniqueVisitors: typeof unique === "string" && unique.trim().toLowerCase() === "on",
+    linkHealth: !(typeof health === "string" && health.trim().toLowerCase() === "off"),
   };
 }

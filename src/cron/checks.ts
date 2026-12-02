@@ -1,0 +1,201 @@
+import { dayOf } from "../../shared/day";
+import { type ChecksLimits, checksLimits, type UsageNumbers } from "../budget";
+import { type Config, readConfig } from "../config";
+import { checksStatusEnd, checksStatusStart, readChecksStatus } from "../db/stats";
+import { installHostsStatement } from "../db/webhook-deliveries";
+import { readUsage } from "../db/write-usage";
+import type { AppEnv } from "../env";
+import { type OutboundRuntime, outboundRuntime } from "../outbound/fetch";
+import { installHosts } from "../webhooks/url";
+import { CallLimitReached, Job } from "./job";
+import {
+  CHECK_STEPS,
+  type CheckCode,
+  type CheckCodes,
+  type ChecksCounts,
+  checksAllOk,
+  emptyCounts,
+} from "./status";
+
+/**
+ * The checks run (docs/plan-phase-4.md, section 3, "The checks run", Q99): the second Cron
+ * Trigger, at 06:47 UTC, for the requests that Phase 4 makes to other hosts. It runs in an
+ * invocation of its own, so it has its own CPU time, requests, and D1 calls, and a slow or
+ * large check can never stop the rollup of the main run.
+ *
+ * Cloudflare can end the run at any moment (the CPU limit). So it saves its work in small
+ * steps, and the cheap steps with a fixed size come first:
+ *
+ * 1. One D1 call: `checks_status` gets the start time and the shares of this run (half of the
+ *    last run's shares when that run has a start and no end). The same batch reads the status,
+ *    today's `write_usage`, the hostnames of the install, and the links of the steps.
+ * 2. Fathom, yesterday (Task 11).
+ * 3. Safe Browsing (Task 9).
+ * 4. Link health (Task 8), in chunks that are each written before the next one starts.
+ * 5. Fathom, older days (Task 11).
+ * 6. One D1 call: `checks_status` with the end time, one code for each step, the shares, and
+ *    the numbers of the run.
+ *
+ * Each step has its own `try` and its own fixed code. The run uses the `Job` class of the main
+ * run, so every call adds the rows of the call before it to `write_usage.cron_rows`, and each
+ * step asks `Job.rowsLeft()` before it writes. Nothing is logged: an error message can hold
+ * data, and the status holds only times, numbers, and fixed codes.
+ */
+
+/** The clock and `fetch` of the run. Tests replace them. */
+export interface ChecksRuntime {
+  /** The clock of the run. Its first reading is the start of the run. */
+  clock(): number;
+  /** `fetch` for `sendOutbound()` (src/outbound/fetch.ts). */
+  outbound: OutboundRuntime;
+  /** Only in tests: other limits than the plan values give. */
+  limits?: Partial<ChecksLimits>;
+}
+
+export function checksRuntime(clock: () => number): ChecksRuntime {
+  return { clock, outbound: outboundRuntime };
+}
+
+/** What the steps of the run share. */
+export interface ChecksContext {
+  job: Job;
+  env: AppEnv;
+  config: Config;
+  runtime: ChecksRuntime;
+  /** The start of the run. */
+  startedAt: number;
+  limits: ChecksLimits;
+  /** The health share (requests) and the safety share (hashes) of this run. */
+  shares: { health: number; safety: number };
+  /** The hostnames of the install: every row of `domains`, and `PRIMARY_DOMAIN`. */
+  hosts: string[];
+  /** The results of the start batch, after its fixed statements, for the steps that read there. */
+  startReads: D1Result[];
+  counts: ChecksCounts;
+}
+
+export interface ChecksResult {
+  steps: CheckCodes;
+  /** D1 calls of the run. */
+  calls: number;
+  /** Rows written (`meta.rows_written`). */
+  written: number;
+  counts: ChecksCounts;
+  /** The shares of the run, or null when the start failed. */
+  shares: { health: number; safety: number } | null;
+}
+
+/**
+ * True when a step of the checks run is on: link health (`LINK_HEALTH` is not `off`), Safe
+ * Browsing (a key is set), or Fathom (a token is set). The admin warns the owner when such an
+ * install has no `checks_status`: the second Cron Trigger may be missing.
+ */
+export function checksOn(env: AppEnv): boolean {
+  const set = (v: unknown) => typeof v === "string" && v.trim() !== "";
+  return readConfig(env).linkHealth || set(env.SAFE_BROWSING_API_KEY) || set(env.FATHOM_API_TOKEN);
+}
+
+/** The calls that the steps after the health step need: Fathom's older days 1, the end 1. */
+export const CALLS_AFTER_HEALTH = 2;
+
+/** Runs a step. A D1 error is `d1_error`, a run without calls `calls`. Never throws. */
+async function step(run: () => Promise<CheckCode>): Promise<CheckCode> {
+  try {
+    return await run();
+  } catch (error) {
+    return error instanceof CallLimitReached ? "calls" : "d1_error";
+  }
+}
+
+function rowsOf<T>(result: D1Result | undefined): T[] {
+  return (result?.results ?? []) as T[];
+}
+
+/** A share of the status, or the full share when it is missing or not valid. */
+function shareOf(value: unknown, full: number): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : full;
+}
+
+/** A step that later tasks build (health: Task 8, Safe Browsing: Task 9, Fathom: Task 11). */
+async function notBuilt(): Promise<CheckCode> {
+  return "off";
+}
+
+/** Runs the checks run. `runtime.clock` is the clock of the run. */
+export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<ChecksResult> {
+  const startedAt = runtime.clock();
+  const config = readConfig(env);
+  const limits = { ...checksLimits(config), ...runtime.limits };
+  const job = new Job(env.DB, config, dayOf(startedAt), limits.calls);
+  const counts = emptyCounts();
+  const steps: CheckCodes = { fathom: "off", safety: "off", health: "off", fathom_old: "off" };
+
+  let ctx: ChecksContext | null = null;
+  try {
+    const [, status, usage, domains, ...rest] = await job.batch([
+      checksStatusStart(env.DB, startedAt, limits.health, limits.safety),
+      readChecksStatus(env.DB),
+      readUsage(env.DB, job.today),
+      installHostsStatement(env.DB),
+    ]);
+    job.setUsage(rowsOf<UsageNumbers>(usage)[0]);
+    let stored: Record<string, unknown> = {};
+    try {
+      stored = JSON.parse(rowsOf<{ value: string }>(status)[0]?.value ?? "{}");
+    } catch {
+      stored = {};
+    }
+    ctx = {
+      job,
+      env,
+      config,
+      runtime,
+      startedAt,
+      limits,
+      shares: {
+        health: shareOf(stored.health_share, limits.health.full),
+        safety: shareOf(stored.safety_share, limits.safety.full),
+      },
+      hosts: installHosts(env, rowsOf<{ hostname: string }>(domains)),
+      startReads: rest,
+      counts,
+    };
+  } catch (error) {
+    // Without the start, no step can run. The end status is written anyway.
+    const code: CheckCode = error instanceof CallLimitReached ? "calls" : "d1_error";
+    for (const name of CHECK_STEPS) steps[name] = code;
+  }
+
+  if (ctx) {
+    steps.fathom = await step(notBuilt);
+    steps.safety = await step(notBuilt);
+    steps.health = await step(notBuilt);
+    steps.fathom_old = await step(notBuilt);
+  }
+
+  try {
+    await job.batch(
+      [
+        checksStatusEnd(env.DB, {
+          startedAt,
+          endedAt: runtime.clock(),
+          allOk: checksAllOk(steps),
+          healthShare: ctx?.shares.health ?? null,
+          safetyShare: ctx?.shares.safety ?? null,
+          stepsJson: JSON.stringify(steps),
+          countsJson: JSON.stringify(counts),
+        }),
+      ],
+      true,
+    );
+  } catch {
+    // Nothing else can record it. The admin warns about a run with a start and no end.
+  }
+  return {
+    steps,
+    calls: job.calls,
+    written: job.written,
+    counts,
+    shares: ctx ? ctx.shares : null,
+  };
+}

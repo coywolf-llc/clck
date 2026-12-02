@@ -2,6 +2,14 @@ import { toCsv } from "../../shared/csv";
 import { formatDay } from "../../shared/day";
 import { parseTargeting, parseVariant, variantInfo, variantTexts } from "../../shared/targeting";
 import {
+  CHECK_CODES,
+  CHECK_STEPS,
+  type CheckCode,
+  type CheckStep,
+  type ChecksCounts,
+  emptyCounts,
+} from "../cron/status";
+import {
   type DailyRow,
   type DimRow,
   destinationHistory,
@@ -711,6 +719,27 @@ export function historyPart(db: D1Database, domainId: number, linkId: number): P
 const STEP_NAMES = ["salts", "rollup", "prune", "storage", "webhooks", "housekeeping"] as const;
 const STEP_CODES = ["ok", "budget", "calls", "late", "d1_error"] as const;
 
+/** A checks run that started this long ago and has no end is not running any more. */
+const CHECKS_RUN_MAX_MS = 15 * 60_000;
+
+/** The owner is warned when the last checks run started longer ago than this. */
+export const CHECKS_LATE_MS = 36 * 60 * 60_000;
+
+/** Codes of a step of the checks run that the owner must look at (a key, a service, D1). */
+const CHECK_FAILED_CODES: readonly CheckCode[] = ["auth", "error", "d1_error"];
+
+/**
+ * Why the checks run needs the owner's attention (docs/plan-phase-4.md, section 3, "The checks
+ * run"). Fixed codes; the admin has the words:
+ * - `never_ran`: `checks_status` was never written, and a step of the run is on (the second
+ *   Cron Trigger may be missing from `wrangler.jsonc`).
+ * - `no_end`: the last run has a start and no end, and started more than 15 minutes ago (the
+ *   wall time of a scheduled Worker), so Cloudflare ended it.
+ * - `late`: the last run started more than 36 hours ago.
+ * - `step_failed`: a step of the last run has the code `auth`, `error`, or `d1_error`.
+ */
+export type ChecksWarning = "never_ran" | "no_end" | "late" | "step_failed";
+
 /**
  * The usage notes for the owner (Tasks 4 and 7): raw facts, no thresholds. Only known
  * fields of known types are passed on, so a stored value cannot add other data.
@@ -736,6 +765,47 @@ export interface UsageNotes {
   } | null;
   /** The last day of this domain whose totals are in the daily tables, or null. */
   rollup_day: string | null;
+  /** The status of the last checks run (Phase 4, Q99), or null before the first run. */
+  checks_status: {
+    started_at: string | null;
+    ended_at: string | null;
+    last_ok_at: string | null;
+    steps: Partial<Record<CheckStep, CheckCode>>;
+    /** The health share (requests) and the safety share (hashes) of the last run. */
+    health_share: number | null;
+    safety_share: number | null;
+    /** The numbers of the last run. */
+    counts: Partial<Record<keyof ChecksCounts, number>>;
+  } | null;
+  /** Why the checks run needs the owner's attention. Empty when it does not. */
+  checks_warnings: ChecksWarning[];
+}
+
+/** What `usagePart()` needs to know of the install for the checks warnings. */
+export interface ChecksNoteInput {
+  /** The time of the request. */
+  now: number;
+  /** A step of the checks run is on: `LINK_HEALTH`, a Safe Browsing key, or a Fathom token. */
+  checksOn: boolean;
+}
+
+/** The warnings of the checks run (see `ChecksWarning`). */
+export function checksWarnings(
+  status: UsageNotes["checks_status"],
+  input: ChecksNoteInput,
+): ChecksWarning[] {
+  if (!status) return input.checksOn ? ["never_ran"] : [];
+  const out: ChecksWarning[] = [];
+  const started = status.started_at ? Date.parse(status.started_at) : null;
+  const ended = status.ended_at ? Date.parse(status.ended_at) : null;
+  if (started !== null && (ended === null || ended < started)) {
+    if (input.now - started > CHECKS_RUN_MAX_MS) out.push("no_end");
+  }
+  if (started === null || input.now - started > CHECKS_LATE_MS) out.push("late");
+  if (Object.values(status.steps).some((code) => CHECK_FAILED_CODES.includes(code))) {
+    out.push("step_failed");
+  }
+  return out;
 }
 
 function parseJson(text: unknown): Record<string, unknown> | null {
@@ -760,7 +830,12 @@ function intOrNull(v: unknown): number | null {
   return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
 }
 
-export function usagePart(db: D1Database, domainId: number, today: number): Part<UsageNotes> {
+export function usagePart(
+  db: D1Database,
+  domainId: number,
+  today: number,
+  checks: ChecksNoteInput,
+): Part<UsageNotes> {
   return {
     statements: [usageToday(db, today), jobSettings(db, domainId)],
     read: ([usage, settings]) => {
@@ -769,6 +844,8 @@ export function usagePart(db: D1Database, domainId: number, today: number): Part
         storage_warning: null,
         cron_status: null,
         rollup_day: null,
+        checks_status: null,
+        checks_warnings: [],
       };
       for (const s of rowsOf<{ domain_id: number; key: string; value: string }>(settings)) {
         if (s.domain_id === 0 && s.key === "storage_warning") {
@@ -802,11 +879,41 @@ export function usagePart(db: D1Database, domainId: number, today: number): Part
             webhooks_failed: intOrNull(v.webhooks_failed),
             thresholds_capped: intOrNull(v.thresholds_capped),
           };
+        } else if (s.domain_id === 0 && s.key === "checks_status") {
+          const v = parseJson(s.value);
+          if (!v) continue;
+          const steps: NonNullable<UsageNotes["checks_status"]>["steps"] = {};
+          const raw = v.steps;
+          if (typeof raw === "object" && raw !== null) {
+            for (const name of CHECK_STEPS) {
+              const code = (raw as Record<string, unknown>)[name];
+              if ((CHECK_CODES as readonly unknown[]).includes(code))
+                steps[name] = code as CheckCode;
+            }
+          }
+          const counts: NonNullable<UsageNotes["checks_status"]>["counts"] = {};
+          const rawCounts = v.counts;
+          if (typeof rawCounts === "object" && rawCounts !== null) {
+            for (const name of Object.keys(emptyCounts()) as (keyof ChecksCounts)[]) {
+              const n = intOrNull((rawCounts as Record<string, unknown>)[name]);
+              if (n !== null) counts[name] = n;
+            }
+          }
+          notes.checks_status = {
+            started_at: isoOrNull(v.started_at),
+            ended_at: isoOrNull(v.ended_at),
+            last_ok_at: isoOrNull(v.last_ok_at),
+            steps,
+            health_share: intOrNull(v.health_share),
+            safety_share: intOrNull(v.safety_share),
+            counts,
+          };
         } else if (s.domain_id === domainId && s.key === "rollup_day") {
           const day = Number(s.value);
           notes.rollup_day = Number.isSafeInteger(day) ? formatDay(day) : null;
         }
       }
+      notes.checks_warnings = checksWarnings(notes.checks_status, checks);
       return notes;
     },
   };

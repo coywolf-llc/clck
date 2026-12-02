@@ -721,12 +721,15 @@ export function usageToday(db: D1Database, day: number): D1PreparedStatement {
   return stmt(db, "SELECT clicks_stopped FROM write_usage WHERE day = ?1", day);
 }
 
-/** The install settings of the daily job (`domain_id` 0), and the domain's `rollup_day`. */
+/**
+ * The install settings of the daily job and the checks run (`domain_id` 0), and the domain's
+ * `rollup_day`.
+ */
 export function jobSettings(db: D1Database, domainId: number): D1PreparedStatement {
   return stmt(
     db,
     `SELECT domain_id, key, value FROM settings
-     WHERE (domain_id = 0 AND key IN ('cron_status', 'storage_warning'))
+     WHERE (domain_id = 0 AND key IN ('cron_status', 'storage_warning', 'checks_status'))
         OR (domain_id = ?1 AND key = 'rollup_day')`,
     domainId,
   );

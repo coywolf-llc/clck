@@ -552,3 +552,123 @@ export function setStorageWarning(db: D1Database, valueJson: string): D1Prepared
 export function clearStorageWarning(db: D1Database): D1PreparedStatement {
   return stmt(db, "DELETE FROM settings WHERE domain_id = 0 AND key = 'storage_warning'");
 }
+
+/*
+ * `checks_status` (domain_id 0): the status of the checks run (docs/plan-phase-4.md, section 3,
+ * "The checks run", src/cron/checks.ts). Only times, numbers, and fixed codes.
+ */
+
+/** One share of the checks run in its start statement: the bound numbers of `checksShare()`. */
+export interface ShareParams {
+  full: number;
+  min: number;
+  step: number;
+}
+
+/**
+ * The share of this run, from the status of the last run (`value`, before the change), as
+ * `nextShare()` in src/budget.ts computes it: half of the last share, at least `min`, when the
+ * last run has a start and no end (Cloudflare ended it); else a quarter of the full share more,
+ * at most `full`. A missing share, or one that is not a whole number above 0, is the full
+ * share. The numbers are cast, because D1
+ * binds a JavaScript number as REAL.
+ */
+function shareSql(key: string, full: string, min: string, step: string): string {
+  const last = `CASE WHEN json_type(value, '$.${key}') = 'integer'
+        AND json_extract(value, '$.${key}') > 0
+      THEN MIN(CAST(${full} AS INTEGER), json_extract(value, '$.${key}'))
+      ELSE CAST(${full} AS INTEGER) END`;
+  const ended = `COALESCE(json_type(value, '$.ended_at') = 'integer'
+      AND json_type(value, '$.started_at') = 'integer'
+      AND json_extract(value, '$.ended_at') >= json_extract(value, '$.started_at'), 0)`;
+  return `CAST(CASE WHEN ${ended}
+      THEN MIN(CAST(${full} AS INTEGER), ${last} + CAST(${step} AS INTEGER))
+      ELSE MAX(CAST(${min} AS INTEGER), (${last}) / 2) END AS INTEGER)`;
+}
+
+/**
+ * The start of a checks run: `started_at`, and the health and safety shares of this run,
+ * computed from the last status in the same statement. The rest of the last status stays, so
+ * a run that dies shows as a start after the last end, and the next run halves its shares.
+ * The first run gets the full shares.
+ */
+export function checksStatusStart(
+  db: D1Database,
+  startedAt: number,
+  health: ShareParams,
+  safety: ShareParams,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO settings (domain_id, key, value)
+     VALUES (0, 'checks_status', json_object('started_at', CAST(?1 AS INTEGER),
+       'health_share', CAST(?2 AS INTEGER), 'safety_share', CAST(?5 AS INTEGER)))
+     ON CONFLICT (domain_id, key) DO UPDATE SET value =
+       CASE WHEN json_valid(value)
+         THEN CASE WHEN json_type(value) = 'object'
+           THEN json_set(value,
+             '$.started_at', CAST(?1 AS INTEGER),
+             '$.health_share', ${shareSql("health_share", "?2", "?3", "?4")},
+             '$.safety_share', ${shareSql("safety_share", "?5", "?6", "?7")})
+           ELSE excluded.value END
+         ELSE excluded.value END`,
+    startedAt,
+    health.full,
+    health.min,
+    health.step,
+    safety.full,
+    safety.min,
+    safety.step,
+  );
+}
+
+/** The stored `checks_status`, or no row. */
+export function readChecksStatus(db: D1Database): D1PreparedStatement {
+  return stmt(db, "SELECT value FROM settings WHERE domain_id = 0 AND key = 'checks_status'");
+}
+
+/** The last status value of one key of `checks_status`, for the end statement. */
+const OLD_CHECKS = (path: string) =>
+  `(SELECT CASE WHEN json_valid(o.value) THEN json_extract(o.value, '${path}') END
+    FROM settings o WHERE o.domain_id = 0 AND o.key = 'checks_status')`;
+
+/**
+ * The end of a checks run: the start and end times, the last end at which every step had the
+ * code `ok` or `off`, the shares of the run (the last ones when the start failed and the run
+ * does not know its own), one code for each step, and the numbers of the run. `stepsJson` and
+ * `countsJson` hold only fixed codes and numbers.
+ */
+export function checksStatusEnd(
+  db: D1Database,
+  s: {
+    startedAt: number;
+    endedAt: number;
+    allOk: boolean;
+    healthShare: number | null;
+    safetyShare: number | null;
+    stepsJson: string;
+    countsJson: string;
+  },
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO settings (domain_id, key, value)
+     SELECT 0, 'checks_status', json_object(
+       'started_at', CAST(?1 AS INTEGER),
+       'ended_at', CAST(?2 AS INTEGER),
+       'last_ok_at', CASE WHEN ?3 = 1 THEN CAST(?2 AS INTEGER) ELSE ${OLD_CHECKS("$.last_ok_at")} END,
+       'health_share', COALESCE(CAST(?4 AS INTEGER), ${OLD_CHECKS("$.health_share")}),
+       'safety_share', COALESCE(CAST(?5 AS INTEGER), ${OLD_CHECKS("$.safety_share")}),
+       'steps', json(?6),
+       'counts', json(?7))
+     WHERE true
+     ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value`,
+    s.startedAt,
+    s.endedAt,
+    s.allOk ? 1 : 0,
+    s.healthShare,
+    s.safetyShare,
+    s.stepsJson,
+    s.countsJson,
+  );
+}

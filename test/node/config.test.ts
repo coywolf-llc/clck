@@ -11,6 +11,7 @@ import { checkConfig, configWarnings, limitsNote } from "../../scripts/check-con
 import { parseJsonc } from "../../scripts/jsonc.mjs";
 // @ts-expect-error plain JavaScript module without types
 import * as limits from "../../scripts/lib/limits.mjs";
+import { CHECKS_CRON, CRONS, MAIN_CRON } from "../../shared/crons.mjs";
 import {
   ADMIN_RESERVE_ROWS,
   clickLimits,
@@ -50,6 +51,7 @@ describe("wrangler.jsonc", () => {
     expect(vars.sort()).toEqual([
       "CF_ACCOUNT_ID",
       "D1_WRITE_BUDGET",
+      "LINK_HEALTH",
       "MAX_CLICKS_PER_DAY",
       "PRIMARY_DOMAIN",
       "RAW_CLICK_RETENTION_DAYS",
@@ -63,8 +65,14 @@ describe("wrangler.jsonc", () => {
     }
   });
 
-  it("has a daily cron trigger", () => {
-    expect(config.triggers.crons).toHaveLength(1);
+  it("has the two Cron Triggers that the Worker starts runs for (Q99)", () => {
+    expect(config.triggers.crons).toEqual([MAIN_CRON, CHECKS_CRON]);
+    expect(CRONS).toEqual(["17 6 * * *", "47 6 * * *"]);
+  });
+
+  it("turns link health on by default (Q128)", () => {
+    expect(config.vars.LINK_HEALTH).toBe("on");
+    expect(readConfig(config.vars).linkHealth).toBe(true);
   });
 
   it("has the default limits of the Free plan, and the Worker reads the same values", () => {
@@ -80,12 +88,36 @@ describe("wrangler.jsonc", () => {
       maxClicksPerDay: 7_500,
       storageGuardMb: 400,
       uniqueVisitors: true,
+      linkHealth: true,
     });
   });
 });
 
 describe("src/config.ts", () => {
   const defaults = readConfig({});
+
+  it("reads LINK_HEALTH: only off turns it off, in any case and with spaces (Q128)", () => {
+    for (const off of ["off", "OFF", " off ", "Off", "\toff\n"]) {
+      expect(readConfig({ LINK_HEALTH: off }).linkHealth, JSON.stringify(off)).toBe(false);
+    }
+    for (const on of ["on", "ON", "", "no", "false", "0", "of", "offf", "o ff", 0, false, null]) {
+      expect(readConfig({ LINK_HEALTH: on }).linkHealth, JSON.stringify(on)).toBe(true);
+    }
+    expect(defaults.linkHealth).toBe(true);
+  });
+
+  it("varProblem and the deploy check take LINK_HEALTH as on or off only", () => {
+    const c = structuredClone(config);
+    expect(varProblem("LINK_HEALTH", "off", c)).toBeNull();
+    expect(varProblem("LINK_HEALTH", "on", c)).toBeNull();
+    expect(varProblem("LINK_HEALTH", "maybe", c)).toMatch(/LINK_HEALTH is on or off/);
+    c.vars.LINK_HEALTH = " OFF ";
+    expect(configWarnings(c).some((w: string) => w.includes("LINK_HEALTH"))).toBe(false);
+    c.vars.LINK_HEALTH = "disabled";
+    expect(configWarnings(c)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/LINK_HEALTH.*uses on/)]),
+    );
+  });
 
   it("uses the defaults when a var is missing", () => {
     expect(defaults).toEqual({
@@ -94,6 +126,7 @@ describe("src/config.ts", () => {
       maxClicksPerDay: 7_500,
       storageGuardMb: 400,
       uniqueVisitors: false,
+      linkHealth: true,
     });
     expect(CONFIG_DEFAULTS).toEqual({
       RAW_CLICK_RETENTION_DAYS: 90,
@@ -399,6 +432,31 @@ describe("check-config", () => {
       expect(checkConfig(bad)).toEqual([expect.stringContaining("global_fetch_strictly_public")]);
     }
     ok.compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"];
+    expect(checkConfig(ok)).toEqual([]);
+  });
+
+  it("stops when wrangler.jsonc does not have both cron expressions (Q99)", () => {
+    const ok = structuredClone(config);
+    ok.d1_databases[0].database_id = "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+    expect(checkConfig(ok)).toEqual([]);
+    for (const crons of [
+      undefined,
+      [],
+      ["17 6 * * *"],
+      ["47 6 * * *"],
+      ["17 6 * * *", "47 6  * * *"],
+      ["17 6 * * *", "47 7 * * *"],
+      "17 6 * * *, 47 6 * * *",
+    ]) {
+      const bad = structuredClone(ok);
+      if (crons === undefined) delete bad.triggers;
+      else bad.triggers = { crons };
+      expect(checkConfig(bad), JSON.stringify(crons)).toEqual([
+        expect.stringContaining("triggers.crons must have both"),
+      ]);
+    }
+    // The order does not matter, and another trigger does not stop the deploy.
+    ok.triggers = { crons: ["47 6 * * *", "0 12 * * *", "17 6 * * *"] };
     expect(checkConfig(ok)).toEqual([]);
   });
 });

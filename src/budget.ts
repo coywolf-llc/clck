@@ -282,9 +282,11 @@ export const JOB_WEBHOOK_SENDS = 40;
  * with 60 domains of clicks and full-size bodies (about 64 KB, each send to another webhook),
  * took 0.4 ms with no send, 1.7 ms with 4 sends, and 9.9 ms with 40. Cloudflare's servers can
  * be 2 to 3 times slower, so the job stays under about 2 ms here. The Free plan also allows
- * 50 requests to other hosts in one run. Phase 4 adds link health checks and Fathom calls to
- * the job, and must measure again (R38). The step code `late` and `webhooks_due` in
- * `cron_status` show when this share is too small.
+ * 50 requests to other hosts in one run. The requests of Phase 4 (link health, Safe Browsing,
+ * Fathom) do not run in this job: they have a Cron Trigger of their own, the checks run, with
+ * its own CPU time, requests, and D1 calls (docs/plan-phase-4.md, Q99). So this share stays,
+ * and a slow check can never stop the rollup (R38 is closed). The step code `late` and
+ * `webhooks_due` in `cron_status` show when this share is too small.
  */
 export const JOB_WEBHOOK_SENDS_FREE = 4;
 
@@ -333,4 +335,146 @@ export function jobWebhookSends(config: Pick<Config, "d1WriteBudget">): number {
  */
 export function jobWebhookRounds(config: Pick<Config, "d1WriteBudget">): number {
   return config.d1WriteBudget === 0 ? 5 : 1;
+}
+
+/*
+ * The checks run (docs/plan-phase-4.md, section 3, "The checks run", Q99): a second Cron Trigger
+ * at 06:47 UTC for the requests to other hosts. A scheduled invocation on the Workers Free plan
+ * has 10 ms of CPU time, 50 requests to other hosts, and 50 D1 calls, apart from the main run.
+ *
+ * With the Free plan values (`D1_WRITE_BUDGET` is not 0), the run has fixed shares:
+ *
+ * | | Share | D1 calls |
+ * |---|---|---|
+ * | Start and end | | 2 |
+ * | Fathom calls | 20 | up to 15 |
+ * | Safety: hashes, requests | 150, 1 | 1 |
+ * | Health: requests (first requests and hops) | 20 | 2 to 3 |
+ * | In all | 41 of 50 requests | at most 21 of 50 |
+ *
+ * With the Paid plan values (`D1_WRITE_BUDGET=0`), the run is bounded by time: no new chunk of
+ * health checks and no new Safe Browsing request starts more than `CHECKS_WINDOW_MS` after the
+ * start. The shares are then ceilings under Cloudflare's limits of a Paid invocation (10,000
+ * requests to other hosts by default, and 1,000 D1 calls), so a large install is not held back
+ * by a small count, and a step never fails in the middle because the invocation has no request
+ * left.
+ *
+ * A run that Cloudflare ended (a `checks_status` with a start and no end) halves the health and
+ * the safety share of the next run, down to `CHECKS_HEALTH_MIN` and `CHECKS_SAFETY_MIN`. Each
+ * run that ends raises them again by a quarter of the full share (`checksShareStep()`).
+ */
+
+/**
+ * Health requests of a checks run with the Free plan values: the first request of each link and
+ * each redirect that it follows. It starts at 20, not at the 40 of spec section 13, because the
+ * CPU time of a `fetch()` in the run was not measured on Cloudflare (Q99, R77). The Node.js
+ * measurement of the run is in docs/plan-phase-4.md, Task 7.
+ */
+export const CHECKS_HEALTH_REQUESTS_FREE = 20;
+
+/**
+ * Health requests of a checks run with the Paid plan values: a ceiling. A Paid invocation may
+ * send 10,000 requests to other hosts by default, and the Fathom calls and Safe Browsing
+ * requests of the run need a few hundred.
+ */
+export const CHECKS_HEALTH_REQUESTS_PAID = 5_000;
+
+/** The smallest health share, after runs that were ended (R77). */
+export const CHECKS_HEALTH_MIN = 4;
+
+/** SHA-256 hashes of Safe Browsing in a checks run with the Free plan values (about 1.3 ms). */
+export const CHECKS_SAFETY_HASHES_FREE = 150;
+
+/** SHA-256 hashes of Safe Browsing in a checks run with the Paid plan values: a ceiling. */
+export const CHECKS_SAFETY_HASHES_PAID = 100_000;
+
+/** The smallest safety share, after runs that were ended: one link in the worst case. */
+export const CHECKS_SAFETY_MIN = 30;
+
+/**
+ * Fathom calls of a checks run: 20 with the Free plan values (10 domains with a conversion
+ * event), 200 with the Paid plan values, because Fathom allows 600 calls an hour for the whole
+ * account. Not halved after a run that was ended: each call is small.
+ */
+export const CHECKS_FATHOM_CALLS_FREE = 20;
+export const CHECKS_FATHOM_CALLS_PAID = 200;
+
+/** D1 calls of a checks run: under the 50 of a Free invocation, and the 1,000 of a Paid one. */
+export const CHECKS_CALLS_FREE = 40;
+export const CHECKS_CALLS_PAID = 900;
+
+/**
+ * Links whose health results are written with one D1 call: 10 with the Free plan values, 25
+ * with the Paid plan values. A run that is ended loses at most one chunk.
+ */
+export const CHECKS_CHUNK_FREE = 10;
+export const CHECKS_CHUNK_PAID = 25;
+
+/**
+ * Links that the run reads for the health step at a time. With the Free plan values, the
+ * full share: every link needs one request at least. With the Paid plan values, 1,000, read
+ * again while time is left. Each read reads every link of the install.
+ */
+export const CHECKS_PAGE_PAID = 1_000;
+
+/**
+ * No new chunk of health checks and no new Safe Browsing request starts more than this long
+ * after the start of the run. A scheduled Worker has 15 minutes, and a chunk takes at most 30
+ * seconds.
+ */
+export const CHECKS_WINDOW_MS = 10 * 60_000;
+
+/** The limits of one checks run, from the plan values of the install. */
+export interface ChecksLimits {
+  /** The full health share (requests), the smallest share, and the rise after a run that ended. */
+  health: { full: number; min: number; step: number };
+  /** The full safety share (hashes), the smallest share, and the rise after a run that ended. */
+  safety: { full: number; min: number; step: number };
+  /** Fathom calls of the run. */
+  fathomCalls: number;
+  /** D1 calls of the run. */
+  calls: number;
+  /** Links whose health results are written with one D1 call. */
+  chunk: number;
+  /** Links read for the health step at a time. */
+  page: number;
+  /** See `CHECKS_WINDOW_MS`. */
+  windowMs: number;
+}
+
+/** The rise of a share after a run that ended: a quarter of the full share, at least 1. */
+export function checksShareStep(full: number): number {
+  return Math.max(1, Math.ceil(full / 4));
+}
+
+export function checksLimits(config: Pick<Config, "d1WriteBudget">): ChecksLimits {
+  const free = config.d1WriteBudget !== 0;
+  const health = free ? CHECKS_HEALTH_REQUESTS_FREE : CHECKS_HEALTH_REQUESTS_PAID;
+  const safety = free ? CHECKS_SAFETY_HASHES_FREE : CHECKS_SAFETY_HASHES_PAID;
+  return {
+    health: { full: health, min: CHECKS_HEALTH_MIN, step: checksShareStep(health) },
+    safety: { full: safety, min: CHECKS_SAFETY_MIN, step: checksShareStep(safety) },
+    fathomCalls: free ? CHECKS_FATHOM_CALLS_FREE : CHECKS_FATHOM_CALLS_PAID,
+    calls: free ? CHECKS_CALLS_FREE : CHECKS_CALLS_PAID,
+    chunk: free ? CHECKS_CHUNK_FREE : CHECKS_CHUNK_PAID,
+    page: free ? health : CHECKS_PAGE_PAID,
+    windowMs: CHECKS_WINDOW_MS,
+  };
+}
+
+/**
+ * The share of the next run (`checks_status` keeps it): half of the last run's share after a run
+ * that was ended, at least `min`; a quarter of the full share more after a run that ended, at
+ * most `full`. The start statement of the run makes the same computation in SQL
+ * (`checksStatusStart()` in src/db/stats.ts); this function is its reference for the tests.
+ */
+export function nextShare(
+  last: number | null,
+  ended: boolean,
+  share: { full: number; min: number; step: number },
+): number {
+  const before = last === null ? share.full : Math.min(share.full, last);
+  return ended
+    ? Math.min(share.full, before + share.step)
+    : Math.max(share.min, Math.floor(before / 2));
 }

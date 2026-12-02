@@ -5,6 +5,7 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAIN_CRON } from "../../shared/crons.mjs";
 import { DAY_MS, dayStart } from "../../shared/day";
 import {
   ADMIN_RESERVE_ROWS,
@@ -214,7 +215,11 @@ function spyDb(
 async function runJob(day: number, vars: Record<string, unknown> = {}, db?: D1Database) {
   const ctx = createExecutionContext();
   const testEnv = { ...env, ...vars, ...(db ? { DB: db } : {}) } as AppEnv;
-  await worker.scheduled(createScheduledController({ scheduledTime: at(day) }), testEnv, ctx);
+  await worker.scheduled(
+    createScheduledController({ scheduledTime: at(day), cron: MAIN_CRON }),
+    testEnv,
+    ctx,
+  );
   await waitOnExecutionContext(ctx);
 }
 

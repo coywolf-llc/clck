@@ -9,7 +9,7 @@ If you used the Deploy button, go to [After the deploy](#after-the-deploy).
 
 ## What you need
 
-- A Cloudflare account.
+- A Cloudflare account. CLCK uses two Cron Triggers of the account (the daily job and the checks run). A Workers Free account allows 5 Cron Triggers in all, so the account must have 3 or fewer in its other Workers. `npm run deploy` stops with Cloudflare's message when the account has no room.
 - A domain that uses Cloudflare DNS, in the same account. This is your **primary domain**. You sign in to the admin on this domain.
 - Node.js 22.12 or later. Node.js 26 is recommended.
 - Git.
@@ -169,6 +169,12 @@ These limits have defaults that fit the Workers Free plan. Change them only when
 | `vars.STORAGE_GUARD_MB` | `400` | Database size in MB. Above it, the daily job shows a warning in the admin and deletes the oldest raw clicks that are already in the daily totals, never the last 7 days. If that is not enough, it deletes the oldest breakdown rows (referrer, country, device, browser, OS). Link and domain totals are never deleted. `0` turns it off. The Free plan allows 500 MB. |
 
 Each value is a whole number. Any other value means the default. `npm run deploy` warns about a value that is not valid. A var that is missing from `wrangler.jsonc` also has its default.
+
+This switch has a default too:
+
+| Key | Default | Use |
+|---|---|---|
+| `vars.LINK_HEALTH` | `on` | `on`: the [checks run](#the-checks-run) sends a `GET` request to the destinations of your links, a few each day, to find broken links. `off`: the app sends no request to a link destination at all. Only `off` turns it off. Any other value means `on`. To turn it off: `npm run cf -- vars set LINK_HEALTH off`. |
 
 On the Workers Paid plan, turn these limits off. See [Workers Paid plan](#workers-paid-plan).
 
@@ -1181,6 +1187,8 @@ git pull
 
 `wrangler.jsonc` has `"compatibility_flags": ["global_fetch_strictly_public"],` after `compatibility_date`. Keep it after the pull. Webhook requests need it (see [Webhooks](#webhooks)). `npm run deploy` stops when it is missing.
 
+`wrangler.jsonc` has two Cron Triggers: `"triggers": { "crons": ["17 6 * * *", "47 6 * * *"] },`. Keep both after the pull. The first one starts the daily job, the second one the [checks run](#the-checks-run). The Worker starts a run only for these exact texts. `npm run deploy` stops when one of them is missing. A Workers Free account allows 5 Cron Triggers in all (see [What you need](#what-you-need)).
+
 After the first update with webhooks, run both parts of the [check after a deploy](#check-after-a-deploy) one time, before you add a webhook of your own.
 
 An update keeps the settings that are in your `wrangler.jsonc`. But check the daily limits after the pull. An update from a version without click reports adds `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` to your `wrangler.jsonc`, with the values for the Workers Free plan. With these values, the app records at most 7,500 clicks each day. `npm run deploy` prints the limits that it uses, in a line that starts with `Daily limits:`.
@@ -1234,6 +1242,12 @@ To run the daily job by hand while `npm run dev` runs:
 
 ```sh
 curl "http://localhost:8787/__scheduled?cron=17+6+*+*+*"
+```
+
+To run the checks run by hand. With `LINK_HEALTH` on, it sends real requests to the destinations of your local links:
+
+```sh
+curl "http://localhost:8787/__scheduled?cron=47+6+*+*+*"
 ```
 
 To test a second domain, add `two.localhost` in **Domains and API**. Then open `http://two.localhost:8787/`. Browsers send `*.localhost` names to your computer.
@@ -1341,6 +1355,7 @@ The Free plan allows 500 MB for a database. If the database is larger, lower `RA
 | A link with a click limit shows the 404 page, but it has not reached its limit | Clicks are stopped for today, so the link cannot count, or the request came from a bot or a link preview (see [Link rules](#link-rules)) | Wait until 00:00 UTC. To keep the link working on such days, remove its click limit. |
 | Every redirect fails until 00:00 UTC | The account reached a D1 daily limit. The writes and reads of other D1 databases in the account count too. | Lower `D1_WRITE_BUDGET` by the rows that the other databases write each day. Or use the Workers Paid plan. |
 | The admin says that the daily job is late, behind, or has a step that failed | The daily job stopped at a limit, D1 refused a query, or the job did not run | Read the result of the last run. See [The daily job](#the-daily-job). |
+| The admin says that the checks run never ran, did not end, is late, or has a step that failed | The second Cron Trigger is missing, Cloudflare ended the run (CPU time), or a service or D1 refused a request | See [The checks run](#the-checks-run). |
 | The admin says that webhook events still wait to be sent, or failed for good | The daily job had more events than it sends in one run, or a receiver failed 6 times or for more than 3 days | See `webhooks` in [The daily job](#the-daily-job), and [Retries and order](#retries-and-order). |
 | The admin shows a storage warning | The database is larger than `STORAGE_GUARD_MB`. The daily job deletes the oldest raw clicks that are already in the daily totals, then the oldest breakdown rows. | Lower `RAW_CLICK_RETENTION_DAYS`, or use the Workers Paid plan. |
 | The admin shows "The SETUP_TOKEN secret is too short" | `SETUP_TOKEN` has fewer than 16 characters | Set a longer token: `npx wrangler secret put SETUP_TOKEN`. |
@@ -1398,3 +1413,34 @@ npm run cf -- vars set D1_WRITE_BUDGET 87500 --deploy
 
 Wait for the next run of the daily job (06:17 UTC), and check that `lag_days` went down. Then set your own value again with the same command. The D1 limit of 100,000 rows each day is for the whole account, so on that day the other D1 databases in the account must write less. Raw clicks of a day that is not rolled up are never deleted.
 
+### The checks run
+
+The checks run starts each day at 06:47 UTC, 30 minutes after the daily job, with the second Cron Trigger. It sends the requests that go to other hosts: the health checks of your link destinations (`LINK_HEALTH`). It runs apart from the daily job, with its own CPU time, its own requests to other hosts, and its own D1 calls, so a slow destination can never stop the daily totals. It logs nothing. It stores the result of its last run in the database, as the daily job does.
+
+With the Free plan values (`D1_WRITE_BUDGET` is not `0`), a run sends at most 20 health requests (a destination and each redirect that it follows count as one each), makes at most 40 D1 calls, and writes its results in groups of 10 links, each group before the next one starts. With the Paid plan values (`D1_WRITE_BUDGET=0`), a run starts no new group of checks more than 10 minutes after its start, sends at most 5,000 health requests, and makes at most 900 D1 calls. Its rows count in the write budget, as the rows of the daily job do.
+
+Cloudflare can end a run, for example at the CPU limit of the Free plan. Then the stored result has a start and no end. The next run then uses half of the requests of that run (at least 4), and each run that ends raises them again by a quarter, up to the full number. The admin warns the owner on the links screen when the checks run never ran while a step is on (the second Cron Trigger may be missing from `wrangler.jsonc`), when the last run did not end, when the last run started more than 36 hours ago, or when a step ended with `auth`, `error`, or `d1_error`.
+
+To read the result yourself:
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT value FROM settings WHERE domain_id = 0 AND key = 'checks_status'"
+```
+
+| Field | Meaning |
+|---|---|
+| `started_at`, `ended_at`, `last_ok_at` | As for the daily job. `last_ok_at` counts a run whose steps all ended with `ok` or `off`. |
+| `health_share`, `safety_share` | The health requests and the Safe Browsing hashes of the last run. They are lower after a run that did not end. |
+| `steps` | One code for each step: `fathom`, `safety`, `health`, `fathom_old`. Safe Browsing and Fathom are `off` in this version. |
+| `counts` | The numbers of the run: `requests`, `health_requests`, `links_checked`, `links_broken`, `safety_hashes`, `links_flagged`, `fathom_days`. |
+
+| Code | Meaning | Fix |
+|---|---|---|
+| `ok` | The step did its share. | None. |
+| `off` | The step is off: `LINK_HEALTH` is `off`, or the key or token of the step is not set. | None. |
+| `budget` | The write budget had no room for its results. The rest waits for the next day. | None, if it is rare. See [Plan limits](#plan-limits). |
+| `calls` | The run had no D1 call left for the step. | None. |
+| `late` | Only with the Paid plan values: the 10 minutes of the run were up, and links were left. | None. The next run goes on. |
+| `limit` | The run had no request to other hosts left. The links that were being checked keep their old result. | None, if it is rare. |
+| `auth`, `rate`, `error` | A service refused the key, asked to slow down, or failed. | See the section of the service. |
+| `d1_error` | D1 refused a query. | Wait for the next run. If the code stays for several days, check the [Cloudflare status page](https://www.cloudflarestatus.com/). |

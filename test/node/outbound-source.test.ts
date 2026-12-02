@@ -1,0 +1,71 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+
+/**
+ * The layout rules of Phase 4 for requests to other hosts (docs/plan-phase-4.md, section 1,
+ * AGENTS.md). The tests read the source.
+ */
+
+/** Every .ts file under a folder, or none when the folder does not exist yet. */
+function files(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    return statSync(path).isDirectory() ? files(path) : path.endsWith(".ts") ? [path] : [];
+  });
+}
+
+/** A source text without its comments (and without the rest of a line after `//`). */
+function code(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+/**
+ * A call of the global `fetch(`: not a method such as `runtime.fetch(`, and not the signature
+ * of a method named `fetch` in an interface (`fetch(url: string, …)`).
+ */
+const FETCH_CALL = /(^|[^\w.$])fetch\s*\((?!\s*\w+\??\s*:)/gm;
+
+function callsFetch(source: string): boolean {
+  return new RegExp(FETCH_CALL.source, "m").test(code(source));
+}
+
+/** The folders of Phase 4 whose requests to other hosts go through src/outbound/fetch.ts. */
+const PHASE_4_DIRS = ["health", "safety", "fathom", "bio", "cron", "outbound"].map((d) =>
+  join("src", d),
+);
+
+describe("requests to other hosts in the source", () => {
+  it("finds a call of fetch(, and not a method of that name", () => {
+    expect(callsFetch("const r = await fetch(url, init);")).toBe(true);
+    expect(callsFetch("return fetch (url);")).toBe(true);
+    expect(callsFetch("x = globalThis.fetch(url)")).toBe(false);
+    expect(callsFetch("await runtime.fetch(url, init);")).toBe(false);
+    expect(callsFetch("// fetch(url) in a comment")).toBe(false);
+    expect(callsFetch("/* fetch(url) */ const a = 1;")).toBe(false);
+    expect(callsFetch("prefetch(url)")).toBe(false);
+    expect(callsFetch("  fetch(url: string, init: RequestInit): Promise<Response>;")).toBe(false);
+  });
+
+  it("only src/outbound/fetch.ts calls fetch( in src/health/, src/safety/, src/fathom/, src/bio/, src/cron/, and src/outbound/", () => {
+    const callers = PHASE_4_DIRS.flatMap(files).filter((f) => callsFetch(readFileSync(f, "utf8")));
+    expect(callers).toEqual([join("src", "outbound", "fetch.ts")]);
+    // The one call is the default runtime, which the tests replace.
+    const source = code(readFileSync(join("src", "outbound", "fetch.ts"), "utf8"));
+    expect(source.match(FETCH_CALL)).toHaveLength(1);
+    expect(source).toContain("fetch: (url, init) => fetch(url, init),");
+  });
+
+  it("the outbound sender sends GET only, with redirect manual and a time limit", () => {
+    const source = code(readFileSync(join("src", "outbound", "fetch.ts"), "utf8"));
+    expect(source).toContain('method: "GET",');
+    expect(source).toContain('redirect: "manual",');
+    expect(source).toContain("signal: AbortSignal.timeout(request.timeoutMs),");
+    expect(source).not.toMatch(/method:\s*"(POST|PUT|PATCH|DELETE)"/);
+    // The init of the request has no body.
+    const init = source.slice(source.indexOf("runtime.fetch(request.url, {"));
+    expect(init.slice(0, init.indexOf("});"))).not.toMatch(/\bbody\b/);
+    expect(source).not.toMatch(/console\./);
+  });
+});

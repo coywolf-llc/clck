@@ -5,6 +5,7 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAIN_CRON } from "../../shared/crons.mjs";
 import { dayOf, dayStart } from "../../shared/day";
 import { findDomainById } from "../../src/db/domains";
 import type { DomainRow } from "../../src/db/types";
@@ -246,6 +247,7 @@ describe("webhook privacy", () => {
     await worker.scheduled(
       createScheduledController({
         scheduledTime: dayStart(dayOf(Date.now()) + 1) + (6 * 60 + 17) * 60_000,
+        cron: MAIN_CRON,
       }),
       env as AppEnv,
       ctx,

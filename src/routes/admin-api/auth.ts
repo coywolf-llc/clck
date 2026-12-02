@@ -124,6 +124,9 @@ export function authRoutes(app: AdminApp): void {
       // code cannot see the plan of the account, so the notes of the link form use this value
       // (docs/plan-phase-4.md, Q102). A true or false only, for every user, never a var value.
       freePlanValues: readConfig(c.env).d1WriteBudget !== 0,
+      // Whether the checks run sends health checks to link destinations (`LINK_HEALTH`, Q128),
+      // for the link form and link analytics. A true or false only.
+      linkHealth: readConfig(c.env).linkHealth,
       // Only whether the optional admin token is set, and only for the owner. Never the token.
       ...(isOwner(session)
         ? { cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) } }
