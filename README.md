@@ -66,7 +66,7 @@ Not built yet: a read-only MySQL connection for the YOURLS import, and ChatGPT a
 
 The app runs on the Cloudflare Workers Free plan and on the Workers Paid plan. It uses one Worker, one D1 database, and two Cron Triggers (the daily job, and the checks run for the requests to other hosts). A Workers Free account allows 5 Cron Triggers in all.
 
-The Free plan has daily limits. The D1 limits are for the whole account: when the account reaches one, no D1 query runs until 00:00 UTC, so redirects stop too. The app stops recording clicks before the limit, so redirects go on. The limit is shared by every D1 database in the account. On the Free plan, the app records about 7,500 clicks each day, and a large YOURLS import takes several days.
+The Free plan has daily limits. The D1 limits are for the whole account: when the account reaches one, no D1 query runs until 00:00 UTC, so redirects stop too. The app stops recording clicks before the limit, so redirects go on. Writes of the APIs, of apps, and of AI tools are counted too, and they are refused before the limit. The limit is shared by every D1 database in the account. On the Free plan, the app records about 7,500 clicks each day, and a large YOURLS import takes several days.
 
 For a domain with real traffic, we recommend the Workers Paid plan. Then turn off the daily limits of the app:
 

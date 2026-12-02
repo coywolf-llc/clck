@@ -411,7 +411,7 @@ What it says, with real values:
 
 - A heading: "Approve Claude for clck.io?"
 - "Signed in as jon@example.com."
-- "**Claude** asks to use the links of **clck.io**." For the MCP resource: "through the AI tools endpoint (MCP)". For the REST resource: "through the API".
+- "**Claude** asks to use the links of **clck.io**." For the MCP resource: "through the AI tools endpoint (MCP)". For the REST resource: "through the REST API".
 - Where the app comes from: "The owner registered this app." or "The owner allowed this app by its address: chatgpt.com."
 - For every public app, a warning (R105): "Anyone can start this request. Approve it only if you started it in this app, in this browser, just now."
 - For a loopback redirect URI, a second warning: "This app runs on this computer. Any program on this computer can pretend to be it."
@@ -517,6 +517,8 @@ The two APIs differ on a token for another audience, on purpose (Q160, lead's ch
 - The YOURLS API does not take OAuth tokens (Q165). A token in a URL is in logs and in browser history, and OAuth 2.1 and the MCP spec forbid it.
 
 ### The call limit (Q167, lead's choice)
+
+The review of Phase 6 changed these rules: the units (rows written count, and rows round up), the open heavy calls, the room of a write in the write budget, the rows of the token endpoint, and the rows of a refused call. See "Review fixes, round 2" at the end of this file. The text below is the plan as it was approved.
 
 What is counted:
 
@@ -1514,8 +1516,8 @@ Not checked by hand: Safari and Firefox (the `switch` attribute shows a switch i
 1. `check-config.mjs`: no change in Phase 6.
 2. `sync-routes.mjs`: no change.
 3. `npm run build`: the main script, the chunks of `/admin/assets/` (with the new Apps chunk), and the worker file of `/admin/workers/`. `check-build.mjs` passes.
-4. `db:migrate:remote`: `0019_reserved_check.sql`, then `0020_oauth.sql`. `0019` makes a table, copies at most one row into it (a live link `.well-known`), and drops it. With such a link it fails with `CHECK constraint failed: a_link_uses_the_reserved_path_well_known_see_docs_setup_md`, the `&&` of `npm run deploy` stops before the Worker is sent, and the Phase 5 Worker goes on with every link (Task 1 checked this on the local D1). `0020` makes three tables and six indexes, and adds `write_usage.oauth_units` (`0`) and `links.app_hold` (NULL), with no row of `links` rewritten.
-5. `deploy-worker.mjs`: `wrangler deploy --tag clck-schema-0020`, with both Cron Triggers as before.
+4. `db:migrate:remote`: `0019_reserved_check.sql`, then `0020_oauth.sql`. (After the review: `check-reserved.mjs` runs before this step on every deploy, and the step also applies `0021_oauth_usage_user.sql` and `0022_oauth_heavy.sql`. See "Review fixes", rounds 1 and 2.) `0019` makes a table, copies at most one row into it (a live link `.well-known`), and drops it. With such a link it fails with `CHECK constraint failed: a_link_uses_the_reserved_path_well_known_see_docs_setup_md`, the `&&` of `npm run deploy` stops before the Worker is sent, and the Phase 5 Worker goes on with every link (Task 1 checked this on the local D1). `0020` makes three tables and six indexes, and adds `write_usage.oauth_units` (`0`) and `links.app_hold` (NULL), with no row of `links` rewritten.
+5. `deploy-worker.mjs`: `wrangler deploy --tag clck-schema-0020`, with both Cron Triggers as before. (After the review: the tag is `clck-schema-0022`.)
 
 No new var, no new secret, no new Cron Trigger, no new binding, and `wrangler.jsonc` does not change. `npm install` adds one dev package (`oauth4webapi`, used by one test file). Every switch is off after the deploy: `/.well-known/*`, `/api/oauth/*`, and `/api/mcp` answer `404`, and nothing new writes a row. Between steps 4 and 5 the Phase 5 Worker runs on the new schema. Its statements name their columns, so a link that it makes has `app_hold` NULL, and a new `write_usage` row has `oauth_units` `0`. It does not know `/.well-known`, so a link with that slug made in those seconds would stop working with the new Worker (no migration checks again). `docs/setup.md` ("Update" and "Roll back") and the deploy skill (steps 4 and 10 of "Update") say what the owner does. A rollback to a Phase 5 version needs `rollback` (`clck-schema-0018` is after `0011`). `docs/setup.md` now says what such a version does with apps (open question 2).
 
@@ -1552,7 +1554,7 @@ What needs the owner after a deploy (`docs/setup.md`, "Checks after the update w
 Open questions:
 
 1. **ChatGPT's client document.** It keeps `token_endpoint_auth_method: "private_key_jwt"` as a legacy preference, and lists `["none", "private_key_jwt"]` in `token_endpoint_auth_methods_supported` (SEP-3149). CLCK refuses any method but `none`. Options: A. Accept a document whose plural list has `none`, as a public app with PKCE like every document app. CLCK's metadata lists no `private_key_jwt`, so by OpenAI's own rule ChatGPT uses `none`. It is a small change in `checkClientDocument()` with tests, and the docs then get the address. B. Keep it refused, and wait for the owner's check of a registered app in ChatGPT. Recommendation: A, in the review round, if ChatGPT matters to the owner.
-2. **A rollback to a version before `clck-schema-0020`.** Its checks run does not know `app_hold`, so it sends health requests to the links that apps made. `docs/setup.md` says to look at those links first, with a read-only command. Option: `npm run cf -- rollback` asks for a second typed text for such a target while a live link has `app_hold`, as it does with `turn off link rules`. Recommendation: add it in the review round.
+2. **A rollback to a version before `clck-schema-0020`.** Its checks run does not know `app_hold`, so it sends health requests to the links that apps made. `docs/setup.md` says to look at those links first, with a read-only command. Option: `npm run cf -- rollback` asks for a second typed text for such a target while a live link has `app_hold`, as it does with `turn off link rules`. Recommendation: add it in the review round. Done in round 2 (Q1): the text is `turn off app holds`, for every target before `clck-schema-0020`, whether or not a link has `app_hold`.
 3. **`ws` in `miniflare`** (4 high findings, dev only, not in the Worker bundle). Option: an `overrides` entry that lifts `ws` to 8.23.1 under `miniflare`, with every check run again; it goes against the exact pin of `miniflare`. Recommendation: wait for a `miniflare` release.
 4. **The conformance suite**: run it when a release has `2026-07-28` scenarios and a way to send a bearer token.
 5. **Small things of the Apps screen**, not changed: after **Register the app** the focus stays on the button (the live region names the secret field), and the switch of each app row has the same label, **Members may approve it**, inside the row of its app.
@@ -1625,3 +1627,133 @@ The findings are in the review of Phase 6 (four reviewers: the OAuth server, the
   - Q1: the rollback warning needs the sentence of F2.
   - C2: the role change and the user removal add the real rows of their grant deletes to `api_rows` in their own batch (`endUserGrantsStatements()`), and migration `0021` adds 1 written row to an approval that makes a new usage row.
   - F6: this round did not change the "Read again" steps or "through the API".
+
+## Review fixes, round 2 (cost, limits, deploy, docs)
+
+Round 2 fixed C2, C3, C4, C8, C9, Q1, F4, and F6. Each fix has a test that fails without it: each one was reverted one time, and the test named below failed. The limits are the defense against an app, an AI tool, or a script that pushes the whole Cloudflare account to a D1 limit of the Workers Free plan, where no query runs and every redirect fails until 00:00 UTC.
+
+### Read a page of rows for a page of the links list (C9)
+
+- `listLinks()`: the position of the order "newest" is the row value `(created_at, id) < (?, ?)`. SQLite seeks to the time of the position in `links_domain_created`. Before, every page walked the index from the newest link.
+- `listAllDomainLinks()` (the read-only "All domains" list): the row value did not help by itself, because no index has the order of this list over every domain. The statement now takes the newest `limit + 1` links of each domain from `links_domain_created` and sorts only those. The list is the same.
+- The C1 tag filter (`EXISTS`) is unchanged.
+- Measured on a domain with 5,000 links (rows read for a request, pages 1, 2, and 50):
+
+  | List | Before | After |
+  |---|---|---|
+  | REST and admin, no filter | 253, 304, 2,704 | 253, 255, 255 |
+  | REST and admin, `tag` on every link | 304, 355, 2,755 | 304, 306, 306 |
+  | "All domains" (5,500 links on 2 domains), any page | about 5,900 | 412 |
+
+- Known and left alone: links that were made in the same millisecond share one position in the index, so a page inside such a group reads the newer links of the group again (at most the size of the group). A tag that only old links have still walks the domain in list order: it is a heavy call (C3).
+- Tests: `test/worker/read-budget.test.ts`, "rows read by a later page of the links list (C9)": pages 1, 2, and 50 with and without a tag, the plan of the statement as the router ran it, and the "All domains" list (the rows, the order across two domains, and a walk of every page).
+
+### Count and bound the rows of every API call (C2, C3, C4, C8)
+
+**C2, the rows that a call writes.**
+
+- The meter of a call (`src/db/meter.ts`, `meterRows()`) also adds up `meta.rows_written`. A batch that adds its own rows to `write_usage.api_rows` (channel links, bulk create, a delivery round) is not counted again.
+- An OAuth call with `links:write` keeps the room of the largest write of one call in today's `api_rows`: the limit statement checks the room against the full `D1_WRITE_BUDGET`, and the statement after it in the same batch adds it. So calls that run at the same time cannot pass the budget together. After the call, `settleCall()` (`src/oauth/bearer.ts`) puts the rows that D1 really wrote in place of the room.
+- `WRITE_CALL_ROOM` is 206 rows (`src/db/oauth-usage.ts`): a `PATCH` that moves the destination of a group of 21 links, replaces 20 tags, and sets a password, on a domain with 5 webhooks. The largest write measured on the local D1 is 170 rows (it counts no row for the two partial indexes of a link). A test fails when a write needs more than the room, or when the room is more than 40 rows above it.
+- An API token has the same rule (`withWriteRoom()` in `src/links/write-room.ts`): `POST`, `PATCH`, and `DELETE` of the REST API, and `shorturl` of the YOURLS API. One statement keeps the room (209 rows with its own count) only while it fits, and one statement after the write puts the real rows in its place. With `D1_WRITE_BUDGET=0` nothing is kept or refused, and the rows are counted after the response.
+- Units: `callUnits()` is `ceil(rows read / 1,000) + ceil(rows written / 25)`, at least 1. The limit statement counts the first unit, and the count after the call adds the others.
+- The token endpoint: the approval (10 rows, 20 with a grant that it replaces), the code exchange (4), and the refresh (3) run behind the budget gate and count their rows in their own batch, only when the write happened. At the budget, the approval gets `429 budget_reached`, and the token endpoint answers `503 temporarily_unavailable` with `Retry-After` at 00:00 UTC. Nothing is written, so the code or the refresh token stays valid.
+- A change from the lead's text: a revoke by the app, and the end of a grant after a reused code or refresh token, count their rows (11, with the 8 rows that every grant delete counts) and are **never refused** at the budget. Taking access away must always work, as round 1 decided for a removed role. A revoke needs a valid token and ends its grant, so it cannot be repeated without a new approval, which is gated.
+- Not gated, as round 1 decided: the removal of a role and of a user. `endUserGrantsStatements()` still counts its own rows in its own batch, and no row is counted two times.
+- Migration `0021` (round 1) adds 1 row to an approval that makes a new usage row: it is in the 10 rows of an approval.
+- A change that the brief did not name: `shorturl` of the YOURLS API has the same room as a REST write. It is the same write with the same token, and without the room it was the one write with a token that nothing counted.
+
+**C3, heavy calls.** Migration `0022_oauth_heavy.sql`.
+
+- A heavy call is a list with a search or a filter, or any stats call (`requireScope(scope, heavy)` on the REST API, `heavyTool()` on the MCP endpoint).
+- One user on one domain has one open heavy call, over both resources: `oauth_usage.heavy_at` is the time at which it started. The limit statement sets it, `settleCall()` clears it (also after a call that failed), and a time older than 60 seconds counts as closed.
+- With the Free plan values, the install has at most 4 open heavy calls. A change from the lead's text: this count is in `write_usage` (`heavy_open`, and `heavy_at` of the newest call), not on the usage rows. A count over the usage rows of every domain would be a statement on a domain table without `domain_id`, which `AGENTS.md` forbids and a test refuses. When the newest call started more than 60 seconds ago, every call of the count is closed or dead, and the count starts again. The Paid plan values have no cap for the install.
+- A refusal is `429` with `Retry-After: 5` (`call_limit` for the user, `install_limit` for the install), and a tool error with the seconds on the MCP endpoint.
+
+**C4, refused calls.**
+
+- The batch of a counted call has three statements, not five: the limit statement, the install counter, and the reason row. `last_used_at` of the grant and of the app moved to the count after the call (at most one time an hour, as before).
+- The limit statement finds the usage row with two rows read, tests the minute and the day of the row first, and checks the whole grant last. The reason row reads the three MCP switches only for an MCP grant, the open heavy calls only for a heavy call, and today's `write_usage` row one time.
+- The refusal cache (`refusalCache` in `src/oauth/bearer.ts`): a call that a limit refused is remembered in the isolate until the limit ends, by the SHA-256 hash of the token with the domain, the resource, the scope, the switch, and the weight of the call. At most 1,000 entries; the oldest goes. Only refusals are in it, never an allowed call, a token that is not valid, or an address of the caller. A refusal for the write budget is kept for 60 seconds at most, because the room of another call can come back.
+
+**C8.** Units round up (above). The count after a call that fails runs one more time after the response (`ctx.waitUntil()`), and is then dropped with no log: the room of a write then stays counted, which is the safe side. `docs/setup.md` says that the first attempt of a webhook event runs after the response with its own counts and limits.
+
+Measured on the local D1 (rows read / rows written for a request, with its work after the response):
+
+| Request | Before | After |
+|---|---|---|
+| REST `GET /links/{id}` with an OAuth token | 33 / 2 (4 for the first call of an hour) | 22 / 2 (5 for the first call of an hour) |
+| REST call that a limit refuses | 24 / 0 | 12 / 0, then 1 / 0 from the memory of the isolate |
+| MCP `get_link` (a link with 20 tags) | 78 / 3 | 72 / 4 (both the first call of an hour) |
+| MCP `tools/call` that a limit refuses | 29 / 0 | 19 / 0, then 5 / 0 |
+| MCP `tools/list` | 15 / 0 | 14 / 0 |
+| REST `POST /links`, no tags, 5 webhooks | 152 / 45 | 143 / 47 |
+| REST `PATCH`, a destination and 20 other tags, 5 webhooks | 371 / 122 | 362 / 124 |
+| MCP `update_link`, 20 tags | 1,291 / 119 | 1,285 / 121 |
+| Approve (the route) | 29 / 7 or 8 | 34 / 10 |
+| Code exchange | 10 / 3 | 15 / 4 |
+| Refresh | 13 / 1 | 17 / 2 |
+| Revoke by the app | 15 / 3 | 16 / 4 |
+| A write with an API token | no count | 2 statements more: about 3 rows read, 2 written |
+
+The reviewer's scenarios, as tests in `test/worker/oauth-writes.test.ts`:
+
+| Scenario | Before | After |
+|---|---|---|
+| 300 `PATCH` calls of an app (a destination and 20 other tags), the day at 85,000 used rows, the units given back for each call | 300 pass, the day reaches 110,800 rows | 55 pass, 245 get `429 budget_reached`, the day ends at 89,822 rows |
+| The same with an API token | not limited | 56 pass, the day ends at 89,852 rows |
+| 300 `PATCH` calls of an app with the limits as they are | 300 pass, 25,780 rows written, 600 counted | 61 pass (5 units each), 5,350 rows written, 5,350 counted |
+| 200 MCP `update_link` calls | 200 pass, 16,600 rows written, 400 counted | 40 pass, 3,401 rows written and counted |
+| 30 REST and 10 MCP year reports of one busy link at once (73,425 rows each) | 40 pass, 2.94 million rows read, 2,920 units of 1,000 for the install | 1 passes, 74,205 rows read, 74 units |
+| 40 year reports of 8 users at once | 40 pass | 4 pass with the Free plan values (294,335 rows), 8 with the Paid plan values |
+| 40 writes with an API token at once, with room for 3 | not limited | at most 3 pass, and the day stays under the budget |
+
+CPU of the request's own JavaScript (Node.js 26, the `node:sqlite` shim of the review, 5,000 links, 11 requests in one process for each case; "cold" is the first request of the process):
+
+| Request | Before, cold | After, cold | Before, warm median | After, warm median |
+|---|---|---|---|---|
+| REST `GET /links/{id}` | 2.97 ms | 3.11 ms | 0.32 ms | 0.32 ms |
+| REST call that a limit refuses | 2.26 ms | 2.34 ms | 0.26 ms | 0.23 ms |
+| REST `GET /links?q=…` | 2.52 ms | 2.60 ms | 0.35 ms | 0.34 ms |
+| REST `POST /links`, 20 tags | 3.37 ms | 3.56 ms | 0.41 ms | 0.45 ms |
+| REST `PATCH`, a title and 20 tags | 3.10 ms | 3.33 ms | 0.37 ms | 0.36 ms |
+| REST `PATCH`, a destination and 20 other tags | 3.61 ms | 3.79 ms | 0.53 ms | 0.51 ms |
+| MCP `get_link` | 2.92 ms | 2.92 ms | 0.49 ms | 0.41 ms |
+| MCP `list_links` with `q` | 3.57 ms | 3.88 ms | 0.69 ms | 0.70 ms |
+| MCP `get_link_stats`, 366 days | 5.88 ms | 5.47 ms | 1.93 ms | 1.93 ms |
+| MCP `create_link`, 20 tags | 3.80 ms | 3.59 ms | 0.58 ms | 0.51 ms |
+| MCP `update_link`, 20 tags | 3.23 ms | 3.38 ms | 0.47 ms | 0.51 ms |
+| MCP `tools/call` that a limit refuses | 1.82 ms | 1.95 ms | 0.29 ms | 0.27 ms |
+| MCP `tools/list` | 1.63 ms | 1.70 ms | 0.34 ms | 0.35 ms |
+
+The differences are inside the spread of the runs (about 0.2 ms cold). Not measured on Cloudflare's servers.
+
+Tests: `test/worker/oauth-writes.test.ts` (21 tests: the room, the real rows of each write, the units, the three scenarios of the review, the API token, `shorturl`, heavy calls, refused calls and the memory of refusals, and the second try of the count), new cases in `oauth-db.test.ts` (the room, heavy calls for a user and for the install, units, `last_used_at`) and `oauth-token.test.ts` (the rows and the `503` of the token endpoint, a revoke at the budget, the Paid plan values), and changed numbers in `oauth-limits.test.ts`, `oauth-bearer.test.ts`, `oauth-holder.test.ts`, `mcp-tools.test.ts`, `emdash.test.ts`, `migrations.test.ts`, and `read-budget.test.ts`. Twelve changes of the code were made one at a time (no room, no real rows, no heavy check for the user or for the install, no memory of refusals, units rounded down, no second try, no room for an API token, no gate at the token endpoint, a reason row that reads every switch, no count of a grant end, and a batch counted two times): each one failed at least one test.
+
+A rule that changed for the owner: a single write with an API token was never counted and never refused. It is now refused with `429 budget_reached` when the day's write budget has no room for it. It still may use the 5,000 rows of the reserve, so it works after clicks have stopped for the day. `docs/setup.md` ("Plan limits"), `docs/spec.md` (sections 4 and 11), `AGENTS.md`, `README.md`, and the OpenAPI document say so.
+
+### Ask for a second text before a rollback to a version from before apps, and check the reserved path on every deploy (Q1, F4)
+
+- **Q1.** `npm run cf -- rollback` to a version before `clck-schema-0020` (`APP_HOLDS_LEVEL` in `scripts/lib/schema-level.mjs`), or without a mark, needs the exact text `turn off app holds`, typed or passed with its own `--confirm`. A version before `clck-schema-0011` needs `turn off link rules` first, and then this text. `--yes` never confirms, and an empty text never does. The warning says what such a version does: it ignores `app_hold`, so its daily link health check sends requests to the destinations of the links that apps made; it ignores OAuth and `/api/mcp`; it lets a link take `.well-known`; and (F2) a user or a domain with app approvals cannot be removed until the next `npm run deploy`. `ROLLBACK_WARNING` says that such a version needs one more text.
+- **F4.** `scripts/check-reserved.mjs` is a step of every `npm run deploy`, after the build and right before the migrations. It runs the `SELECT` of `0019_reserved_check.sql` one time with `wrangler d1 execute DB --remote --json --command`, and writes nothing. A live link with the slug `.well-known` stops the deploy with the text of the migration (`CHECK constraint failed: a_link_uses_the_reserved_path_well_known_see_docs_setup_md`), the slug, and what to do. A database with no `links` table (the first deploy) passes. A read that fails for another reason stops the deploy: a failed check is not "no such link".
+- The form of wrangler's output (`[{ "results": […], "success": true }]`, and `{ "error": { "text": "no such table: links: SQLITE_ERROR" } }` with exit code 1) was read from `wrangler d1 execute --local --json` on a scratch database. The check was never run against a Cloudflare account.
+- Tests: `test/node/cf-scripts.test.ts` (the new text for versions `0011`, `0018`, and `0019`, both texts for older versions and versions without a mark, no text for `0020` and later) and `test/node/check-reserved.test.ts` (a fake `wrangler`: the arguments, no row, a row, the first deploy, seven kinds of a failed read, the script as a process with a fake `npx`, and its place in `npm run deploy`).
+
+### Docs (F6, and the docs of the fixes above)
+
+- **F6.** `docs/setup.md`: **Read again** is followed by **Read the document now**, in the text and in the troubleshooting table. The approval screen says "through the REST API", in `docs/setup.md` and in section 3 of this plan.
+- `docs/setup.md`: the units, the heavy calls, and the write budget of app calls ("Use the REST API", "Connect an AI tool", and "Plan limits"), the rows of each request, the `429` of every write of the API, the `503` of the token endpoint, the memory of refusals, "Roll back" (the table and both commands), and "Update" (the check of every deploy, and four migrations).
+- `docs/spec.md`: section 4 (`D1_WRITE_BUDGET`, the rollback texts, and the check of each deploy), section 6 (`oauth_usage.heavy_at`, `write_usage.heavy_open` and `heavy_at`, and what `api_rows` counts), and section 11 (units, heavy calls, the write budget of app calls and of the token endpoint, and refused calls).
+- `AGENTS.md`: three new rules (every write with a token counts its real rows behind the room, the check of each deploy, and the rollback texts) and the units, the heavy calls, and the memory of refusals in the OAuth rule. `README.md`: one sentence. The deploy skill: step 4 of "Update", and the rollback text.
+
+### After round 2
+
+- `npm test`: 2,808 tests in 118 files (2,767 in 116 before this round). `npm run typecheck`, `npm run lint`, and `npm run build` pass. The node project passes on Node.js 22.12.
+- No change to the admin: the bundle is as after round 1.
+- Not measured: CPU time and row counts on Cloudflare's servers. The local D1 counted 1 row for the delete of a grant and no row for a partial index of a link; the counts in the code keep the larger numbers (8 rows for a grant, 5 for a link of a group).
+- Not checked: the deploy check against a real account, and wrangler's quoting of the `SELECT` on Windows (the statement is passed as one quoted argument there).
+- Open points:
+  1. An owner on the Free plan values whose own scripts write with an API token after the day's budget is used now gets `429` for those writes until 00:00 UTC. Before, they were never refused.
+  2. The memory of refusals is for each isolate. A token that is refused until 00:00 UTC still costs one refused call (12 or 19 rows) for each new isolate. With the 100,000 Worker requests of a day that is at most about 1.9 million rows, and far fewer in practice.
+  3. A token that was revoked while a refusal of it is remembered gets the limit answer, not `401`, until the limit ends. It is refused either way.
+  4. `mcp-http.test.ts`, "answers a token of another domain … never 403", failed one time in a run of the whole worker project and passed in the 6 runs after it. The failure was not captured.
