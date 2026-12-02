@@ -7,6 +7,7 @@ import { Sidebar } from "./components/sidebar";
 import { Account } from "./screens/Account";
 import { Bio } from "./screens/Bio";
 import { Cloudflare } from "./screens/Cloudflare";
+import { DomainReport } from "./screens/DomainReport";
 import { Domains } from "./screens/Domains";
 import { Import } from "./screens/Import";
 import { Invite } from "./screens/Invite";
@@ -119,6 +120,8 @@ function Screen() {
   // The report view of a link, for print and "Save as PDF" (Q140). Viewers and up.
   const report = /^\/admin\/links\/(\d+)\/report$/.exec(path);
   if (report) return <LinkReport id={Number(report[1])} />;
+  // The report view of the active domain (Q141). Viewers and up.
+  if (path === "/admin/report") return <DomainReport />;
   if (path === "/admin/templates") return <Templates />;
   if (path === "/admin/bio") return <Bio />;
   if (path === "/admin/domains")

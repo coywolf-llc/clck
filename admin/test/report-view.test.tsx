@@ -464,3 +464,151 @@ describe("report view of a link", () => {
     expect(calls.some((c) => c.path.includes("/stats"))).toBe(false);
   });
 });
+
+/** A 7-day report of the domain, as `GET /domains/:id/stats` sends it to the owner. */
+function domainReport(extra: Record<string, unknown> = {}) {
+  const values = [10, 20, 30, 40, 50, 60, 70];
+  return {
+    from: day(-6),
+    to: day(0),
+    days: 7,
+    bots_included: false,
+    totals: { ...totals(280, 12), estimated_uniques: 200 },
+    series: values.map((v, i) => ({ date: day(i - 6), ...totals(v) })),
+    previous: {
+      from: day(-13),
+      to: day(-7),
+      days: 7,
+      totals: totals(140),
+      series: values.map((v, i) => ({ date: day(i - 13), ...totals(v / 2) })),
+    },
+    fathom: null,
+    today: day(0),
+    // The owner's notes: never part of a report.
+    usage: {
+      clicks_stopped: true,
+      storage_warning: null,
+      cron_status: null,
+      rollup_day: null,
+    },
+    ...extra,
+  };
+}
+
+const DOMAIN_STATS = `/domains/1/stats?${RANGE}`;
+
+function domainRoutes(me: unknown = ME, report: unknown = domainReport()) {
+  return {
+    "GET /me": () => ({ body: me }),
+    [`GET ${DOMAIN_STATS}`]: () => ({ body: report }),
+  };
+}
+
+describe("report view of a domain", () => {
+  it("is a document: one h1, an h2 for each part, and no button or link", async () => {
+    goTo(`/admin/report?${RANGE}`);
+    mockApi(domainRoutes());
+    render(<App />);
+    await screen.findByRole("heading", { level: 2, name: "Totals" });
+    const article = doc();
+    expect(document.querySelectorAll("h1")).toHaveLength(1);
+    expect(within(article).getByRole("heading", { level: 1 }).textContent).toBe(
+      "Domain report: links.example.com",
+    );
+    expect(
+      within(article)
+        .getAllByRole("heading", { level: 2 })
+        .map((h) => h.textContent),
+    ).toEqual(["Totals", "Clicks per day", "About these numbers"]);
+    expect(article.querySelectorAll("a, button, input, select, textarea")).toHaveLength(0);
+    for (const table of article.querySelectorAll("table")) {
+      expect(table.querySelector("caption")?.textContent?.trim()).toBeTruthy();
+      for (const th of table.querySelectorAll("th")) {
+        expect(["col", "row"]).toContain(th.getAttribute("scope"));
+      }
+    }
+    const totalsTable = screen.getByRole("table", {
+      name: "Totals of every link of the domain, this period and the previous period",
+    });
+    const clicks = within(totalsTable).getByRole("rowheader", { name: "Clicks" }).closest("tr");
+    expect(clicks?.textContent).toBe("Clicks280140+100%");
+    const chart = screen.getByRole("img", { name: /^Clicks per day, / });
+    const table = screen.getByRole("table", {
+      name: "Clicks per day, and the same day of the previous period",
+    });
+    expect(chart.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // The owner's notes of the links list are not in the report.
+    expect(article.textContent).not.toMatch(/stopped|daily job/i);
+    expect(article.textContent).toContain("Nov 25, 2026 to Dec 1, 2026 (7 days, UTC)");
+  });
+
+  it("sets the document title while it is open, and prints with the toolbar button", async () => {
+    goTo(`/admin/report?${RANGE}`);
+    mockApi({ ...domainRoutes(), "GET /domains/1/links": () => ({ body: { links: [] } }) });
+    render(<App />);
+    await screen.findByRole("heading", { level: 2, name: "Totals" });
+    await waitFor(() =>
+      expect(document.title).toBe(`CLCK report: links.example.com, ${day(-6)} to ${day(0)}`),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Print or save as PDF" }));
+    expect(printSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("link", { name: "Back to links" }));
+    await screen.findByRole("heading", { level: 1, name: "Links" });
+    await waitFor(() => expect(document.title).toBe("Links – CLCK"));
+  });
+
+  it("shows the Fathom part only for a domain with a Fathom site", async () => {
+    goTo(`/admin/report?${RANGE}`);
+    const fathom = {
+      event: "Signup",
+      through: day(-1),
+      code: "ok",
+      from: day(-6),
+      to: day(-1),
+      days: 6,
+      clicks: 200,
+      visits: 150,
+      conversions: 12,
+    };
+    mockApi(domainRoutes(ME, domainReport({ fathom })));
+    render(<App />);
+    const table = await screen.findByRole("table", {
+      name: "Clicks, Fathom visits, and conversions on the same days",
+    });
+    expect(within(doc()).getByRole("heading", { level: 2, name: "Fathom" })).toBeTruthy();
+    expect(within(table).getByRole("rowheader", { name: "Conversions (Signup)" })).toBeTruthy();
+    expect(table.textContent).toContain("75%");
+    expect(table.textContent).toContain("6%");
+    expect(doc().textContent).toContain("6 days with Fathom numbers");
+  });
+
+  it("can be opened by a viewer, and reads only the totals route of the domain", async () => {
+    goTo(`/admin/report?${RANGE}`);
+    const member = memberMe({ 1: "viewer" });
+    const { calls, fetchMock } = mockApi(domainRoutes(member, domainReport({ usage: undefined })));
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "Domain report: links.example.com" });
+    await screen.findByRole("heading", { level: 2, name: "Totals" });
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(["GET /me", `GET ${DOMAIN_STATS}`]);
+    for (const [input] of fetchMock.mock.calls) {
+      expect(String(input)).toMatch(/^\/admin\/api\//);
+    }
+  });
+
+  it("is the report of the active domain, and has none in All domains", async () => {
+    localStorage.setItem("clck.activeDomain", "2");
+    goTo(`/admin/report?${RANGE}`);
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      [`GET /domains/2/stats?${RANGE}`]: () => ({ body: domainReport() }),
+    });
+    const first = render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "Domain report: two.example.net" });
+    await screen.findByRole("heading", { level: 2, name: "Totals" });
+    first.unmount();
+    localStorage.setItem("clck.activeDomain", "all");
+    render(<App />);
+    expect(await screen.findByText("Choose a domain to see its report.")).toBeTruthy();
+    expect(calls.filter((c) => c.path.includes("/stats"))).toHaveLength(1);
+  });
+});

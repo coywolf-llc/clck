@@ -646,6 +646,8 @@ In every file:
 | The file name | The print-button path saved `CLCK report_ links.example.com_spring, 2026-11-02 to 2026-12-01.pdf`: the title, with `:` and `/` changed to `_` |
 | Colors | With "Background graphics" off (the default of the dialog), the bars and the legend keys print in their colors (`print-color-adjust: exact`), and the gray backgrounds of header cells are left out: black text on white |
 
+Task 9 ran the same three paths on the domain report view (`/admin/report`): each PDF is tagged (`H1`, four `H2`, three `Table` with a `Caption`, every `TH` with `/Scope`, one `Figure` with `/Alt`), has no picture and no link, repeats the header row of the day table, and the print-button path saved `CLCK report_ links.example.com, 2026-11-02 to 2026-12-01.pdf`.
+
 So the feature ships with the claim of section 3, for Chrome only: the PDF has tags. Not run: the dialog itself with its clicks (a person must click it), and the other browsers (Task 12).
 
 Built without one item of section 3: "all-time clicks with the offset named". The answer of `GET …/links/:id/stats` has no all-time number and no offset, and link analytics does not show them. Q141 (approved) says a report view reads what the two stats routes return and adds no query, so the link report shows the totals of the range, as the screen does.

@@ -51,7 +51,9 @@ CLCK is built in phases. Phases 1, 2, 3, and 4 of 5 are done. Built:
 
 - A link-in-bio page for each domain, with its own admin screen (**Link-in-bio page**): a title, a short text, and up to 50 short links of the domain or URLs, in the order you set, with a preview. The owner makes it the root of the domain. The public page is made by the Worker: no script, no cookie, no view counter, and every value escaped. A short link on it counts its clicks like every click. See [docs/setup.md](docs/setup.md#link-in-bio-page).
 
-Not built yet: a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
+- PDF reports: a report view of a link or of a domain, for a range of days, made for paper. Your browser's **Save as PDF** makes the file: CLCK has no PDF code, and nothing is sent anywhere for it. Each chart is followed by a table with its numbers. Checked in Chrome: the PDF has accessibility tags. See [docs/setup.md](docs/setup.md#save-a-report-as-a-pdf).
+
+Not built yet: a read-only MySQL connection for the YOURLS import. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 

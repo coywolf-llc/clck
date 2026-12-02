@@ -886,15 +886,19 @@ The QR code of the authenticator app on the **Account** screen only shows on the
 
 A report view is a page of the admin that shows one report as a document, made for paper and for **Save as PDF**. Your browser makes the PDF. CLCK has no PDF code, and nothing is sent anywhere for it.
 
-1. In **Link analytics**, choose a range of days, and select **Include bots** if you want bot clicks in the numbers. Then select **Export PDF**. The report view opens at `/admin/links/<id>/report?from=<first day>&to=<last day>`. The last 24 hours have no report view, as they have no CSV file.
+1. Open a report view:
+   - For a link: in **Link analytics**, choose a range of days, and select **Include bots** if you want bot clicks in the numbers. Then select **Export PDF**. The view opens at `/admin/links/<id>/report?from=<first day>&to=<last day>`. The last 24 hours have no report view, as they have no CSV file.
+   - For a domain: on **Links**, select **Export PDF** under the totals. The view opens at `/admin/report?from=<first day>&to=<last day>`, for the active domain. **All domains** has no report view.
 2. To change the range, set **From (UTC)** and **To (UTC)** and select **Show this range**. A range has at most 366 days.
 3. Select **Print or save as PDF**. In the print dialog, set the destination (or printer) to **Save as PDF**.
-4. Optional: turn off **Headers and footers** (in Chrome, under **More settings**). With them on, the browser prints the date, the report title, the address of the page, and the page number on each page. The address has the primary domain and the ID of the link, and no secret.
-5. Save the file. Chrome names it after the report title, with `_` for `:` and `/`, for example `CLCK report_ links.example.com_spring, 2026-11-02 to 2026-12-01.pdf`.
+4. Optional: turn off **Headers and footers** (in Chrome, under **More settings**). With them on, the browser prints the date, the report title, the address of the page, and the page number on each page. The address has the primary domain, the ID of the link (for a link report), and the range, and no secret.
+5. Save the file. Chrome names it after the report title, with `_` for `:` and `/`, for example `CLCK report_ links.example.com_spring, 2026-11-02 to 2026-12-01.pdf` for a link, or `CLCK report_ links.example.com, 2026-11-02 to 2026-12-01.pdf` for a domain.
 
 The paper is the paper of your print settings (A4 or Letter), with 14 mm margins. The PDF has no sidebar and no buttons, and has black text on white. You do not need **Background graphics**: the bars of the chart print in their colors.
 
 The link report has the short link, its title, destination, and state, the range and the previous period, the time the report was made (UTC), and whether bot clicks are counted. Then it has the totals with the previous period, the clicks per day as a chart and as a table, the five breakdowns (referrer hosts, countries, devices, browsers, and operating systems: the 20 values with the most clicks, then the rest as Other), the rules and variants of the link, the channel links of its group, and the Fathom funnel when the domain has a Fathom site. It reads the same numbers as **Link analytics**, and no more.
+
+The domain report has the domain, the range and the previous period, the time the report was made (UTC), and whether bot clicks are counted. Then it has the totals of every link of the domain with the previous period, the clicks per day as a chart and as a table, and the Fathom totals when the domain has a Fathom site. It reads the same numbers as the totals on **Links**. The owner's notes about the daily job are not part of it.
 
 A report view shows only what the screen shows, to the same people: the owner, and editors and viewers of the domain. The PDF has no IP address, no user agent, and no email address. It does have referrer hosts and campaign names. When you save it, the file leaves the admin and its sign-in, so keep it as safe as the admin.
 

@@ -117,6 +117,19 @@ describe("links list", () => {
     expect(screen.getByText(/only on the primary domain/)).toBeTruthy();
   });
 
+  it("opens the report view of the domain with Export PDF, for the days of the totals", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+      "GET /domains/1/stats": () => ({ body: domainStats() }),
+    });
+    render(<App />);
+    const pdf = await screen.findByRole("link", {
+      name: "Export PDF of the totals of the last 30 days",
+    });
+    expect(pdf.getAttribute("href")).toBe("/admin/report?from=2026-11-02&to=2026-12-01");
+  });
+
   it("shows the clicks and a labeled 14-day sparkline for each link", async () => {
     const days = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 46];
     const second = {
