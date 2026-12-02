@@ -51,9 +51,9 @@ import { readLimitedBody } from "./admin-api/index";
  * - A request with an `Origin` header that is not the origin of the primary domain gets `403`
  *   before the body is read (Q171). There is no CORS header. No cookie is read.
  * - A request writes a row only with a valid code or refresh token, with a code or refresh
- *   token that was valid before (a reuse, which ends the grant), with a valid code and a wrong
- *   verifier (Q183, which ends the grant), or a revoke with a valid token. An unknown code,
- *   token, or app writes nothing.
+ *   token that was valid before (a reuse, which ends the grant), or a revoke with a valid
+ *   token. An unknown code, token, or app writes nothing, and so does a valid code with a
+ *   wrong or missing verifier (Q183).
  * - No code, token, or secret is in a log, an error, or an audit row: an error names the
  *   problem, never the value.
  *
@@ -68,8 +68,11 @@ import { readLimitedBody } from "./admin-api/index";
  *   the grant's app (authenticated, for a confidential app), with the grant's `redirect_uri`
  *   and `resource` when sent, and with the right verifier. An old refresh token ends its grant
  *   only when the request comes from the grant's app. A refused reuse writes nothing.
- * - **A first use of a code with a wrong or missing verifier ends the grant** (Q183, as the
- *   plan says). Somebody has the code without the verifier.
+ * - **A first use of a code with a wrong or missing verifier ends nothing** (Q183, lead's
+ *   choice B, after draft 17 section 7.5.3). The answer is `invalid_grant`, nothing is
+ *   written, and the code stays usable by the real app until it expires. Ending the grant
+ *   would let anyone who has only the code cancel the real app's approval, with no gain: the
+ *   verifier cannot be guessed. A request without the verifier costs nothing.
  * - A disabled app gets `invalid_grant` and writes nothing, also with a wrong verifier.
  */
 
@@ -260,11 +263,9 @@ async function exchange(ctx: EndpointContext, client: OAuthClientRow): Promise<R
     if (verified) await endGrant(db, grant.domain_id, grant.id, "oauth_code_reused", audit);
     return invalidGrant();
   }
-  // 5. A valid code with a wrong or missing verifier ends the grant (Q183).
-  if (!verified) {
-    await endGrant(db, grant.domain_id, grant.id, "oauth_code_failed", audit);
-    return invalidGrant();
-  }
+  // 5. A valid code with a wrong or missing verifier: refused, and nothing is written (Q183,
+  //    draft 17 section 7.5.3). The code stays usable by the real app until it expires.
+  if (!verified) return invalidGrant();
   // 6. One statement with the code in its WHERE: of two exchanges at the same time, one wins.
   const refreshToken = await makeHandleToken("refresh");
   const accessToken = await makeHandleToken("access", await accessHandleFor(refreshToken.handle));

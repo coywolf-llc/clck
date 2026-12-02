@@ -103,17 +103,16 @@ export type AuthEventType =
   // Grants. `oauth_grant_revoked` has the person who revoked (the user or the owner).
   // `oauth_grant_replaced` is the oldest grant that a sixth approval ended.
   // `oauth_grants_ended` is one counted step that ended grants of a removed user, role, domain,
-  // redirect address, or app. The last four are written by the app when it ends a grant, with
-  // the user of the grant: the revoke endpoint, a refresh token or a code used a second time,
-  // and a valid code with a wrong verifier.
+  // redirect address, or app. The last three are written by the app when it ends a grant,
+  // with the user of the grant: the revoke endpoint, and a refresh token or a code used a
+  // second time. A valid code with a wrong verifier ends nothing and writes no row (Q183).
   | "oauth_grant_approved"
   | "oauth_grant_replaced"
   | "oauth_grant_revoked"
   | "oauth_grants_ended"
   | "oauth_grant_revoked_by_app"
   | "oauth_refresh_reused"
-  | "oauth_code_reused"
-  | "oauth_code_failed";
+  | "oauth_code_reused";
 
 export async function logEvent(
   db: D1Database,

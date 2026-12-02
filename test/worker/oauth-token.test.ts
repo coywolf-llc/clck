@@ -350,24 +350,29 @@ describe("the code exchange", () => {
     await tokens(await send(oauthPost(TOKEN, plain2)));
   });
 
-  it("ends the grant for a valid code with a wrong verifier (Q183)", async () => {
+  it("refuses a wrong verifier, writes nothing, and keeps the code for the real app (Q183)", async () => {
     const code = await codeFor();
+    const before = await oauthSnapshot();
+    // A wrong verifier, then a missing one: invalid_grant, and no row changes (no grant delete,
+    // no audit row). OAuth 2.1 draft 17, section 7.5.3.
     await expectError(
       await send(
         oauthPost(TOKEN, exchangeFields(code, { code_verifier: `${VERIFIER.slice(0, -1)}B` })),
       ),
       "invalid_grant",
     );
-    expect(await grantCount()).toBe(0);
-    expect(await events("oauth_code_failed")).toEqual([
-      { user_id: owner.userId, target: "Public on links.example.com" },
-    ]);
-    await expectError(await send(oauthPost(TOKEN, exchangeFields(code))), "invalid_grant");
-    // A missing verifier, too.
-    const second = await codeFor();
-    const { code_verifier: _v, ...noVerifier } = exchangeFields(second);
+    const { code_verifier: _v, ...noVerifier } = exchangeFields(code);
     await expectError(await send(oauthPost(TOKEN, noVerifier)), "invalid_grant");
-    expect(await grantCount()).toBe(0);
+    expect(await oauthSnapshot()).toBe(before);
+    expect(await grantCount()).toBe(1);
+    // The real app, with the right verifier, still gets its tokens.
+    const body = await tokens(await send(oauthPost(TOKEN, exchangeFields(code))));
+    expect(await works(body.access_token)).toBe(true);
+    expect(
+      await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM auth_events WHERE type LIKE 'oauth_code_%'",
+      ).first<{ n: number }>("n"),
+    ).toBe(0);
   });
 
   it("ends the grant when a code is used a second time by a valid request", async () => {

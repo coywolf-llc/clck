@@ -554,10 +554,7 @@ export function endGrantStatements(
   grantId: number,
   type: Extract<
     AuthEventType,
-    | "oauth_grant_revoked_by_app"
-    | "oauth_refresh_reused"
-    | "oauth_code_reused"
-    | "oauth_code_failed"
+    "oauth_grant_revoked_by_app" | "oauth_refresh_reused" | "oauth_code_reused"
   >,
   audit: GrantAudit,
 ): D1PreparedStatement[] {
