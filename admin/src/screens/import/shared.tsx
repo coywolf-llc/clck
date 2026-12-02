@@ -191,14 +191,12 @@ export function SourceChoice(props: {
               value={kind}
               checked={props.value === kind}
               disabled={props.disabled}
-              aria-describedby={`import-source-${kind}-text`}
               onChange={() => props.onChange(kind)}
             />
             <span class="choice-card-text">
               <span class="choice-card-name">{KIND_NAME[kind]}</span>
-              <span id={`import-source-${kind}-text`} class="muted small">
-                {KIND_TEXT[kind]}
-              </span>
+              {/* In the label, so it is read with the name, one time. */}
+              <span class="muted small">{KIND_TEXT[kind]}</span>
             </span>
           </label>
         ))}

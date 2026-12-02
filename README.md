@@ -20,12 +20,13 @@ You install it in your own Cloudflare account. Your links and click data stay in
 - Targeting by country and device, and A/B splits, with the clicks of each rule and variant.
 - A link-in-bio page for the root of each domain: a title, a short text, and up to 50 links. Text only, no tracking.
 - Optional: Fathom Analytics reports, Google Safe Browsing checks, EmDash integration through Coywolf Pack.
-- YOURLS import, plus a YOURLS-compatible API (`/yourls-api.php`).
+- Imports from YOURLS, Bitly, and CSV files, plus a YOURLS-compatible API (`/yourls-api.php`).
+- PDF reports of a link or a domain, made by your browser's **Save as PDF**.
 - An MCP server for AI tools on your computer, such as Claude Code and Claude Desktop. Read-only by default.
 
 ## Status
 
-CLCK is built in phases. Phases 1, 2, 3, and 4 of 5 are done. Built:
+CLCK is built in phases. Phases 1 to 5 are done. Built:
 
 - Short links on one or more domains, with each domain's root and not-found settings.
 - Passkey sign-in, authenticator-app codes, recovery codes, and a password as a fallback.
@@ -35,7 +36,7 @@ CLCK is built in phases. Phases 1, 2, 3, and 4 of 5 are done. Built:
 - An optional Cloudflare screen in the admin: domain checks, edge security, WAF and cache rules, the sign-in rate limit, cache purge, and the Worker's status.
 - Click recording without IP addresses, with a bot filter and estimated unique visitors, and the daily job that rolls up clicks into daily totals.
 - Invites and roles for each domain: the owner invites users by link and gives each a role (viewer or editor) on each domain.
-- Click reports: totals for each domain, all-time clicks and a 14-day sparkline for each link, and link analytics with clicks for each day or hour, the previous period, referrers, countries, devices, browsers, operating systems, the destination history, and CSV export. The REST API has `/links/{id}/stats` and `/stats`, and the YOURLS-compatible API has `url-stats`, `stats`, and `db-stats`.
+- Click reports: totals for each domain, all-time clicks and a 14-day sparkline for each link, and link analytics with the all-time clicks (with the clicks from before an import named), clicks for each day or hour, the previous period, referrers, countries, devices, browsers, operating systems, the destination history, and CSV export. The REST API has `/links/{id}/stats` and `/stats`, and the YOURLS-compatible API has `url-stats`, `stats`, and `db-stats`.
 - YOURLS import in the admin and on the command line (`npm run import:yourls`): the dump is read on your computer (IP addresses never leave it), a dry run with a report, then links and daily click totals inside the daily write budget. It can be resumed, run again, and removed.
 - Bitly and CSV import in the admin and on the command line (`npm run import:csv`): the file of Bitly's "Export all links", or any CSV file with the columns `slug` and `destination` (and `title`, `tags`, `created_at`, `clicks`, and `note`). The file is read on your computer with a strict CSV reader, and only the known columns are read. A dry run lists every row that is skipped or changed, then the links go in batches inside the daily write budget. Links that are deleted at Bitly keep their slugs taken. See [docs/setup.md](docs/setup.md#import-from-bitly).
 - UTM templates and channels for each domain, with their own admin screen. The new-link form has three UTM modes (none, template, manual), "Save as template", and one more link for each chosen channel, with a list of every link it makes before the save. Channel links share one destination, fold under their main link in the links list, and have a "Channel links" card with their clicks in the link analytics.
@@ -54,7 +55,7 @@ CLCK is built in phases. Phases 1, 2, 3, and 4 of 5 are done. Built:
 
 - An MCP server for AI tools on your computer (`scripts/mcp.mjs`), for Claude Code, Claude Desktop, and other tools that start a local server. It calls the REST API of one domain with a token in a file that only you can read. Five read tools are always on. Making links, and changing the title, note, or tags of a link, each need their own switch. No tool deletes a link or changes where a link goes. Results are JSON only, with hidden characters escaped and long texts cut, and the script has a courtesy limit of calls. See [docs/setup.md](docs/setup.md#connect-an-ai-tool-mcp).
 
-- PDF reports: a report view of a link or of a domain, for a range of days, made for paper. Your browser's **Save as PDF** makes the file: CLCK has no PDF code, and nothing is sent anywhere for it. Each chart is followed by a table with its numbers. Checked in Chrome: the PDF has accessibility tags. See [docs/setup.md](docs/setup.md#save-a-report-as-a-pdf).
+- PDF reports: a report view of a link or of a domain, for a range of days, made for paper. Your browser's **Save as PDF** makes the file: CLCK has no PDF code, and nothing is sent anywhere for it. Each chart is followed by a table with its numbers. Checked in Chrome 158: the PDF has accessibility tags. Firefox 157 made a PDF without tags, and Safari and Edge were not checked. See [docs/setup.md](docs/setup.md#save-a-report-as-a-pdf).
 
 Not built yet: a read-only MySQL connection for the YOURLS import. See [docs/spec.md](docs/spec.md#16-phases).
 

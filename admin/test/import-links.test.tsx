@@ -202,6 +202,11 @@ describe("Import screen: CSV and Bitly", () => {
     // The new source step keeps the focus on its radio button.
     const csvRadio = (await screen.findByRole("radio", { name: /CSV file/ })) as HTMLInputElement;
     expect(csvRadio.checked).toBe(true);
+    // Its description is in its label only, so a screen reader reads it one time (Task 12).
+    expect(csvRadio.labels?.[0]?.textContent).toContain(
+      "A file with the columns slug and destination",
+    );
+    expect(csvRadio.hasAttribute("aria-describedby")).toBe(false);
     await waitFor(() => expect(document.activeElement).toBe(csvRadio));
     expect(screen.getByRole("heading", { level: 1, name: "Import links" })).toBeTruthy();
     checkKeyboardControls();

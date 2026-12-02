@@ -225,7 +225,7 @@ This command:
 2. Keeps your custom domains. `wrangler deploy` detaches every custom domain of the Worker that is not in `routes`. So when `CLOUDFLARE_API_TOKEN` is set, the deploy first adds the Worker's attached custom domains to `routes` and says what it added. Without the token, it skips this check.
 3. Builds the admin interface.
 4. Applies the database migrations to the remote D1 database.
-5. Deploys the Worker, and gives the new version a tag with the number of its last migration, for example `clck-schema-0017` (see [Roll back](#roll-back)).
+5. Deploys the Worker, and gives the new version a tag with the number of its last migration, for example `clck-schema-0018` (see [Roll back](#roll-back)).
 6. Attaches the domains in `routes` to the Worker. Cloudflare issues the TLS certificate automatically.
 
 The certificate can take a few minutes.
@@ -529,11 +529,11 @@ These changes need you to type the name first (or `--confirm <NAME>` without a t
 
 A rollback changes only the Worker: its code, its secrets, and its variables. The database and the Cron Triggers do not go back. So the older code runs on the newer database, and **it ignores every rule of a link that it does not know**. Nothing is deleted. The rules work again after the next `npm run deploy`.
 
-`npm run deploy` marks each version with the number of its last migration, as the version's tag (for example `clck-schema-0017`). `npm run cf -- rollback` reads the mark of the version that it goes back to, before anything changes. Without a version ID, that is the version before the current one, and the command names it.
+`npm run deploy` marks each version with the number of its last migration, as the version's tag (for example `clck-schema-0018`). `npm run cf -- rollback` reads the mark of the version that it goes back to, before anything changes. Without a version ID, that is the version before the current one, and the command names it.
 
 | The version | What it ignores | What you type |
 |---|---|---|
-| `clck-schema-0011` or later | Only what later updates added. A version before `clck-schema-0016` has no daily limit for wrong link passwords and no shared lock for the links of a group. A version before `clck-schema-0017` does not check link-in-bio URLs that were saved before you set the Safe Browsing key. | `rollback` |
+| `clck-schema-0011` or later | Only what later updates added. A version before `clck-schema-0016` has no daily limit for wrong link passwords and no shared lock for the links of a group. A version before `clck-schema-0017` does not check link-in-bio URLs that were saved before you set the Safe Browsing key. A version before `clck-schema-0018` has no Bitly or CSV import and no report views, and its YOURLS import ends an open Bitly or CSV import with its first batch, without a word: finish or stop such an import before you roll back. | `rollback` |
 | Before `clck-schema-0011`, or no mark | All link rules, see below. | `rollback`, then `turn off link rules` |
 
 A version from before the link rules (before `clck-schema-0011`), or a version without a mark, does all of this:
@@ -937,13 +937,13 @@ A report view is a page of the admin that shows one report as a document, made f
 
 The paper is the paper of your print settings (A4 or Letter), with 14 mm margins. The PDF has no sidebar and no buttons, and has black text on white. You do not need **Background graphics**: the bars of the chart print in their colors.
 
-The link report has the short link, its title, destination, and state, the range and the previous period, the time the report was made (UTC), and whether bot clicks are counted. Then it has the totals with the previous period, the clicks per day as a chart and as a table, the five breakdowns (referrer hosts, countries, devices, browsers, and operating systems: the 20 values with the most clicks, then the rest as Other), the rules and variants of the link, the channel links of its group, and the Fathom funnel when the domain has a Fathom site. It reads the same numbers as **Link analytics**, and no more.
+The link report has the short link, its title, destination, and state, the range and the previous period, the time the report was made (UTC), and whether bot clicks are counted. Then it has the totals with the previous period, the all-time clicks (the number of **Clicks, all time** in the links list, with the clicks from the YOURLS click log and the clicks from before an import named), the clicks per day as a chart and as a table, the five breakdowns (referrer hosts, countries, devices, browsers, and operating systems: the 20 values with the most clicks, then the rest as Other), the rules and variants of the link, the channel links of its group, and the Fathom funnel when the domain has a Fathom site. It reads the same numbers as **Link analytics**, and no more.
 
 The domain report has the domain, the range and the previous period, the time the report was made (UTC), and whether bot clicks are counted. Then it has the totals of every link of the domain with the previous period, the clicks per day as a chart and as a table, and the Fathom totals when the domain has a Fathom site. It reads the same numbers as the totals on **Links**. The owner's notes about the daily job are not part of it.
 
 A report view shows only what the screen shows, to the same people: the owner, and editors and viewers of the domain. The PDF has no IP address, no user agent, and no email address. It does have referrer hosts and campaign names. When you save it, the file leaves the admin and its sign-in, so keep it as safe as the admin.
 
-Checked with Google Chrome 158 on macOS: the PDF has accessibility tags. It has the language, the title, the headings, each table with its caption and header cells, and the chart as a figure with a text description. The chart is a vector drawing, and each of its numbers is also in the table after it. The header row of a long table is at the top of each page. Edge, Firefox, and Safari were not checked, and their PDF may have no tags. With a PDF that has no tags, use the CSV files, or the screen with a screen reader. CLCK does not claim PDF/UA.
+Checked with Google Chrome 158 on macOS: the PDF has accessibility tags. It has the language, the title, the headings, each table with its caption and header cells, and the chart as a figure with a text description. The chart is a vector drawing, and each of its numbers is also in the table after it. The header row of a long table is at the top of each page. Firefox 157 on macOS made a PDF without tags (no headings, tables, or title in the file), with the same pages and a vector chart. Safari and Edge were not checked, and their PDF may have no tags. With a PDF that has no tags, use the CSV files, or the screen with a screen reader. To check a PDF of your browser, see step 2 of [Checks after the update with Bitly and CSV import, PDF reports, and MCP](#checks-after-the-update-with-bitly-and-csv-import-pdf-reports-and-mcp). CLCK does not claim PDF/UA.
 
 ## Jump to (command palette)
 
@@ -1091,7 +1091,7 @@ CLCK has an MCP server for AI tools on your computer, such as Claude Code, Claud
 
 A hosted AI tool (claude.ai in a browser, ChatGPT) cannot start a script on your computer, so it cannot use this.
 
-You need Node.js 22.12 or later and this repository on your computer. The script needs no `npm install`: it uses Node.js and the folder `shared/mcp/` only. To use it from another folder, copy `scripts/mcp.mjs` and `shared/mcp/` with the same layout.
+You need Node.js 22.12 or later and this repository on your computer. The script needs no `npm install`: it uses Node.js and the folder `shared/mcp/` only. To use it from another folder, copy `scripts/mcp.mjs` and `shared/mcp/` with the same layout. The flag `--experimental-strip-types` in the commands below lets Node.js 22.12 to 22.17 load `shared/mcp/`. Later versions do this without it and accept the flag. On Node.js 22.12 to 22.17, Node.js writes a warning about type stripping to stderr. That is normal: an MCP server may write logs to stderr, and your AI tool shows them in its log.
 
 ### What the tools can do
 
@@ -1884,7 +1884,9 @@ A link that is made while the update runs can be missing from the order **Clicks
 
 The update to link rules and checks applies six migrations (`0011` to `0016`) before the deploy. They add columns to `links`, `clicks`, `domains`, and `write_usage`, and the tables `fathom_daily`, `bio_pages`, and `bio_items`. No row of `links` or `clicks` is rewritten: each new column has NULL or `0`, also on a link that the old Worker makes while the update runs. Three partial indexes read every link one time. The update also adds `LINK_HEALTH` (`on`) to `vars` in `wrangler.jsonc`. A missing value is `on`. A later update adds `0017`: one column on `bio_items`, with NULL on every row.
 
-**Each version has a mark.** `npm run deploy` gives each new version of the Worker a tag with the number of its last migration, for example `clck-schema-0017`. `npm run cf -- versions list` shows it. A rollback reads it: see [Roll back](#roll-back).
+The update to Bitly and CSV import, PDF reports, and the MCP script applies one migration, `0018_import_kind.sql`, before the deploy. It adds one column to `links` (`import_kind`) with NULL on every row, so no row of `links` is rewritten, also on a link that the old Worker makes while the update runs. It adds no variable, no secret, and no Cron Trigger, and `npm install` adds no package that the Worker or the admin uses. After it, read [Checks after the update with Bitly and CSV import, PDF reports, and MCP](#checks-after-the-update-with-bitly-and-csv-import-pdf-reports-and-mcp).
+
+**Each version has a mark.** `npm run deploy` gives each new version of the Worker a tag with the number of its last migration, for example `clck-schema-0018`. `npm run cf -- versions list` shows it. A rollback reads it: see [Roll back](#roll-back).
 
 If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically. Such a version has the mark only when the build runs `npm run deploy`.
 
@@ -1915,6 +1917,22 @@ Run these checks after the first deploy with link health, Safe Browsing, and Fat
 
    Each domain with a site must have `"code":"ok"` and a `day` of yesterday. `event_error` means that Fathom did not accept the conversion event grouped by campaign and source: the visits are stored, and the conversions are not. Then open link analytics of a link with a campaign, and compare **Fathom visits** of one day with the visits of that campaign in Fathom, with Fathom's time zone set to UTC. Report a code other than `ok`, or numbers that do not match, to the CLCK project.
 5. **The password form in Safari and Firefox.** Make a test link with a password. Open it in Safari and in Firefox, and type the password. Each browser must go on to the destination after "Password correct". Then delete the link.
+
+### Checks after the update with Bitly and CSV import, PDF reports, and MCP
+
+The project could not check these before the release: they need your files, your browsers, and your AI tool. Nothing in them writes to your database, except the test import of step 1, which you can remove.
+
+1. **A real Bitly export.** Before your first Bitly import, do the steps of [Check the Bitly columns first](#check-the-bitly-columns-first). Then run the dry run in the admin and read the counts: the rows of the file must be the links of your account, and **Short domains of the file** must list your branded domain. If the dry run says "This file is not a Bitly export", send the header line to the CLCK project.
+2. **The print dialog in Chrome.** Open a link in **Link analytics**, select **Export PDF**, then **Print or save as PDF**. In the dialog, choose **Save as PDF**, open **More settings**, and turn **Headers and footers** off and on to see the difference. Save the file as `report.pdf`, and check that it has accessibility tags:
+
+   ```sh
+   grep -c -a /StructTreeRoot report.pdf
+   ```
+
+   A number of 1 or more means that the PDF has tags. `0` means it has none. The project checked Chrome 158 with its PDF printer, without the dialog.
+3. **The PDF in your other browsers.** Do step 2 in each browser that you use, for example Safari, Edge, or Firefox 158 or later. The project checked Firefox 157: its PDF had no tags. Safari and Edge were not checked. A PDF without tags still has every number of a chart in a table, as text. Tell the CLCK project the browser, its version, and the number, so that this guide can name the browsers that make tags.
+4. **The MCP script in your AI tool.** Do the steps of [Connect an AI tool (MCP)](#connect-an-ai-tool-mcp) with a token that has `links:read` and `stats:read` only. In Claude Code, run `/mcp`: it must list the server `clck` with five tools. Then ask the tool to list your newest links. The project ran the script against `npm run dev` with its own test client and with the official MCP client in the tests, not in Claude Code or another AI tool, and did not try a client's secret store for `CLCK_API_TOKEN`.
+5. **Node.js 22.** The project ran the import commands and the MCP script with Node.js 26 only. If you use Node.js 22.12 to 22.17, run the check of [Check that it works](#check-that-it-works) once. It must print one JSON line on stdout. A warning about type stripping on stderr is normal.
 
 
 ## Run it on your computer

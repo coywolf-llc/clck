@@ -653,7 +653,7 @@ Task 9 ran the same three paths on the domain report view (`/admin/report`): eac
 
 So the feature ships with the claim of section 3, for Chrome only: the PDF has tags. Not run: the dialog itself with its clicks (a person must click it), and the other browsers (Task 12).
 
-Built without one item of section 3: "all-time clicks with the offset named". The answer of `GET …/links/:id/stats` has no all-time number and no offset, and link analytics does not show them. Q141 (approved) says a report view reads what the two stats routes return and adds no query, so the link report shows the totals of the range, as the screen does.
+Built without one item of section 3: "all-time clicks with the offset named". The answer of `GET …/links/:id/stats` has no all-time number and no offset, and link analytics does not show them. Q141 (approved) says a report view reads what the two stats routes return and adds no query, so the link report shows the totals of the range, as the screen does. Task 12 added it, as the lead's follow-up 4 allowed: `all_time` in the admin's link stats answer, from one read of the link's `link_totals` row and only the raw clicks that the report does not read itself (see the Phase 5 report).
 
 #### The read of MCP revision 2026-07-28 (Task 10)
 
@@ -841,3 +841,126 @@ Nothing was deployed, and nothing will be: no task waits for a result from a dep
 - **`TextDecoder` with `fatal: true` and `stream: true`** in the Web Worker of each browser and in Node.js 22.12: expected to work, checked in Task 2.
 - **The Phase 4 code.** It was read at `f06f105` and again at `851a62b`, before the admin task for the link-in-bio page and the final check, and without its report. Task 1 reads the merged code again.
 - **Sizes of the new admin code** (the import settings and the report views). The target of Task 12 is an estimate.
+
+## Phase 5 report
+
+Written at the end of Task 12, on 2026-12-02. Branch `phase-5`, 11 task commits, the merge of `phase-4` with its review fixes (`dc0f585`), two fix commits, and the commit of Task 12, on top of `7f2f0ee` (the approved plan).
+
+What was built:
+
+- Schema (Task 1): migration `0018_import_kind.sql`, one column `links.import_kind` (Q130). It was `0016` on the branch and became `0018` when `phase-4` added `0016` and `0017`. No released migration changed.
+- The importer core for more than one kind (Task 1): one fixed map from the kind of a run to the source and the import kind of its links, link-only runs (gate mode `links`) that never write the daily tables or the holder, one open run that writes for each domain in the gate of every write batch (Q131), tags, tombstones (5 rows each, measured), the three click-count values (Q132), `stopRun`, `finishLinksRun`, and the slug plan and the URL mapping taken out of the YOURLS importer. Task 1 also found and fixed a Phase 2 read bug: the YOURLS batch statements joined the batch JSON to `links` with a plain JOIN and read every link of the domain (about 500,000 rows for one statement at 5,000 links). It was back-ported to `phase-2` (`1f915c9`) and merged forward; `TOTALS_LINK` on this branch has the `CROSS JOIN` of that fix (follow-up 3, checked).
+- The strict CSV reader and the dates (Task 2, Q134), the generic CSV importer (Task 3, Q133), and the Bitly importer (Task 4, Q135, Q137).
+- The admin API for link-only runs, `stop`, the typed hostname of `reset`, and strict lists of keys (Task 5). The import screen with three sources (Task 6). `npm run import:csv` and `npm run import:stop` (Task 7, Q147).
+- The report views of a link and of a domain, for the browser's "Save as PDF" (Tasks 8 and 9, Q140 to Q142).
+- The MCP script: the protocol in both forms (Task 10, Q143, Q145, Q150) and the seven tools (Task 11, Q144, Q146).
+- Task 12: the two fix commits below, a small accessibility fix of the import screen, the manual check, the docs (`docs/spec.md` for Q148, `docs/setup.md`, `README.md`, `AGENTS.md`, and the deploy skill), and this report.
+
+Fix commits of Task 12 (the lead's follow-ups):
+
+| Commit | What it does |
+|---|---|
+| `5aece3a` | Follow-up 1. The import screen and the two report views are chunks of `/admin/assets/` that load the first time the screen opens (`lazyScreen()` in `admin/src/lazy.tsx`). Same origin, so the admin CSP does not change, and `scripts/check-build.mjs` finds the one worker file in the import chunk. A failed load shows an alert and is tried again on the next visit. |
+| `987c504` | Follow-up 4. `all_time` in `GET /admin/api/domains/:id/links/:id/stats` for a range of days (null for `range=24h`; the REST answer does not change): the clicks that CLCK counted, the YOURLS click log, the offset, and their total, which is "Clicks, all time" of the links list. One more statement (`linkAllTimeRow()`): the link's `link_totals` row by its key, and only the raw clicks after `rollup_day` that the report does not read itself. Link analytics has a "Clicks, all time" card, and the link report a table "All-time clicks without bots" in its Totals part. |
+
+The other follow-ups: 2 (spec section 12, three sources) and 6 and 7 (Node.js, the deploy tag) are docs, in the commit of Task 12. 3 was checked: the merge carried the `CROSS JOIN` of `1f915c9` into `TOTALS_LINK`. 5 (Firefox) is in the manual check below.
+
+Not built in Phase 5:
+
+- The Bitly API as a source (Q136), so Bitly tags are not imported. A hosted MCP endpoint with sign-in (Phase 6, by the owner's decision). A delete tool, a bulk tool, or a destination change in the MCP script (Q144). A report of all domains or of a campaign (Q141). PDF code in the admin or the Worker (Q140). The read-only MySQL connection of the YOURLS importer.
+- A split of the import worker by kind (see the measurements and open question 1).
+
+Test results:
+
+- 2,303 tests in 95 files (Phase 4 ended with 1,997 in 80 files; Task 11 and the merge of `phase-4` had 2,290 in 93). `npm run typecheck`, `npm run lint`, and `npm run build` pass.
+- `5aece3a` alone was checked in a clean copy of the commit: typecheck, lint, build, and 2,292 tests pass.
+
+Measurements:
+
+| The admin build (raw, gzip) | End of Phase 4 (`bad756f`) | Before Task 12 (`dc0f585`) | After Task 12 |
+|---|---|---|---|
+| Main script, loaded by every screen | 327.7 KB, 97.5 KB | 384.0 KB, 113.0 KB | 308.3 KB, 92.0 KB |
+| Import screen chunk (owner only, on demand) | in the main script | in the main script | 69.6 KB, 20.7 KB |
+| Link report and domain report chunks (on demand) | none | in the main script | 6.7 KB and 3.6 KB |
+| Import Web Worker (on demand, when an import starts) | 54.5 KB, 19.7 KB | 92.3 KB, 32.2 KB | 92.3 KB, 32.2 KB |
+| Styles | 28.9 KB | 30.7 KB | 30.7 KB |
+
+- The target "under 15 KB more of JavaScript" is met for what a screen loads: the main script is 19.4 KB smaller than at the end of Phase 4, because the YOURLS import code of Phase 2 moved into the import chunk too.
+- The target "the worker file under 80 KB" is not met: 92.3 KB. The worker holds the three importers, as the plan's rule of one worker file asks. What Phase 5 added to it (esbuild's metafile, minified): the CSV importer 8.7 KB, the CSV reader 6.7 KB, the Safe Browsing expression count of the dry-run estimate (`urlExpressions()` of `shared/safe-browsing.ts`) 5.2 KB, the link-only report 4.3 KB, the Bitly importer 6.2 KB, and the dates 2.2 KB. Most of it is the texts of the reports and the errors. No easy trim was found that keeps the behavior: open question 1.
+- A dry run of a CSV file of 200,000 rows (27.2 MB, 7 columns, 2 tags a row) in the browser pane's Chromium, from "Run the dry run" to the result: 2.36, 2.25, and 2.35 seconds (target: under 5 seconds).
+- `all_time`: the statement read 10 rows for a link with 900 raw clicks after `rollup_day` on a domain with 5,000 links, when the report reaches today (the default), and 912 rows when the range ended before the raw days (it then reads those 900 clicks, which the report does not). `test/worker/all-time.test.ts` holds both bounds.
+
+The PDF check (follow-up 5), on the built admin served by `npm run dev`, with the local test data of the manual check:
+
+| Browser | How | Result |
+|---|---|---|
+| Google Chrome 158.0.8127.89, macOS | Headless, DevTools `Page.printToPDF` | Tagged. Link report: 4 pages, `/Lang` `en`, `/Title` = the document title, 1 `H1`, 8 `H2`, 8 `Table` with 8 `Caption` (the all-time table is one), 77 `TH` all with `/Scope` (52 row, 25 column), 1 `Figure` with the chart's label as `/Alt`, no picture, no link. Domain report: 2 pages, 3 `H2`, 2 tables, 41 `TH` with `/Scope`, the `Figure` with `/Alt`. |
+| Mozilla Firefox 157.0 (the beta installed here, 157.0b5), macOS | Headless, WebDriver BiDi `browsingContext.print` (Firefox's own PDF output; the dialog was not clicked) | No tags: no `/StructTreeRoot`, no `/Lang`, no `/Title`. 4 and 2 pages with the same layout, the chart as vector drawing (no picture), the gray header cells (the call asks for backgrounds). Firefox 158, whose release notes speak of tags, is not installed here. |
+| Safari, Edge | Not run | Safari's WebDriver needs "Allow remote automation", a system setting that this task did not change. Edge is not installed. |
+
+So `docs/setup.md` still names Chrome only, and now says what Firefox 157 did.
+
+Manual check in `npm run dev` with `localhost` and `two.localhost` (Task 12). A new local D1 in the scratch folder (`.wrangler/state` pointed there for the check), migrations `0001` to `0018`, a local-only test owner and a session signed by the local `SESSION_SECRET`, test links and clicks whose destinations use `.example` names, `LINK_HEALTH=off`, and no Safe Browsing key or Fathom token. No request went to another host: no checks run ran, and imports make no request. After the check the dev server was stopped, the session cookie was expired in the browser pane, and the local database, the test tokens, and the cookie file were deleted.
+
+| Checked | Result |
+|---|---|
+| YOURLS import with `--local` (the fixture `basic.sql`, typed domain name) | 5 links and 21 click total rows. The domain holds the import. |
+| CSV import with `--local` into `two.localhost` | The dry run listed the reserved slug `ADMIN` (skipped), a row without an `http` destination, `abc` as a row without a click count, and `not a date` as a row without a date. 3 links, 28 rows, as estimated. |
+| Bitly import with `--local`, paused with `--max-rows`, then `npm run import:stop` | 153 rows on `two.localhost` and one on `bit.ly`: the first batch of 100 links was written, then "Today's limit is reached" with the command to run again. A CSV run of another file was then refused ("Another import of two.localhost is open … npm run import:stop -- --domain two.localhost --local"), and wrote nothing. `import:stop` with `two` and with an empty name: "The name did not match. Nothing changed." With the right name: stopped, `import_stopped` after `import_started` in the audit log. The same command again finished the run: 53 links new, 100 already imported. The `Deleted` row is a tombstone (`deleted_at` set, the source `csv-import`, the kind `bitly`); the custom back-half has the click count. |
+| CSV import in the admin on `localhost`, which holds the YOURLS import, with a small `D1_WRITE_BUDGET` | 250 links with 2 tags each, and one slug of a YOURLS link (`gh`, kept). With `D1_WRITE_BUDGET=6400` and `MAX_CLICKS_PER_DAY=1` the import could write 490 rows: "Start import" paused at once with the alert of the budget, and the screen showed "An import is not finished" with **Go on with it** and **Stop this import**. After a restart with the normal values: **Go on with it**, the same file, the dry run, **Resume the import**: 250 links, 500 tags, 2,761 rows, as estimated. The holder, the three daily tables, and the offsets of the YOURLS links were the same before and after. |
+| Bitly import in the admin, with `Deleted` rows and a case collision | `Bx1` and `bx1` on a domain that is not case-sensitive: the dry run blocked the start until each group had a pick, and after **Keep the first one of each group** it asked for a new dry run. Then 4 links: `/bx3` (Deleted at Bitly) gives `404` in both cases, `/fall` and `/bx1` redirect to the destination of the kept link, `/Bx2` redirects. |
+| `reset` of click counts in the admin | The same Bitly file with **Set the click counts to 0**: the dialog listed `fall: 120 → 0` and `bx2: 7 → 0`. A wrong name: "Type localhost exactly." With the name: the Bitly links went to 0, the CSV links and the YOURLS numbers did not change, and `import_offsets_reset` came before `import_started` in the audit log. |
+| The report views | Link report and domain report: one `h1`, an `h2` for each part, 8 and 2 tables with captions, no button or link in the document part, the title `CLCK report: localhost:8787/spring, 2026-11-03 to 2026-12-02`. The link report has the all-time table (109 counted by CLCK, 25 from before the import, 134 in all, as in the links list). The chunk `LinkReport-*.js` loaded from `/admin/assets/` with no CSP error. `/admin/report`, `/admin/links/1/report`, and `/admin/import` on `two.localhost`: `302` to the primary domain. The print preview: the PDFs above (the browser pane has no print dialog). |
+| Link analytics | The card "Clicks, all time": 134, "109 counted by CLCK, 25 from before the import". |
+| The MCP script against `http://localhost:8787` | With a token of `localhost` (`links:read`, `stats:read`) in a file of mode 600: `server/discover` (the three versions, `ttlMs` 300,000, `public`), five tools, `list_links`, `get_link_stats`, `get_domain_stats`, and a search; `update_link` without its switch was `-32602 Unknown tool`. A token of `two.localhost` against `localhost`: `isError`, `403 wrong_domain`. With both switches against `two.localhost`: seven tools, `update_link` with `destination` refused before a request, and `create_link` made `mcp-made` with a title that has U+202E, which was escaped on the wire. The token was in no byte of stdout or stderr. Claude Code itself was not used (it would change the owner's settings). |
+| Keyboard only | The source step: the radios are one Tab stop, the arrow keys change the source, and the focus stays on the radio when the settings of the new source appear. Then the file field and each setting in order. The report toolbar: **Back to link analytics**, **From (UTC)**, **To (UTC)**, **Include bots**, **Show this range**, **Print or save as PDF**, each with a visible outline. The reset dialog: typed name and Enter. |
+| Contrast (computed from the rendered colors) | No text under 4.5:1 on the link report, the domain report, link analytics, and the import screen with a Bitly dry run and its lists open. Lowest 5.60:1. No chart mark under 3:1. |
+| 375 px | No page wider than the screen: the import screen before and after a dry run with long URLs, both report views, and link analytics. The report toolbar wraps. |
+
+Found and fixed in the check: each source radio of the import screen had its description inside its label and again in `aria-describedby`, so a screen reader read the description two times. The radio now has the description in its label only (commit of Task 12).
+
+Not checked by hand: the print dialog itself (a person must click it), Safari, Edge, Firefox 158 or later, a screen reader, a real Bitly export, Node.js 22, the MCP script in Claude Code or another AI tool, and anything on Cloudflare's servers. They are owner checks in `docs/setup.md`.
+
+`npm run deploy` for an install with Phase 4 in production, read step by step:
+
+1. `check-config.mjs`: no change in Phase 5. It still checks the placeholder, `observability`, the compatibility flag, and both Cron Triggers.
+2. `sync-routes.mjs`: no change.
+3. `npm run build`: the main script and the three chunks of `/admin/assets/`, and the worker file of `/admin/workers/`.
+4. `db:migrate:remote`: `0018` only, one `ALTER TABLE links ADD COLUMN import_kind TEXT`. No row of `links` is rewritten (Phase 4 measured 1 row written for such a column at 5,200 links: the schema row). A failed migration stops the deploy.
+5. `deploy-worker.mjs`: `wrangler deploy --tag clck-schema-0018`, with both Cron Triggers as before.
+
+No new var, no new secret, no new Cron Trigger, and `wrangler.jsonc` does not change. `npm install` adds one dev package (`@modelcontextprotocol/client`, used by one test). Between steps 4 and 5 the Phase 4 Worker runs on the new schema: its `INSERT` statements name their columns, so a link that it makes has `import_kind` NULL, as every link that no CSV or Bitly import made. `docs/setup.md` ("Update", and the rollback table) and the deploy skill (step 8 of "Update") say so. A rollback to a Phase 4 version is allowed with `rollback` (`clck-schema-0017` is after `0011`); `docs/setup.md` now says that such a version has no Bitly or CSV import and that its YOURLS import ends an open Bitly or CSV run with its first batch.
+
+Decisions made during the build (lead, under the owner's standing instruction):
+
+1. Q130 C, Q131 A, Q132 A/D/F, Q135 (2) C, Q140 A, Q144 A, Q149 A, Q150 A/D: the lead's choices of the plan.
+2. Task 3: the Safe Browsing estimate uses the Free share of Phase 4's fix commit (40 hash prefixes a run, `CHECKS_SAFETY_HASHES_FREE`), not the 150 of the plan.
+3. Task 5: a start with the same fingerprint as an open run of another kind also gets `409 import_open` (a fingerprint is only the same file and settings of one kind).
+4. Task 6: `GET …/import/runs` has the YOURLS keyword numbers of the domain, so the dry run in the browser skips a slug that YOURLS gave out (Q54).
+5. Task 10: the token file is refused on Windows (the script cannot check who can read it). `2025-06-18` is served, because the official client runs it in the test. The owner's change for Phase 6: the protocol and the tools are in `shared/mcp/`, with no runtime API.
+6. Task 11: the escape of each stdout line also covers tag characters, the soft hyphen, and variation selectors, besides the plan's list.
+7. Task 12: the import screen and the report views load on demand; `all_time` in the admin answer only, and null for the last 24 hours (there the raw clicks of the last hours would be read two times); the source radios without the doubled description.
+
+Deviations from the plan:
+
+- Task 1: the matched-link update is two statements (the offset, then the date), not one with both `COALESCE` columns: with both columns in one `SET`, a change of the offset alone wrote 4 rows and was counted as 3. Every batch statement joins the batch JSON first (`CROSS JOIN`), so a batch reads the rows of its links only.
+- Task 8: the link report was built without "all-time clicks with the offset named" (no query was allowed). Task 12 added it with one read of `link_totals` (follow-up 4).
+- Task 10: the 13 changes of section 6, "The read of MCP revision 2026-07-28" (no null ID, `-32602` for a modern request without its `_meta`, `ping` legacy only, `node` and not `npm run mcp` as the client's command, and the others). The script imports `shared/mcp/*.ts`, so it is not one file; a copy needs `scripts/mcp.mjs` and `shared/mcp/` with the same layout (the docs say so).
+- Task 12: the worker file is 92.3 KB, over the target of 80 KB (open question 1). The 200,000-row dry run was measured in the browser pane's Chromium, not in Safari or Firefox. The PDF check used DevTools and WebDriver BiDi, not the dialog. The MCP script was run with a test client of its stdio, not from Claude Code.
+- Task 12 changed `docs/spec.md` for Q148: section 1 (the importers), 2 (the MCP script is not a plugin), 3 (import CLI, MCP, PDF reports), 6 (`links.import_kind`, `csv-import` for Bitly, the offset, and the values of `import_runs`), 11 (a new part "MCP script"), 12 (the import screen with three sources, the report views, "Clicks, all time" and "Export PDF"), 14 (`all_time` and PDF), 15 (rules for every importer, link-only runs, the CSV reader, the generic CSV, and Bitly), and 16 (Phase 5 built). Section 16 does not name Phase 6: the owner's decision puts that change in Phase 6. `AGENTS.md`: a rule for PDF reports.
+
+What needs the owner after a deploy (`docs/setup.md`, "Update", "Checks after the update with Bitly and CSV import, PDF reports, and MCP", with exact commands; none of them was done in this phase):
+
+1. **A real Bitly export**: the header line and the first bytes (never the file), then the dry run in the admin.
+2. **The print dialog in Chrome**, with "Headers and footers", and `grep -c -a /StructTreeRoot report.pdf` on the saved file.
+3. **The PDF in the owner's other browsers** (Safari, Edge, Firefox 158 or later), with the same command.
+4. **The MCP script in Claude Code** (or another AI tool), with a read-only token: `/mcp` lists five tools.
+5. **Node.js 22.12 to 22.17**, if the owner uses it: the `server/discover` line of "Check that it works".
+6. The checks of Phase 4 ("Checks after the first update with link checks") if they are not done yet, and the open questions of the Phase 4 report.
+
+Open questions:
+
+1. **The size of the import worker** (92.3 KB raw, 32.2 KB gzip; target 80 KB). It loads only when an import starts, for the owner, and it parses off the main thread. Options: keep it; split it into a YOURLS worker and a CSV/Bitly worker (two worker files: `scripts/check-build.mjs` and the worker route must allow both, against the plan's "one worker file"); or count Safe Browsing expressions with a simple upper bound instead of `urlExpressions()` (saves about 5 KB, and the estimate in days gets larger).
+2. **Tags in Firefox and Safari PDFs.** Firefox 157 wrote none. If Firefox 158 or Safari writes none, the docs keep naming Chrome only; the tables keep every number as text.
+3. **"Run the dry run" is off until a file is chosen** (from Phase 2, for every source). The owner's web rules prefer a button that stays on and says what is missing. Small, and not changed here.
+4. **Still not verified** (section 6, "Not verified"): a real Bitly export and its older two-column form, the dialog of each browser, Claude Code with the script and the `${CLCK_API_TOKEN}` form of a client, file modes on Windows (the script refuses a token file there), CPU time of a links batch with tags on Cloudflare, and production D1 row counts.
