@@ -235,9 +235,16 @@ describe("the MCP script in the source", () => {
       expect(source, file).not.toMatch(/["'`]PATCH["'`]/);
       expect(source, file).not.toMatch(/UPDATE_FIELDS\s*=|\bremoveLink\b/);
       expect((source.match(/\bchangeLink\s*\(/g) ?? []).length, file).toBeLessThanOrEqual(1);
+      // No request to another host, and none to the REST API: the tools call the services.
+      expect(source, file).not.toMatch(/\bfetch\s*\(|sendOutbound|\/api\/v1/);
       // Only the core of shared/mcp/, never the official packages.
       expect(source, file).not.toMatch(/@modelcontextprotocol\//);
     }
+    // The endpoint has its files, and updates a link in exactly one place (Task 11).
+    expect(endpoint.map((f) => f.split(/[\\/]/).pop()).sort()).toEqual(["http.ts", "tools.ts"]);
+    const all = endpoint.map((f) => code(readFileSync(f, "utf8"))).join("\n");
+    expect(all.match(/\bchangeLink\s*\(/g)).toHaveLength(1);
+    expect(all).not.toMatch(/\bremoveLink\b|\bcreateBulk\b/);
     // The core files that the endpoint needs are there.
     for (const name of ["api.ts", "check.ts", "http.ts", "protocol.ts", "text.ts", "tools.ts"]) {
       expect(coreFiles, name).toContain(join(CORE, name));
