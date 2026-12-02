@@ -13,6 +13,7 @@ import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, Field } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { TableWrap } from "../components/table";
 import type { DryRunDone, WriteRequest } from "../import/engine";
 import { ImportFailure, ImportSession } from "../import/worker-client";
 import { useApp } from "../state";
@@ -1237,7 +1238,7 @@ function DryRunResult(props: {
       {r.plugins.items.length > 0 ? (
         <section class="card stack" aria-labelledby="plugins-title">
           <h2 id="plugins-title">Active YOURLS plugins</h2>
-          <div class="table-wrap">
+          <TableWrap label="Active YOURLS plugins">
             <table>
               <thead>
                 <tr>
@@ -1260,7 +1261,7 @@ function DryRunResult(props: {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableWrap>
           <p class="muted small">
             {n(mapped.length)} of {count(r.plugins.items.length, "plugin", "plugins")}{" "}
             {mapped.length === 1 ? "has" : "have"} a match in CLCK.
@@ -1285,7 +1286,7 @@ function SampleTable(props: {
 }) {
   if (props.samples.length === 0) return null;
   return (
-    <div class="table-wrap">
+    <TableWrap label={props.title}>
       <table>
         <caption>{props.title}</caption>
         <thead>
@@ -1307,7 +1308,7 @@ function SampleTable(props: {
           ))}
         </tbody>
       </table>
-    </div>
+    </TableWrap>
   );
 }
 
@@ -1322,7 +1323,7 @@ function CollisionTable(props: {
   return (
     <div class="stack-sm">
       <h3>The keyword that keeps each slug</h3>
-      <div class="table-wrap">
+      <TableWrap label="The keyword that keeps each slug">
         <table>
           <thead>
             <tr>
@@ -1365,7 +1366,7 @@ function CollisionTable(props: {
             })}
           </tbody>
         </table>
-      </div>
+      </TableWrap>
       {rest > 0 ? (
         <p class="muted small">
           {rest === 1

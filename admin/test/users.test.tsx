@@ -80,6 +80,25 @@ describe("Users screen", () => {
     expect(within(row).getByRole("button", { name: "Remove user ed@example.com" })).toBeTruthy();
   });
 
+  it("makes each scrolling table a named region that the keyboard can focus (K3)", async () => {
+    mockApi(usersRoutes());
+    render(<App />);
+    for (const name of ["Users", "Open invites"]) {
+      // The page section can have the same name. The scroll box is the one with the class.
+      const region = await waitFor(() => {
+        const box = screen
+          .getAllByRole("region", { name })
+          .find((el) => el.classList.contains("table-wrap"));
+        if (!box) throw new Error(`no scroll box named ${name}`);
+        return box;
+      });
+      expect(region.getAttribute("tabindex")).toBe("0");
+      expect(within(region).getByRole("table")).toBeTruthy();
+      region.focus();
+      expect(document.activeElement).toBe(region);
+    }
+  });
+
   it("shows the invite link one time, with the copy button and the note, never in the list", async () => {
     const { calls } = mockApi(
       usersRoutes({
@@ -435,6 +454,57 @@ describe("accept an invite", () => {
     for (const c of calls) expect(c.path).not.toContain(TOKEN);
     // The options of the page load were used: one options request.
     expect(calls.filter((c) => c.path === "/auth/invite/options")).toHaveLength(1);
+  });
+
+  it("reads the token again when a second invite link is opened in the same tab (K2)", async () => {
+    const SECOND = "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210_-ZYXWV";
+    goTo(`/admin/invite#${TOKEN}`);
+    const { calls } = mockApi({
+      "POST /auth/invite/options": (body) => ({
+        body: {
+          email:
+            (body as { token: string }).token === TOKEN ? "one@example.com" : "two@example.com",
+          options: { challenge: (body as { token: string }).token },
+        },
+      }),
+      "POST /auth/invite/verify": () => ({
+        status: 201,
+        body: { user: { id: 8, email: "two@example.com", role: "viewer" }, recoveryCodes: ["c"] },
+      }),
+    });
+    render(<App />);
+    expect(await screen.findByText("one@example.com")).toBeTruthy();
+    fireEvent.input(screen.getByLabelText("Passkey name (optional)"), {
+      target: { value: "First" },
+    });
+
+    // The second link changes only the fragment, so the page does not load again.
+    location.hash = `#${SECOND}`;
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(await screen.findByText("two@example.com")).toBeTruthy();
+    expect(screen.queryByText("one@example.com")).toBeNull();
+    // The new token is out of the address bar too, and the form starts again.
+    expect(location.hash).toBe("");
+    expect(location.href).not.toContain(SECOND);
+    expect((screen.getByLabelText("Passkey name (optional)") as HTMLInputElement).value).toBe("");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add a passkey and make the account" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Save your recovery codes" }),
+    ).toBeTruthy();
+    // The second invite is accepted with its own token and its own options.
+    expect(create).toHaveBeenLastCalledWith({ publicKey: { challenge: SECOND } });
+    expect(calls.find((c) => c.path === "/auth/invite/verify")?.body).toMatchObject({
+      token: SECOND,
+    });
+
+    // A fragment that is not a token shows that the link does not work.
+    location.hash = "#nope";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "This invite link does not work" }),
+    ).toBeTruthy();
+    expect(location.hash).toBe("");
   });
 
   it("says that the link does not work for a 404", async () => {

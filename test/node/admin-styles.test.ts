@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 /** The custom properties of `:root` in tokens.css, with `var(--x)` replaced by its value. */
@@ -33,6 +33,39 @@ function contrast(a: string, b: string): number {
 }
 
 describe("admin styles", () => {
+  it("every scrolling table box is the focusable TableWrap, with a visible focus ring (K3)", () => {
+    // Only the component writes the class, so no screen can make a box without keyboard focus.
+    const files = readdirSync("admin/src", { recursive: true, encoding: "utf8" }).filter((f) =>
+      /\.tsx?$/.test(f),
+    );
+    const users = files.filter((f) =>
+      readFileSync(`admin/src/${f}`, "utf8").includes("table-wrap"),
+    );
+    expect(users).toEqual(["components/table.tsx"]);
+    const component = readFileSync("admin/src/components/table.tsx", "utf8");
+    // A section with a name has the role "region".
+    expect(component).toMatch(/<section\s+class="table-wrap"/);
+    expect(component).toContain("aria-label={props.label}");
+    expect(component).toContain("tabIndex={0}");
+    // Every use names its table.
+    let uses = 0;
+    for (const f of files) {
+      const text = readFileSync(`admin/src/${f}`, "utf8");
+      for (const tag of text.match(/<TableWrap\b[^>]*>/g) ?? []) {
+        uses += 1;
+        expect(tag, f).toMatch(/\blabel=/);
+      }
+    }
+    expect(uses).toBeGreaterThanOrEqual(13);
+    // The focus ring: the global outline, which the scroll box does not clip or remove.
+    const base = readFileSync("admin/src/styles/base.css", "utf8");
+    expect(base).toMatch(/:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--accent\)/);
+    const css = readFileSync("admin/src/styles/components.css", "utf8");
+    const rule = /\.table-wrap:focus-visible\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(rule).toContain("outline-offset: 2px");
+    expect(css).not.toMatch(/\.table-wrap[^{]*\{[^}]*outline:\s*(none|0)/);
+  });
+
   it("hides the skip link only while it does not have keyboard focus", () => {
     const css = readFileSync("admin/src/styles/components.css", "utf8");
     expect(css).toMatch(/\.skip-link:not\(:focus-visible\)\s*\{[^}]*clip-path/);

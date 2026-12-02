@@ -6,6 +6,7 @@ import { CopyButton } from "../components/copy";
 import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { TableWrap } from "../components/table";
 import { type DomainInfo, useApp } from "../state";
 
 /**
@@ -187,7 +188,7 @@ export function Users() {
         {users === null ? (
           <p class="muted">Loading…</p>
         ) : (
-          <div class="table-wrap">
+          <TableWrap label="Users">
             <table class="users-table">
               <thead>
                 <tr>
@@ -230,7 +231,7 @@ export function Users() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableWrap>
         )}
       </div>
 
@@ -275,7 +276,7 @@ export function Users() {
         {invites.length === 0 ? (
           <p class="muted">No open invites.</p>
         ) : (
-          <div class="table-wrap">
+          <TableWrap label="Open invites">
             <table class="users-table">
               <thead>
                 <tr>
@@ -308,7 +309,7 @@ export function Users() {
                 ))}
               </tbody>
             </table>
-          </div>
+          </TableWrap>
         )}
       </div>
 

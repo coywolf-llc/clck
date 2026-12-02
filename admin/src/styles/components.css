@@ -341,6 +341,11 @@
     border-radius: var(--radius-card);
     background: var(--surface);
   }
+  /* The box takes keyboard focus (TableWrap), so the arrow keys scroll it. The ring is the
+     global outline, drawn outside the border, where the scroller does not clip it. */
+  .table-wrap:focus-visible {
+    outline-offset: 2px;
+  }
   table {
     border-collapse: collapse;
     inline-size: 100%;

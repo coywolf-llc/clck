@@ -1,5 +1,6 @@
 import { useId, useState } from "preact/hooks";
 import { formatNumber } from "../reports";
+import { TableWrap } from "./table";
 
 /**
  * Charts as inline SVG, made by Preact (no chart package, plan section 5). Every chart has
@@ -216,7 +217,7 @@ export function BarChart(props: {
           {table ? "Hide the table" : "Show as table"}
         </button>
       </div>
-      <div id={tableId} class="table-wrap" hidden={!table}>
+      <TableWrap id={tableId} label={props.title} hidden={!table}>
         <table>
           <caption class="visually-hidden">{props.title}</caption>
           <thead>
@@ -250,7 +251,7 @@ export function BarChart(props: {
             ))}
           </tbody>
         </table>
-      </div>
+      </TableWrap>
     </div>
   );
 }

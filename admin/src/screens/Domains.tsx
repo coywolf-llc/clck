@@ -5,6 +5,7 @@ import { CopyButton } from "../components/copy";
 import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
+import { TableWrap } from "../components/table";
 import { shortBase } from "../links";
 import { type DomainInfo, useApp } from "../state";
 import { type CfZone, Command, type DomainCheckResult, DomainChecks } from "./Cloudflare";
@@ -59,7 +60,7 @@ export function Domains() {
       <PageHeading title="Domains and API" />
       <div class="card stack">
         <h2>Your domains</h2>
-        <div class="table-wrap">
+        <TableWrap label="Your domains">
           <table>
             <thead>
               <tr>
@@ -96,7 +97,7 @@ export function Domains() {
               ))}
             </tbody>
           </table>
-        </div>
+        </TableWrap>
         <p class="muted small">
           Members: the users with a role on the domain, you included. Manage them in{" "}
           <a href="/admin/users">Users</a>.
@@ -495,7 +496,7 @@ function Tokens(props: { domain: DomainInfo }) {
         </div>
       ) : null}
       {tokens.length > 0 ? (
-        <div class="table-wrap">
+        <TableWrap label="API tokens">
           <table>
             <thead>
               <tr>
@@ -530,7 +531,7 @@ function Tokens(props: { domain: DomainInfo }) {
               ))}
             </tbody>
           </table>
-        </div>
+        </TableWrap>
       ) : (
         <p class="muted">No tokens yet.</p>
       )}

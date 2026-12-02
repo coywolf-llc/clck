@@ -33,27 +33,52 @@ type View =
 /** Accept an invite (Q45): the invited person adds a passkey and saves the recovery codes. */
 export function Invite() {
   const { route } = useLocation();
-  // Runs one time, in the first render, before the effect below sends a request.
-  const [token] = useState(takeInviteToken);
+  // Runs in the first render, before the effect below sends a request.
+  const [token, setToken] = useState(takeInviteToken);
+  /** The token of the screen now. A late answer for an older token is dropped. */
+  const live = useRef(token);
   const [view, setView] = useState<View>(() => (token ? { kind: "loading" } : { kind: "invalid" }));
   const [problems, setProblems] = useState<Problem[]>([]);
   const [busy, setBusy] = useState(false);
   const [name, setName] = useState("");
   const options = useRef<{ options: Json; at: number } | null>(null);
 
-  const fetchOptions = async (): Promise<{ email: string; options: Json }> => {
+  const fetchOptions = async (): Promise<{ email: string; options: Json } | null> => {
     const res = await apiFetch<{ email: string; options: Json }>("/auth/invite/options", {
       body: { token },
     });
+    if (live.current !== token) return null;
     options.current = { options: res.options, at: Date.now() };
     return res;
   };
 
+  // A second invite link that is opened in the same tab changes only the fragment, so the
+  // page does not load again. Read the new token, remove it from the address bar, and start
+  // the screen again: nothing of the first invite stays (its token, options, or name).
+  useEffect(() => {
+    const onHashChange = () => {
+      if (!location.hash) return;
+      const next = takeInviteToken();
+      live.current = next;
+      options.current = null;
+      setToken(next);
+      setView(next ? { kind: "loading" } : { kind: "invalid" });
+      setProblems([]);
+      setBusy(false);
+      setName("");
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
   useEffect(() => {
     if (!token) return;
     fetchOptions()
-      .then((res) => setView({ kind: "ready", email: res.email }))
+      .then((res) => {
+        if (res) setView({ kind: "ready", email: res.email });
+      })
       .catch((error) => {
+        if (live.current !== token) return;
         if (error instanceof ApiError && error.status === 404) setView({ kind: "invalid" });
         else setProblems([{ field: null, message: errorMessage(error) }]);
       });
@@ -78,14 +103,19 @@ export function Invite() {
       const current =
         options.current && Date.now() - options.current.at < OPTIONS_MAX_AGE_MS
           ? options.current.options
-          : (await fetchOptions()).options;
+          : (await fetchOptions())?.options;
+      // Another invite link was opened meanwhile. That screen has its own state.
+      if (!current || live.current !== token) return;
       const response = await createPasskey(current);
+      if (live.current !== token) return;
       const result = await apiFetch<{ recoveryCodes: string[] }>("/auth/invite/verify", {
         body: { token, response, name: name.trim() },
       });
+      if (live.current !== token) return;
       options.current = null;
       setView({ kind: "done", codes: result.recoveryCodes });
     } catch (error) {
+      if (live.current !== token) return;
       if (error instanceof ApiError && error.status === 404) {
         setView({ kind: "invalid" });
       } else {
@@ -95,7 +125,7 @@ export function Invite() {
         setProblems([{ field: null, message: errorMessage(error) }]);
       }
     } finally {
-      setBusy(false);
+      if (live.current === token) setBusy(false);
     }
   };
 

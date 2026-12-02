@@ -5,6 +5,7 @@ import { Sparkline, type Stat, StatCards, sparklineLabel } from "../components/c
 import { CopyButton } from "../components/copy";
 import { ConfirmDialog } from "../components/dialog";
 import { PageHeading } from "../components/page";
+import { TableWrap } from "../components/table";
 import { type LinkItem, SOURCE_LABELS } from "../links";
 import {
   changeText,
@@ -254,7 +255,7 @@ export function Links() {
       ) : null}
 
       {items.length > 0 ? (
-        <div class="table-wrap">
+        <TableWrap label="Links">
           <table class={all ? undefined : "links-table"}>
             <caption class="visually-hidden">Links</caption>
             <thead>
@@ -336,7 +337,7 @@ export function Links() {
               ))}
             </tbody>
           </table>
-        </div>
+        </TableWrap>
       ) : null}
 
       {next ? (
