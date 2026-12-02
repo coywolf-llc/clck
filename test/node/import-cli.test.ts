@@ -448,6 +448,21 @@ describe("the dry run", () => {
     expect(again.text()).toContain("exists");
   });
 
+  it("prints the days of the Free plan only when the write budget has a limit", async () => {
+    const free = await runCli([...ARGS, "--dry-run"]);
+    expect(free.code).toBe(0);
+    expect(free.text()).toMatch(/At 75,000 rows a day \(the Free plan/);
+    // D1_WRITE_BUDGET=0 in the local wrangler.jsonc (Workers Paid plan): no days.
+    const paid = await runCli([...ARGS, "--dry-run"], {
+      configPath: configWith({ D1_WRITE_BUDGET: "0" }),
+    });
+    expect(paid.code).toBe(0);
+    expect(paid.text()).toMatch(/Rows that the import writes: about [\d,]+\. D1_WRITE_BUDGET is 0/);
+    expect(paid.text()).toContain("no daily limit");
+    expect(paid.text()).not.toContain("the Free plan");
+    expect(paid.text()).not.toContain("rows a day");
+  });
+
   it("refuses to write without a token, before it reads the dump", async () => {
     const res = await runCli(ARGS);
     expect(res.code).toBe(1);
@@ -659,6 +674,77 @@ describe("import through the D1 query API", () => {
     expect(res.code, res.text()).toBe(0);
     expect(res.text()).toContain("D1_WRITE_BUDGET is 0 (Workers Paid plan)");
     expect(await sums(d1.db, domainId)).toEqual({ days: 10, totals: 10, domain: 10 });
+  });
+
+  it("prints the limits and where they come from, before the typed name", async () => {
+    const configPath = configWith({ D1_WRITE_BUDGET: "80000", MAX_CLICKS_PER_DAY: "500" });
+    const res = await runCli(ARGS, {
+      token: TOKEN,
+      fetch: fakeD1Api(d1.db).fetch,
+      answers: [HOST],
+      configPath,
+    });
+    expect(res.code, res.text()).toBe(0);
+    const text = res.text();
+    const limits = text.indexOf(
+      "These limits come from wrangler.jsonc on this computer: D1_WRITE_BUDGET=80000, MAX_CLICKS_PER_DAY=500.",
+    );
+    expect(limits).toBeGreaterThan(-1);
+    expect(limits).toBeLessThan(text.indexOf(`[asked to type ${HOST}]`));
+    // The fake API has no Worker: the command says that it could not compare.
+    expect(text).toContain("The command could not read the vars of the deployed Worker");
+  });
+
+  it("compares the limits with the deployed Worker, and writes nothing when they differ", async () => {
+    const settingsPath = `/client/v4/accounts/${ACCOUNT}/workers/scripts/clck/settings`;
+    const withWorker = (vars: Record<string, string>) => {
+      const api = fakeD1Api(d1.db);
+      const seen: { method: string; auth: string | null }[] = [];
+      const fetch = async (input: string, init: RequestInit = {}) => {
+        if (new URL(input).pathname !== settingsPath) return api.fetch(input, init);
+        seen.push({
+          method: init.method ?? "GET",
+          auth: new Headers(init.headers).get("Authorization"),
+        });
+        return Response.json({
+          success: true,
+          errors: [],
+          messages: [],
+          result: {
+            bindings: [
+              { type: "d1", name: "DB", id: DATABASE },
+              { type: "secret_text", name: "SESSION_SECRET" },
+              ...Object.entries(vars).map(([name, text]) => ({ type: "plain_text", name, text })),
+            ],
+          },
+        });
+      };
+      return { api, fetch, seen };
+    };
+    // The local file has the Free plan defaults. The Worker runs with other numbers.
+    const other = withWorker({ D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0" });
+    const stopped = await runCli(ARGS, { token: TOKEN, fetch: other.fetch, answers: [HOST] });
+    expect(stopped.code, stopped.text()).toBe(1);
+    expect(stopped.text()).toContain(
+      "The deployed Worker has D1_WRITE_BUDGET=0, MAX_CLICKS_PER_DAY=0",
+    );
+    expect(stopped.text()).toContain("Nothing was written.");
+    expect(stopped.text()).not.toContain("[asked to type");
+    expect(writes(other.api.calls)).toEqual([]);
+    expect(await rows(d1.db, "SELECT * FROM import_runs")).toEqual([]);
+    // The read is one GET with the token in the header. It is not printed.
+    expect(other.seen).toEqual([{ method: "GET", auth: `Bearer ${TOKEN}` }]);
+    expect(stopped.text()).not.toContain(TOKEN);
+    // A dry run only warns.
+    const dry = await runCli([...ARGS, "--dry-run"], { token: TOKEN, fetch: other.fetch });
+    expect(dry.code, dry.text()).toBe(0);
+    expect(dry.text()).toContain("The deployed Worker has D1_WRITE_BUDGET=0, MAX_CLICKS_PER_DAY=0");
+
+    // The same numbers (a var that the Worker does not have is its default): the import runs.
+    const same = withWorker({ D1_WRITE_BUDGET: "90000" });
+    const done = await runCli(ARGS, { token: TOKEN, fetch: same.fetch, answers: [HOST] });
+    expect(done.code, done.text()).toBe(0);
+    expect(done.text()).toContain("The deployed Worker has the same limits.");
   });
 
   it("stops at a D1 error with a clear message, without the token, and goes on in the next run", async () => {

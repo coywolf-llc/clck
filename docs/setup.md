@@ -28,7 +28,7 @@ You make API tokens in the Cloudflare dashboard: **My Profile** > **API Tokens**
 
 | Permission | Use |
 |---|---|
-| Account > Workers Scripts > Edit | Deploy, secrets, versions, rollback, and custom domains |
+| Account > Workers Scripts > Edit | Deploy, secrets, versions, rollback, and custom domains. The command-line import reads the Worker's limit vars with it. |
 | Account > D1 > Edit | Make the database, apply migrations, and import from YOURLS on the command line |
 | Account > Account Settings > Read | Find the account |
 | Zone > Zone > Read | Find the zone of a domain |
@@ -651,6 +651,8 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
 
    The token needs **Account > D1 > Edit** (see [The setup token](#the-setup-token-stays-on-your-computer)). The command never stores or prints it. With the token in your shell, a dry run also reads the links that the domain already has. It only reads.
 
+   The command takes the limits of the day (`D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY`) from the `wrangler.jsonc` on your computer. It prints both numbers and says where they come from. With the token, it also reads the vars of the deployed Worker to compare them. It uses **Account > Workers Scripts > Edit** of the setup token for that, and it only reads. If the Worker runs with other numbers, the import writes nothing. Then run `npm run deploy`, or change the vars in `wrangler.jsonc`, so that both are the same. If the command cannot read the Worker, it says so and goes on with the numbers of the file.
+
 4. Run the same command without `--dry-run`:
 
    ```sh
@@ -658,7 +660,7 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
      --convert 36 --mysql-timezone America/Chicago
    ```
 
-   The command runs the dry run again and shows the domain, the links to create, the rows to write, and the rows that the write budget allows today. When the domain has the imported clicks of another import, it says that it removes them first. Type the domain name to go on. There is no `--yes`.
+   The command runs the dry run again and shows the domain, the links to create, the rows to write, the limits that it uses, and the rows that the write budget allows today. When the domain has the imported clicks of another import, it says that it removes them first. Type the domain name to go on. There is no `--yes`.
 
 5. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the command to run then. Run that command after that time. The import goes on where it stopped. You can also stop the command with Ctrl+C and run it again later. It never adds a link or a click twice.
 

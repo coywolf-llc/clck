@@ -13,6 +13,10 @@
 //   domain name. There is no --yes.
 // - `--local` writes to the local D1 database of `wrangler dev`, for a test. It never uses
 //   the remote database.
+// - The budget numbers (D1_WRITE_BUDGET, MAX_CLICKS_PER_DAY) come from the local wrangler.jsonc.
+//   The command prints them and says so before the typed name. With the token, it also reads
+//   the vars of the deployed Worker (one GET; the setup token's Workers Scripts permission
+//   covers it) and writes nothing when they differ.
 //
 // Node.js loads the TypeScript files of shared/ and src/ with type stripping (Q57):
 // `npm run import:yourls` runs `node --experimental-strip-types scripts/import-yourls.mjs`.
@@ -390,6 +394,7 @@ async function openDatabase(o, ctx) {
     db,
     close: async () => {},
     remote: true,
+    accountId,
     label: `the D1 database ${safe(database.name || database.id)} in Cloudflare`,
   };
 }
@@ -460,8 +465,12 @@ const BLOCKER_HELP = {
     "Pass --keep <keyword> for each group (or --keep-first), and --others skip or rename. Or make the domain case-sensitive in the admin while it has no links.",
 };
 
-/** The dry-run report on the terminal. Every text from the dump goes through `safe()`. */
-export function printReport(io, report) {
+/**
+ * The dry-run report on the terminal. Every text from the dump goes through `safe()`.
+ * `noDailyLimit`: D1_WRITE_BUDGET is 0 in the local wrangler.jsonc, so there are no days to
+ * count.
+ */
+export function printReport(io, report, { noDailyLimit = false } = {}) {
   const r = report;
   const c = r.counts;
   const p = (t = "") => io.print(t);
@@ -579,7 +588,9 @@ export function printReport(io, report) {
     );
   }
   p(
-    `Rows that the import writes: about ${n(r.writes.rows)}. At ${n(r.writes.rowsPerDay)} rows a day (the Free plan before the domain is live), that is ${n(r.writes.daysOnFreePlan)} day${r.writes.daysOnFreePlan === 1 ? "" : "s"}.`,
+    noDailyLimit
+      ? `Rows that the import writes: about ${n(r.writes.rows)}. D1_WRITE_BUDGET is 0 in wrangler.jsonc (Workers Paid plan), so the import has no daily limit.`
+      : `Rows that the import writes: about ${n(r.writes.rows)}. At ${n(r.writes.rowsPerDay)} rows a day (the Free plan before the domain is live), that is ${n(r.writes.daysOnFreePlan)} day${r.writes.daysOnFreePlan === 1 ? "" : "s"}.`,
   );
   list(io, "Problems in the dump", r.problems, (x) => `Line ${n(x.line)}: ${x.message}`);
   if (r.blockers.length > 0) {
@@ -723,6 +734,11 @@ export async function runImport(argv, deps) {
 
     // 1. The database (none for a dry run without a token: no API call at all).
     session = await openDatabase(o, { deps, config, token });
+    // The limits of the deployed Worker, to compare (null: not read, or --local).
+    const deployed = session?.remote
+      ? await readDeployedLimits(token, session.accountId, config, deps.fetch)
+      : null;
+    const source = { local: Boolean(session && !session.remote), deployed };
     const domain = session ? await readDomain(session.db, o.host) : null;
     const existing = session && domain ? await readExisting(session.db, domain.id) : undefined;
     const caseSensitive = domain?.caseSensitive ?? false;
@@ -774,7 +790,7 @@ export async function runImport(argv, deps) {
     io.print("");
     io.print(`Dry run for ${o.host}. It wrote nothing.`);
     io.print("");
-    printReport(io, report);
+    printReport(io, report, { noDailyLimit: limits.d1WriteBudget === 0 });
     if (o.report) {
       writeFileSync(o.report, dryRunCsv(report, dry.links), { flag: "wx", mode: 0o600 });
       io.print("");
@@ -804,7 +820,7 @@ export async function runImport(argv, deps) {
           `Without CLOUDFLARE_API_TOKEN, this dry run made no call to Cloudflare. It did not read ${o.host}: it assumed that the domain is not case-sensitive and has no links. The import reads both before it writes.`,
         );
       } else {
-        printBudget(io, limits, budget, o.maxRows, report.writes.rows, now());
+        printBudget(io, limits, budget, o.maxRows, report.writes.rows, now(), source);
       }
       io.print("This was a dry run. Nothing was written.");
       return 0;
@@ -841,7 +857,12 @@ export async function runImport(argv, deps) {
         `${o.host} holds the imported clicks of another import (another file, or other settings). They are removed first: every imported click number of ${o.host} becomes 0, also the YOURLS click count of each imported link. The links stay.`,
       );
     }
-    const left = printBudget(io, limits, budget, o.maxRows, report.writes.rows, now());
+    const left = printBudget(io, limits, budget, o.maxRows, report.writes.rows, now(), source);
+    if (deployed && !sameLimits(limits, deployed)) {
+      throw new Stop(
+        "Nothing was written. The import checks its limit with the numbers of wrangler.jsonc, so they must be the numbers of the Worker. Make them the same: run npm run deploy, or change the vars in wrangler.jsonc. Then run the command again.",
+      );
+    }
     if (left <= 0) {
       throw new Stop(
         `Today's limit is reached. Nothing was written. Run the same command again after ${new Date(nextMidnight(now())).toISOString()} (00:00 UTC):\n  ${againCommand(argv)}`,
@@ -1072,8 +1093,42 @@ async function ensureRollback(db) {
   }
 }
 
-/** Prints what the import can write today. Returns that number (Infinity for no limit). */
-function printBudget(io, limits, budget, maxRows, rows, at) {
+const sameLimits = (a, b) =>
+  a.d1WriteBudget === b.d1WriteBudget && a.maxClicksPerDay === b.maxClicksPerDay;
+
+/**
+ * The limit vars of the deployed Worker, or null when they cannot be read. One GET of the
+ * Worker's settings with the setup token (its documented permission Workers Scripts Edit
+ * covers the read). A var that the Worker does not have is its default, as in the Worker.
+ * It only reads, and any problem gives null: the caller then says that it could not compare.
+ */
+export async function readDeployedLimits(token, accountId, config, fetchImpl) {
+  const name = String(config.vars?.WORKER_NAME || config.name || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,63}$/.test(name) || !/^[0-9a-f]{32}$/i.test(String(accountId))) {
+    return null;
+  }
+  try {
+    const cf = createCf(token, { fetch: fetchImpl });
+    const { result } = await cf.get(`/accounts/${accountId}/workers/scripts/${name}/settings`);
+    if (!Array.isArray(result?.bindings)) return null;
+    const vars = {};
+    for (const b of result.bindings) {
+      if (b?.type === "plain_text" && typeof b.name === "string" && typeof b.text === "string") {
+        vars[b.name] = b.text;
+      }
+    }
+    const read = readConfig(vars);
+    return { d1WriteBudget: read.d1WriteBudget, maxClicksPerDay: read.maxClicksPerDay };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Prints what the import can write today, and where its limits come from. Returns the rows
+ * that it can write (Infinity for no limit).
+ */
+function printBudget(io, limits, budget, maxRows, rows, at, source) {
   const { state, usage, open } = budget;
   const today = formatDay(dayOf(at));
   let runMax = maxRows;
@@ -1103,6 +1158,22 @@ function printBudget(io, limits, budget, maxRows, rows, at) {
   } else {
     io.print(
       `Today (${today} UTC): the write budget is ${n(limits.d1WriteBudget)} rows. Clicks, imports, and the daily job used ${n(used)}.`,
+    );
+  }
+  io.print(
+    `These limits come from wrangler.jsonc on this computer: D1_WRITE_BUDGET=${limits.d1WriteBudget}, MAX_CLICKS_PER_DAY=${limits.maxClicksPerDay}.`,
+  );
+  if (source.local) {
+    io.print("With --local, they are not compared with a deployed Worker.");
+  } else if (!source.deployed) {
+    io.warn(
+      "The command could not read the vars of the deployed Worker, so it cannot compare them. If the Worker runs with other numbers, the import uses the wrong limit. If you changed wrangler.jsonc, run npm run deploy first.",
+    );
+  } else if (sameLimits(limits, source.deployed)) {
+    io.print("The deployed Worker has the same limits.");
+  } else {
+    io.warn(
+      `The deployed Worker has D1_WRITE_BUDGET=${source.deployed.d1WriteBudget}, MAX_CLICKS_PER_DAY=${source.deployed.maxClicksPerDay}. wrangler.jsonc on this computer has other numbers.`,
     );
   }
   if (runMax > 0) io.print(`This import writes at most ${n(runMax)} rows a day.`);
