@@ -29,12 +29,27 @@ export const ADMIN_CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
-/** Server-made pages (404): no script at all, inline styles only. */
+/**
+ * Server-made pages (404, the preview page of a link, "Password correct"): no script at all,
+ * inline styles only, nothing from another host.
+ */
 export const PAGE_CSP = [
   "default-src 'none'",
   "style-src 'unsafe-inline'",
   "base-uri 'none'",
   "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+/**
+ * The password form of a link (docs/plan-phase-4.md, "Link password", Q105): `PAGE_CSP`, and
+ * the form may post to this origin only. The form has no `action`, so it posts to its own URL.
+ */
+export const FORM_CSP = [
+  "default-src 'none'",
+  "style-src 'unsafe-inline'",
+  "form-action 'self'",
+  "base-uri 'none'",
   "frame-ancestors 'none'",
 ].join("; ");
 
@@ -60,12 +75,17 @@ export function adminHeaders(): Headers {
   });
 }
 
-export function pageHeaders(): Headers {
+/**
+ * Headers of a server-made page: `PAGE_CSP` (or `FORM_CSP` for the password form),
+ * `no-store`, and `X-Robots-Tag: noindex`, with the common headers. No cookie.
+ */
+export function pageHeaders(csp: string = PAGE_CSP): Headers {
   return new Headers({
     ...COMMON,
     "Content-Type": "text/html; charset=utf-8",
-    "Content-Security-Policy": PAGE_CSP,
+    "Content-Security-Policy": csp,
     "Cache-Control": "no-store",
+    "X-Robots-Tag": "noindex",
   });
 }
 

@@ -12,6 +12,7 @@ import { findDomainById } from "../../src/db/domains";
 import { countClickStatement } from "../../src/db/links";
 import type { DomainRow } from "../../src/db/types";
 import type { AppEnv } from "../../src/env";
+import { PAGE_CSP } from "../../src/http/security-headers";
 import { createLinks } from "../../src/links/create-many";
 import { changeLink } from "../../src/links/service";
 import { PATH_DESTINATION } from "../fixtures/path-rest";
@@ -812,6 +813,185 @@ describe("link rules on the redirect path (Phase 4, Task 3)", () => {
       recorder: isolate(fixedSource({ now: NOW })),
     });
     expect(root.headers.get("Location")).toBe("/");
+  });
+});
+
+describe("the preview page (Phase 4, Task 4, Q106)", () => {
+  let thirdId: number;
+
+  beforeEach(async () => {
+    await resetDb();
+    await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    domainId = await seedDomain({ hostname: "two.example.net" });
+    thirdId = await seedDomain({ hostname: "three.example.net", not_found_mode: "redirect_root" });
+  });
+
+  afterEach(async () => {
+    expect(await orphanRows()).toEqual([]);
+  });
+
+  const open = (path: string, o: { method?: string; host?: string; env?: object } = {}) =>
+    openLink(`${o.host ?? HOST}${path}`, {
+      method: o.method ?? "GET",
+      headers: PERSON,
+      env: o.env ?? {},
+      recorder: isolate(fixedSource({ now: NOW })),
+    });
+
+  /** The text of the `.url` paragraph and the `href` of the one link, both unescaped. */
+  function shown(html: string): { text: string; href: string; links: number } {
+    const decode = (t: string) =>
+      t
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&amp;/g, "&");
+    const text = /<p class="url" translate="no">([^<]*)<\/p>/.exec(html)?.[1] ?? "";
+    const href = /<a class="button" href="([^"]*)">Continue<\/a>/.exec(html)?.[1] ?? "";
+    return { text: decode(text), href: decode(href), links: html.split("<a ").length - 1 };
+  }
+
+  it("shows the final URL with its UTM values as text and in one link, for preview on", async () => {
+    await seedLink(domainId, "look", PATH_DESTINATION, {
+      preview: 1,
+      path_passthrough: 1,
+      utm_source: "news",
+      utm_campaign: "launch",
+    });
+    const res = await open("/look/clck/issues?x=1");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Location")).toBeNull();
+    expect(res.headers.get("Content-Security-Policy")).toBe(PAGE_CSP);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(res.headers.get("X-Robots-Tag")).toBe("noindex");
+    expect(res.headers.get("Referrer-Policy")).toBe("strict-origin-when-cross-origin");
+    expect(res.headers.get("Set-Cookie")).toBeNull();
+    const html = await res.text();
+    const final = `${PATH_DESTINATION}/clck/issues?x=1&utm_source=news&utm_campaign=launch`;
+    expect(html).toContain("This short link goes to");
+    expect(html).toContain(`<strong>${new URL(PATH_DESTINATION).host}</strong>`);
+    expect(shown(html)).toEqual({ text: final, href: final, links: 1 });
+    expect(html).not.toMatch(/<script|<img|<link |https:\/\/fonts/i);
+    // The click is counted when the page is shown.
+    expect(await storedClicks()).toHaveLength(1);
+  });
+
+  it("escapes the destination", async () => {
+    const tricky = "https://example.com/a?q=\"><script>alert(1)</script>&r='1'";
+    await seedLink(domainId, "tricky", tricky, { preview: 1, query_mode: "drop" });
+    const html = await (await open("/tricky")).text();
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain('q="');
+    expect(html).toContain("&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;&amp;r=&#39;1&#39;");
+    expect(shown(html)).toEqual({ text: tricky, href: tricky, links: 1 });
+    // With UTM values, the URL parser encodes the quote and the brackets of the path.
+    await seedLink(domainId, "tricky2", 'https://example.com/"<b>&', {
+      preview: 1,
+      utm_source: "a&b",
+    });
+    const second = shown(await (await open("/tricky2")).text());
+    expect(second.text).toBe("https://example.com/%22%3Cb%3E&?utm_source=a%26b");
+    expect(second.href).toBe(second.text);
+  });
+
+  it("is shown for /slug~ of a link without preview, also with a rest of the path", async () => {
+    await seedLink(domainId, "plain", "https://example.com/plain", { utm_source: "x" });
+    await seedLink(domainId, "gh", PATH_DESTINATION, { path_passthrough: 1 });
+    const res = await open("/plain~");
+    expect(res.status).toBe(200);
+    expect(shown(await res.text()).href).toBe("https://example.com/plain?utm_source=x");
+    expect(shown(await (await open("/gh~/clck/issues")).text()).href).toBe(
+      `${PATH_DESTINATION}/clck/issues`,
+    );
+    // An encoded ~ is the same, and the link itself still redirects.
+    expect((await open("/plain%7E")).status).toBe(200);
+    expect((await open("/plain")).status).toBe(301);
+    // A rest that path passthrough refuses gets the not-found behavior, page or not.
+    expect((await open("/gh~//evil.example")).status).toBe(404);
+    expect(await storedClicks()).toHaveLength(4);
+  });
+
+  it("gives the not-found behavior to /slug~ of a slug that does not exist, and to ~~", async () => {
+    await seedLink(domainId, "plain", "https://example.com/plain");
+    await seedLink(thirdId, "plain", "https://example.com/plain");
+    for (const path of ["/nothing~", "/plain~~", "/~", "/plain~x"]) {
+      const res = await open(path);
+      expect(res.status, path).toBe(404);
+      expect(await res.text()).toContain("Link not found");
+      const root = await open(path, { host: "https://three.example.net" });
+      expect(root.status, path).toBe(302);
+      expect(root.headers.get("Location")).toBe("/");
+    }
+    expect(await storedClicks()).toEqual([]);
+  });
+
+  it("gives HEAD the page headers and records no click", async () => {
+    await seedLink(domainId, "look", "https://example.com/look", { preview: 1 });
+    const res = await open("/look", { method: "HEAD" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Security-Policy")).toBe(PAGE_CSP);
+    expect(await storedClicks()).toEqual([]);
+  });
+
+  it("keeps the rules of a limited link: counted on view, not found for HEAD and bots", async () => {
+    const id = await seedLink(domainId, "lim", "https://example.com/lim", {
+      preview: 1,
+      max_clicks: 2,
+    });
+    expect((await open("/lim")).status).toBe(200);
+    expect(await counted(id)).toBe(1);
+    expect((await open("/lim", { method: "HEAD" })).status).toBe(404);
+    const bot = await openLink(`${HOST}/lim~`, {
+      headers: BOT,
+      recorder: isolate(fixedSource({ now: NOW })),
+    });
+    expect(bot.status).toBe(404);
+    expect((await open("/lim~")).status).toBe(200);
+    expect((await open("/lim")).status).toBe(404);
+    expect(await counted(id)).toBe(2);
+  });
+
+  it("needs one query, and the response does not wait for the click write (spec section 17)", async () => {
+    await seedLink(domainId, "look", "https://example.com/look", { preview: 1 });
+    const meter = readMeter();
+    expect((await open("/look", { env: { DB: meter.db } })).status).toBe(200);
+    expect(meter.log[0]?.sql).toMatch(/^SELECT d\.id AS d_id/);
+    expect(meter.log[0]?.rowsRead).toBe(2);
+    for (const l of meter.log.slice(1)) expect(l.sql).toMatch(/clicks|salts|write_usage/);
+
+    let openGate = () => {};
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    let waiting = 0;
+    const wait = async () => {
+      waiting += 1;
+      await gate;
+    };
+    const db = wrapDb(env.DB, {
+      beforeRun: (_sql, index) => (index === 0 ? undefined : wait()),
+      beforeBatch: wait,
+    });
+    const ctx = createExecutionContext();
+    const referrer = "https://gate.example/preview";
+    const pending = handleRequest(
+      new Request(`${HOST}/look~`, { headers: { ...PERSON, Referer: referrer } }),
+      { ...env, DB: db } as AppEnv,
+      ctx,
+      isolate(fixedSource({ now: NOW })),
+    );
+    try {
+      const first = await Promise.race([pending, sleep(1000).then(() => "no response")]);
+      expect(first).toBeInstanceOf(Response);
+      expect((first as Response).status).toBe(200);
+      expect(waiting).toBeGreaterThan(0);
+      expect(await clicksWithReferrer(referrer)).toBe(0);
+    } finally {
+      openGate();
+    }
+    await waitOnExecutionContext(ctx);
+    expect(await clicksWithReferrer(referrer)).toBe(1);
   });
 });
 

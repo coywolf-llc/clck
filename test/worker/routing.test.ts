@@ -258,8 +258,33 @@ describe("routing", () => {
       expect(res.headers.get("Location")).toBe("/");
     });
 
-    it("refuses methods other than GET and HEAD on link paths", async () => {
-      expect((await get(`${OTHER}/abc`, { method: "POST" })).status).toBe(405);
+    it("refuses methods other than GET, HEAD, and POST on link paths", async () => {
+      const { domainId } = await domainIds();
+      await seedLink(domainId, "abc", "https://example.com/abc");
+      for (const method of ["PUT", "DELETE", "PATCH"]) {
+        const res = await get(`${OTHER}/abc`, { method });
+        expect(res.status, method).toBe(405);
+        expect(res.headers.get("Allow")).toBe("GET, HEAD");
+      }
+      // POST is the password form (Phase 4): a link without a password gets 405 as before, and
+      // a path that is not a link gets the not-found behavior of the domain.
+      const post = await get(`${OTHER}/abc`, {
+        method: "POST",
+        headers: { Origin: OTHER, "Content-Type": "application/x-www-form-urlencoded" },
+        body: "password=a-long-password",
+      });
+      expect(post.status).toBe(405);
+      expect(post.headers.get("Allow")).toBe("GET, HEAD");
+      expect((await get(`${OTHER}/nothing-here`, { method: "POST" })).status).toBe(404);
+      expect((await get("https://unknown.example.org/abc", { method: "POST" })).status).toBe(404);
+    });
+
+    it("never looks up /login~ and /admin~ as links (Phase 4)", async () => {
+      for (const path of ["/login~", "/admin~", "/LOGIN~", "/api~", "/_health~"]) {
+        const res = await get(`${OTHER}${path}`);
+        expect(res.status, path).toBe(404);
+        expect(await res.text()).toContain("Link not found");
+      }
     });
   });
 

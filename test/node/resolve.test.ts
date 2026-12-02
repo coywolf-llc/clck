@@ -11,13 +11,14 @@ import {
   type DayUsage,
   RULE_CLICK_WEIGHT,
 } from "../../src/budget";
-import { type ResolveInput, type ResolveLink, resolve } from "../../src/links/resolve";
+import { type ResolveInput, type ResolveLink, resolve, resolvePost } from "../../src/links/resolve";
 import { PATH_DESTINATION, PATH_REST_CASES } from "../fixtures/path-rest";
 
 /**
- * The rules of the redirect in Node.js (docs/plan-phase-4.md, Task 3): expiry, click limit,
- * the fail-closed rule of a limited link (Q127), and path passthrough (Q107). The router
- * tests are in test/worker/redirect.test.ts.
+ * The rules of the redirect in Node.js (docs/plan-phase-4.md, Tasks 3 and 4): expiry, click
+ * limit, the fail-closed rule of a limited link (Q127), path passthrough (Q107), the password
+ * form (Q103), and the preview page (Q106). The router tests are in
+ * test/worker/redirect.test.ts and test/worker/link-password.test.ts.
  */
 
 const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
@@ -57,6 +58,8 @@ function input(extra: Partial<ResolveInput> = {}): ResolveInput {
     limits: FREE,
     usage: null,
     isBot: () => false,
+    granted: false,
+    tilde: false,
     ...extra,
   };
 }
@@ -172,11 +175,95 @@ describe("resolve: a limited link fails closed (Q100, Q127)", () => {
   });
 });
 
-describe("resolve: a link with a password", () => {
-  it("fails closed until the password form of Task 4", () => {
-    expect(resolve(link({ password_hash: "pbkdf2-sha256$x" }), input())).toEqual({
+describe("resolve: a link with a password (Q103)", () => {
+  const locked = link({ password_hash: "pbkdf2-sha256$x" });
+
+  it("gives the form to GET and HEAD without a grant, also to a bot", () => {
+    expect(resolve(locked, input())).toEqual({ kind: "password" });
+    expect(resolve(locked, input({ method: "HEAD" }))).toEqual({ kind: "password" });
+    expect(resolve(locked, input({ isBot: () => true }))).toEqual({ kind: "password" });
+  });
+
+  it("redirects with a grant", () => {
+    expect(resolve(locked, input({ granted: true }))).toEqual({
+      kind: "redirect",
+      location: PATH_DESTINATION,
+      status: 301,
+      limited: false,
+    });
+  });
+
+  it("checks expiry and the click limit before the form", () => {
+    expect(resolve(link({ ...locked, expires_at: NOW }), input())).toEqual({
       kind: "not_found",
-      reason: "password",
+      reason: "expired",
+    });
+    const limitedLocked = link({ ...locked, max_clicks: 5 });
+    expect(resolve(limitedLocked, input({ method: "HEAD" }))).toMatchObject({ reason: "head" });
+    expect(resolve(limitedLocked, input())).toEqual({ kind: "password" });
+  });
+
+  it("shows the form first, then the preview page", () => {
+    const both = link({ ...locked, preview: 1 });
+    expect(resolve(both, input())).toEqual({ kind: "password" });
+    expect(resolve(both, input({ granted: true }))).toMatchObject({ kind: "preview" });
+  });
+});
+
+describe("resolve: the preview page (Q106)", () => {
+  it("shows the final URL for a link with preview on, and for the ~ suffix", () => {
+    const utm = normalizeUtm({ source: "news" });
+    const expected = {
+      kind: "preview",
+      location: `${PATH_DESTINATION}/a?x=1&utm_source=news`,
+      limited: false,
+    };
+    const on = link({ preview: 1, utm, path_passthrough: 1 });
+    expect(resolve(on, input({ rest: "a", search: "?x=1" }))).toEqual(expected);
+    const off = link({ utm, path_passthrough: 1 });
+    expect(resolve(off, input({ rest: "a", search: "?x=1", tilde: true }))).toEqual(expected);
+    expect(resolve(off, input({ rest: "a", search: "?x=1" })).kind).toBe("redirect");
+  });
+
+  it("keeps the rules of a limited link", () => {
+    const limited = link({ preview: 1, max_clicks: 3 });
+    expect(resolve(limited, input())).toMatchObject({ kind: "preview", limited: true });
+    expect(resolve(limited, input({ method: "HEAD" }))).toMatchObject({ reason: "head" });
+    expect(resolve(limited, input({ isBot: () => true }))).toMatchObject({ reason: "bot" });
+    expect(resolve(link({ preview: 1, deleted_at: 1 }), input())).toMatchObject({
+      reason: "deleted",
+    });
+  });
+});
+
+describe("resolvePost: the password form", () => {
+  const post = (l: ResolveLink, extra: Partial<ResolveInput> = {}) =>
+    resolvePost(l, { now: NOW, rest: "", search: "", limits: FREE, usage: null, ...extra });
+  const locked = link({ password_hash: "pbkdf2-sha256$x" });
+
+  it("checks a link with a password", () => {
+    expect(post(locked)).toEqual({ kind: "check" });
+  });
+
+  it("gives 405 to a link without a password", () => {
+    expect(post(link())).toEqual({ kind: "no_password" });
+  });
+
+  it("gives the not-found behavior to a link that does not redirect, before the check", () => {
+    expect(post(link({ ...locked, deleted_at: 1 }))).toMatchObject({ reason: "deleted" });
+    expect(post(link({ ...locked, expires_at: NOW }))).toMatchObject({ reason: "expired" });
+    expect(post(link({ ...locked, max_clicks: 2, counted_clicks: 2 }))).toMatchObject({
+      reason: "limit_reached",
+    });
+    const stopped = usage(FREE.maxClicks);
+    expect(post(link({ ...locked, max_clicks: 2 }), { usage: stopped })).toMatchObject({
+      reason: "clicks_stopped",
+    });
+    // An expired link without a password is not found, not 405.
+    expect(post(link({ expires_at: NOW }))).toMatchObject({ reason: "expired" });
+    // A rest of the path that the GET refuses.
+    expect(post(link({ ...locked, path_passthrough: 1 }), { rest: "a%2fb" })).toMatchObject({
+      reason: "path",
     });
   });
 });

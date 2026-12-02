@@ -17,12 +17,14 @@ import {
 import { channelLinkCounts, groupLinks } from "../../db/groups";
 import {
   type ChannelListMode,
+  clearPasswordLock,
+  findLinkById,
   jumpLinks,
   listAllDomainLinks,
   tagsForLinks,
   utmValues,
 } from "../../db/links";
-import type { DomainRow } from "../../db/types";
+import type { DomainRow, LinkRow } from "../../db/types";
 import { memberCounts } from "../../db/user-domains";
 import type { AppEnv } from "../../env";
 import { domainBaseUrl } from "../../http/context";
@@ -61,6 +63,25 @@ import {
 const LIST_STATS_MAX = 50;
 
 const CHANNEL_LIST_MODES: readonly ChannelListMode[] = ["fold", "only", "all"];
+
+/**
+ * The lock of a link password for the admin (docs/plan-phase-4.md, Q103): `locked_until`
+ * while the form of the link is locked, and `fails`, the wrong passwords in a row. Null for a
+ * link without a password. Only in the admin answers: the REST API and webhooks have
+ * `has_password` only, and no answer has the password or its hash.
+ */
+export function passwordLockView(
+  row: Pick<LinkRow, "password_hash" | "password_fails" | "password_locked_until">,
+  now: number = Date.now(),
+): { locked_until: string | null; fails: number } | null {
+  if (row.password_hash === null) return null;
+  const until = row.password_locked_until;
+  if (until !== null && until > now) {
+    return { locked_until: new Date(until).toISOString(), fails: row.password_fails };
+  }
+  // A lock that has ended starts the count again at the next check.
+  return { locked_until: null, fails: until === null ? row.password_fails : 0 };
+}
 
 /**
  * The admin answer of a request that made links: `link` (the main link), `links` (all, the
@@ -416,7 +437,8 @@ export function manageRoutes(app: AdminApp): void {
     if (!found) return jsonError(404, "not_found", "There is no such link on this domain.");
     const b = base(c, domain);
     const link = toView(found.link, found.tags, b);
-    if (found.link.group_id === null) return json({ link, group: null });
+    const lock = passwordLockView(found.link);
+    if (found.link.group_id === null) return json({ link, group: null, password_lock: lock });
     const rows = await groupLinks(c.env.DB, domain.id, found.link.group_id);
     const tags = await tagsForLinks(
       c.env.DB,
@@ -429,6 +451,7 @@ export function manageRoutes(app: AdminApp): void {
         id: found.link.group_id,
         links: rows.map((r) => toView(r, tags.get(r.id) ?? [], b)),
       },
+      password_lock: lock,
     });
   });
 
@@ -444,6 +467,33 @@ export function manageRoutes(app: AdminApp): void {
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, changed.outbox);
     return json({ link: toView(changed.link, changed.tags, base(c, domain)) });
+  });
+
+  // "Unlock now" (Q103): clears the lock of a link password, its count of wrong passwords, and
+  // its reservations. The `link_lock_cleared` audit row is written first, in the same batch.
+  // 409 for a link without a password.
+  app.post("/domains/:domainId/links/:id/unlock", requireDomainRole("editor"), async (c) => {
+    const domain = c.get("domain");
+    const id = Number(c.req.param("id"));
+    const before = Number.isSafeInteger(id) ? await findLinkById(c.env.DB, domain.id, id) : null;
+    if (!before) return jsonError(404, "not_found", "There is no such link on this domain.");
+    if (before.password_hash === null) {
+      return jsonError(409, "no_password", "This link has no password.");
+    }
+    const now = Date.now();
+    const audit = {
+      type: "link_lock_cleared",
+      userId: c.get("session").user_id,
+      ua: c.get("ua"),
+      hostname: domain.hostname,
+    } as const;
+    const row = await clearPasswordLock(c.env.DB, domain.id, id, audit, now);
+    if (!row) return jsonError(404, "not_found", "There is no such link on this domain.");
+    const tags = (await tagsForLinks(c.env.DB, domain.id, [id])).get(id) ?? [];
+    return json({
+      link: toView(row, tags, base(c, domain), now),
+      password_lock: passwordLockView(row, now),
+    });
   });
 
   app.delete("/domains/:domainId/links/:id", requireDomainRole("editor"), async (c) => {

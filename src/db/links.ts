@@ -52,11 +52,12 @@ export const NO_RULES: Pick<
 };
 
 /**
- * An audit row of a link password (`link_password_set`, `link_password_removed`). The target
- * is `<hostname>/<slug>`: never the password, the hash, or a URL with a query.
+ * An audit row of a link password (`link_password_set`, `link_password_removed`, and
+ * `link_lock_cleared` for "Unlock now"). The target is `<hostname>/<slug>`: never the
+ * password, the hash, or a URL with a query.
  */
 export interface PasswordAudit {
-  type: Extract<AuthEventType, "link_password_set" | "link_password_removed">;
+  type: Extract<AuthEventType, "link_password_set" | "link_password_removed" | "link_lock_cleared">;
   userId: number | null;
   ua: string | null;
   hostname: string;
@@ -588,6 +589,196 @@ export function countClickStatement(
     limits.reserve,
     limits.off ? 1 : 0,
   );
+}
+
+/*
+ * The lock of a link password (docs/plan-phase-4.md, "Link password", Q103). No value of a
+ * visitor is read or stored: only the counters of the link and two times.
+ *
+ * - `password_pending` counts the checks that started in the 60 seconds after
+ *   `password_pending_at`. A reservation older than that does not count, so a check that
+ *   Cloudflare ends after its reservation (the CPU limit) is never a wrong password, and it
+ *   frees its place after 60 seconds at most.
+ * - `password_fails` counts the finished wrong checks in a row. The fifth sets
+ *   `password_locked_until` to 15 minutes later. A lock that has ended starts the count again
+ *   at 0, at the next reservation.
+ * - A check may start while the link is not locked and the wrong checks plus the
+ *   reservations of the window are fewer than 5. So at most 5 checks of one link start in a
+ *   window, and fewer after wrong passwords.
+ */
+
+/** The reservations and finished wrong checks that may add up before a check is refused. */
+export const PASSWORD_MAX_TRIES = 5;
+/** How long a reservation counts. */
+export const PASSWORD_WINDOW_MS = 60_000;
+/** How long the form of a link stays locked after the fifth wrong password in a row. */
+export const PASSWORD_LOCK_MS = 15 * 60_000;
+
+/**
+ * SQL: the link row may get a reservation. `?3` is the time and `?4` the start of the window
+ * (the time minus `PASSWORD_WINDOW_MS`), `?5` is `PASSWORD_MAX_TRIES`. The two statements of a
+ * reservation have the same test, and nothing between them changes the link row, so both
+ * write or neither does.
+ */
+const RESERVABLE = `deleted_at IS NULL AND password_hash IS NOT NULL
+       AND (password_locked_until IS NULL OR password_locked_until <= ?3)
+       AND (CASE WHEN password_locked_until IS NOT NULL THEN 0 ELSE password_fails END)
+         + (CASE WHEN password_pending_at > ?4 THEN password_pending ELSE 0 END) < ?5`;
+
+/** The row of a reservation: the wrong checks in a row before it, and the hash to check. */
+export interface PasswordReservation {
+  password_fails: number;
+  password_hash: string;
+}
+
+/** The lock state of a link after a refused reservation, for `Retry-After`. */
+export interface PasswordLockState {
+  password_locked_until: number | null;
+  password_pending_at: number | null;
+}
+
+/**
+ * The statements of a reservation, after the budget gate in the same batch:
+ *
+ * 1. The usage row: adds `rows` to today's `api_rows` (as `addApiRows()` does), only when the
+ *    link may get a reservation. So a refused reservation writes no row at all.
+ * 2. The reservation: adds 1 to `password_pending` (from 1 again in a new window), clears a
+ *    lock that has ended and its count, and returns `password_fails` and the hash.
+ *    No row when the link is deleted, has no password, is locked, or has no place left.
+ * 3. The lock state, read after the reservation, for the `Retry-After` of a refused one.
+ *
+ * Measured on the local D1: 2 rows written for a reservation and its usage row, and 0 for a
+ * refused one.
+ */
+export function passwordReservationStatements(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  day: number,
+  now: number,
+  rows: number,
+): D1PreparedStatement[] {
+  const params = [domainId, linkId, now, now - PASSWORD_WINDOW_MS, PASSWORD_MAX_TRIES] as const;
+  return [
+    stmt(
+      db,
+      `INSERT INTO write_usage (day, api_rows)
+       SELECT ?6, ?7
+       WHERE EXISTS (SELECT 1 FROM links WHERE domain_id = ?1 AND id = ?2 AND ${RESERVABLE})
+       ON CONFLICT (day) DO UPDATE SET api_rows = api_rows + excluded.api_rows`,
+      ...params,
+      day,
+      rows,
+    ),
+    stmt(
+      db,
+      `UPDATE links SET
+         password_fails = CASE WHEN password_locked_until IS NOT NULL THEN 0 ELSE password_fails END,
+         password_locked_until = NULL,
+         password_pending = CASE WHEN password_pending_at > ?4 THEN password_pending + 1 ELSE 1 END,
+         password_pending_at = CASE WHEN password_pending_at > ?4 THEN password_pending_at ELSE ?3 END
+       WHERE domain_id = ?1 AND id = ?2 AND ${RESERVABLE}
+       RETURNING password_fails, password_hash`,
+      ...params,
+    ),
+    stmt(
+      db,
+      `SELECT password_locked_until, password_pending_at FROM links
+       WHERE domain_id = ? AND id = ?`,
+      domainId,
+      linkId,
+    ),
+  ];
+}
+
+/**
+ * A finished wrong check: adds 1 to `password_fails`. The fifth in a row locks the form until
+ * `lockUntil`. Only while the link still has the hash that was checked, so a wrong check of an
+ * old password never counts against a new one. 1 row written.
+ */
+export function passwordWrongStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  hash: string,
+  lockUntil: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE links SET
+       password_fails = password_fails + 1,
+       password_locked_until = CASE WHEN password_fails + 1 >= ?4 THEN ?5
+                                    ELSE password_locked_until END
+     WHERE domain_id = ?1 AND id = ?2 AND password_hash = ?3 AND deleted_at IS NULL`,
+    domainId,
+    linkId,
+    hash,
+    PASSWORD_MAX_TRIES,
+    lockUntil,
+  );
+}
+
+/**
+ * A correct check after wrong ones: `password_fails` goes back to 0. The caller runs it only
+ * when the reservation returned more than 0, so a correct password after no wrong one writes
+ * nothing more. A lock that a check in parallel set stays until its end.
+ */
+export function passwordResetStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  hash: string,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `UPDATE links SET password_fails = 0
+     WHERE domain_id = ?1 AND id = ?2 AND password_hash = ?3 AND password_fails > 0`,
+    domainId,
+    linkId,
+    hash,
+  );
+}
+
+/**
+ * "Unlock now" (an editor): clears the lock, the count of wrong checks, and the reservations
+ * of a link with a password. The `link_lock_cleared` audit row is written first, in the same
+ * batch, and only while the link exists. Returns the link after the change, or null when it
+ * is deleted, gone, or has no password.
+ */
+export async function clearPasswordLock(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+  audit: PasswordAudit,
+  now: number,
+): Promise<LinkRow | null> {
+  const [, changed] = await db.batch<LinkRow>([
+    stmt(
+      db,
+      `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
+       SELECT ?3, ?4, ?5, ?6, substr(?7 || '/' || l.slug, 1, 200)
+       FROM links l
+       WHERE l.domain_id = ?1 AND l.id = ?2 AND l.deleted_at IS NULL
+         AND l.password_hash IS NOT NULL`,
+      domainId,
+      linkId,
+      audit.userId,
+      audit.type,
+      now,
+      audit.ua,
+      audit.hostname,
+    ),
+    stmt(
+      db,
+      `UPDATE links SET password_fails = 0, password_locked_until = NULL,
+         password_pending = 0, password_pending_at = NULL
+       WHERE domain_id = ? AND id = ? AND deleted_at IS NULL AND password_hash IS NOT NULL
+       RETURNING *`,
+      domainId,
+      linkId,
+    ),
+  ]);
+  return changed?.results[0] ?? null;
 }
 
 /**

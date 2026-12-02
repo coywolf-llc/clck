@@ -57,9 +57,10 @@ export type AuthEventType =
   | "webhook_disabled"
   // Link passwords (docs/plan-phase-4.md, Q102): the target is `<hostname>/<slug>`, never the
   // password, its hash, or a URL with a query. Written in the batch of the link change
-  // (src/db/links.ts).
+  // (src/db/links.ts). `link_lock_cleared` is "Unlock now" of an editor (Q103).
   | "link_password_set"
-  | "link_password_removed";
+  | "link_password_removed"
+  | "link_lock_cleared";
 
 export async function logEvent(
   db: D1Database,
