@@ -8,6 +8,7 @@ import {
 } from "../../shared/oauth";
 import { timingSafeEqualText } from "../auth/crypto";
 import { uaSummary } from "../auth/ua-summary";
+import { readConfig } from "../config";
 import { findClientByClientId } from "../db/oauth-clients";
 import {
   endGrant,
@@ -21,6 +22,7 @@ import {
 } from "../db/oauth-grants";
 import { oauthSwitchOn } from "../db/oauth-settings";
 import type { OAuthClientRow, OAuthGrantRow } from "../db/types";
+import { isBudgetGateError } from "../db/write-usage";
 import type { AppEnv } from "../env";
 import { jsonError, methodNotAllowed } from "../http/errors";
 import { adminOrigin, isLocalMode } from "../http/host";
@@ -269,20 +271,31 @@ async function exchange(ctx: EndpointContext, client: OAuthClientRow): Promise<R
   // 6. One statement with the code in its WHERE: of two exchanges at the same time, one wins.
   const refreshToken = await makeHandleToken("refresh");
   const accessToken = await makeHandleToken("access", await accessHandleFor(refreshToken.handle));
-  const done = await exchangeCode(db, {
-    domainId: grant.domain_id,
-    id: grant.id,
-    codeHash,
-    now: ctx.now,
-    accessHandleHash: accessToken.handleHash,
-    refreshHandleHash: refreshToken.handleHash,
-    tokens: {
-      accessHash: accessToken.hash,
-      accessExpiresAt: ctx.now + ACCESS_TTL_MS,
-      refreshHash: refreshToken.hash,
-      refreshExpiresAt: ctx.now + REFRESH_TTL_MS,
-    },
-  });
+  let done: Awaited<ReturnType<typeof exchangeCode>>;
+  try {
+    done = await exchangeCode(
+      db,
+      {
+        domainId: grant.domain_id,
+        id: grant.id,
+        codeHash,
+        now: ctx.now,
+        accessHandleHash: accessToken.handleHash,
+        refreshHandleHash: refreshToken.handleHash,
+        tokens: {
+          accessHash: accessToken.hash,
+          accessExpiresAt: ctx.now + ACCESS_TTL_MS,
+          refreshHash: refreshToken.hash,
+          refreshExpiresAt: ctx.now + REFRESH_TTL_MS,
+        },
+      },
+      readConfig(ctx.env).d1WriteBudget,
+    );
+  } catch (e) {
+    // Today's write budget has no room: nothing was written, and the code stays usable.
+    if (isBudgetGateError(e)) return budgetUsed(ctx.now);
+    throw e;
+  }
   if (!done) {
     // The other exchange won: this valid request is a second use (step 3). Or a check changed
     // at the same time (the app, the switch): then nothing is written.
@@ -304,6 +317,20 @@ async function exchange(ctx: EndpointContext, client: OAuthClientRow): Promise<R
 /** The seconds until 00:00 UTC of the next day. */
 function untilTomorrow(now: number): number {
   return Math.ceil((dayStart(dayOf(now) + 1) - now) / 1000);
+}
+
+/**
+ * The answer of the token endpoint when today's write budget has no room for its rows (Phase 6
+ * review, C2): `503 temporarily_unavailable` (RFC 6749 section 4.1.2.1 names the code for a
+ * server that cannot handle the request for a time) with `Retry-After` at 00:00 UTC. Nothing
+ * was written, so the code or the refresh token of the request is still valid.
+ */
+function budgetUsed(now: number): Response {
+  return oauthError(
+    "temporarily_unavailable",
+    "Today's write budget of this install is used up. Try again after 00:00 UTC.",
+    { status: 503, retryAfter: untilTomorrow(now) },
+  );
 }
 
 /** `grant_type=refresh_token` (section 3, "The token endpoint", refresh steps 1 to 8). */
@@ -366,21 +393,32 @@ async function refresh(ctx: EndpointContext, client: OAuthClientRow): Promise<Re
   const handle = handleOf(token);
   const refreshToken = await makeHandleToken("refresh", handle);
   const accessToken = await makeHandleToken("access", await accessHandleFor(handle));
-  const done = await refreshGrant(db, {
-    domainId: grant.domain_id,
-    id: grant.id,
-    oldRefreshHash: sent.hash,
-    scopes: scopeText(scopes),
-    now: ctx.now,
-    day,
-    codeExpiresAt: grant.code_expires_at,
-    tokens: {
-      accessHash: accessToken.hash,
-      accessExpiresAt: ctx.now + ACCESS_TTL_MS,
-      refreshHash: refreshToken.hash,
-      refreshExpiresAt: ctx.now + REFRESH_TTL_MS,
-    },
-  });
+  let done: Awaited<ReturnType<typeof refreshGrant>>;
+  try {
+    done = await refreshGrant(
+      db,
+      {
+        domainId: grant.domain_id,
+        id: grant.id,
+        oldRefreshHash: sent.hash,
+        scopes: scopeText(scopes),
+        now: ctx.now,
+        day,
+        codeExpiresAt: grant.code_expires_at,
+        tokens: {
+          accessHash: accessToken.hash,
+          accessExpiresAt: ctx.now + ACCESS_TTL_MS,
+          refreshHash: refreshToken.hash,
+          refreshExpiresAt: ctx.now + REFRESH_TTL_MS,
+        },
+      },
+      readConfig(ctx.env).d1WriteBudget,
+    );
+  } catch (e) {
+    // Today's write budget has no room: nothing was written, and the refresh token stays valid.
+    if (isBudgetGateError(e)) return budgetUsed(ctx.now);
+    throw e;
+  }
   if (!done) {
     // Another refresh with the same token won: this one is a second use, and ends the grant.
     // Or a check changed at the same time: then nothing is written.

@@ -4,6 +4,7 @@ import { dayOf } from "../../shared/day";
 import { handleRequest } from "../../src/app";
 import { CALL_LIMITS } from "../../src/db/oauth-usage";
 import type { AppEnv } from "../../src/env";
+import { clearRefusalCache } from "../../src/oauth/bearer";
 import { resetDb, seedDomain } from "./helpers/db";
 import {
   awayFromMinuteEnd,
@@ -131,8 +132,10 @@ describe("the limits of one user on one domain (Free plan values)", () => {
     const last = await call(g.accessToken);
     await expectLimit(last.res, "call_limit");
     expect(Number(last.res.headers.get("Retry-After"))).toBeLessThanOrEqual(86_400);
-    // Yesterday's units do not count.
+    // Yesterday's units do not count. (The isolate remembers a refusal until its limit ends:
+    // the test changes the rows behind it, so it forgets.)
     await env.DB.prepare("UPDATE oauth_usage SET usage_day = usage_day - 1").run();
+    clearRefusalCache();
     expect((await call(g.accessToken)).res.status).toBe(200);
   });
 
@@ -176,12 +179,18 @@ describe("the limits of one user on one domain (Free plan values)", () => {
     expect((await usage(users[5] as number))?.day_units).toBe(0);
   });
 
-  it("counts 2 rows in api_rows for a call, and 4 for the first of an hour", async () => {
+  it("counts 2 rows in api_rows for a call, and 3 more for the first of an hour", async () => {
     const g = await seedTokenGrant({ domainId, userId: ownerId, clientId: appId });
-    expect((await call(g.accessToken)).res.status).toBe(200);
-    expect(await install()).toEqual({ oauth_units: 1, api_rows: 4 });
-    expect((await call(g.accessToken)).res.status).toBe(200);
-    expect(await install()).toEqual({ oauth_units: 2, api_rows: 6 });
+    // The first call of an hour: the 2 rows of the limit batch, and the count after the call
+    // with `last_used_at` of the grant and of the app and its `write_usage` row.
+    const first = await call(g.accessToken);
+    expect(first.res.status).toBe(200);
+    expect(first.rowsWritten).toBe(5);
+    expect(await install()).toEqual({ oauth_units: 1, api_rows: 5 });
+    const second = await call(g.accessToken);
+    expect(second.res.status).toBe(200);
+    expect(second.rowsWritten).toBe(2);
+    expect(await install()).toEqual({ oauth_units: 2, api_rows: 7 });
   });
 });
 
@@ -200,11 +209,13 @@ describe("the Paid plan values (D1_WRITE_BUDGET=0)", () => {
     await env.DB.prepare("UPDATE oauth_usage SET minute_calls = 30").run();
     await expectLimit((await call(g.accessToken)).res, "call_limit");
     await env.DB.prepare("UPDATE oauth_usage SET minute_calls = 0").run();
+    clearRefusalCache();
     await usedToday(ownerId, PAID.perDay - 1);
     expect((await call(g.accessToken, `/links/${linkId}`, paid)).res.status).toBe(200);
     await expectLimit((await call(g.accessToken, `/links/${linkId}`, paid)).res, "call_limit");
     // The install limit of the Paid plan values.
     await env.DB.prepare("UPDATE oauth_usage SET day_units = 0").run();
+    clearRefusalCache();
     await env.DB.prepare("UPDATE write_usage SET oauth_units = ?").bind(PAID.install).run();
     await expectLimit((await call(g.accessToken, `/links/${linkId}`, paid)).res, "install_limit");
   }, 60_000);

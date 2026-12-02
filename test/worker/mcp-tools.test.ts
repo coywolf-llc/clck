@@ -7,7 +7,7 @@ import { createToolHost, type ToolResult } from "../../shared/mcp/tools";
 import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
 import { runChecks } from "../../src/cron/checks";
-import { CALL_LIMITS } from "../../src/db/oauth-usage";
+import { CALL_LIMITS, callBudgetRows } from "../../src/db/oauth-usage";
 import type { AppEnv } from "../../src/env";
 import { outboundRuntime } from "../../src/outbound/fetch";
 import { answerFor, type Listed, MALWARE, prefixesOf } from "../fixtures/safe-browsing";
@@ -654,14 +654,16 @@ describe("the call limit of tools/call", () => {
       { key: "b", source: "b", suffix: "b" },
       { key: "c", source: "c", suffix: "c" },
     ]);
-    // Room for the count of the call, not for the links.
+    // Room for the call (its rows, and the room of the largest write that does not gate
+    // itself), not for four links with 20 tags each, which the request gates by itself.
     await env.DB.prepare("INSERT INTO write_usage (day, click_rows) VALUES (?, ?)")
-      .bind(dayOf(Date.now()), 90_000 - 10)
+      .bind(dayOf(Date.now()), 90_000 - callBudgetRows({ scope: "links:write" }))
       .run();
     const r = await tool(owner.accessToken, "create_link", {
       destination: "https://example.com/spring",
       template,
       channels: ["a", "b", "c"],
+      tags: Array.from({ length: 20 }, (_, i) => `tag${i}`),
     });
     expect(errorOf(r.result)).toEqual({
       status: 429,

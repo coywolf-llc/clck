@@ -23,7 +23,7 @@ import {
   revokeGrant,
   userGrantReads,
 } from "../../src/db/oauth-grants";
-import { afterCountStatements, callLimits, countCall } from "../../src/db/oauth-usage";
+import { callLimits, countCall, settleStatements } from "../../src/db/oauth-usage";
 import type { AppEnv } from "../../src/env";
 import { encodeCursor } from "../../src/links/service";
 import { groupErrors, resetDb, seedDomain, sortClicksErrors } from "./helpers/db";
@@ -693,12 +693,17 @@ describe("rows read by the OAuth statements (Phase 6, Task 2)", () => {
     );
     await measure("after-count", () =>
       db.batch(
-        afterCountStatements(db, {
+        settleStatements(db, {
           domainId: d1,
           userId: editor,
           resource: "mcp",
           day: DAY,
           units: 2,
+          rows: 0,
+          heavyAt: NOW + 3,
+          now: NOW + 4,
+          touchGrant: id,
+          touchClient: app,
         }),
       ),
     );

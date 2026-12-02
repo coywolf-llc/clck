@@ -89,10 +89,10 @@ const statsQuery = (c: { req: { query(name: string): string | undefined } }): St
  */
 export function statsRoutes(
   app: Hono<ApiEnv>,
-  requireScope: (scope: Scope) => MiddlewareHandler<ApiEnv>,
+  requireScope: (scope: Scope, heavy?: boolean) => MiddlewareHandler<ApiEnv>,
   linkId: (value: string) => number,
 ): void {
-  app.get("/links/:id/stats", requireScope("stats:read"), async (c) => {
+  app.get("/links/:id/stats", requireScope("stats:read", true), async (c) => {
     const domain = c.get("domain");
     const base = domainBaseUrl(c.env, new URL(c.req.url), domain);
     const answer = await linkStatsAnswer(
@@ -106,7 +106,7 @@ export function statsRoutes(
     return json(answer);
   });
 
-  app.get("/stats", requireScope("stats:read"), async (c) => {
+  app.get("/stats", requireScope("stats:read", true), async (c) => {
     return json(await domainStatsAnswer(c.env.DB, c.get("domain"), statsQuery(c)));
   });
 }

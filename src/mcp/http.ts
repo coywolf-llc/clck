@@ -14,7 +14,7 @@ import { resourceMetadataUrl } from "../../shared/oauth";
 import { bearerToken } from "../auth/api-tokens";
 import { uaSummary } from "../auth/ua-summary";
 import { readConfig } from "../config";
-import { meterReads } from "../db/meter";
+import { meterRows } from "../db/meter";
 import { type McpHost, mcpHost } from "../db/oauth-settings";
 import { callLimits } from "../db/oauth-usage";
 import type { AppEnv } from "../env";
@@ -22,12 +22,12 @@ import { domainBaseUrl } from "../http/context";
 import { jsonError, methodNotAllowed, plainNotFound } from "../http/errors";
 import { ServiceError } from "../links/service";
 import {
-  afterCount,
   allowedScopes,
   type CallCheck,
   type CallNeeds,
   checkAccessToken,
   type RefusedCall,
+  settleCall,
 } from "../oauth/bearer";
 import { bearerChallenge } from "../oauth/errors";
 import { resourceScopes } from "../oauth/metadata";
@@ -128,6 +128,21 @@ const isUnauthorized = (call: RefusedCall) =>
   call.refusal === "wrong_resource" ||
   call.refusal === "no_role";
 
+/** The filters of `list_links`: a list with one of them is a heavy call (Phase 6 review, C3). */
+const LIST_FILTERS = ["q", "tag", "source", "campaign", "state", "health"] as const;
+
+/**
+ * True for a heavy tool call (C3): a stats tool, and `list_links` with a search or a filter.
+ * The arguments are read as they were sent, before the core checks them: a filter of any value
+ * makes the call heavy, which is the careful side.
+ */
+export function heavyTool(name: string, args: unknown): boolean {
+  if (name === "get_link_stats" || name === "get_domain_stats") return true;
+  if (name !== "list_links" || typeof args !== "object" || args === null) return false;
+  const sent = args as Record<string, unknown>;
+  return LIST_FILTERS.some((key) => sent[key] !== undefined && sent[key] !== null);
+}
+
 /** The answer of the call limit for a refused `tools/call` (a tool result with `isError`). */
 function limitAnswer(call: RefusedCall, budget: number): LimitAnswer {
   const seconds = Math.max(1, call.retryAfter ?? 1);
@@ -158,6 +173,20 @@ function limitAnswer(call: RefusedCall, budget: number): LimitAnswer {
         ok: false,
         code: "install_limit",
         message: `The apps of this install used the ${limits.install} units of today (UTC). The next call can run after 00:00 UTC, in ${seconds} seconds.`,
+        retryAfterSeconds: seconds,
+      };
+    case "heavy_open":
+      return {
+        ok: false,
+        code: "call_limit",
+        message: `This app has a search or a report open for this user and domain. The next one can run when it is done, in about ${seconds} seconds.`,
+        retryAfterSeconds: seconds,
+      };
+    case "install_heavy":
+      return {
+        ok: false,
+        code: "install_limit",
+        message: `The apps of this install have too many searches and reports open. The next one can run in about ${seconds} seconds.`,
         retryAfterSeconds: seconds,
       };
     case "budget":
@@ -288,12 +317,17 @@ async function dispatch(d: Dispatch): Promise<Response> {
   const db = env.DB;
   const now = Date.now();
   const budget = readConfig(env).d1WriteBudget;
-  const needs = (scope: OAuthScope | null, writeSwitch: CallNeeds["writeSwitch"]): CallNeeds => ({
+  const needs = (
+    scope: OAuthScope | null,
+    writeSwitch: CallNeeds["writeSwitch"],
+    heavy = false,
+  ): CallNeeds => ({
     domainId: host.id,
     resource: "mcp",
     scope,
     writeSwitch,
     d1WriteBudget: budget,
+    heavy,
     now,
   });
   // A tools/call of a tool that exists is counted. Its scope and switch come from the core.
@@ -306,7 +340,12 @@ async function dispatch(d: Dispatch): Promise<Response> {
       ? toolAccess(params.name)
       : null;
   const call: CallCheck = access
-    ? await checkAccessToken(db, token, needs(access.scope, writeSwitchOf(access)), { count: true })
+    ? await checkAccessToken(
+        db,
+        token,
+        needs(access.scope, writeSwitchOf(access), heavyTool(access.name, params?.arguments)),
+        { count: true },
+      )
     : await checkAccessToken(db, token, needs(null, null), { count: false });
   if (!call.ok && isUnauthorized(call)) return unauthorized(host, d.origin, true);
   // A notification, or an answer of the client: nothing to answer.
@@ -321,7 +360,7 @@ async function dispatch(d: Dispatch): Promise<Response> {
   // is off: the tool is not there, so it is an unknown tool.
   const roleRefused = !call.ok && call.refusal === "role_too_low" ? access?.name : undefined;
   const limit: LimitAnswer = call.ok ? { ok: true } : limitAnswer(call, budget);
-  const meter = meterReads(db);
+  const meter = meterRows(db);
   const tools = createToolHost({
     api: toolClient({
       env,
@@ -339,16 +378,21 @@ async function dispatch(d: Dispatch): Promise<Response> {
     secrets: [token],
   });
   const session = createSession({ host: tools });
-  const answer = await session.receive(d.message, {
-    legacyVersion:
-      form.form === "legacy" && form.legacyVersion !== null ? form.legacyVersion : undefined,
-  });
-  if (call.ok && call.counted) {
-    await afterCount(
-      db,
-      { domainId: host.id, userId: call.userId, resource: "mcp", now },
-      meter.rowsRead(),
-    );
+  let answer: Awaited<ReturnType<typeof session.receive>>;
+  try {
+    answer = await session.receive(d.message, {
+      legacyVersion:
+        form.form === "legacy" && form.legacyVersion !== null ? form.legacyVersion : undefined,
+    });
+  } finally {
+    // Also for a call that failed: the room of a write and the open heavy call are given back.
+    if (call.ok && call.counted) {
+      await settleCall(db, d.ctx, call, {
+        rowsRead: meter.rowsRead(),
+        rowsWritten: meter.rowsWritten(),
+        rowsUncounted: meter.rowsUncounted(),
+      });
+    }
   }
   if (answer === null) return accepted();
   return messageAnswer(httpStatus(answer, form.form), answer, token);

@@ -826,7 +826,9 @@ const NEW_COLUMNS: Record<string, Record<string, Value>> = {
   // 0013_fathom.sql
   domains: { fathom_event: null },
   // 0008 and 0010: older tables, the same check.
-  write_usage: { api_rows: 0, attempt_rows: 0, oauth_units: 0 },
+  // 0022_oauth_heavy.sql: no heavy call of an app is open on an old row (review C3).
+  write_usage: { api_rows: 0, attempt_rows: 0, oauth_units: 0, heavy_open: 0, heavy_at: 0 },
+  oauth_usage: { heavy_at: null },
   // 0017_bio_url_checks.sql
   bio_items: { safety_checked_at: null },
   webhooks: { active_since: null },

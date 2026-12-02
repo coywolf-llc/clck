@@ -2,13 +2,17 @@ import { dayOf, dayStart } from "../../shared/day";
 import { type GrantRole, grantScopes, type OAuthScope, scopesOfRole } from "../../shared/oauth";
 import { type AccessCheck, findGrantByAccessHandle } from "../db/oauth-grants";
 import {
-  API_ROWS_PER_CALL,
-  afterCountStatements,
-  afterCountUnits,
   type CallLimits,
+  callBudgetRows,
   callLimits,
+  callUnits,
   countCall,
+  HEAVY_OPEN_MS,
+  HEAVY_RETRY_SECONDS,
   minuteOf,
+  type Settle,
+  settleStatements,
+  WRITE_CALL_ROOM,
 } from "../db/oauth-usage";
 import type { OAuthResource } from "../db/types";
 import { hashSentToken, randomText } from "./tokens";
@@ -19,6 +23,10 @@ import { hashSentToken, randomText } from "./tokens";
  * statement writes only when every check allows the call, so a call that any check refuses
  * writes nothing. The reason statement of the same batch says which answer to give. A call that
  * the limit does not count (an MCP request other than `tools/call`) reads the grant only.
+ *
+ * A call that a limit refused is remembered in this isolate until the limit ends
+ * (`refusalCache`, Phase 6 review, C4): the same token then gets the same answer with no D1
+ * call. After the call, `settleCall()` counts what it read and wrote (C2, C8).
  *
  * The role is read from D1 for each call, never from the token: the scopes that count are the
  * scopes of the grant that the role of its user allows now. `members` of the app is read for
@@ -46,7 +54,10 @@ export type Refusal =
   | "minute_limit"
   | "day_limit"
   | "install_limit"
-  /** Today's write budget is used up: no counted call runs (`budget_reached`). */
+  /** A heavy call of this user on this domain is open, or the install has its open heavy calls (C3). */
+  | "heavy_open"
+  | "install_heavy"
+  /** Today's write budget has no room for the call: no counted call runs (`budget_reached`). */
   | "budget"
   /** Nothing in the reason row explains the refusal (a check changed during the batch). */
   | "retry";
@@ -62,6 +73,12 @@ export interface AllowedCall {
   scopes: OAuthScope[];
   /** True when the limit counted the call (1 unit, and its rows). */
   counted: boolean;
+  /**
+   * For a counted call: what `settleCall()` needs. The rows of today's write budget that the
+   * limit statement kept for the statements of the call (`WRITE_CALL_ROOM` for a call that can
+   * write, else 0), and `heavy_at` of a heavy call.
+   */
+  kept: { room: number; heavyAt: number | null; day: number } | null;
 }
 
 export interface RefusedCall {
@@ -90,6 +107,12 @@ export interface CallNeeds {
   writeSwitch: "mcp_create" | "mcp_update" | null;
   /** `D1_WRITE_BUDGET` of the install (`0`: no budget, and the Paid plan limits). */
   d1WriteBudget: number;
+  /**
+   * True for a heavy call (Phase 6 review, C3): a list with a search or a filter, or a stats
+   * call. One user on one domain has one open heavy call, and the install has
+   * `CallLimits.installHeavy`.
+   */
+  heavy?: boolean;
   now: number;
 }
 
@@ -148,9 +171,19 @@ export function refusalOf(
   if (g.usage_day === day && (g.day_units ?? 0) >= limits.perDay) {
     return { refusal: "day_limit", retryAfter: tomorrow };
   }
+  if (needs.heavy && g.user_heavy === 1) {
+    return { refusal: "heavy_open", retryAfter: HEAVY_RETRY_SECONDS };
+  }
   if (g.install_units >= limits.install) return { refusal: "install_limit", retryAfter: tomorrow };
-  if (needs.d1WriteBudget !== 0 && g.used_rows + API_ROWS_PER_CALL > needs.d1WriteBudget) {
+  if (
+    needs.d1WriteBudget !== 0 &&
+    needs.scope !== null &&
+    g.used_rows + callBudgetRows({ scope: needs.scope }) > needs.d1WriteBudget
+  ) {
     return { refusal: "budget", retryAfter: tomorrow };
+  }
+  if (needs.heavy && limits.installHeavy > 0 && g.install_heavy >= limits.installHeavy) {
+    return { refusal: "install_heavy", retryAfter: HEAVY_RETRY_SECONDS };
   }
   // A check that changed between the statements, or a usage row that is not there.
   return { refusal: "retry", retryAfter: 1 };
@@ -169,15 +202,102 @@ export function allowedScopes(g: AccessCheck): OAuthScope[] {
 }
 
 /** The allowed call of a reason row that passed every check. */
-function allowed(g: AccessCheck, counted: boolean): AllowedCall {
+function allowed(g: AccessCheck, kept: AllowedCall["kept"]): AllowedCall {
   return {
     ok: true,
     grant: g,
     userId: g.user_id,
     role: roleOf(g) as GrantRole,
     scopes: allowedScopes(g),
-    counted,
+    counted: kept !== null,
+    kept,
   };
+}
+
+/** The most refusals that one isolate remembers (Phase 6 review, C4). */
+export const REFUSAL_CACHE_MAX = 1_000;
+
+/** A refusal for the write budget is remembered this long at most: its rows can come back. */
+const BUDGET_REFUSAL_MS = 60_000;
+
+/** The refusals that end at a known time, and so can be remembered until then. */
+const REMEMBERED: ReadonlySet<Refusal> = new Set([
+  "minute_limit",
+  "day_limit",
+  "install_limit",
+  "heavy_open",
+  "install_heavy",
+  "budget",
+]);
+
+interface RememberedRefusal {
+  /** The time at which the limit ends: the call is checked in D1 again from then on. */
+  until: number;
+  /** The time that `Retry-After` counts to. */
+  retryAt: number;
+  refusal: Refusal;
+  grant: AccessCheck | null;
+}
+
+/**
+ * The calls that a limit refused, in the memory of this isolate (C4): a call with the same
+ * token, domain, resource, scope, write switch, and weight gets the same answer until the
+ * limit ends, with no D1 call. The key is the SHA-256 hash of the token, never the token, and
+ * never an address of the caller. At most `REFUSAL_CACHE_MAX` entries: the oldest one goes.
+ * Only a refusal is remembered, so a miss, or another isolate, never allows a call: it asks D1.
+ */
+const refusalCache = new Map<string, RememberedRefusal>();
+
+/** Forgets every remembered refusal (for tests, and when the limits of a test change). */
+export function clearRefusalCache(): void {
+  refusalCache.clear();
+}
+
+/** The number of remembered refusals (for tests). */
+export function refusalCacheSize(): number {
+  return refusalCache.size;
+}
+
+const cacheKey = (tokenHash: string, needs: CallNeeds): string =>
+  [
+    tokenHash,
+    needs.domainId,
+    needs.resource,
+    needs.scope,
+    needs.writeSwitch ?? "",
+    needs.heavy ? 1 : 0,
+    needs.d1WriteBudget === 0 ? 0 : 1,
+  ].join("|");
+
+function remembered(key: string, now: number): RefusedCall | null {
+  const hit = refusalCache.get(key);
+  if (!hit) return null;
+  if (hit.until <= now) {
+    refusalCache.delete(key);
+    return null;
+  }
+  return {
+    ok: false,
+    refusal: hit.refusal,
+    retryAfter: Math.max(1, Math.ceil((hit.retryAt - now) / 1000)),
+    grant: hit.grant,
+  };
+}
+
+function remember(key: string, call: RefusedCall, now: number): void {
+  if (!REMEMBERED.has(call.refusal) || call.retryAfter === undefined) return;
+  const retryAt = now + call.retryAfter * 1000;
+  const until = call.refusal === "budget" ? Math.min(retryAt, now + BUDGET_REFUSAL_MS) : retryAt;
+  if (refusalCache.size >= REFUSAL_CACHE_MAX && !refusalCache.has(key)) {
+    // Ended entries first; then the oldest one (a Map keeps the order of its inserts).
+    for (const [k, v] of refusalCache) if (v.until <= now) refusalCache.delete(k);
+    while (refusalCache.size >= REFUSAL_CACHE_MAX) {
+      const oldest = refusalCache.keys().next();
+      if (oldest.done) break;
+      refusalCache.delete(oldest.value);
+    }
+  }
+  refusalCache.set(key, { until, retryAt, refusal: call.refusal, grant: call.grant });
 }
 
 /**
@@ -202,10 +322,14 @@ export async function checkAccessToken(
     });
     const refused = refusalOf(g, needs, null);
     if (refused || !g) return { ok: false, grant: g, ...(refused ?? { refusal: "invalid_token" }) };
-    return allowed(g, false);
+    return allowed(g, null);
   }
   if (needs.scope === null) throw new Error("A counted call needs its scope.");
+  const key = cacheKey(sent.hash, needs);
+  const before = remembered(key, needs.now);
+  if (before) return before;
   const limits = callLimits(needs.d1WriteBudget, needs.resource);
+  const heavy = needs.heavy === true;
   const result = await countCall(db, {
     domainId: needs.domainId,
     handleHash: sent.handleHash,
@@ -213,43 +337,86 @@ export async function checkAccessToken(
     resource: needs.resource,
     scope: needs.scope,
     writeSwitch: needs.writeSwitch,
+    heavy,
     now: needs.now,
     day,
     limits,
     d1WriteBudget: needs.d1WriteBudget,
-    // A random value of this request: the statements after the limit run only with it.
+    // A random value of this request: the statement after the limit runs only with it.
     mark: randomText(22),
   });
-  if (result.counted && result.check) return allowed(result.check, true);
+  if (result.counted && result.check) {
+    return allowed(result.check, {
+      room: needs.scope === "links:write" ? WRITE_CALL_ROOM : 0,
+      heavyAt: heavy ? needs.now : null,
+      day,
+    });
+  }
   const refused = refusalOf(result.check, needs, limits) ?? { refusal: "retry", retryAfter: 1 };
-  return { ok: false, grant: result.check, ...refused };
+  const call: RefusedCall = { ok: false, grant: result.check, ...refused };
+  remember(key, call, needs.now);
+  return call;
+}
+
+/** What a counted call read and wrote with its own statements (src/db/meter.ts). */
+export interface CallRows {
+  rowsRead: number;
+  rowsWritten: number;
+  /** The written rows that no statement counted in `write_usage.api_rows`. */
+  rowsUncounted: number;
 }
 
 /**
- * The after-count of a counted call (Q167): 1 unit more for each 1,000 rows that the call's
- * own statements read after the first 1,000, on the usage row and on the install counter, in
- * one more batch. Nothing for a call that read fewer than 2,000 rows. A failed batch is
- * ignored: the answer is made already.
+ * The count after a counted call (Q167, Phase 6 review C2, C3, and C8), in one more batch:
+ *
+ * - The units after the first one: 1 for each 1,000 rows that the call's own statements read
+ *   and 1 for each 25 rows that they wrote, each rounded up (`callUnits()`), on the usage row
+ *   and on the install counter.
+ * - The rows that the call really wrote go to today's `api_rows`, in place of the room that
+ *   the limit statement kept for a call that can write.
+ * - The heavy call is closed.
+ * - `last_used_at` of the grant and of the app, when the reason row had a value that is more
+ *   than an hour old.
+ *
+ * No batch when none of these has anything to write. A batch that fails runs one more time
+ * after the response (`ctx.waitUntil()`), and then is dropped: nothing is logged, and the room
+ * of a call that can write stays counted, which is the safe side. Returns the units of the call.
  */
-export async function afterCount(
+export async function settleCall(
   db: D1Database,
-  call: { domainId: number; userId: number; resource: OAuthResource; now: number },
-  rowsRead: number,
+  ctx: { waitUntil(promise: Promise<unknown>): void },
+  call: AllowedCall,
+  rows: CallRows,
+  now = Date.now(),
 ): Promise<number> {
-  const units = afterCountUnits(rowsRead);
-  if (units <= 0) return 0;
+  const units = callUnits(rows.rowsRead, rows.rowsWritten);
+  if (!call.kept) return units;
+  const g = call.grant;
+  const hourAgo = now - 60 * 60 * 1000;
+  const old = (at: number | null) => at === null || at < hourAgo;
+  const settle: Settle = {
+    domainId: g.domain_id,
+    userId: g.user_id,
+    resource: g.resource,
+    day: call.kept.day,
+    units: units - 1,
+    rows: rows.rowsUncounted - call.kept.room,
+    heavyAt: call.kept.heavyAt,
+    now,
+    touchGrant: old(g.last_used_at) ? g.id : null,
+    touchClient: old(g.app_last_used_at) ? g.client_id : null,
+  };
+  const run = () => {
+    const statements = settleStatements(db, settle);
+    return statements.length === 0 ? Promise.resolve([]) : db.batch(statements);
+  };
   try {
-    await db.batch(
-      afterCountStatements(db, {
-        domainId: call.domainId,
-        userId: call.userId,
-        resource: call.resource,
-        day: dayOf(call.now),
-        units,
-      }),
-    );
+    await run();
   } catch {
-    // The answer is made; the units of this call are lost, not the answer.
+    // One more time after the response. The answer is made; nothing is logged.
+    ctx.waitUntil(run().catch(() => {}));
   }
   return units;
 }
+
+export { HEAVY_OPEN_MS };

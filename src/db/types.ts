@@ -553,4 +553,6 @@ export interface OAuthUsageRow {
   usage_day: number;
   day_units: number;
   call_mark: string | null;
+  /** When the open heavy call of this row started, or null (migrations/0022_oauth_heavy.sql). */
+  heavy_at: number | null;
 }

@@ -5,7 +5,7 @@ import { resourceMetadataUrl } from "../../../shared/oauth";
 import { bearerToken, checkToken, type Scope } from "../../auth/api-tokens";
 import { uaSummary } from "../../auth/ua-summary";
 import { readConfig } from "../../config";
-import { meterReads } from "../../db/meter";
+import { meterRows } from "../../db/meter";
 import { oauthSwitchOn } from "../../db/oauth-settings";
 import type { ApiTokenRow, DomainRow } from "../../db/types";
 import type { AppEnv } from "../../env";
@@ -24,11 +24,12 @@ import {
   toView,
 } from "../../links/service";
 import { templatesAndChannels } from "../../links/templates";
+import { withWriteRoom } from "../../links/write-room";
 import {
   type AllowedCall,
-  afterCount,
   checkAccessToken,
   type RefusedCall,
+  settleCall,
 } from "../../oauth/bearer";
 import { bearerChallenge } from "../../oauth/errors";
 import { requestSafety } from "../../safety/service";
@@ -131,6 +132,20 @@ async function refusedAnswer(c: ApiContext, call: RefusedCall, scope: Scope): Pr
         "The apps of this install used the requests of today. Try again after 00:00 UTC.",
         limitHeaders,
       );
+    case "heavy_open":
+      return jsonError(
+        429,
+        "call_limit",
+        "This app has a search or a report open for this user and domain. Try again when it is done.",
+        limitHeaders,
+      );
+    case "install_heavy":
+      return jsonError(
+        429,
+        "install_limit",
+        "The apps of this install have too many searches and reports open. Try again in a few seconds.",
+        limitHeaders,
+      );
     case "budget":
       return jsonError(
         429,
@@ -146,13 +161,15 @@ async function refusedAnswer(c: ApiContext, call: RefusedCall, scope: Scope): Pr
 /**
  * An OAuth access token on the REST API: one D1 batch checks the token, the domain, the
  * resource, the role, the scope, and the limits, and counts the call. The call's own statements
- * run on a metered binding, so the rows that they read add units after the call (Q167).
+ * run on a metered binding, so the rows that they read and wrote add units after the call, and
+ * the written rows count in today's write budget (Q167, Phase 6 review C2).
  */
 async function oauthCall(
   c: ApiContext,
   next: () => Promise<void>,
   token: string,
   scope: Scope,
+  heavy: boolean,
 ): Promise<Response | undefined> {
   const domain = c.get("domain");
   const now = Date.now();
@@ -166,34 +183,59 @@ async function oauthCall(
       scope,
       writeSwitch: null,
       d1WriteBudget: readConfig(c.env).d1WriteBudget,
+      heavy,
       now,
     },
     { count: true },
   );
   if (!call.ok) return refusedAnswer(c, call, scope);
   c.set("caller", { kind: "oauth", call });
-  const meter = meterReads(db);
+  const meter = meterRows(db);
   c.env = { ...c.env, DB: meter.db };
   try {
     await next();
   } finally {
-    await afterCount(
-      db,
-      { domainId: domain.id, userId: call.userId, resource: "api", now },
-      meter.rowsRead(),
-    );
+    await settleCall(db, c.executionCtx, call, {
+      rowsRead: meter.rowsRead(),
+      rowsWritten: meter.rowsWritten(),
+      rowsUncounted: meter.rowsUncounted(),
+    });
   }
   return undefined;
 }
 
 /**
- * Needs a token of this domain with this scope (spec section 11): an API token, as before, or
- * an OAuth access token of this domain's REST resource (Phase 6).
+ * The filters of `GET /links`. A list with one of them is a heavy call (Phase 6 review, C3): it
+ * can read many more rows than its page. A list with no filter reads its page (C9).
  */
-const requireScope = (scope: Scope) =>
+const LIST_FILTERS = [
+  "q",
+  "tag",
+  "source",
+  "campaign",
+  "group",
+  "channel",
+  "state",
+  "health",
+  "safety",
+] as const;
+
+/** True for a list request with a search or a filter. */
+const filteredList = (c: ApiContext): boolean =>
+  LIST_FILTERS.some((name) => c.req.query(name) !== undefined);
+
+/**
+ * Needs a token of this domain with this scope (spec section 11): an API token, as before, or
+ * an OAuth access token of this domain's REST resource (Phase 6). `heavy`: the call is heavy
+ * for the call limit of an OAuth token (C3). A write with an API token keeps its room in
+ * today's write budget (`withWriteRoom()`, C2).
+ */
+const requireScope = (scope: Scope, heavy: boolean | ((c: ApiContext) => boolean) = false) =>
   createMiddleware<ApiEnv>(async (c, next) => {
     const token = bearerToken(c.req.raw);
-    if (token !== null && OAUTH_FORM.test(token)) return oauthCall(c, next, token, scope);
+    if (token !== null && OAUTH_FORM.test(token)) {
+      return oauthCall(c, next, token, scope, typeof heavy === "function" ? heavy(c) : heavy);
+    }
     const result = await checkToken(c.env.DB, token, c.get("domain"), scope, c.executionCtx);
     if (!result.ok) {
       const headers: Record<string, string> =
@@ -203,7 +245,15 @@ const requireScope = (scope: Scope) =>
       return jsonError(result.status, result.code, result.message, headers);
     }
     c.set("caller", { kind: "api_token", token: result.token });
-    await next();
+    if (scope !== "links:write") {
+      await next();
+      return;
+    }
+    const env = c.env;
+    await withWriteRoom(env, c.executionCtx, Date.now(), async (db) => {
+      c.env = { ...env, DB: db };
+      await next();
+    });
   });
 
 /**
@@ -278,7 +328,7 @@ export function createApiV1(): Hono<ApiEnv> {
 
   app.get("/openapi.json", (c) => json(openApiDocument(base(c))));
 
-  app.get("/links", requireScope("links:read"), async (c) => {
+  app.get("/links", requireScope("links:read", filteredList), async (c) => {
     const q = c.req.query();
     const limit = q.limit ? Number(q.limit) : undefined;
     const page = await searchLinks(c.env.DB, c.get("domain").id, {

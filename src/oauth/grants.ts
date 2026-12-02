@@ -21,6 +21,7 @@ import {
   type UserGrantReads,
 } from "../db/oauth-grants";
 import type { OAuthClientRow } from "../db/types";
+import { isBudgetGateError } from "../db/write-usage";
 import { budgetReached } from "../links/create-many";
 import { ServiceError } from "../links/service";
 
@@ -57,12 +58,6 @@ export class StepRace extends ServiceError {
 }
 
 /**
- * The constraint that the budget gate fails at: the CHECK of `write_usage.clicks_stopped`
- * (`apiBudgetGate()` tries to write `2`). No other statement of a step writes that column.
- */
-const GATE_FAILED = /CHECK constraint failed: clicks_stopped/i;
-
-/**
  * Runs a batch whose first statement may be the budget gate. Only the gate's own constraint is
  * `429 budget_reached`. Any other constraint is a `StepRace`: never the budget text, and never
  * a `Retry-After` of tomorrow.
@@ -75,7 +70,7 @@ export async function runGated(
   try {
     return await db.batch(statements);
   } catch (e) {
-    if (e instanceof Error && GATE_FAILED.test(e.message)) throw budgetReached(now);
+    if (isBudgetGateError(e)) throw budgetReached(now);
     if (e instanceof Error && /constraint failed/i.test(e.message)) throw new StepRace();
     throw e;
   }

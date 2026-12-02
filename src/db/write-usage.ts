@@ -283,3 +283,69 @@ export function addApiRows(db: D1Database, day: number, count: ApiRows): D1Prepa
     JSON.stringify(count.copies),
   );
 }
+
+/**
+ * Keeps `rows` of today's write budget for a write of an API token (Phase 6 review, C2): adds
+ * them to `api_rows`, only while the used rows plus `rows` are at most the full
+ * `D1_WRITE_BUDGET`. One statement, so of many requests at the same time only those that fit
+ * get the rows. True when the rows are kept; false when they do not fit (nothing is written).
+ */
+export async function reserveApiRows(
+  db: D1Database,
+  day: number,
+  budget: number,
+  rows: number,
+): Promise<boolean> {
+  const row = await stmt(
+    db,
+    `INSERT INTO write_usage (day, api_rows)
+     SELECT ?1, ?3
+     WHERE COALESCE((SELECT u.click_rows + u.import_rows + u.cron_rows + u.api_rows
+                     FROM write_usage u WHERE u.day = ?1), 0) + ?3 <= ?2
+     ON CONFLICT (day) DO UPDATE SET api_rows = api_rows + excluded.api_rows
+     RETURNING day`,
+    day,
+    budget,
+    rows,
+  ).first<{ day: number }>();
+  return row !== null;
+}
+
+/**
+ * Changes today's `api_rows` by `rows`, which can be below 0: the rows that a call really
+ * wrote, in place of the rows that were kept for it. `api_rows` never goes below 0.
+ */
+export function changeApiRows(db: D1Database, day: number, rows: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, api_rows) VALUES (?1, MAX(0, ?2))
+     ON CONFLICT (day) DO UPDATE SET api_rows = MAX(0, api_rows + ?2)`,
+    day,
+    Math.trunc(rows),
+  );
+}
+
+/**
+ * The constraint that the budget gate fails at: the CHECK of `write_usage.clicks_stopped`
+ * (`apiBudgetGate()` tries to write `2`). No other statement writes that value.
+ */
+const GATE_FAILED = /CHECK constraint failed: clicks_stopped/i;
+
+/** True when a D1 error is the budget gate of its batch: nothing of the batch was written. */
+export function isBudgetGateError(error: unknown): boolean {
+  return error instanceof Error && GATE_FAILED.test(error.message);
+}
+
+/**
+ * The budget gate of a write of a fixed number of rows (`apiBudgetGate()`, kind `full`): the
+ * first statement of its batch. With `budget` 0 there is no budget, and it never refuses.
+ */
+export function rowsGate(
+  db: D1Database,
+  day: number,
+  budget: number,
+  rows: number,
+  domainId: number,
+): D1PreparedStatement {
+  return apiBudgetGate(db, day, { kind: "full", budget }, { rows, copies: [], domainId });
+}

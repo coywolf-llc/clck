@@ -1,7 +1,7 @@
-import { DAY_MS } from "../../shared/day";
+import { DAY_MS, dayOf } from "../../shared/day";
 import type { GrantRole, SwitchKey } from "../../shared/oauth";
 import type { AuthEventType } from "../auth/events";
-import { all, first, type Param } from "./query";
+import { all, first, type Param, stmt } from "./query";
 import type {
   MemberRole,
   OAuthClientKind,
@@ -10,7 +10,7 @@ import type {
   OAuthResource,
   Role,
 } from "./types";
-import { addApiRows, apiBudgetGate } from "./write-usage";
+import { addApiRows, apiBudgetGate, rowsGate } from "./write-usage";
 
 /*
  * oauth_grants: one approval of one app by one user for one domain and one resource
@@ -98,6 +98,44 @@ export function roleBeforeGrantSql(ud: string, granted: string): string {
   return `${ud}.created_at <= ${granted}`;
 }
 
+/*
+ * The rows of the writes of the approval and of the token endpoint (Phase 6 review, C2). Each
+ * write counts them in today's `write_usage.api_rows` in its own batch, and the approval, the
+ * exchange, and the refresh run behind the budget gate (`rowsGate()`): when the rows do not
+ * fit in the full `D1_WRITE_BUDGET`, D1 rolls the batch back and nothing is written. Each
+ * number is the most that the batch writes with its own `write_usage` row, measured on the
+ * local D1 (test/worker/oauth-writes.test.ts fails when a batch writes more).
+ */
+
+/**
+ * An approval: the grant with its four index rows (5: the code, the domain and the user, the
+ * app and the domain, and the user; it has no handle yet), the usage row with its index row
+ * (2, migrations/0021_oauth_usage_user.sql), the audit row with its index row (2), and the
+ * `write_usage` row. An approval of a user who has the usage row writes 2 rows fewer.
+ */
+export const APPROVE_ROWS = 10;
+/**
+ * More for an approval that ends the oldest grant of the app: its delete (`GRANT_DELETE_ROWS`)
+ * and its audit row with the index row.
+ */
+export const APPROVE_REPLACE_ROWS = 10;
+/** An exchange: the grant with the index rows of its two handles, and the `write_usage` row. */
+export const EXCHANGE_ROWS = 4;
+/** A refresh: the grant, the index row of a code that is cleared, and the `write_usage` row. */
+export const REFRESH_ROWS = 3;
+/**
+ * The end of one grant by the token endpoint (a revoke of the app, or a code or a refresh
+ * token that was used again): its delete (`GRANT_DELETE_ROWS`), the audit row with its index
+ * row, and the `write_usage` row. Counted, and never refused at the budget: taking access away
+ * must always work.
+ */
+export const END_GRANT_ROWS = 11;
+
+/** SQL: adds rows to today's `api_rows`. The caller gives the SELECT with the day and the rows. */
+const ADD_API_ROWS = (select: string) => `INSERT INTO write_usage (day, api_rows)
+       ${select}
+       ON CONFLICT (day) DO UPDATE SET api_rows = api_rows + excluded.api_rows`;
+
 /** The text of an audit row: the name of the app and the hostname ("Claude on clck.io"). */
 const AUDIT_TARGET = "substr(c.name || ' on ' || d.hostname, 1, 200)";
 
@@ -134,6 +172,10 @@ export interface NewGrant {
  *    after an insert, so a refused approval ends nothing.
  * 4. The usage row of the user, domain, and resource (Q167), when it is not there.
  * 5. `oauth_grant_approved`.
+ * 6. The rows in today's `write_usage.api_rows`, only when the grant was made (C2).
+ *
+ * The budget gate is the first statement: with `d1WriteBudget` and no room for the rows, the
+ * batch fails (`isBudgetGateError()`), and nothing is written.
  *
  * Returns the new grant's ID and whether an old grant ended, or null when the insert was
  * refused (a check changed after the route's own checks).
@@ -141,6 +183,7 @@ export interface NewGrant {
 export async function approveGrant(
   db: D1Database,
   g: NewGrant,
+  d1WriteBudget = 0,
 ): Promise<{ id: number; replaced: boolean } | null> {
   const values: Param[] = [
     g.domainId, // ?1
@@ -157,13 +200,17 @@ export async function approveGrant(
     GRANTS_PER_APP, // ?12
     GRANTS_PER_USER_DOMAIN, // ?13
     g.ua, // ?14
+    dayOf(g.now), // ?15
+    APPROVE_ROWS, // ?16
+    APPROVE_REPLACE_ROWS, // ?17
   ];
   const appGrants = `(SELECT COUNT(*) FROM oauth_grants y
       WHERE y.domain_id = ?1 AND y.user_id = ?2 AND +y.client_id = ?3 AND +y.resource = ?4)`;
   const oldest = `(SELECT z.id FROM oauth_grants z
       WHERE z.domain_id = ?1 AND z.user_id = ?2 AND +z.client_id = ?3 AND +z.resource = ?4
       ORDER BY z.created_at, z.id LIMIT 1)`;
-  const [inserted, , ended] = await db.batch<{ id: number }>([
+  const [, inserted, , ended] = await db.batch<{ id: number }>([
+    rowsGate(db, dayOf(g.now), d1WriteBudget, APPROVE_ROWS + APPROVE_REPLACE_ROWS, g.domainId),
     numbered(
       db,
       `INSERT INTO oauth_grants (domain_id, user_id, client_id, resource, scopes, redirect_uri,
@@ -209,6 +256,17 @@ export async function approveGrant(
        FROM oauth_grants n JOIN oauth_clients c ON c.id = n.client_id
          JOIN domains d ON d.id = n.domain_id
        WHERE n.domain_id = ?1 AND n.code_hash = ?7`,
+      values,
+    ),
+    // The rows of this batch, and more when statement 3 ended a grant: its audit row is the
+    // only `oauth_grant_replaced` row of this user at this time.
+    numbered(
+      db,
+      ADD_API_ROWS(`SELECT ?15, ?16 + CASE WHEN EXISTS (
+             SELECT 1 FROM auth_events e
+             WHERE e.user_id = ?2 AND e.created_at = ?10 AND e.type = 'oauth_grant_replaced')
+           THEN ?17 ELSE 0 END
+       FROM oauth_grants n WHERE n.domain_id = ?1 AND n.code_hash = ?7`),
       values,
     ),
   ]);
@@ -359,6 +417,9 @@ export interface TokenGrant {
  * on, and a user who may still hold the grant (`holderSql()`, as a refresh: a code of a user
  * whose role went after the approval gives no tokens). Null: no row changed (the code was used,
  * expired, or the app, the switch, or the role changed at the same time). The handles are new; a refresh never changes them.
+ *
+ * The batch has the budget gate first, and counts its rows in `api_rows` when the grant has
+ * the new access hash (C2). With `d1WriteBudget` and no room, it fails (`isBudgetGateError()`).
  */
 export async function exchangeCode(
   db: D1Database,
@@ -371,8 +432,32 @@ export async function exchangeCode(
     refreshHandleHash: string;
     tokens: IssuedTokens;
   },
+  d1WriteBudget = 0,
 ): Promise<TokenGrant | null> {
-  return first<TokenGrant>(
+  const day = dayOf(e.now);
+  const [, done] = await db.batch<TokenGrant>([
+    rowsGate(db, day, d1WriteBudget, EXCHANGE_ROWS, e.domainId),
+    exchangeStatement(db, e),
+    stmt(
+      db,
+      ADD_API_ROWS(`SELECT ?3, ?4 FROM oauth_grants g
+       WHERE g.domain_id = ?1 AND g.id = ?2 AND g.access_hash = ?5 AND g.code_used_at = ?6`),
+      e.domainId,
+      e.id,
+      day,
+      EXCHANGE_ROWS,
+      e.tokens.accessHash,
+      e.now,
+    ),
+  ]);
+  return done?.results[0] ?? null;
+}
+
+function exchangeStatement(
+  db: D1Database,
+  e: Parameters<typeof exchangeCode>[1],
+): D1PreparedStatement {
+  return stmt(
     db,
     `UPDATE oauth_grants
      SET code_used_at = ?4, access_handle_hash = ?5, access_hash = ?6,
@@ -455,7 +540,31 @@ export async function refreshGrant(
     /** When the code of the grant ends, as the caller read it (it never changes). */
     codeExpiresAt?: number | null;
   },
+  d1WriteBudget = 0,
 ): Promise<TokenGrant | null> {
+  // The budget gate first, and the rows in `api_rows` when the grant has the new refresh hash
+  // (C2). With `d1WriteBudget` and no room, the batch fails (`isBudgetGateError()`).
+  const [, done] = await db.batch<TokenGrant>([
+    rowsGate(db, r.day, d1WriteBudget, REFRESH_ROWS, r.domainId),
+    refreshStatement(db, r),
+    stmt(
+      db,
+      ADD_API_ROWS(`SELECT ?3, ?4 FROM oauth_grants g
+       WHERE g.domain_id = ?1 AND g.id = ?2 AND g.refresh_hash = ?5`),
+      r.domainId,
+      r.id,
+      r.day,
+      REFRESH_ROWS,
+      r.tokens.refreshHash,
+    ),
+  ]);
+  return done?.results[0] ?? null;
+}
+
+function refreshStatement(
+  db: D1Database,
+  r: Parameters<typeof refreshGrant>[1],
+): D1PreparedStatement {
   // A code that lives is not in the SET list at all: SQLite would write its index row again.
   // The CASE holds the rule by itself, whatever the caller read.
   const clearCode =
@@ -464,7 +573,7 @@ export async function refreshGrant(
       : `code_hash = CASE WHEN code_expires_at > ?10 THEN code_hash ELSE NULL END,
          code_challenge = CASE WHEN code_expires_at > ?10 THEN code_challenge ELSE NULL END,
          `;
-  return first<TokenGrant>(
+  return stmt(
     db,
     `UPDATE oauth_grants
      SET prev_access_hash = access_hash, prev_access_expires_at = access_expires_at,
@@ -526,51 +635,85 @@ export interface AccessCheck {
   /** Today's units of the install, and today's used rows. */
   install_units: number;
   used_rows: number;
+  /** `last_used_at` of the grant and of its app (written at most one time an hour). */
+  last_used_at: number | null;
+  app_last_used_at: number | null;
+  /**
+   * For a heavy call (Phase 6 review, C3): 1 when this user has an open heavy call on the
+   * domain, and the open heavy calls of the install. 0 for a call that is not heavy.
+   */
+  user_heavy: 0 | 1;
+  install_heavy: number;
 }
 
 /**
  * SQL of the read of a grant by the hash of its access handle, with everything that decides
  * the answer to a call: whether the token matched (and has not ended), the app, the user's role
  * now, the switches, the usage row, and today's install numbers. Parameters: `?1` the handle
- * hash, `?2` the hash of the whole token, `?3` now, `?4` the UTC day. Exception 3 of the domain
- * rule (the REST API answers `403` for a token of another domain, spec section 17).
+ * hash, `?2` the hash of the whole token, `?3` now, `?4` the UTC day, `?5` 1 for a heavy call,
+ * `?6` the time after which a heavy call is open. Exception 3 of the domain rule (the REST API
+ * answers `403` for a token of another domain, spec section 17).
+ *
+ * It reads no row that the answer does not need (Phase 6 review, C4): the three switches of the
+ * MCP endpoint only for a grant of that resource, the open heavy calls only for a heavy call,
+ * and today's `write_usage` row one time.
  */
 export const ACCESS_CHECK_SQL = `SELECT g.id, g.domain_id, g.user_id, g.client_id, g.resource,
-    g.scopes, g.expires_at,
+    g.scopes, g.expires_at, g.last_used_at,
     COALESCE(g.access_hash = ?2 AND g.access_expires_at > ?3, 0) AS current_ok,
     COALESCE(g.prev_access_hash = ?2 AND g.prev_access_expires_at > ?3, 0) AS previous_ok,
     c.name AS app_name, c.members AS app_members, c.disabled_at AS app_disabled_at,
+    c.last_used_at AS app_last_used_at,
     u.role AS user_role,
     (SELECT ud.role FROM user_domains ud
      WHERE ud.user_id = g.user_id AND ud.domain_id = g.domain_id
        AND ${roleBeforeGrantSql("ud", "g.created_at")}) AS member_role,
     ${switchOnSql("0", "oauth")} AS oauth_on,
-    ${switchOnSql("g.domain_id", "mcp")} AS mcp_on,
-    ${switchOnSql("g.domain_id", "mcp_create")} AS mcp_create_on,
-    ${switchOnSql("g.domain_id", "mcp_update")} AS mcp_update_on,
+    CASE WHEN g.resource = 'mcp' THEN ${switchOnSql("g.domain_id", "mcp")} ELSE 0 END AS mcp_on,
+    CASE WHEN g.resource = 'mcp' THEN ${switchOnSql("g.domain_id", "mcp_create")} ELSE 0 END
+      AS mcp_create_on,
+    CASE WHEN g.resource = 'mcp' THEN ${switchOnSql("g.domain_id", "mcp_update")} ELSE 0 END
+      AS mcp_update_on,
     o.minute_start, o.minute_calls, o.usage_day, o.day_units,
-    COALESCE((SELECT x.oauth_units FROM write_usage x WHERE x.day = ?4), 0) AS install_units,
-    COALESCE((SELECT x.click_rows + x.import_rows + x.cron_rows + x.api_rows
-              FROM write_usage x WHERE x.day = ?4), 0) AS used_rows
+    COALESCE(x.oauth_units, 0) AS install_units,
+    COALESCE(x.click_rows + x.import_rows + x.cron_rows + x.api_rows, 0) AS used_rows,
+    CASE WHEN ?5 = 1 THEN EXISTS (SELECT 1 FROM oauth_usage h
+                                  WHERE h.domain_id = g.domain_id AND h.user_id = g.user_id
+                                    AND h.heavy_at > ?6)
+         ELSE 0 END AS user_heavy,
+    CASE WHEN ?5 = 1 AND x.heavy_at > ?6 THEN x.heavy_open ELSE 0 END AS install_heavy
   FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
     JOIN users u ON u.id = g.user_id
     LEFT JOIN oauth_usage o
       ON o.domain_id = g.domain_id AND o.user_id = g.user_id AND o.resource = g.resource
+    LEFT JOIN write_usage x ON x.day = ?4
   WHERE g.access_handle_hash = ?1
   -- no-domain-filter: a token of another domain must be found to answer 403 on the REST API; the caller compares its domain with the host`;
 
+/** A heavy call that started this long ago counts as closed: a call that died (C3). */
+export const HEAVY_OPEN_MS = 60_000;
+
+/** What the read of `ACCESS_CHECK_SQL` needs. */
+export interface AccessCheckKey {
+  handleHash: string;
+  tokenHash: string;
+  now: number;
+  day: number;
+  /** True for a heavy call: the row then has the open heavy calls. */
+  heavy?: boolean;
+}
+
 /** The read of `ACCESS_CHECK_SQL` as a statement, for a batch. */
-export function accessCheckStatement(
-  db: D1Database,
-  a: { handleHash: string; tokenHash: string; now: number; day: number },
-): D1PreparedStatement {
-  return db.prepare(ACCESS_CHECK_SQL).bind(a.handleHash, a.tokenHash, a.now, a.day);
+export function accessCheckStatement(db: D1Database, a: AccessCheckKey): D1PreparedStatement {
+  return db
+    .prepare(ACCESS_CHECK_SQL)
+    .bind(a.handleHash, a.tokenHash, a.now, a.day, a.heavy ? 1 : 0, a.now - HEAVY_OPEN_MS);
 }
 
 /** `accessCheckStatement()` by itself: for a request that the limit does not count. */
 export function findGrantByAccessHandle(
   db: D1Database,
-  a: { handleHash: string; tokenHash: string; now: number; day: number },
+  a: AccessCheckKey,
 ): Promise<AccessCheck | null> {
   return accessCheckStatement(db, a).first<AccessCheck>();
 }
@@ -585,8 +728,9 @@ export interface GrantAudit {
 
 /**
  * Ends one grant, in the caller's batch: the audit row first (the app and the hostname as
- * target), then the delete. No row for a grant that does not exist. A deleted grant cannot be
- * used again, and its audit row stays.
+ * target), then its rows in today's `api_rows` (`END_GRANT_ROWS`, with no budget gate), then
+ * the delete. No row for a grant that does not exist. A deleted grant cannot be used again, and
+ * its audit row stays.
  */
 export function endGrantStatements(
   db: D1Database,
@@ -598,7 +742,16 @@ export function endGrantStatements(
   >,
   audit: GrantAudit,
 ): D1PreparedStatement[] {
-  const values: Param[] = [domainId, grantId, audit.userId, type, audit.now, audit.ua];
+  const values: Param[] = [
+    domainId,
+    grantId,
+    audit.userId,
+    type,
+    audit.now,
+    audit.ua,
+    dayOf(audit.now),
+    END_GRANT_ROWS,
+  ];
   return [
     numbered(
       db,
@@ -607,6 +760,12 @@ export function endGrantStatements(
        FROM oauth_grants g JOIN oauth_clients c ON c.id = g.client_id
          JOIN domains d ON d.id = g.domain_id
        WHERE g.domain_id = ?1 AND g.id = ?2`,
+      values,
+    ),
+    // The rows of the end in today's `api_rows` (C2), while the grant is still there.
+    numbered(
+      db,
+      ADD_API_ROWS("SELECT ?7, ?8 FROM oauth_grants g WHERE g.domain_id = ?1 AND g.id = ?2"),
       values,
     ),
     numbered(db, "DELETE FROM oauth_grants WHERE domain_id = ?1 AND id = ?2", values),
@@ -622,7 +781,7 @@ export async function endGrant(
   audit: GrantAudit,
 ): Promise<boolean> {
   const results = await db.batch(endGrantStatements(db, domainId, grantId, type, audit));
-  return (results[1]?.meta.changes ?? 0) === 1;
+  return (results[2]?.meta.changes ?? 0) === 1;
 }
 
 /**

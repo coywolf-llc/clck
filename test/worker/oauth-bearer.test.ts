@@ -5,6 +5,7 @@ import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
 import { healthListStatement } from "../../src/db/links";
 import type { AppEnv } from "../../src/env";
+import { clearRefusalCache } from "../../src/oauth/bearer";
 import { yourlsApi } from "../../src/routes/yourls";
 import { resetDb, seedDomain, seedLink } from "./helpers/db";
 import { countingDb } from "./helpers/groups";
@@ -307,6 +308,8 @@ describe("the answers of a refused call", () => {
     expect(call.meter.rowsWritten).toBe(0);
     expect(await oauthSnapshot()).toBe(before);
     await set("UPDATE write_usage SET oauth_units = 0, api_rows = 89999 WHERE day = ?", day);
+    // The isolate remembers the refusal of before; the test changed the rows behind it.
+    clearRefusalCache();
     before = await oauthSnapshot();
     call = await metered("/links", ownerGrant.accessToken);
     await expectStatus(call.res, 429, "budget_reached");
@@ -315,6 +318,7 @@ describe("the answers of a refused call", () => {
     expect(await oauthSnapshot()).toBe(before);
     // oauth off.
     await set("UPDATE write_usage SET api_rows = 0 WHERE day = ?", day);
+    clearRefusalCache();
     await setSwitch(0, "oauth", false);
     before = await oauthSnapshot();
     call = await metered("/links", ownerGrant.accessToken);
@@ -477,7 +481,8 @@ describe("roles and members (Q161, Q164)", () => {
 
   it("answers 429 and changes nothing when the rows of a removed user do not fit", async () => {
     const day = Math.floor(Date.now() / 86_400_000);
-    await env.DB.prepare("INSERT INTO write_usage (day, api_rows) VALUES (?, 89995)")
+    // Room for a call that reads (6 rows), not for the 160 rows of the grants of a user.
+    await env.DB.prepare("INSERT INTO write_usage (day, api_rows) VALUES (?, 89990)")
       .bind(day)
       .run();
     const res = await api(`/users/${editor.userId}`, {

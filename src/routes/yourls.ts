@@ -6,6 +6,7 @@ import type { DomainRow, LinkRow } from "../db/types";
 import type { AppEnv } from "../env";
 import { domainBaseUrl } from "../http/context";
 import { checkDestination, createLink, ServiceError } from "../links/service";
+import { withWriteRoom } from "../links/write-room";
 import {
   allTimeClicksPart,
   type DomainLinkTotals,
@@ -210,13 +211,17 @@ async function shorturl(
   }
   try {
     // Safe Browsing (Q115), as every create of one link: a match is refused.
-    const { link, outbox } = await createLink(
-      env.DB,
-      domain,
-      { destination, slug: keyword || null, title: title || null },
-      { userId: null, source: "api" },
-      undefined,
-      requestSafety(env),
+    // The write keeps its room in today's write budget, as a write of the REST API (Phase 6
+    // review, C2): at the budget the answer is the error of this action, and nothing is written.
+    const { link, outbox } = await withWriteRoom(env, ctx, Date.now(), (db) =>
+      createLink(
+        db,
+        domain,
+        { destination, slug: keyword || null, title: title || null },
+        { userId: null, source: "api" },
+        undefined,
+        requestSafety(env),
+      ),
     );
     // The `links.created` event of the link goes out after the response.
     deliverAfterResponse(ctx, env, domain.id, outbox);

@@ -229,7 +229,16 @@ describe("the EmDash contract (spec section 11)", () => {
     expect(await errorCode(res)).toBe("budget_reached");
     expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(0);
     expect((await linkTableCounts(aId)).links).toBe(0);
-    // One link without channels is not refused.
+    // One link without channels is refused too, at the full budget (Phase 6 review, C2): a
+    // write of the API keeps the room of the largest write, and counts what it wrote.
+    const full = await post(tok, { destination: "https://example.com/one", external_key: "one:1" });
+    expect(full.status).toBe(429);
+    expect(await errorCode(full)).toBe("budget_reached");
+    expect((await linkTableCounts(aId)).links).toBe(0);
+    // Where clicks stop (the budget minus the reserve of 5,000 rows), the API still writes.
+    await env.DB.prepare("UPDATE write_usage SET click_rows = ? WHERE day = ?")
+      .bind(85_000, dayOf(Date.now()))
+      .run();
     const one = await post(tok, { destination: "https://example.com/one", external_key: "one:1" });
     expect(one.status).toBe(201);
   });

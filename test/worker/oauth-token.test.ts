@@ -3,7 +3,15 @@ import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { dayOf } from "../../shared/day";
 import { handleRequest } from "../../src/app";
-import { findGrantByAccessHandle, MAX_DAY_REFRESHES } from "../../src/db/oauth-grants";
+import {
+  APPROVE_REPLACE_ROWS,
+  APPROVE_ROWS,
+  END_GRANT_ROWS,
+  EXCHANGE_ROWS,
+  findGrantByAccessHandle,
+  MAX_DAY_REFRESHES,
+  REFRESH_ROWS,
+} from "../../src/db/oauth-grants";
 import type { AppEnv } from "../../src/env";
 import { hashSentToken, makeClientSecret, oauthHash } from "../../src/oauth/tokens";
 import { wrapDb } from "./helpers/clicks";
@@ -713,12 +721,188 @@ describe("the request", () => {
   });
 });
 
+describe("the write budget of the day (Phase 6 review, C2)", () => {
+  const day = () => dayOf(Date.now());
+  const usedRows = async () =>
+    (await env.DB.prepare(
+      "SELECT click_rows + import_rows + cron_rows + api_rows AS n FROM write_usage WHERE day = ?",
+    )
+      .bind(day())
+      .first<number>("n")) ?? 0;
+  /** Sets today's used rows, as if clicks and other writers used them. */
+  const setUsed = (rows: number) =>
+    env.DB.prepare(
+      `INSERT INTO write_usage (day, click_rows) VALUES (?1, ?2)
+       ON CONFLICT (day) DO UPDATE SET click_rows = ?2, api_rows = 0`,
+    )
+      .bind(day(), rows)
+      .run();
+  async function expectBudget(res: Response) {
+    await expectError(res, "temporarily_unavailable", 503);
+    const wait = Number(res.headers.get("Retry-After"));
+    expect(wait).toBeGreaterThan(0);
+    expect(wait).toBeLessThanOrEqual(86_400);
+  }
+
+  it("counts the rows of an approval, an exchange, a refresh, and a revoke in api_rows", async () => {
+    const meter = readMeter();
+    const run = async (make: () => Request | Promise<Request>) => {
+      const before = await usedRows();
+      meter.reset();
+      const res = await handleRequest(
+        await make(),
+        { ...env, DB: meter.db } as AppEnv,
+        createExecutionContext(),
+      );
+      return { res, written: meter.rowsWritten, counted: (await usedRows()) - before };
+    };
+    // The approval: its batch counts its own rows. The first one of a user on a domain and a
+    // resource makes the usage row with its index row (migration 0021).
+    const approve = () =>
+      new Request(`${PRIMARY}/admin/api/oauth/authorization/approve`, {
+        method: "POST",
+        headers: { Cookie: owner.cookie, Origin: PRIMARY, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: query(PUBLIC_ID),
+          scopes: ["links:read", "stats:read", "links:write"],
+        }),
+      });
+    const ap = await run(approve);
+    expect(ap.res.status).toBe(200);
+    expect(ap.counted).toBe(APPROVE_ROWS);
+    expect(ap.written).toBeLessThanOrEqual(ap.counted);
+    const code = redirectParams(((await ap.res.json()) as { redirect_to: string }).redirect_to)
+      .code as string;
+    const ex = await run(() => oauthPost(TOKEN, exchangeFields(code)));
+    const first = await tokens(ex.res);
+    expect(ex.counted).toBe(EXCHANGE_ROWS);
+    expect(ex.written).toBeLessThanOrEqual(ex.counted);
+    // A refresh while the code lives, and one after its end (the code is cleared).
+    const rf = await run(() =>
+      oauthPost(TOKEN, {
+        grant_type: "refresh_token",
+        refresh_token: first.refresh_token,
+        client_id: PUBLIC_ID,
+      }),
+    );
+    const second = await tokens(rf.res);
+    expect(rf.counted).toBe(REFRESH_ROWS);
+    expect(rf.written).toBeLessThanOrEqual(rf.counted);
+    await env.DB.prepare("UPDATE oauth_grants SET code_expires_at = 1").run();
+    const rf2 = await run(() =>
+      oauthPost(TOKEN, {
+        grant_type: "refresh_token",
+        refresh_token: second.refresh_token,
+        client_id: PUBLIC_ID,
+      }),
+    );
+    const third = await tokens(rf2.res);
+    expect(rf2.written).toBeLessThanOrEqual(rf2.counted);
+    // The sixth approval of the app ends the oldest grant: more rows, all counted.
+    for (let i = 0; i < 4; i++) expect((await run(approve)).res.status).toBe(200);
+    const sixth = await run(approve);
+    expect(sixth.res.status).toBe(200);
+    expect(await grantCount()).toBe(5);
+    expect(sixth.counted).toBe(APPROVE_ROWS + APPROVE_REPLACE_ROWS);
+    expect(sixth.written).toBeLessThanOrEqual(sixth.counted);
+    // A request that is refused counts nothing.
+    const bad = await run(() => oauthPost(TOKEN, exchangeFields(`clck_ac_${"Q".repeat(43)}`)));
+    expect(bad.res.status).toBe(400);
+    expect(bad.counted).toBe(0);
+    expect(bad.written).toBe(0);
+    // A revoke of the app.
+    const left = await exchanged();
+    const rv = await run(() =>
+      oauthPost(REVOKE, { token: left.access_token, client_id: PUBLIC_ID }),
+    );
+    expect(rv.res.status).toBe(200);
+    expect(rv.counted).toBe(END_GRANT_ROWS);
+    expect(rv.written).toBeLessThanOrEqual(rv.counted);
+    expect(third.access_token).not.toBe(second.access_token);
+  });
+
+  it("answers 503 temporarily_unavailable at the budget, and writes nothing", async () => {
+    const code = await codeFor();
+    const first = await exchanged();
+    // No room for the rows of an exchange or of a refresh.
+    await setUsed(90_000 - EXCHANGE_ROWS + 1);
+    let before = await oauthSnapshot();
+    await expectBudget(await send(oauthPost(TOKEN, exchangeFields(code))));
+    expect(await oauthSnapshot()).toBe(before);
+    await setUsed(90_000 - REFRESH_ROWS + 1);
+    before = await oauthSnapshot();
+    await expectBudget(await refreshWith(first.refresh_token));
+    expect(await oauthSnapshot()).toBe(before);
+    // The approval answers as the admin API does: 429 budget_reached, and no grant is made.
+    await setUsed(90_000 - APPROVE_ROWS);
+    before = await oauthSnapshot();
+    const approval = await api("/oauth/authorization/approve", {
+      body: { query: query(PUBLIC_ID), scopes: ["links:read"] },
+      cookie: owner.cookie,
+    });
+    expect(approval.status).toBe(429);
+    expect(((await approval.json()) as { error: { code: string } }).error.code).toBe(
+      "budget_reached",
+    );
+    expect(Number(approval.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(await oauthSnapshot()).toBe(before);
+    // With room, the same code and the same refresh token still work: nothing ended.
+    await setUsed(90_000 - EXCHANGE_ROWS);
+    await tokens(await send(oauthPost(TOKEN, exchangeFields(code))));
+    expect(await usedRows()).toBe(90_000);
+    await setUsed(90_000 - REFRESH_ROWS);
+    await tokens(await refreshWith(first.refresh_token));
+    expect(await usedRows()).toBe(90_000);
+  });
+
+  it("never refuses a revoke, or the end of a grant after a reuse, at the budget", async () => {
+    const mine = await exchanged();
+    const other = await exchanged();
+    const next = await tokens(await refreshWith(other.refresh_token));
+    await setUsed(90_000);
+    expect(await grantCount()).toBe(2);
+    // Taking access away always works. Its rows are counted.
+    const res = await send(oauthPost(REVOKE, { token: mine.refresh_token, client_id: PUBLIC_ID }));
+    expect(res.status).toBe(200);
+    expect(await grantCount()).toBe(1);
+    expect(await usedRows()).toBe(90_000 + END_GRANT_ROWS);
+    // An old refresh token ends its grant, also with no room.
+    await expectError(await refreshWith(other.refresh_token), "invalid_grant");
+    expect(await grantCount()).toBe(0);
+    expect(await works(next.access_token)).toBe(false);
+    expect(await usedRows()).toBe(90_000 + 2 * END_GRANT_ROWS);
+  });
+
+  it("has no budget with D1_WRITE_BUDGET=0 (the Workers Paid plan values)", async () => {
+    const code = await codeFor();
+    await setUsed(10_000_000);
+    const paid = { ...env, D1_WRITE_BUDGET: "0" } as AppEnv;
+    const ex = await handleRequest(
+      oauthPost(TOKEN, exchangeFields(code)),
+      paid,
+      createExecutionContext(),
+    );
+    const first = await tokens(ex);
+    const rf = await handleRequest(
+      oauthPost(TOKEN, {
+        grant_type: "refresh_token",
+        refresh_token: first.refresh_token,
+        client_id: PUBLIC_ID,
+      }),
+      paid,
+      createExecutionContext(),
+    );
+    await tokens(rf);
+  });
+});
+
 describe("a failed D1 call", () => {
   it("answers server_error with no value of the request", async () => {
     const first = await exchanged();
     const db = wrapDb(env.DB, {
-      beforeRun: (sql) => {
-        if (sql.includes("UPDATE oauth_grants"))
+      // The refresh is one batch: the budget gate, the grant, and its rows (review C2).
+      beforeBatch: (sqls) => {
+        if (sqls.some((sql) => sql.includes("UPDATE oauth_grants")))
           throw new Error(`D1_ERROR: ${first.refresh_token}`);
       },
     });
@@ -851,16 +1035,17 @@ describe("the rows of a request (Free plan)", () => {
           `${k}: read ${v.read}, written ${v.written}\n${v.log.map((l) => `  ${l.rowsRead}/${l.rowsWritten} ${l.sql}`).join("\n")}`,
       )
       .join("\n");
-    // Measured: exchange 10 read and 3 written, refresh 13 and 1, an unknown code 3 and 0,
-    // revoke 15 and 3. Each is the domain of the host, the switch, the app, the grant, and the
-    // write, through indexes.
-    expect(ex.read, report).toBeLessThanOrEqual(14);
-    expect(ex.written, report).toBeLessThanOrEqual(3);
-    expect(rf.read, report).toBeLessThanOrEqual(16);
-    expect(rf.written, report).toBeLessThanOrEqual(1);
+    // Measured: exchange 15 read and 4 written, refresh 17 and 2, an unknown code 3 and 0,
+    // revoke 16 and 4. Each is the domain of the host, the switch, the app, the grant, the
+    // budget gate, the write, and its rows in `write_usage` (review C2: 4 rows read and 1
+    // written more than before), through indexes.
+    expect(ex.read, report).toBeLessThanOrEqual(16);
+    expect(ex.written, report).toBeLessThanOrEqual(4);
+    expect(rf.read, report).toBeLessThanOrEqual(18);
+    expect(rf.written, report).toBeLessThanOrEqual(2);
     expect(bad.read, report).toBeLessThanOrEqual(4);
     expect(bad.written, report).toBe(0);
     expect(rv.read, report).toBeLessThanOrEqual(18);
-    expect(rv.written, report).toBeLessThanOrEqual(3);
+    expect(rv.written, report).toBeLessThanOrEqual(4);
   });
 });

@@ -34,11 +34,15 @@ import {
   revokeGrant,
 } from "../../src/db/oauth-grants";
 import {
-  afterCountStatements,
-  afterCountUnits,
+  API_ROWS_PER_CALL,
   type CountedCall,
+  callBudgetRows,
   callLimits,
+  callRows,
+  callUnits,
   countCall,
+  settleStatements,
+  WRITE_CALL_ROOM,
 } from "../../src/db/oauth-usage";
 import { oauthHash, tokenKind } from "../../src/oauth/tokens";
 import { resetDb, seedDomain } from "./helpers/db";
@@ -555,13 +559,12 @@ describe("the call limit (Q167)", () => {
     )
       .bind(DAY)
       .first();
-    // 2 rows of the call, and the two `last_used_at` of the first call of the hour.
-    expect(usage).toEqual({ oauth_units: 1, api_rows: 4 });
-    expect(res.rowsWritten).toBe(4);
-    // The first call of the hour also writes `last_used_at` of the grant and of the app.
-    expect(await count("oauth_grants", `last_used_at = ${NOW}`)).toBe(1);
-    expect(await count("oauth_clients", `last_used_at = ${NOW}`)).toBe(1);
-    // A later call in the hour writes only the 2 counted rows.
+    // 2 rows of the call: the usage row and the `write_usage` row.
+    expect(usage).toEqual({ oauth_units: 1, api_rows: 2 });
+    expect(res.rowsWritten).toBe(2);
+    // `last_used_at` is written by the count after the call (`settleStatements()`), not here.
+    expect(await count("oauth_grants", "last_used_at IS NOT NULL")).toBe(0);
+    expect(res.check).toMatchObject({ last_used_at: null, app_last_used_at: null });
     const second = await countCall(env.DB, call({ now: NOW + 1_000 }));
     expect(second.counted?.minute_calls).toBe(2);
     expect(second.rowsWritten).toBe(2);
@@ -569,7 +572,153 @@ describe("the call limit (Q167)", () => {
       await env.DB.prepare("SELECT oauth_units, api_rows FROM write_usage WHERE day = ?")
         .bind(DAY)
         .first(),
-    ).toEqual({ oauth_units: 2, api_rows: 6 });
+    ).toEqual({ oauth_units: 2, api_rows: 4 });
+  });
+
+  const dayRow = () =>
+    env.DB.prepare(
+      "SELECT oauth_units, api_rows, heavy_open, heavy_at FROM write_usage WHERE day = ?",
+    )
+      .bind(DAY)
+      .first<{ oauth_units: number; api_rows: number; heavy_open: number; heavy_at: number }>();
+  const settle = (over: Partial<Parameters<typeof settleStatements>[1]> = {}) =>
+    settleStatements(env.DB, {
+      domainId: d1,
+      userId: editor,
+      resource: "mcp",
+      day: DAY,
+      units: 0,
+      rows: 0,
+      heavyAt: null,
+      now: NOW + 10,
+      touchGrant: null,
+      touchClient: null,
+      ...over,
+    });
+
+  it("keeps the room of the largest write for a call that can write (review C2)", async () => {
+    expect(callRows({ scope: "links:read" })).toBe(API_ROWS_PER_CALL);
+    expect(callRows({ scope: "links:write" })).toBe(API_ROWS_PER_CALL + WRITE_CALL_ROOM);
+    await setSwitch(d1, "mcp_create", true);
+    const write = { scope: "links:write", writeSwitch: "mcp_create" as const };
+    // One row too few is free in the budget: refused, and nothing is written.
+    const need = callBudgetRows({ scope: "links:write" });
+    await env.DB.prepare("INSERT INTO write_usage (day, click_rows) VALUES (?, ?)")
+      .bind(DAY, 90_000 - need + 1)
+      .run();
+    const before = await oauthSnapshot();
+    const refused = await countCall(env.DB, call(write));
+    expect(refused.counted).toBeNull();
+    expect(refused.rowsWritten).toBe(0);
+    expect(await oauthSnapshot()).toBe(before);
+    // A call that only reads still runs there.
+    expect((await countCall(env.DB, call())).counted).not.toBeNull();
+    // With the room free, the call runs and keeps the room in `api_rows`.
+    await env.DB.prepare("UPDATE write_usage SET click_rows = ?, api_rows = 0 WHERE day = ?")
+      .bind(90_000 - need, DAY)
+      .run();
+    expect((await countCall(env.DB, call({ ...write, now: NOW + 5 }))).counted).not.toBeNull();
+    expect((await dayRow())?.api_rows).toBe(API_ROWS_PER_CALL + WRITE_CALL_ROOM);
+    // A second write call at the same time finds the room taken: the budget holds for both.
+    expect((await countCall(env.DB, call({ ...write, now: NOW + 6 }))).counted).toBeNull();
+    // The count after the call puts the 30 rows that it wrote in place of the room.
+    await env.DB.batch(settle({ units: 2, rows: 30 - WRITE_CALL_ROOM }));
+    // 30 rows, the 2 of the limit batch, and the 2 of the count itself.
+    expect((await dayRow())?.api_rows).toBe(30 + API_ROWS_PER_CALL + 2);
+    // Without a budget (the Paid plan values) nothing is refused.
+    await env.DB.prepare("UPDATE write_usage SET click_rows = 10000000 WHERE day = ?")
+      .bind(DAY)
+      .run();
+    const paid = call({
+      ...write,
+      now: NOW + 7,
+      d1WriteBudget: 0,
+      limits: callLimits(0, "mcp"),
+    });
+    expect((await countCall(env.DB, paid)).counted).not.toBeNull();
+  });
+
+  it("never takes api_rows below 0 in the count after a call", async () => {
+    await countCall(env.DB, call());
+    await env.DB.batch(settle({ rows: -1_000 }));
+    expect((await dayRow())?.api_rows).toBe(0);
+  });
+
+  it("has one open heavy call for a user on a domain, and four for the install (review C3)", async () => {
+    const heavy = (over: Partial<CountedCall> = {}) => call({ heavy: true, ...over });
+    const first = await countCall(env.DB, heavy());
+    expect(first.counted).not.toBeNull();
+    expect(await env.DB.prepare("SELECT heavy_at FROM oauth_usage").first("heavy_at")).toBe(NOW);
+    expect(await dayRow()).toMatchObject({ heavy_open: 1, heavy_at: NOW });
+    // A second heavy call of the user on the domain is refused and writes nothing, also with
+    // the token of the user's other resource. A call that is not heavy runs.
+    await seedGrant({ domainId: d1, userId: editor, clientId: app, name: "r", resource: "api" });
+    const before = await oauthSnapshot();
+    const again = await countCall(env.DB, heavy({ now: NOW + 1_000 }));
+    expect(again.counted).toBeNull();
+    expect(again.check).toMatchObject({ user_heavy: 1, install_heavy: 1 });
+    const rest = { handleHash: "ah-r", tokenHash: "at-r", resource: "api" as const };
+    expect((await countCall(env.DB, heavy({ ...rest, now: NOW + 1_000 }))).counted).toBeNull();
+    expect(await oauthSnapshot()).toBe(before);
+    expect((await countCall(env.DB, call({ now: NOW + 1_000 }))).counted).not.toBeNull();
+    // The count after the call closes it: the next heavy call runs.
+    await env.DB.batch(settle({ heavyAt: NOW }));
+    expect(await env.DB.prepare("SELECT heavy_at FROM oauth_usage").first("heavy_at")).toBeNull();
+    expect((await dayRow())?.heavy_open).toBe(0);
+    expect((await countCall(env.DB, heavy({ now: NOW + 2_000 }))).counted).not.toBeNull();
+    // A call that died: after 60 seconds its mark counts as closed.
+    expect((await countCall(env.DB, heavy({ now: NOW + 61_000 }))).counted).toBeNull();
+    expect((await countCall(env.DB, heavy({ now: NOW + 62_001 }))).counted).not.toBeNull();
+    // The count of a call that is older than 60 seconds does not take a newer call's place.
+    await env.DB.batch(settle({ heavyAt: NOW + 2_000, now: NOW + 70_000 }));
+    expect(await dayRow()).toMatchObject({ heavy_open: 1, heavy_at: NOW + 62_001 });
+  });
+
+  it("refuses the fifth open heavy call of the install with the Free plan values only", async () => {
+    const at = NOW + 1_000;
+    // Four other users have an open heavy call.
+    await env.DB.prepare(
+      `INSERT INTO write_usage (day, heavy_open, heavy_at) VALUES (?, 4, ?)
+       ON CONFLICT (day) DO UPDATE SET heavy_open = 4, heavy_at = excluded.heavy_at`,
+    )
+      .bind(DAY, at - 1)
+      .run();
+    const before = await oauthSnapshot();
+    const fifth = await countCall(env.DB, call({ heavy: true, now: at }));
+    expect(fifth.counted).toBeNull();
+    expect(fifth.check).toMatchObject({ user_heavy: 0, install_heavy: 4 });
+    expect(await oauthSnapshot()).toBe(before);
+    // A call that is not heavy is not held.
+    expect((await countCall(env.DB, call({ now: at }))).counted).not.toBeNull();
+    // The Paid plan values have no cap for the install.
+    const paid = call({ heavy: true, now: at, d1WriteBudget: 0, limits: callLimits(0, "mcp") });
+    expect((await countCall(env.DB, paid)).counted).not.toBeNull();
+    expect((await dayRow())?.heavy_open).toBe(5);
+    // After 60 seconds with no new heavy call, the count starts again.
+    await env.DB.prepare("UPDATE oauth_usage SET heavy_at = NULL").run();
+    expect(
+      (await countCall(env.DB, call({ heavy: true, now: at + 60_001 }))).counted,
+    ).not.toBeNull();
+    expect((await dayRow())?.heavy_open).toBe(1);
+  });
+
+  it("writes last_used_at in the count after a call, at most one time an hour", async () => {
+    await countCall(env.DB, call());
+    const grantId = await env.DB.prepare(
+      "SELECT id FROM oauth_grants WHERE access_handle_hash = 'ah-c'",
+    ).first<number>("id");
+    const touch = { touchGrant: grantId, touchClient: app, now: NOW + 5 };
+    const results = await env.DB.batch(settle(touch));
+    expect(results.reduce((n, r) => n + (r.meta.rows_written ?? 0), 0)).toBe(3);
+    expect(await count("oauth_grants", `last_used_at = ${NOW + 5}`)).toBe(1);
+    expect(await count("oauth_clients", `last_used_at = ${NOW + 5}`)).toBe(1);
+    // The 2 rows of the call, and the 3 of this count.
+    expect((await dayRow())?.api_rows).toBe(API_ROWS_PER_CALL + 3);
+    // Within the hour nothing is written again.
+    await env.DB.batch(settle({ ...touch, now: NOW + 1_000 }));
+    expect(await count("oauth_grants", `last_used_at = ${NOW + 5}`)).toBe(1);
+    // Nothing to count: no statement.
+    expect(settle()).toEqual([]);
   });
 
   it("writes no row for a call that any check refuses", async () => {
@@ -732,31 +881,33 @@ describe("the call limit (Q167)", () => {
     expect(await count("oauth_usage")).toBe(1);
   });
 
-  it("adds the units of the after-count", async () => {
-    expect([0, 1_000, 1_999, 2_000, 5_010, 6_000].map(afterCountUnits)).toEqual([0, 0, 0, 1, 4, 5]);
+  it("counts a unit for each 1,000 rows read and each 25 rows written, rounded up (review C2, C8)", () => {
+    const read = [0, 1, 1_000, 1_001, 1_999, 2_000, 5_010, 6_000];
+    expect(read.map((r) => callUnits(r, 0))).toEqual([1, 1, 1, 2, 2, 2, 6, 6]);
+    expect([0, 1, 25, 26, 86, 250].map((w) => callUnits(0, w))).toEqual([1, 1, 1, 2, 4, 10]);
+    // A change of a link that read 208 rows and wrote 95: 1 unit and 4 units.
+    expect(callUnits(208, 95)).toBe(5);
+    expect(callUnits(Number.NaN, -3)).toBe(1);
+  });
+
+  it("adds the units of the count after a call", async () => {
     await countCall(env.DB, call());
-    await env.DB.batch(
-      afterCountStatements(env.DB, {
-        domainId: d1,
-        userId: editor,
-        resource: "mcp",
-        day: DAY,
-        units: 4,
-      }),
-    );
+    await env.DB.batch(settle({ units: 4 }));
     expect(await env.DB.prepare("SELECT day_units FROM oauth_usage").first("day_units")).toBe(5);
     expect(
       await env.DB.prepare("SELECT oauth_units, api_rows FROM write_usage WHERE day = ?")
         .bind(DAY)
         .first(),
-    ).toEqual({ oauth_units: 5, api_rows: 6 });
+    ).toEqual({ oauth_units: 5, api_rows: 4 });
   });
 
   it("has the Free and the Paid plan values", () => {
-    expect(callLimits(90_000, "mcp")).toEqual({ perMinute: 10, perDay: 200, install: 1_000 });
-    expect(callLimits(90_000, "api")).toEqual({ perMinute: 30, perDay: 300, install: 1_000 });
-    expect(callLimits(0, "mcp")).toEqual({ perMinute: 10, perDay: 200, install: 100_000 });
-    expect(callLimits(0, "api")).toEqual({ perMinute: 60, perDay: 2_000, install: 100_000 });
+    const free = { install: 1_000, installHeavy: 4 };
+    const paid = { install: 100_000, installHeavy: 0 };
+    expect(callLimits(90_000, "mcp")).toEqual({ perMinute: 10, perDay: 200, ...free });
+    expect(callLimits(90_000, "api")).toEqual({ perMinute: 30, perDay: 300, ...free });
+    expect(callLimits(0, "mcp")).toEqual({ perMinute: 10, perDay: 200, ...paid });
+    expect(callLimits(0, "api")).toEqual({ perMinute: 60, perDay: 2_000, ...paid });
   });
 });
 

@@ -1,4 +1,5 @@
 import { env } from "cloudflare:test";
+import { clearRefusalCache } from "../../../src/oauth/bearer";
 
 /** Tables in an order that respects foreign keys when rows are deleted. */
 export const TABLES = [
@@ -50,8 +51,12 @@ export const TABLES = [
   "domains",
 ];
 
-/** Deletes every row, so that each test starts from an empty database. */
+/**
+ * Deletes every row, so that each test starts from an empty database. The refusals of the call
+ * limit that the isolate remembers (src/oauth/bearer.ts) go too: they are state of the tests.
+ */
 export async function resetDb(): Promise<void> {
+  clearRefusalCache();
   await env.DB.batch(TABLES.map((t) => env.DB.prepare(`DELETE FROM ${t}`)));
 }
 

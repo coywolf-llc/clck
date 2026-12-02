@@ -2,7 +2,7 @@ import { createExecutionContext, env } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { handleRequest } from "../../src/app";
-import { userGrantReads } from "../../src/db/oauth-grants";
+import { APPROVE_ROWS, userGrantReads } from "../../src/db/oauth-grants";
 import type { AppEnv } from "../../src/env";
 import { runGated, StepRace } from "../../src/oauth/grants";
 import { changeUserRoles, removeUser } from "../../src/routes/admin-api/users";
@@ -302,8 +302,10 @@ describe("a role removal ends every grant of the user on the domain (O2)", () =>
     );
     expect(left).toBe(0);
     expect(await grantsOf(member.userId)).toBe(0);
-    // Counted from D1: three grants, 8 rows each.
-    expect(await one<number>("SELECT api_rows AS n FROM write_usage WHERE day = ?", day)).toBe(24);
+    // Counted from D1: three grants, 8 rows each, and the rows of the approval (review C2).
+    expect(await one<number>("SELECT api_rows AS n FROM write_usage WHERE day = ?", day)).toBe(
+      24 + APPROVE_ROWS,
+    );
     expect(
       await one<number>("SELECT COUNT(*) AS n FROM auth_events WHERE type = 'oauth_grants_ended'"),
     ).toBe(2);

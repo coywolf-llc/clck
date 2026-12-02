@@ -422,6 +422,15 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       content: { "application/json": { schema: error } },
     },
   };
+  /**
+   * The answer of a write when today's write budget has no room for it (Phase 6 review, C2):
+   * every write keeps the room of the largest write of one request before it writes.
+   */
+  const noRoom = {
+    description:
+      "budget_reached: today's write budget has no room for a write. Every POST, PATCH, and DELETE keeps room for the largest write of one request before it writes, and then counts the rows that it wrote. Nothing was written. Retry-After gives the seconds to 00:00 UTC. With an OAuth access token also call_limit or install_limit: the calls of this minute, the units of this day, or an open search or report of this user (Retry-After gives the seconds to wait).",
+    content: { "application/json": { schema: error } },
+  };
   const id = { name: "id", in: "path", required: true, schema: { type: "integer" } };
   const count = { type: "integer", minimum: 0 };
   const totals = {
@@ -783,7 +792,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             "422": unsafe,
             "429": {
               description:
-                "budget_reached: the rows of a request with channels do not fit in today's write budget. Retry-After gives the seconds to 00:00 UTC.",
+                "budget_reached: today's write budget has no room for the write. Every write keeps room for the largest write of one request before it writes, and a request with channels counts its own rows, which must fit too. Nothing was written. Retry-After gives the seconds to 00:00 UTC. With an OAuth access token also call_limit or install_limit (Retry-After gives the seconds to wait).",
               content: { "application/json": { schema: error } },
             },
             "503": {
@@ -878,6 +887,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             "200": { description: "The changed link" },
             "404": { description: "Not found" },
             "422": unsafe,
+            "429": noRoom,
             ...errors,
             "503": {
               description:
@@ -894,6 +904,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
           responses: {
             "204": { description: "Deleted" },
             "404": { description: "Not found" },
+            "429": noRoom,
             ...errors,
           },
         },

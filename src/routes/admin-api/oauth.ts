@@ -40,9 +40,11 @@ import {
 import { oauthSwitchOn, readSwitches, writeSwitch } from "../../db/oauth-settings";
 import type { OAuthClientRow } from "../../db/types";
 import { installHostsStatement } from "../../db/webhook-deliveries";
+import { isBudgetGateError } from "../../db/write-usage";
 import type { AppEnv } from "../../env";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, issuerOrigin } from "../../http/host";
+import { budgetReached } from "../../links/create-many";
 import { onlyKnownFields, ServiceError } from "../../links/service";
 import { CLIENT_ID_URL_TEXT, clientIdUrlProblem } from "../../oauth/clients";
 import { readClientDocument } from "../../oauth/document";
@@ -411,19 +413,27 @@ export function oauthRoutes(app: AdminApp): void {
     const scopes = checkedScopes(body.scopes, request);
     const code = await makeCode();
     const now = Date.now();
-    const made = await approveGrant(c.env.DB, {
-      domainId: request.domain.id,
-      userId: session.user.id,
-      clientId: request.client.id,
-      resource: request.resource,
-      scopes: scopeText(scopes),
-      redirectUri: request.redirectUri,
-      codeHash: code.hash,
-      codeChallenge: request.codeChallenge,
-      codeExpiresAt: now + CODE_TTL_MS,
-      expiresAt: now + GRANT_TTL_MS,
-      now,
-      ua: c.get("ua"),
+    // The rows of an approval count in today's write budget (Phase 6 review, C2). When they
+    // do not fit, nothing is written, and the answer is `429 budget_reached`.
+    const made = await approveGrant(
+      c.env.DB,
+      {
+        domainId: request.domain.id,
+        userId: session.user.id,
+        clientId: request.client.id,
+        resource: request.resource,
+        scopes: scopeText(scopes),
+        redirectUri: request.redirectUri,
+        codeHash: code.hash,
+        codeChallenge: request.codeChallenge,
+        codeExpiresAt: now + CODE_TTL_MS,
+        expiresAt: now + GRANT_TTL_MS,
+        now,
+        ua: c.get("ua"),
+      },
+      readConfig(c.env).d1WriteBudget,
+    ).catch((e: unknown) => {
+      throw isBudgetGateError(e) ? budgetReached(now) : e;
     });
     if (!made) {
       // A check changed between the read and the batch (the app, a switch, the role, a cap).
