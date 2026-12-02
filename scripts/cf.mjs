@@ -27,7 +27,13 @@ import { normalizeHostname } from "./lib/hostname.mjs";
 import { createIo } from "./lib/io.mjs";
 import { limitWarnings } from "./lib/limits.mjs";
 import { ADMIN_TOKEN_PERMISSIONS, printPermissions } from "./lib/permissions.mjs";
-import { LINK_RULES_LEVEL, schemaLevel, tagLevel, versionTag } from "./lib/schema-level.mjs";
+import {
+  APP_HOLDS_LEVEL,
+  LINK_RULES_LEVEL,
+  schemaLevel,
+  tagLevel,
+  versionTag,
+} from "./lib/schema-level.mjs";
 import {
   childEnv,
   deleteSecret,
@@ -56,7 +62,8 @@ Variables (edits wrangler.jsonc, then offers to deploy):
 
 Versions:
   versions list
-  rollback [<version-id>] [--confirm rollback] [--confirm "turn off link rules"]
+  rollback [<version-id>] [--confirm rollback] [--confirm "turn off app holds"]
+           [--confirm "turn off link rules"]
 
 Custom domains:
   domains list
@@ -104,13 +111,19 @@ const SECRET_NAMES = [
 const NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 export const ROLLBACK_WARNING =
-  "A rollback brings back the code of that version and also its secrets and variables. For example, an older SESSION_SECRET signs everyone out, an older ENCRYPTION_KEY stops authenticator apps and passwords that were set after it, and an older CF_API_TOKEN can be a token that you replaced. Check the secrets after the rollback. The database and the Cron Triggers do not go back: an older version runs on the newer database, and it ignores every rule of a link that it does not know.";
+  "A rollback brings back the code of that version and also its secrets and variables. For example, an older SESSION_SECRET signs everyone out, an older ENCRYPTION_KEY stops authenticator apps and passwords that were set after it, and an older CF_API_TOKEN can be a token that you replaced. Check the secrets after the rollback. The database and the Cron Triggers do not go back: an older version runs on the newer database, and it ignores every rule of a link that it does not know. A version from before apps, or from before the link rules, needs one more typed text for each: the command reads the mark of the version and says which.";
 
 /** The text that the owner types to go back to a version from before the link rules. */
 export const LINK_RULES_PHRASE = "turn off link rules";
 
 export const LINK_RULES_WARNING =
   "This version is from before the link rules, or it has no mark that says which rules it knows. A version from before the link rules ignores them all: links with a password redirect without the password form, expired links and links at their click limit redirect again, links with targeting or an A/B test send everyone to the main destination, and links that Google Safe Browsing flagged redirect without the warning page. The daily job also runs twice a day, because the second Cron Trigger stays. Nothing is deleted: the rules work again after the next npm run deploy.";
+
+/** The text that the owner types to go back to a version from before apps (Phase 6). */
+export const APP_HOLDS_PHRASE = "turn off app holds";
+
+export const APP_HOLDS_WARNING =
+  "This version is from before apps, or it has no mark that says what it knows. A version from before apps ignores the hold on the links that apps made (app_hold): its daily link health check sends requests to the destinations of those links, also to a destination that an AI model chose. It also ignores OAuth and /api/mcp: there is no approval screen, and every app gets 401 until the next npm run deploy. The approvals stay. On such a version, a user or a domain with app approvals cannot be removed until the next npm run deploy. It also lets a link take the slug .well-known, which stops working after the next update. Before you go on, list the links that apps made (docs/setup.md, Roll back), and delete or check each one that you do not trust. Nothing is deleted by the rollback: apps and the holds work again after the next npm run deploy.";
 
 /** Compares two hostnames without case. */
 export function sameHost(a, b) {
@@ -553,10 +566,13 @@ const VERSION_ID = /^[0-9a-f][0-9a-f-]{7,}$/i;
 
 /**
  * Goes back to a version, after the owner typed "rollback". It reads the mark of the target
- * version first (its tag, scripts/lib/schema-level.mjs). A target from before the link rules,
- * or without a mark, needs the exact phrase `LINK_RULES_PHRASE` too: typed, or passed with a
- * second --confirm. `--yes` never counts, and nothing but the phrase confirms. The version ID
- * is always passed to wrangler, so wrangler goes back to the version that was checked.
+ * version first (its tag, scripts/lib/schema-level.mjs). A target from before apps
+ * (`APP_HOLDS_LEVEL`), or without a mark, needs the exact phrase `APP_HOLDS_PHRASE` too, and a
+ * target from before the link rules (`LINK_RULES_LEVEL`), or without a mark, needs that phrase
+ * and `LINK_RULES_PHRASE`: each typed, or passed with its own --confirm. `--yes` never counts,
+ * an empty text never confirms, and nothing but the phrase confirms. Both checks run before
+ * wrangler changes anything. The version ID is always passed to wrangler, so wrangler goes back
+ * to the version that was checked.
  */
 async function rollback(givenId, flags, deps, ctx) {
   const { io } = deps;
@@ -588,23 +604,38 @@ async function rollback(givenId, flags, deps, ctx) {
   } catch {
     now = null;
   }
-  if (level === null || level < LINK_RULES_LEVEL) {
-    io.print("");
+  const beforeRules = level === null || level < LINK_RULES_LEVEL;
+  const beforeApps = level === null || level < APP_HOLDS_LEVEL;
+  io.print("");
+  if (level === null) {
     io.print(
-      level === null
-        ? `The version ${id} has no schema mark. npm run deploy marks each version since the link rules. A version without a mark is older, or another command made it (for example a secret change).`
-        : `The version ${id} has the schema level ${versionTag(level)}. The link rules start at ${versionTag(LINK_RULES_LEVEL)}.`,
+      `The version ${id} has no schema mark. npm run deploy marks each version since the link rules. A version without a mark is older, or another command made it (for example a secret change).`,
     );
-    if (!(await typedConfirm(io, flags, LINK_RULES_PHRASE, LINK_RULES_WARNING))) return 1;
+  } else if (beforeRules) {
+    io.print(
+      `The version ${id} has the schema level ${versionTag(level)}. The link rules start at ${versionTag(LINK_RULES_LEVEL)}, and apps at ${versionTag(APP_HOLDS_LEVEL)}.`,
+    );
   } else {
     io.print(
       `The version ${id} has the schema level ${versionTag(level)}: it knows the link rules.`,
     );
+    if (beforeApps) {
+      io.print(
+        `It is from before apps, which start at ${versionTag(APP_HOLDS_LEVEL)}: it does not know the hold on the links that apps made.`,
+      );
+    }
     if (now !== null && level < now) {
       io.print(
         `It is older than this code (${versionTag(now)}). It ignores what later updates added. See "Update" in docs/setup.md.`,
       );
     }
+  }
+  // Each text is its own check: a version from before the link rules needs both.
+  if (beforeRules && !(await typedConfirm(io, flags, LINK_RULES_PHRASE, LINK_RULES_WARNING))) {
+    return 1;
+  }
+  if (beforeApps && !(await typedConfirm(io, flags, APP_HOLDS_PHRASE, APP_HOLDS_WARNING))) {
+    return 1;
   }
   // wrangler shows the version and asks before it rolls back.
   const res = await runWrangler(["rollback", id], { ...ctx.wrangler, inherit: true });

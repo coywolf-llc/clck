@@ -2,8 +2,9 @@
  * What the MCP tools need from the outside (docs/plan-phase-5.md, section 3, "MCP script"):
  * a client of the REST API of one domain, and a call limit. The tools get both injected, so
  * this folder has no runtime API. scripts/mcp.mjs gives a client over `fetch` to
- * `https://<domain>/api/v1` and a limit kept in a state file. A hosted endpoint on the Worker
- * can give its own.
+ * `https://<domain>/api/v1` and a limit kept in a state file. The hosted endpoint
+ * (src/mcp/, Phase 6) gives a client that calls the services of the Worker for its caller,
+ * and a limit that is the counted check of the OAuth token.
  */
 
 /**
@@ -23,9 +24,22 @@ export interface ApiAnswer {
   body: unknown;
 }
 
+/**
+ * The tool call that made a request: its name, and its arguments as they passed the tool's
+ * input schema. A client that runs the services itself (the hosted endpoint) picks the service
+ * by `tool`, takes an ID from `args`, and every other value from the request: the query and the
+ * body are built by the tool (tools.ts), so the limits of a list and the three fields of an
+ * update hold for every client. The script's client sends the request and ignores this.
+ */
+export interface ToolCall {
+  readonly tool: string;
+  readonly args: Readonly<Record<string, unknown>>;
+}
+
 /** One request to the REST API of the domain, with the token of the client. */
 export interface ApiClient {
-  request(request: ApiRequest, signal: AbortSignal): Promise<ApiAnswer>;
+  /** `call` is always given by the tools; a caller of its own (a test) may leave it out. */
+  request(request: ApiRequest, signal: AbortSignal, call?: ToolCall): Promise<ApiAnswer>;
 }
 
 /**
@@ -40,11 +54,22 @@ export class ApiFailure extends Error {
   }
 }
 
-/** The answer of the call limit. A refused call sends no request. */
+/**
+ * The answer of the call limit. A refused call sends no request. The script uses `call_limit`
+ * and `state_error`. The hosted endpoint also uses `install_limit`, `budget_reached`, and
+ * `try_again` (each with the seconds to wait), and `forbidden` (the role of the user does not
+ * allow the tool now).
+ */
 export type LimitAnswer =
   | { ok: true }
   | { ok: false; code: "call_limit"; message: string; retryAfterSeconds: number }
-  | { ok: false; code: "state_error"; message: string };
+  | {
+      ok: false;
+      code: "install_limit" | "budget_reached" | "try_again";
+      message: string;
+      retryAfterSeconds: number;
+    }
+  | { ok: false; code: "state_error" | "forbidden"; message: string };
 
 /** Counts one tool call, or refuses it. It is called only for a call that sends a request. */
 export interface CallLimiter {

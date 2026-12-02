@@ -22,4 +22,8 @@ export const DOMAIN_TABLES = [
   "fathom_daily",
   "bio_pages",
   "bio_items",
+  // Phase 6 (migrations/0020_oauth.sql). `oauth_clients` is a table of the install, as
+  // `users` is: an app is known to the whole install, and each grant of it is for one domain.
+  "oauth_grants",
+  "oauth_usage",
 ] as const;

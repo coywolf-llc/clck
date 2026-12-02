@@ -77,7 +77,42 @@ export type AuthEventType =
   | "bio_published"
   | "bio_unpublished"
   | "bio_saved"
-  | "bio_deleted";
+  | "bio_deleted"
+  // Apps (docs/plan-phase-6.md, section 2). The target is the name of the app, or the name of
+  // the app and the hostname ("Claude on clck.io"), or the hostname for a switch of a domain.
+  // Never a token, a hash, a secret, a code, or a full redirect URI.
+  // The owner's switches (Q153).
+  | "oauth_turned_on"
+  | "oauth_turned_off"
+  | "mcp_turned_on"
+  | "mcp_turned_off"
+  | "mcp_create_turned_on"
+  | "mcp_create_turned_off"
+  | "mcp_update_turned_on"
+  | "mcp_update_turned_off"
+  // The app registry. `oauth_app_allowed` is a document app, written before its document is
+  // read again for the save.
+  | "oauth_app_registered"
+  | "oauth_app_changed"
+  | "oauth_app_secret_made"
+  | "oauth_app_allowed"
+  | "oauth_app_document_read"
+  | "oauth_app_disabled"
+  | "oauth_app_enabled"
+  | "oauth_app_removed"
+  // Grants. `oauth_grant_revoked` has the person who revoked (the user or the owner).
+  // `oauth_grant_replaced` is the oldest grant that a sixth approval ended.
+  // `oauth_grants_ended` is one counted step that ended grants of a removed user, role, domain,
+  // redirect address, or app. The last three are written by the app when it ends a grant,
+  // with the user of the grant: the revoke endpoint, and a refresh token or a code used a
+  // second time. A valid code with a wrong verifier ends nothing and writes no row (Q183).
+  | "oauth_grant_approved"
+  | "oauth_grant_replaced"
+  | "oauth_grant_revoked"
+  | "oauth_grants_ended"
+  | "oauth_grant_revoked_by_app"
+  | "oauth_refresh_reused"
+  | "oauth_code_reused";
 
 export async function logEvent(
   db: D1Database,

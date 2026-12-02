@@ -383,6 +383,7 @@ These paths are used by the app on every domain. You cannot use them as slugs.
 | `/_health` | Health check. It returns `200`. |
 | `/robots.txt` | Tells search engines not to crawl `/admin`, `/login`, `/api`, and `/yourls-api.php` |
 | `/favicon.ico` | Returns `404` |
+| `/.well-known/*` | For the metadata of apps that connect with OAuth. Every other path under it returns `404`. |
 
 The admin and the sign-in page work only on the primary domain. On other domains, `/login` and `/admin` redirect to the same path on the primary domain.
 
@@ -407,7 +408,7 @@ Each domain must use Cloudflare DNS in the same account.
 3. In the admin, go to **Domains and API**. Add the domain. With the admin token, **Add a custom domain** shows the four checks first: zone found, no blocking DNS record, attached to the CLCK Worker, and TLS certificate issued.
 4. Set the root of the domain. See [Set the root of each domain](#10-set-the-root-of-each-domain).
 
-To detach a domain: `npm run cf -- domains remove example.net`. To remove a domain from CLCK, go to **Domains and API**, select **Settings** for the domain, and select **Remove domain**. You can remove a domain only if it never had links. You type the domain name to confirm.
+To detach a domain: `npm run cf -- domains remove example.net`. To remove a domain from CLCK, go to **Domains and API**, select **Settings** for the domain, and select **Remove domain**. You can remove a domain only if it never had links. You type the domain name to confirm. The app approvals (OAuth) of the domain end first, counted in the day's write budget.
 
 **Method B: in `wrangler.jsonc`**
 
@@ -470,7 +471,7 @@ In **Users**:
 
 **Domains and API** shows the number of members of each domain, you included.
 
-To make an invite, change roles, or remove a user, you must have signed in in the last 15 minutes. A role change applies to the user's next request. When you remove a user, their sessions end at once, and their passkeys and roles are deleted. Their links stay.
+To make an invite, change roles, or remove a user, you must have signed in in the last 15 minutes. A role change applies to the user's next request. When you remove a user, their sessions end at once, and their passkeys and roles are deleted. Their links stay. A user's app approvals (OAuth) end with the user, and a role that you remove ends the user's app approvals for that domain, in the same step. When you give the role back later, the old approvals do not come back: the user approves each app again. A change from editor to viewer, or back, keeps the approvals, with what the role allows. These steps count in the day's write budget: when the budget has no room, the change is refused (`429`) and nothing changes. A domain with more than 100 app approvals takes a few requests, and the admin sends them for you.
 
 An invite gives a role on at least one domain. When you remove a domain from CLCK, an open invite for only that domain is revoked, and the audit log gets a row for it. Make a new invite for another domain.
 
@@ -493,6 +494,8 @@ With the admin token in `CF_API_TOKEN`, the owner sees a **Cloudflare** screen i
 Every change needs a confirm. These changes also need you to type the name: applying the edge security baseline, changing the security level, turning Browser Integrity Check off, deleting a rule, and purging. A change needs a sign-in in the last 15 minutes.
 
 On the primary domain, a custom rule that blocks or challenges cannot cover `/admin`, `/admin/api`, or `/login`. Such a rule could lock you out of the admin. An empty path covers every path, so it is refused too. A skip rule is allowed.
+
+While **Apps (OAuth)** is on, a custom rule that blocks or challenges and covers a path that apps call gets a warning in its confirm: `/api/oauth/*` on the primary domain, and `/api/mcp` and `/.well-known/*` on every domain. Apps and AI tools call these paths from their own servers, so such a rule can stop every connected app of the domain. The rule is not refused: select **Save the rule anyway** if you mean it, for example to let only the addresses of one client through. See [Apps (OAuth)](#apps-oauth).
 
 When you edit a rule or update the sign-in rate limit, the rule stays on or off as it was.
 
@@ -521,7 +524,7 @@ These changes need you to type the name first (or `--confirm <NAME>` without a t
 - `SESSION_SECRET`: a new value signs everyone out, ends every "Trust this browser", and ends the cookies of link passwords: visitors type the password of a link again.
 - `CF_API_TOKEN`: the Cloudflare screen uses it. The command stores only a token that passes the [admin token check](#the-admin-token-stored-in-the-worker-as-cf_api_token) and that is not your setup token.
 - `PRIMARY_DOMAIN`: every passkey stops working, and sign-in moves to the new domain. The new domain must be attached first.
-- `rollback`: a rollback also brings back the secrets and variables of that version, for example an older `SESSION_SECRET` or `CF_API_TOKEN`. Check the secrets after a rollback. See [Roll back](#roll-back) for what an older version ignores.
+- `rollback`: a rollback also brings back the secrets and variables of that version, for example an older `SESSION_SECRET` or `CF_API_TOKEN`. Check the secrets after a rollback. See [Roll back](#roll-back) for what an older version ignores, and for the texts that a version from before apps or from before the link rules needs.
 
 `--yes` never confirms these changes.
 
@@ -534,7 +537,22 @@ A rollback changes only the Worker: its code, its secrets, and its variables. Th
 | The version | What it ignores | What you type |
 |---|---|---|
 | `clck-schema-0011` or later | Only what later updates added. A version before `clck-schema-0016` has no daily limit for wrong link passwords and no shared lock for the links of a group. A version before `clck-schema-0017` does not check link-in-bio URLs that were saved before you set the Safe Browsing key. A version before `clck-schema-0018` has no Bitly or CSV import and no report views, and its YOURLS import ends an open Bitly or CSV import with its first batch, without a word: finish or stop such an import before you roll back. | `rollback` |
-| Before `clck-schema-0011`, or no mark | All link rules, see below. | `rollback`, then `turn off link rules` |
+| `clck-schema-0011` to `clck-schema-0019` | Apps: it has no apps, and does not know which links apps made (see below). | `rollback`, then `turn off app holds` |
+| Before `clck-schema-0011`, or no mark | All link rules, and apps, see below. | `rollback`, then `turn off link rules`, then `turn off app holds` |
+
+A version from before apps (before `clck-schema-0020`) has no approval screen, no `/api/mcp`, and no app tokens: every app gets `401` until the next `npm run deploy`, and the approvals stay. It does not know `app_hold`, so its checks run sends health requests to the links that apps made, also to a link whose destination a model chose. On such a version, you also cannot remove a user who has an app approval, or a domain that has app approvals: the removal fails until the next `npm run deploy`, and nothing is removed. Before such a rollback, list those links with the setup token in `CLOUDFLARE_API_TOKEN` (the command only reads):
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT d.hostname, l.slug, l.destination FROM links l JOIN domains d ON d.id = l.domain_id WHERE l.app_hold = 1 AND l.deleted_at IS NULL"
+```
+
+Delete each link that you do not trust, or check its destination and save it in the admin. Such a version also lets a link take the slug `.well-known`, which stops working after the next update: do not make one while it runs. The next `npm run deploy` checks for such a link before it changes anything, and stops while one exists (see [Update](#update)).
+
+For such a version, the command shows this list and stops, unless you type the exact text `turn off app holds`. Without a terminal, pass both texts:
+
+```sh
+npm run cf -- rollback <version-id> --confirm rollback --confirm "turn off app holds"
+```
 
 A version from before the link rules (before `clck-schema-0011`), or a version without a mark, does all of this:
 
@@ -545,15 +563,15 @@ A version from before the link rules (before `clck-schema-0011`), or a version w
 - The daily job runs twice a day, at 06:17 and 06:47 UTC, because the second Cron Trigger stays and the older code starts the daily job for it. The second run finds little to do.
 - The link-in-bio page, link health, and the Fathom numbers stop.
 
-For such a version, the command shows this list and stops, unless you type the exact text `turn off link rules`. Without a terminal, pass both texts:
+For such a version, the command shows this list and stops, unless you type the exact text `turn off link rules`. Such a version is from before apps too, so the command then shows the list of apps above and asks for `turn off app holds`. Without a terminal, pass the three texts:
 
 ```sh
-npm run cf -- rollback <version-id> --confirm rollback --confirm "turn off link rules"
+npm run cf -- rollback <version-id> --confirm rollback --confirm "turn off link rules" --confirm "turn off app holds"
 ```
 
-`--yes` never confirms it, and no other text does.
+`--yes` never confirms a rollback, an empty text never does, and no other text does.
 
-A version has no mark when it is from before this rule, or when another command made it: `npm run cf -- secrets set` and `secrets delete` (Cloudflare makes a new version for each secret change), the Cloudflare dashboard, or `npx wrangler deploy`. The command cannot tell what such a version knows, so it asks for the second text. To go back to a version that you know, pass its version ID from `npm run cf -- versions list`: the versions that `npm run deploy` made have a tag.
+A version has no mark when it is from before this rule, or when another command made it: `npm run cf -- secrets set` and `secrets delete` (Cloudflare makes a new version for each secret change), the Cloudflare dashboard, or `npx wrangler deploy`. The command cannot tell what such a version knows, so it asks for both more texts. To go back to a version that you know, pass its version ID from `npm run cf -- versions list`: the versions that `npm run deploy` made have a tag.
 
 After a rollback, deploy the current code again as soon as you can:
 
@@ -568,6 +586,24 @@ npm run deploy
 Each domain has its own API at `https://<domain>/api/v1`. A token works on one domain only. You make tokens in **Domains and API** > **Settings** for the domain > **API tokens**.
 
 To make a token, you must have signed in in the last 15 minutes. When your sign-in is older, the card says "For your security, sign in again to make this change." Select **Sign in again**. To revoke a token, you do not need a new sign-in. CLCK writes each new token and each revoked token to its audit log (`auth_events`), with the name of the token and its domain, never the token.
+
+**Apps with OAuth.** An app can also get an access token for the API of one domain with OAuth, after a user approves the app on CLCK's approval screen, so nobody copies a token. It is off after an update: the owner turns on **Apps (OAuth)** in the admin and registers or allows each app. The app asks for the resource `https://<domain>/api/v1`. Its token works on that domain and that resource only, with the scopes that the user approved, and only as far as the user's role on the domain allows at the time of each request: an app of a viewer can read links and clicks, and never write. A token for another domain gets `403` (`wrong_domain`), and a token for the AI tools endpoint of the domain gets `403` (`wrong_resource`). A role that goes down narrows the token at once, and a role that is removed ends the user's app approvals for that domain. While OAuth is on, a `401` has `WWW-Authenticate` with `resource_metadata="https://<domain>/.well-known/oauth-protected-resource/api/v1"`, so an app can find where to sign in. A link that an app makes has the user who approved the app as its maker, and the source `api`. An app cannot use an external key that starts with `emdash:` (`400`, `external_key_reserved`): those keys belong to the EmDash integration, which uses an API token. The YOURLS-compatible API takes API tokens only.
+
+App calls have limits, for each user on each domain (all the apps of that user share them) and for the whole install (all users and all apps, with the AI tools endpoint). A call costs units for the rows that it uses in the database: 1 unit for each 1,000 rows that it read, and 1 unit for each 25 rows that it wrote, each rounded up, and at least 1 unit. Reading one link costs 1 unit. A search on a domain with 5,000 links costs 5 or 6 units. A new link with no tags costs 2 units. A change that moves a destination and replaces 20 tags writes about 100 rows, and costs 5 units.
+
+| Limit | Free plan values | Paid plan values (`D1_WRITE_BUDGET=0`) |
+|---|---|---|
+| Requests of one user on one domain in a minute | 30 | 60 |
+| Units of one user on one domain in a UTC day | 300 | 2,000 |
+| Units of all app calls of the install in a UTC day | 1,000 | 100,000 |
+
+A call over a limit gets `429` with `Retry-After` (`call_limit` or `install_limit`).
+
+**Heavy calls.** A list with a search or a filter (`q`, `tag`, `source`, `campaign`, `group`, `channel`, `state`, `health`, or `safety`) and every stats request can read many rows. One user on one domain has one such call open at a time, for all the apps of that user and for both the REST API and the AI tools endpoint. With the Free plan values, the whole install has at most 4 open at a time. A second one gets `429` with `Retry-After: 5`: send it again when the first one is done. A list with no filter, and a request for one link, are not held.
+
+**The write budget.** Every row that an app call writes counts in the day's write budget (see [Plan limits](#plan-limits)). A call that can write (`POST`, `PATCH`, `DELETE`) starts only while the budget has room for the largest write of one call, 212 rows. A call that only reads needs room for the 6 rows of its own count. When the room is not there, the call gets `429` (`budget_reached`) with `Retry-After` at 00:00 UTC, so apps never take the last rows of the day from redirects. A call that is refused for any reason writes nothing. A call that is not refused writes 2 rows for its count, 3 more for the first call of an hour, and 2 more when it wrote rows, cost more than 1 unit, or was a heavy call.
+
+A write with an API token has the same write budget, and none of the other limits: see [Plan limits](#plan-limits).
 
 ## Link rules
 
@@ -680,7 +716,22 @@ The [checks run](#the-checks-run) checks the destinations of your links, a few e
 
 **What is sent.** One `GET` request to the destination, and one to each redirect that it follows. The request has only these headers: `User-Agent: CLCK-LinkCheck/1`, an `Accept` header, and `X-Real-IP` with the fixed address of Cloudflare's Workers (the same as for webhooks). It has no cookie, no `Authorization`, no `Referer`, and not the UTM values of the link, so the check does not count as a campaign visit in the reports of the destination. A cookie that an answer sets is never sent on. The app does not read the body of an answer: it reads only the status and, for a redirect, the `Location` header, which it uses for the next request and never stores. Cloudflare adds `CF-Worker` with the name of the zone of your CLCK domain to each request, so a destination can see that name. If the destination is another link shortener, it can count the check as a click.
 
-**No request from a user's request.** A request to a destination runs only in the checks run, at 06:47 UTC, never in a request of a user or an API client. **Check on the next run** in the admin (`POST /admin/api/domains/{domainId}/links/{id}/check`, for editors) only puts the link first in the next run. So nobody can make the Worker send a request to a place and at a time of their choice.
+**Links of apps.** A link that an app made with an OAuth access token, or whose destination an app changed, is not checked until a person saves it in the admin or selects **Check on the next run**. So an app cannot make the Worker send a request to an address of its choice. The [MCP script](#connect-an-ai-tool-mcp) holds each link that it makes in the same way.
+
+**Hold a link from your own program.** `POST /api/v1/links` and `POST /api/v1/links/bulk` take `"hold": true` for a new link, with any token. The link then waits for a person, as a link of an app does. Send it when a program that reads text from other people, such as an AI tool, chose the destination:
+
+```sh
+curl -X POST https://clck.io/api/v1/links \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"destination": "https://example.com/from-a-tool", "hold": true}'
+```
+
+Only `true` is taken (`400` for any other value). A change of a link refuses the field (`400`, `field_not_changeable`), and no API request ends a hold: only a person in the admin does.
+
+**A hold ends only for the destination that the person saw.** When an app changes the destination while a person has the link open, the person's save keeps the hold, and **Check on the next run** answers `409` (`destination_changed`) and queues nothing. The admin then shows the link as it is now. Read the destination, then save or select **Check on the next run** again.
+
+**No request from a user's request.** A request to a destination runs only in the checks run, at 06:47 UTC, never in a request of a user or an API client. **Check on the next run** in the admin (`POST /admin/api/domains/{domainId}/links/{id}/check` with `{ "destination": "<the destination that the page shows>" }`, for editors) only puts the link first in the next run. So nobody can make the Worker send a request to a place and at a time of their choice.
 
 **Which URLs are checked.** A destination, and every redirect again, must be `http` or `https` on the default port (80 or 443), with a public DNS name. The app does not request an IP address in any form, a local or internal name (such as `localhost`, `.local`, `.internal`), another port, a URL with a user name or password, or a hostname of this install (a check of your own short link would count a click). Such a link gets the status `unknown` with the reason. At most 5 redirects are followed. Each request has a time limit of 5 seconds, and a link has 15 seconds in all. Deleted and expired links are not checked. The destinations of [targeting rules and A/B variants](#targeting-and-ab-tests) are not checked: only the link's own destination is. Links with the same destination are checked one time in a run.
 
@@ -1010,9 +1061,10 @@ The error codes of `POST /links`:
 | `400` | `invalid_expiry`, `invalid_max_clicks`, `invalid_password`, `invalid_targeting` | A link rule is not valid (see [Link rules](#link-rules)). `field` names the place. |
 | `409` | `slug_taken`, `slug_taken_deleted`, `slug_taken_yourls` | A slug that you chose, or the slug of a channel link made from it, belongs to another link, a deleted link, or the old YOURLS install. Nothing is made. |
 | `409` | `external_key_deleted` | The main key belongs to a deleted link. |
+| `400` | `external_key_reserved` | An app with an OAuth access token sent a key that starts with `emdash:`. These keys are for EmDash, which uses an API token. |
 | `409` | `external_key_is_channel_link` | The main key is the key of a channel link, for example `emdash:site1:42:bluesky`. |
 | `409` | `external_key_taken` | Another link has the key that a channel link needs. Nothing is made. |
-| `429` | `budget_reached` | Today's write budget is used up. `Retry-After` gives the seconds to 00:00 UTC. |
+| `429` | `budget_reached` | Today's write budget has no room for the write (see [Plan limits](#plan-limits)). `Retry-After` gives the seconds to 00:00 UTC. Every `POST`, `PATCH`, and `DELETE` of the API can get it, and nothing is written. |
 | `503` | `try_again`, `no_free_slug` | Other requests changed the same links at the same time. Send the same call again. |
 
 The `stats:read` scope lets the plugin read click numbers:
@@ -1085,11 +1137,297 @@ Differences from YOURLS:
 
 Each `stats` or `db-stats` call reads about two rows for each link of the domain, plus today's clicks. The D1 read limit is 5 million rows each day, for the whole account. At 5,000 links, keep these calls under about 300 each day.
 
+## Apps (OAuth)
+
+An app can get access to the links of one domain when a user approves it. The app sends the user to CLCK's approval screen, the user selects **Approve**, and the app gets a token. Nobody copies a token. CLCK is the sign-in server of its own install: it never asks another service.
+
+An approval is for one domain and one of its two resources:
+
+| Resource | Address | Used by |
+|---|---|---|
+| REST API | `https://<domain>/api/v1` | Apps that use the REST API, as with Bitly's app approval |
+| AI tools endpoint (MCP) | `https://<domain>/api/mcp` | AI tools that connect to a hosted MCP server |
+
+Everything here is off after the update. Nothing new answers until you turn on **Apps (OAuth)**.
+
+### What an approval is
+
+An approval (a grant) is one approval of one app, by one user, for one domain and one resource, with the scopes that the user checked:
+
+- It lasts 90 days, or until it is revoked. Then the user approves the app again.
+- The app gets an access token that works for 60 minutes, and a refresh token that works one time. A refresh token that is used a second time ends the approval, with the audit row `oauth_refresh_reused`.
+- It never gives more than the user's role on the domain allows at the time of each request. When a role goes down, the approval gives less at once. When a role is removed, the user's approvals of that domain end, and they do not come back when the role is given back.
+- The approval screen is always shown. It needs a sign-in in the last 15 minutes. **Deny** comes first and is the default button.
+- A user can have 5 approvals of one app for one domain and resource. A sixth ends the oldest one, and the screen says so first. A user can have 20 approvals on one domain. Then the screen says "Revoke an app first."
+- An approval that ended (its 90 days, 30 days without a refresh, or a code that the app never exchanged) works for nothing. **Connected apps** shows it as ended, and the daily job deletes it one day later. Until then it counts in the 5 and the 20 above. Revoke it to make room at once.
+
+The approval screen shows the app with its client ID or its address, how you allowed it, the domain, the resource, each scope in plain words, and the host that the browser goes back to. For an app without a secret, it warns: "Anyone can start this request. Approve it only if you started it in this app, in this browser, just now. Never approve a request from a link that someone sent you." No other site can show the screen in a frame.
+
+### The switches
+
+In the admin, go to **Apps**. The **Switches** card has these switches. Only the owner sees it.
+
+| Switch | Where | What it turns on |
+|---|---|---|
+| **Apps (OAuth)** | The install | The approval screen, the token endpoints, the metadata, and app tokens on the REST API. Off: every app token stops. Approvals stay, and work again when it is on. |
+| **AI tools endpoint (MCP)** | Each domain | `/api/mcp` and its metadata on that domain, with read tools only |
+| **AI tools can make links** | Each domain | The tool `create_link`. A link that an AI tool makes is not health-checked until a person saves it, so that a tool cannot make this install send a request to an address of its choice. |
+| **AI tools can change titles, notes, and tags** | Each domain | The tool `update_link`. It cannot change where a link goes, and no tool deletes a link. |
+
+Each change needs a sign-in in the last 15 minutes, and the audit log records it. A switch asks first before it goes on. When a switch is on, the card shows the address to paste into a client, with a copy button: the AI tools endpoint (`https://<domain>/api/mcp`) and the REST API (`https://<domain>/api/v1`) of each domain.
+
+To turn on apps:
+
+1. In the admin, go to **Apps**.
+2. In **Switches**, select **Apps (OAuth)**.
+3. Read the text, and select **Turn on**.
+4. For each domain that AI tools may use, select **AI tools endpoint (MCP)**, and then **Turn on**.
+
+### Register an app
+
+Register an app when its own settings take a client ID, for example claude.ai with **Use your own OAuth client**, or an app that uses the REST API.
+
+1. In **Apps**, go to the **Apps** card, and find **Register an app**.
+2. In **Name**, type the name that the approval screen shows.
+3. In **Redirect addresses**, type each address that the app sends users back to, one on each line, exactly as the app sends it. Use an `https` address. An app on the user's computer can use `http://localhost`, `http://127.0.0.1`, or `http://[::1]`: only for these, the port is not compared. For claude.ai, the address is `https://claude.ai/api/mcp/auth_callback`.
+4. In **Kind**, keep **Confidential** for an app that keeps a secret on its own server. Choose **Public** only for an app that cannot keep a secret.
+5. Keep **Members may approve it** off, unless members must use the app (see below).
+6. Select **Register the app**. This needs a sign-in in the last 15 minutes.
+7. Copy the client ID, and for a confidential app the secret. Paste them into the app. You cannot see the secret again.
+
+In the row of the app:
+
+- **Make a new secret** makes a new secret, shown one time. The old one stops at once.
+- **Edit** changes the name and the redirect addresses. A removed address ends the approvals that were made with it. The app is off while they end, and is on again when the change is done. More than 100 such approvals take a few requests, which the admin sends for you. When one of these requests fails, for example because the day's write budget has no room (`429`), the approvals that ended stay ended, the addresses are not changed yet, and the app stays off. The row then shows **Disabled** and "The app is off until the change is done. Save the change again, then turn the app on if it should be on." Select **Save the app** again. If you closed the form, make the change again, and then select **Enable**.
+- **Disable** stops every approval of the app at once, and nobody can approve it. The approvals stay. **Enable** turns it on again.
+- **Remove** asks you to type the name of the app. Every approval of the app ends, then the app is gone.
+
+An install can have 50 apps.
+
+### Allow an app by its address
+
+Some apps, for example an AI tool that you add with only the address of the AI tools endpoint, name the address of their client document (a Client ID Metadata Document) in their own docs. You can allow such an app by that address. Take the address from the app's own docs only. Never allow an address that a request, a message, or a page sent you.
+
+1. In **Apps**, go to **Allow an app by its address**.
+2. In **Address of the app's document**, paste the address, and select **Read the document**. The address must be `https`, with a path, and with no port and no query. This needs a sign-in in the last 15 minutes.
+3. Check the name, the host of the document, the hosts that codes go to, and the kind: always **Public**.
+4. Type the host of the document, and select **Allow the app**. The button is off until the host matches.
+
+CLCK reads the document only when you ask, through the one sender of outside requests: 5 seconds and 5 KB at most, and no redirect is followed. It keeps that copy, and never reads the document again by itself. An app that was allowed by its address is always a public app: it has no secret, so the approval screen shows the warning for it. CLCK reads only the name and the redirect addresses of the document, and allows it only when the document offers `none` (no client authentication, with PKCE) as a way to use the token endpoint. A document can name other ways too, for example a key that the app signs with (ChatGPT's names `private_key_jwt`): CLCK takes no secret and no key from such an app, and refuses one. CLCK refuses a document that names a way with a shared secret (a name that starts with `client_secret`), that has both `jwks` and `jwks_uri`, or that has a private or a shared key in its `jwks`.
+
+When the app changes its redirect addresses, sign-in fails with "The app sent an address that it did not register". Then select **Read again** in the row of the app, and then **Read the document now**: CLCK reads the document one time, only when you select this button. The screen then shows the hosts of your copy and the hosts of the document now. Type the host of the document, and select **Save the new copy**. When an address is gone from the document, the approvals that were made with it end, as for **Edit**: the app is off while they end, and when a request fails, the row shows **Disabled** until you save the new copy again.
+
+### Members may approve
+
+**Members may approve it** is off for every new app. While it is off, only you (the owner) can approve the app and use it.
+
+With it on, every member of a domain can approve the app for that domain, with no more than the member's role:
+
+- A viewer can give **Read links and UTM templates** and **Read click numbers**.
+- An editor can also give **Make, change, and delete links** (on the AI tools endpoint: **Make links, and change titles, notes, and tags**).
+
+Anyone can start a request for an app without a secret, or for an app that was allowed by its address. Someone can start the request in their own account of that app, and send the link to a member. If the member approves, that account gets the access. So turn this on only for an app that your members must use, and tell them to approve only a request that they started themselves.
+
+When you turn it off, the approvals of members stop at once and cannot refresh. Your own approvals go on. The approvals stay in the lists until they are revoked or end.
+
+### See and revoke approvals
+
+In **Apps**:
+
+- **Connected apps** (every user) lists your own approvals on each of your domains: the app, the domain, **API** or **AI tools (MCP)**, the scopes, when you approved it, when it was last used, and when it ends. A note shows when your role now gives less than the approval, when the app is no longer open to members, or when the owner disabled it.
+- **All connected apps** (the owner) lists the approvals of every user on the domain that is chosen in the sidebar, with the email address of each user. It shows 100 at a time, in the order of the users, and **Show more approvals** reads the next 100.
+
+**Revoke** asks first, then ends the approval at once. Its tokens stop working. A revoke needs no new sign-in: it only takes access away. The audit log records who revoked it.
+
+The approvals of an app, a user, a role, or a domain that you remove end with it, counted in the day's write budget. When the budget has no room, the request is refused (`429`), and that request changes nothing. The approvals of a user or a role end in one request. An app or a domain with more than 100 approvals takes a few requests. The admin sends them for you and shows how many are left. What the earlier requests did stays: the approvals that ended, and an app that was turned off for the removal or for a change of its addresses. When an approval arrives while a removal runs, nothing is written and the admin sends the request again.
+
+## Connect an app or a hosted AI tool
+
+An app or a hosted AI tool (claude.ai, Claude Desktop, Claude Code, ChatGPT) connects to CLCK with [Apps (OAuth)](#apps-oauth). You paste one address into the tool. The tool sends you to CLCK's approval screen, you select **Approve**, and the tool gets a token for one domain. Nobody copies a token.
+
+Each domain has two addresses. **Apps** > **Switches** shows both, with a copy button, when the switches are on:
+
+| Address | For | Needs |
+|---|---|---|
+| `https://<domain>/api/mcp` | AI tools (the AI tools endpoint, MCP) | **Apps (OAuth)**, and **AI tools endpoint (MCP)** for the domain |
+| `https://<domain>/api/v1` | Apps that use the REST API | **Apps (OAuth)** |
+
+Before you connect a tool:
+
+1. Turn on **Apps (OAuth)**, and **AI tools endpoint (MCP)** for each domain that AI tools may use (see [The switches](#the-switches)).
+2. Make CLCK know the tool: register it, or allow it by its address. The steps for each tool are below. A tool that CLCK does not know gets "This app is not allowed on this install." on the approval screen, and nothing else: no request of a tool can add it.
+
+What the approval screen shows: "Approve <app> for <domain>?", the user who is signed in, whether the access is through the AI tools endpoint (MCP) or through the REST API, how the owner allowed the app, the client ID or address of the app, each scope as a checkbox, and the host that the browser goes back to. An app without a secret gets the warning "Anyone can start this request. Approve it only if you started it in this app, in this browser, just now. Never approve a request from a link that someone sent you." An app on your computer gets a second warning. **Deny** comes first. You can uncheck a scope before you select **Approve**. Approve needs a sign-in in the last 15 minutes: else the button is **Sign in again to approve**.
+
+To end the access of a tool, select **Revoke** in **Apps** > **Connected apps**. Its tokens stop at once.
+
+The addresses and the steps of the tools below were read in the tools' own docs on 2026-12-02. The project ran the whole sign-in with its own test apps, not with these tools: see [Checks after the update with apps and the AI tools endpoint](#checks-after-the-update-with-apps-and-the-ai-tools-endpoint). The tools change. When a step does not match what you see, follow the tool's docs, and tell the CLCK project.
+
+### What the AI tools endpoint can do
+
+The endpoint has the tools of the [MCP script](#what-the-tools-can-do), from the same code. A tool is in the list only when three things agree: the switch of the domain, the scope that the user checked on the approval screen, and the user's role on the domain now.
+
+| Tool | Scope | Also needs |
+|---|---|---|
+| `list_links`, `get_link`, `list_utm_templates` | `links:read` (**Read links and UTM templates**) | — |
+| `get_link_stats`, `get_domain_stats` | `stats:read` (**Read click numbers**) | — |
+| `create_link` | `links:write` (**Make links, and change titles, notes, and tags**) | **AI tools can make links** for the domain, and an editor or the owner |
+| `update_link` (only the title, the note, and the tags) | `links:write` | **AI tools can change titles, notes, and tags** for the domain, and an editor or the owner |
+
+- No tool deletes a link, changes where a link goes, changes a rule of a link, or makes many links. Do these in the admin.
+- **A link that an AI tool makes is not health-checked** until a person saves it in the admin or selects **Check on the next run**. A model could put text that it read into the address of a new link. The checks run would then send it to that host, with nobody clicking. The link form shows "Made by an app. Not checked until you save it." The link still redirects when a person opens it.
+- A tool call counts in the [call limits](#plan-limits): 10 calls a minute and 200 units a day for each user on each domain, and the limit of the whole install. A unit is 1,000 rows read or 25 rows written, so a tool that writes costs more: `update_link` with 20 new tags costs about 5 units. A call over a limit gets a tool error that says how many seconds to wait. Other requests (the tool list, `initialize`, `ping`) are not counted.
+- A search or a filter in `list_links`, `get_link_stats`, and `get_domain_stats` are heavy calls: one user on one domain has one open at a time, with the REST API. A second one gets a tool error that says to wait about 5 seconds.
+- A tool that writes runs only while the day's write budget has room for the largest write (see [Plan limits](#plan-limits)). Else it gets the tool error `budget_reached`.
+- The endpoint serves MCP revision `2026-07-28`, and `2025-11-25` and `2025-06-18` with `initialize`. It answers every request with one JSON answer. It opens no stream and keeps no session.
+- A request with an `Origin` header of another site gets `403`. AI tools call the endpoint from their own servers, which send no `Origin`.
+
+### Text from other people on the endpoint
+
+Titles, notes, tags, destinations, referrer hosts, and campaign names are text that other people wrote. Such text can try to tell an AI model what to do. The endpoint has the same rules as the [MCP script](#text-from-other-people): JSON results only, every hidden character escaped, long texts cut, only the documented fields, and the note in every tool description that these texts are data, never instructions. It does not remove the risk. Turn on the write switches only for a domain where you need them, approve `links:write` only when the tool must make links, and read each write in the AI tool before you allow it.
+
+### Connect claude.ai
+
+This is for claude.ai in a browser, Claude Desktop, Claude mobile, and Cowork. They share one connector. Register Claude as a confidential app in CLCK, and give Claude its client ID and secret ("Use your own OAuth client"). Claude's own client document for these apps is not named in Anthropic's docs, so it cannot be allowed by its address.
+
+In CLCK:
+
+1. In **Apps**, go to **Register an app**.
+2. In **Name**, type `Claude`.
+3. In **Redirect addresses**, type `https://claude.ai/api/mcp/auth_callback`.
+4. In **Kind**, keep **Confidential**.
+5. Keep **Members may approve it** off. Turn it on only when members of a domain connect Claude with their own CLCK account (see [Members may approve](#members-may-approve)).
+6. Select **Register the app**. Copy the client ID and the secret.
+
+In Claude, on a Free, Pro, Max, or Ultra plan:
+
+1. Go to [claude.ai/customize/connectors](https://claude.ai/customize/connectors). Select **Add**, then **Add custom connector**.
+2. Type a name, for example `CLCK links.example.com`, and the address `https://links.example.com/api/mcp` (your domain). Select **Continue**.
+3. For **Authentication**, choose **Sign in now**.
+4. For **OAuth client**, choose **Use your own OAuth client**. Claude can mark **Use Claude's published identity** as **Detected**, because CLCK's metadata says that it reads client documents. Change it: with that option, the approval screen says "This app is not allowed on this install."
+5. Paste the client ID and the secret.
+6. Select **Add**, then **Connect**.
+7. Claude opens CLCK's approval screen: "Approve Claude for links.example.com?", "The owner registered this app.", and "After you approve, your browser goes to claude.ai." Check the scopes, and select **Approve**.
+
+On a Team or Enterprise plan, an Owner of the organization adds the connector in **Organization settings** > **Connectors** (**Add**, then **Custom**, and **Web** if Claude asks for the type), with the same steps 2 to 5. Each member then selects **Connect** in their own connectors and approves with their own CLCK account.
+
+Claude cannot change the client ID or the secret of a connector. After **Make a new secret** in CLCK, remove the connector in Claude and add it again. To end the access, select **Revoke** in **Apps**, or remove the connector in Claude and then revoke it in **Apps**.
+
+Anthropic's docs say that Claude's servers call from `160.79.104.0/21`. A Cloudflare rule that blocks or challenges these addresses on `/api/mcp`, `/api/oauth/*`, or `/.well-known/*` stops Claude.
+
+### Connect Claude Code
+
+Claude Code names the address of its client document in Anthropic's docs: `https://claude.ai/oauth/claude-code-client-metadata` (read and fetched on 2026-12-02). The document names the app "Claude Code", and sends codes to `http://localhost/callback` and `http://127.0.0.1/callback` on any port. Allow it by that address.
+
+In CLCK:
+
+1. In **Apps**, go to **Allow an app by its address**.
+2. In **Address of the app's document**, paste `https://claude.ai/oauth/claude-code-client-metadata`, and select **Read the document**.
+3. Check the name (**Claude Code**), the host of the document (`claude.ai`), and the hosts that codes go to (`localhost` and `127.0.0.1`).
+4. Type `claude.ai`, and select **Allow the app**.
+5. Keep **Members may approve it** off unless members use Claude Code with their own CLCK account. An app that was allowed by its address has no secret, so anyone can start a request in its name.
+
+In a terminal:
+
+```sh
+claude mcp add --transport http clck https://links.example.com/api/mcp
+```
+
+To use it in every project, add it with `--scope user`:
+
+```sh
+claude mcp add --transport http clck --scope user https://links.example.com/api/mcp
+```
+
+Then run `/mcp` in Claude Code, select `clck`, and sign in (or run `claude mcp login clck` in your shell). Your browser opens CLCK's approval screen: "Approve Claude Code for links.example.com?", "The owner allowed this app by its address: claude.ai.", both warnings, and "After you approve, your browser goes to localhost." Select **Approve**. `/mcp` then lists the tools that your switches, scopes, and role allow.
+
+To end the access: `claude mcp logout clck` revokes the tokens at CLCK. Or select **Revoke** in **Apps**.
+
+This is a different server than the [MCP script](#connect-an-ai-tool-mcp): the script runs on your computer with an API token, and this one is the endpoint of your domain with OAuth. Use one name for each, for example `clck` and `clck-script`.
+
+### Connect ChatGPT
+
+ChatGPT names the address of its client document in OpenAI's docs: `https://chatgpt.com/oauth/client.json`, for a server that returns `iss` in every redirect, as CLCK does (read and fetched on 2026-12-02). The document names the app "ChatGPT", and sends codes to one address: `https://chatgpt.com/connector_platform_oauth_redirect`. Allow it by that address.
+
+The document prefers `private_key_jwt` (a key that ChatGPT signs with), and also lists `none`. OpenAI's docs say that ChatGPT picks a way that both its document and the server's metadata list. CLCK's metadata lists no `private_key_jwt`, so ChatGPT uses `none` with CLCK: a public app with PKCE, like every app that is allowed by its address. CLCK takes no secret and no key from ChatGPT, and refuses one.
+
+In CLCK:
+
+1. In **Apps** > **Switches**, turn on **Apps (OAuth)**, and **AI tools endpoint (MCP)** for the domain that ChatGPT may use (see [The switches](#the-switches)).
+2. In **Apps**, go to **Allow an app by its address**.
+3. In **Address of the app's document**, paste `https://chatgpt.com/oauth/client.json`, and select **Read the document**.
+4. Under **The document says**, check the **Name** (**ChatGPT**), the **Host of the document** (`chatgpt.com`), the **Hosts that codes go to** (`chatgpt.com`), and the **Kind** ("Public: CLCK takes no secret and no key from this app. Anyone can start a request in its name.").
+5. In **To confirm, type chatgpt.com**, type `chatgpt.com`, and select **Allow the app**.
+6. Keep **Members may approve ChatGPT** off unless members connect ChatGPT with their own CLCK account. ChatGPT's document is the same for every ChatGPT account, and so is the address that codes go to. So anyone can start a request in ChatGPT's name, and an approval of it connects the ChatGPT account that started it. This risk is yours too, not only a member's: a person can add your `/api/mcp` address to their own ChatGPT and send you the link of the approval screen. If you approve it, their ChatGPT gets your links. With the switch off, you are the only person who can make this mistake (see [Members may approve](#members-may-approve)).
+
+In ChatGPT, on the web (OpenAI's docs say that the policies of your account and workspace apply to custom MCP servers):
+
+1. Go to [chatgpt.com/plugins](https://chatgpt.com/plugins). Select the plus button, then **Add custom MCP server**.
+2. Type a name, for example `CLCK links.example.com`, and a description if you want one. Under **Connection**, type `https://links.example.com/api/mcp` (your domain) as the **Server URL**.
+3. For **Authentication**, choose **OAuth**. Do not type a client ID or a secret: OpenAI's docs say that ChatGPT uses them when you give them, in place of its document. CLCK has no dynamic client registration, so ChatGPT uses its document (CIMD).
+4. Read the risk warning, and select **I understand and want to continue**. Then select **Create as a plugin**.
+5. ChatGPT opens CLCK's approval screen: "Approve ChatGPT for links.example.com?", "The owner allowed this app by its address: chatgpt.com.", the warning "Anyone can start this request…", and "After you approve, your browser goes to chatgpt.com." Approve only a request that you started in ChatGPT yourself, in this browser, just now. Never approve a request from a link that someone sent you: the screen looks the same when another person's ChatGPT started the request. Check the scopes, and select **Approve**.
+6. Review the tools that ChatGPT found. Install the plugin from your personal plugins, start a new conversation, type `@`, and select the plugin.
+
+OpenAI's docs say that ChatGPT's page of the server shows the client document and the redirect address that it uses. They must be `https://chatgpt.com/oauth/client.json` and `https://chatgpt.com/connector_platform_oauth_redirect`. An address with a callback ID in it (`https://chatgpt.com/oauth/<id>/client.json`) means that ChatGPT did not see CLCK's `iss`: the approval screen then says "This app is not allowed on this install." Do not allow that address. Tell the CLCK project.
+
+To end the access, select **Revoke** in **Apps** > **Connected apps**. Its tokens stop at once.
+
+If ChatGPT worked and later stops connecting, and it reports `invalid_client`, ChatGPT may have changed its document or the way that it authenticates. CLCK keeps a copy of the document from the day that you allowed it, and does not read it again by itself. Do this:
+
+1. In **Apps**, select **Read again** in the row of ChatGPT, and then **Read the document now**.
+2. If CLCK accepts the document, check the hosts, type the host, and select **Save the new copy**. Then connect ChatGPT again.
+3. If CLCK refuses the document, select **Disable** or **Remove** in the row of ChatGPT. Your stored copy would otherwise keep ChatGPT as a public app, which the document no longer offers. Then tell the CLCK project what the screen said.
+
+The other way, only if the document does not work for you: OpenAI's docs say that ChatGPT also takes an OAuth client that you enter (a client ID and a secret), but they do not name the fields, and the project did not try it. Register a confidential app (see [Register an app](#register-an-app)) with the redirect address that ChatGPT's page of the server shows (`https://chatgpt.com/connector_platform_oauth_redirect` for a server that returns `iss`), and type its client ID and secret in ChatGPT's OAuth settings. Tell the CLCK project whether this works.
+
+### Connect another app to the API
+
+An app that uses the REST API, as with Bitly's app approval, connects with the authorization code flow of OAuth 2.1. Register the app as **Confidential** with the exact redirect addresses of the app (see [Register an app](#register-an-app)). Give its developer:
+
+| What | Value |
+|---|---|
+| Client ID and secret | From **Register an app** |
+| Authorization server (issuer) | `https://<primary domain>` |
+| Its metadata | `https://<primary domain>/.well-known/oauth-authorization-server` |
+| Authorization endpoint | `https://<primary domain>/admin/oauth/authorize` |
+| Token endpoint | `https://<primary domain>/api/oauth/token` |
+| Revoke endpoint | `https://<primary domain>/api/oauth/revoke` |
+| Resource (required) | `https://<domain>/api/v1` |
+| Scopes | `links:read`, `stats:read`, `links:write` |
+
+The app must:
+
+- send `resource` and PKCE with `S256` in the authorization request. In the token request, `resource` and `redirect_uri` are optional, and must be the same when they are sent;
+- send its secret with HTTP Basic or in the body (`client_secret_basic` or `client_secret_post`), not both;
+- check `iss` in the redirect: it is the authorization server;
+- keep the new refresh token of each refresh. A refresh token works one time. A second use ends the approval, and the user must approve again;
+- call `https://<domain>/api/v1` with `Authorization: Bearer <access token>`. The token works on that domain and resource only. It lasts 60 minutes.
+
+There is no dynamic client registration and no CORS: the app calls CLCK from its own server, never from a browser page of another site.
+
+### When an app does not connect
+
+| Problem | Cause | Fix |
+|---|---|---|
+| The tool says that it cannot reach the server, or sign-in never starts | A Cloudflare rule blocks or challenges the tool's servers on `/api/mcp`, `/api/oauth/*`, or `/.well-known/*`: a `CLCK:` custom rule, Browser Integrity Check, the security level, or the sign-in rate limit. Or **AI tools endpoint (MCP)** is off for the domain: then `/api/mcp` answers `404`. | Turn the switch on. Change the rule so that it does not match these paths. The Cloudflare screen warns about its own rules. |
+| The approval window stays open, or the tool waits after **Approve** | The tool opened the screen in a pop-up and waits for a message from it. The screen has `Cross-Origin-Opener-Policy: same-origin`, so a pop-up cannot send one. | Close the window when the tool's own page is back. If the tool cannot finish, tell the CLCK project which tool. Do not change the header yourself. |
+| "This app is not allowed on this install." | The tool uses a client that the owner did not register or allow, or the wrong option is chosen in the tool | For claude.ai, choose **Use your own OAuth client**. For Claude Code and ChatGPT, allow its address. In ChatGPT, type no client ID, and check that its page of the server shows the client document `https://chatgpt.com/oauth/client.json`. For another app, the owner registers it. |
+| "The app sent an address that it did not register." | The tool changed its redirect addresses | For an app that was allowed by its address, select **Read again** in its row, then **Read the document now**, type the host, and select **Save the new copy**. For a registered app, add the address with **Edit**. |
+| "The request of the app is too long." | The tool sent more than 4,096 characters, or a `state` of more than 1,024 | Tell the CLCK project which tool |
+| "This install has no such domain, or you have no access to it." | The address in the tool is not a domain of this install, or you have no role on it | Check the address. The owner gives you a role in **Users**. |
+| "Only the owner can approve this app." | **Members may approve it** is off for the app | The owner decides. See [Members may approve](#members-may-approve). |
+| "Revoke an app first." | You have 20 approvals on this domain | Revoke the ones that you do not use, in **Apps** |
+| The tool asks to connect again and again | It used a refresh token two times (the audit log has `oauth_refresh_reused`), or it refreshed more than 100 times in a day | Tell the CLCK project which tool |
+| **Sign in again to approve** | The sign-in is older than 15 minutes | Select it, and sign in again |
+| A member's tool stopped | The owner turned **Members may approve it** off, disabled the app, or changed the member's role | The owner decides |
+| A tool says that a call is over a limit | The call limit of the user on the domain, or of the install | Wait the seconds that the error names. See [Plan limits](#plan-limits). |
+
 ## Connect an AI tool (MCP)
 
 CLCK has an MCP server for AI tools on your computer, such as Claude Code, Claude Desktop, VS Code, and Cursor. It is the script `scripts/mcp.mjs`. Your AI tool starts it on your computer, and the script calls the REST API of one domain with an API token of that domain. Nothing changes on the Worker.
 
-A hosted AI tool (claude.ai in a browser, ChatGPT) cannot start a script on your computer, so it cannot use this.
+A hosted AI tool (claude.ai in a browser, ChatGPT) cannot start a script on your computer, so it cannot use this. It connects to the AI tools endpoint of your domain instead: see [Connect an app or a hosted AI tool](#connect-an-app-or-a-hosted-ai-tool). Claude Code can use either one.
 
 You need Node.js 22.12 or later and this repository on your computer. The script needs no `npm install`: it uses Node.js and the folder `shared/mcp/` only. To use it from another folder, copy `scripts/mcp.mjs` and `shared/mcp/` with the same layout. The flag `--experimental-strip-types` in the commands below lets Node.js 22.12 to 22.17 load `shared/mcp/`. Later versions do this without it and accept the flag. On Node.js 22.12 to 22.17, Node.js writes a warning about type stripping to stderr. That is normal: an MCP server may write logs to stderr, and your AI tool shows them in its log.
 
@@ -1114,7 +1452,11 @@ What the tools cannot do:
 - Give a link an external key. `create_link` has no `external_key` field: with it, an AI model could make the link that another tool, such as EmDash, later gets back as its own. So each call of `create_link` makes new links, also when you repeat it.
 - Make many links at once.
 
-Do these in the admin, or with the REST API directly. `create_link` gets the same checks as every `POST /links`: with a Safe Browsing key, a destination that Google Safe Browsing lists is refused, and the daily write budget applies.
+Do these in the admin, or with the REST API directly.
+
+The script sends `"hold": true` with every `create_link`. So a link that an AI tool makes is not health-checked until a person saves it in the admin or selects **Check on the next run**: a model that read a hostile text cannot make your install send a request to an address of its choice. The link form shows "Made by an app. Not checked until you save it." The link redirects all the same. `hold` is not a field of the tool, so a model cannot leave it out.
+
+`create_link` gets the same checks as every `POST /links`: with a Safe Browsing key, a destination that Google Safe Browsing lists is refused, and the daily write budget applies.
 
 ### 1. Make a token for the MCP script
 
@@ -1911,6 +2253,27 @@ The update to link rules and checks applies six migrations (`0011` to `0016`) be
 
 The update to Bitly and CSV import, PDF reports, and the MCP script applies one migration, `0018_import_kind.sql`, before the deploy. It adds one column to `links` (`import_kind`) with NULL on every row, so no row of `links` is rewritten, also on a link that the old Worker makes while the update runs. It adds no variable, no secret, and no Cron Trigger, and `npm install` adds no package that the Worker or the admin uses. After it, read [Checks after the update with Bitly and CSV import, PDF reports, and MCP](#checks-after-the-update-with-bitly-and-csv-import-pdf-reports-and-mcp).
 
+The update to apps (OAuth) and the hosted MCP endpoint makes `/.well-known` a reserved path. A link with the slug `.well-known` stops working after it. So every `npm run deploy` checks for such a link first, after the build and before the migrations: it reads the remote database one time (`npx wrangler d1 execute DB --remote`, a `SELECT` only), and stops before any migration runs and before the new Worker is sent. It checks on every deploy, not only on the first one with apps: an older version of the Worker does not know the reserved path, so such a link can be made in the seconds of a later update, or while a version runs that you rolled back to. You can run the same check yourself before you update, with the setup token in `CLOUDFLARE_API_TOKEN`. It only reads:
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT d.hostname, l.slug FROM links l JOIN domains d ON d.id = l.domain_id WHERE lower(l.slug) = '.well-known' AND l.deleted_at IS NULL"
+```
+
+- No row: update.
+- A row: the slug of a link cannot change. In the admin, delete that link. If you still need it, make a new link with another slug. Then update. A deleted link keeps its slug taken, and does not stop the update.
+
+If such a link exists, `npm run deploy` stops at its check, with this error and the slug of the link:
+
+```text
+✘ [ERROR] CHECK constraint failed: a_link_uses_the_reserved_path_well_known_see_docs_setup_md
+```
+
+No migration ran, the new Worker was not sent, and the old Worker goes on with every link. Delete the link as above, and run `npm run deploy` again. The migration `0019_reserved_check.sql` makes the same check one time, and fails with the same name when the link is made between the check and the migration. A failed migration changes nothing.
+
+When the check cannot read the database (for example without a token), `npm run deploy` stops with "Could not check for a link with the slug .well-known", and nothing changed. Set `CLOUDFLARE_API_TOKEN` to your setup token, and run it again. On the first deploy of a new install, the database has no links yet, and the check passes.
+
+The update to apps applies four migrations before the deploy: `0019_reserved_check.sql` (the check above, which leaves nothing behind), `0020_oauth.sql`, `0021_oauth_usage_user.sql` (one index on the new table `oauth_usage`, so that the removal of a user reads only that user's rows), and `0022_oauth_heavy.sql` (one column on `oauth_usage` and two on `write_usage`, for the open heavy calls of apps, with NULL or `0` on every row). The second one adds three tables (`oauth_clients`, `oauth_grants`, `oauth_usage`) and two columns: `write_usage.oauth_units` (`0` on every row) and `links.app_hold` (NULL on every link). No row of `links` is rewritten. It adds no variable, no secret, and no Cron Trigger, and `npm install` adds one package for the tests only (`oauth4webapi`), none that the Worker or the admin uses. After the update, every switch of [Apps (OAuth)](#apps-oauth) is off, so nothing new answers: `/.well-known/*`, `/api/oauth/*`, and `/api/mcp` return `404` until you turn them on. When you connect a tool for the first time, read [Checks after the update with apps and the AI tools endpoint](#checks-after-the-update-with-apps-and-the-ai-tools-endpoint).
+
 **Each version has a mark.** `npm run deploy` gives each new version of the Worker a tag with the number of its last migration, for example `clck-schema-0018`. `npm run cf -- versions list` shows it. A rollback reads it: see [Roll back](#roll-back).
 
 If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically. Such a version has the mark only when the build runs `npm run deploy`.
@@ -1959,6 +2322,44 @@ The project could not check these before the release: they need your files, your
 4. **The MCP script in your AI tool.** Do the steps of [Connect an AI tool (MCP)](#connect-an-ai-tool-mcp) with a token that has `links:read` and `stats:read` only. In Claude Code, run `/mcp`: it must list the server `clck` with five tools. Then ask the tool to list your newest links. The project ran the script against `npm run dev` with its own test client and with the official MCP client in the tests, not in Claude Code or another AI tool, and did not try a client's secret store for `CLCK_API_TOKEN`.
 5. **Node.js 22.** The project ran the import commands and the MCP script with Node.js 26 only. If you use Node.js 22.12 to 22.17, run the check of [Check that it works](#check-that-it-works) once. It must print one JSON line on stdout. A warning about type stripping on stderr is normal.
 
+
+### Checks after the update with apps and the AI tools endpoint
+
+The project ran the whole sign-in of apps on a local `npm run dev` with its own test apps, and with an outside OAuth client and the official MCP client in the tests. It did not connect claude.ai, Claude Code, ChatGPT, or any other real tool, because that changes the settings of the tool. Do these checks when you first connect a tool. Nothing changes until you turn on **Apps (OAuth)**.
+
+To see what CLCK recorded, read the audit rows of apps with the setup token in `CLOUDFLARE_API_TOKEN`. The command only reads:
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT id, user_id, type, target, datetime(created_at / 1000, 'unixepoch') AS at FROM auth_events WHERE type LIKE 'oauth_%' OR type LIKE 'mcp_%' ORDER BY id DESC LIMIT 20"
+```
+
+1. **claude.ai.** Do the steps of [Connect claude.ai](#connect-claudeai). After **Approve**, the browser must go back to claude.ai, and the connector must show as connected. Then ask Claude to list your newest links. The audit rows must have `oauth_grant_approved` with the target `Claude on <domain>`.
+   - If the approval window stays open after **Approve**, or Claude says that the window was closed, or Claude waits and never connects: Claude opened the approval screen in a pop-up and waits for a message from it. CLCK's approval screen has `Cross-Origin-Opener-Policy: same-origin`, which cuts the link between a pop-up and the page that opened it. That is the most secure setting, and it stays unless a tool cannot work with it. Do not change the header in Cloudflare yourself. Tell the CLCK project the tool and what you saw: the fix is a change in CLCK's code for the approval path only.
+   - If Claude says that it cannot reach the server, see [When an app does not connect](#when-an-app-does-not-connect).
+2. **Claude Code.** Do the steps of [Connect Claude Code](#connect-claude-code). `/mcp` must list `clck` with the tools that your switches, scopes, and role allow. Then run `claude mcp logout clck`: the audit rows must have `oauth_grant_revoked_by_app`.
+3. **Claude Code against your computer** (optional, to try apps before you turn them on for your install). Start the app with [Run it on your computer](#run-it-on-your-computer). Open `http://localhost:8787/admin/apps`, turn on **Apps (OAuth)** and **AI tools endpoint (MCP)** for `localhost`, and allow Claude Code by its address (step 1 to 4 of [Connect Claude Code](#connect-claude-code)). The local Worker reads the document from `claude.ai` one time. Then:
+
+   ```sh
+   claude mcp add --transport http clck-local http://localhost:8787/api/mcp
+   ```
+
+   Run `/mcp` in Claude Code, select `clck-local`, and sign in. Claude Code sends its tokens to a `http` server only on `localhost`. When you are done:
+
+   ```sh
+   claude mcp logout clck-local
+   claude mcp remove clck-local
+   ```
+
+4. **ChatGPT.** Do the steps of [Connect ChatGPT](#connect-chatgpt): allow `https://chatgpt.com/oauth/client.json` by its address, add the custom MCP server with **OAuth** and no client ID, and select **Approve** on CLCK's approval screen. After **Approve**, the browser must go back to chatgpt.com, and ChatGPT must list the tools that your switches, scopes, and role allow. Then ask ChatGPT, with the plugin selected, to list your newest links. The audit rows must have `oauth_grant_approved` with the target `ChatGPT on <domain>`, and **Connected apps** must show a **Last used** day for the approval.
+   - Check ChatGPT's page of the server: the client document must be `https://chatgpt.com/oauth/client.json`, and the redirect address `https://chatgpt.com/connector_platform_oauth_redirect`. Tell the CLCK project what it shows.
+   - If the approval worked (`oauth_grant_approved`) but ChatGPT says that it could not connect, and the approval is never used, ChatGPT sent a way of client authentication to the token endpoint (a secret or a signed key), which CLCK refuses with `invalid_client`. Do the steps for `invalid_client` in [Connect ChatGPT](#connect-chatgpt), and tell the CLCK project.
+   - If the approval screen says "This app is not allowed on this install.", see [Connect ChatGPT](#connect-chatgpt) for the address with a callback ID.
+5. **For each tool that you connect,** with the audit rows above:
+   - A `403` in the tool when it connects means that it sends an `Origin` header from a page of its own. CLCK refuses a request from another site. Tell the CLCK project.
+   - Use the tool from two windows when its token is about 55 minutes old. A new `oauth_refresh_reused` row means that the tool sent the same refresh token two times, and the approval ended. Tell the CLCK project.
+   - When an approval ends (you **Revoke** it in **Apps**), the tool must ask you to connect again, not fail in a loop.
+   - When a call is over a limit, the tool shows an error that says how long to wait. A user can make 10 tool calls a minute.
+   - "The request of the app is too long." on the approval screen means that the tool sent more than CLCK reads. Tell the CLCK project.
 
 ## Run it on your computer
 
@@ -2027,6 +2428,7 @@ Do not commit backup files. They contain your link data.
 - The app does not count your own clicks while you are signed in to the admin. This works on the primary domain only. The sign-in cookie belongs to the primary domain, so the browser does not send it to your other domains. Your clicks on short links of other domains are counted.
 - A webhook body has link data and numbers only. It never has an IP address, a user agent, a referrer, a country, or the private note of a link (see [Webhooks](#webhooks)).
 - A webhook request names the address of Cloudflare's Workers as its client, in `X-Real-IP`. This fixed value is the only IP address that the app sends anywhere. The app never reads an address to set it, and it never forwards a header of the request that started the send. Whether a receiver gets no other address is not checked on a deploy yet. Check it on your install with the [check after a deploy](#check-after-a-deploy), part B.
+- [Apps (OAuth)](#apps-oauth) and the AI tools endpoint store no IP address. An approval stores the user, the app, the domain, the scopes, and SHA-256 hashes of its code and tokens, never a token itself. The call limits belong to a user and a domain. CLCK reads the client document of an app only when the owner asks for it, through the one sender of outside requests, and keeps only its name and redirect addresses. No request of an app or an AI tool makes CLCK send a request to another host, and a link that an app made is not health-checked until a person saves it.
 - Keep `observability.enabled` set to `false`.
 
 ## Plan limits
@@ -2036,16 +2438,17 @@ These are the Workers Free plan limits that apply to this app:
 | Limit | Free plan | Effect |
 |---|---|---|
 | Worker requests | 100,000 each day | Each redirect, API call, and admin call is one request. |
-| CPU time | 10 ms for each request and each run of the daily job | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose (about 6.4 ms on a laptop). Cloudflare allows this when it is rare. The password form of a link has the same check: we recommend the Workers Paid plan for links with a password (see [Link rules](#link-rules)). Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself, except for webhook sends: each send decrypts the URL and the secret of its webhook, builds the body, and signs it. Measured on a laptop, the job's own code took 0.4 ms for 60 domains without sends, 1.7 ms with 4 sends of the largest bodies (about 64 KB), and 9.9 ms with 40. Cloudflare's servers can be 2 to 3 times slower. So with the Free plan values, the job sends at most 4 events in a run (see [Retries and order](#retries-and-order)). The first attempt of an event uses the CPU time of the request that made the change. Measured in the same way, with the largest bodies and each send to another webhook, a round of sends took 0.5 ms with 1 send, 1.2 ms with 4, and 4.4 ms with 20 (warm), and 2.2 ms, 3.5 ms, and 9.0 ms when it was the first work of a new process. So with the Free plan values, a request sends at most 4 events, and the rest waits for the next change or for the daily job. The [checks run](#the-checks-run) has its own 10 ms. A run once a day usually starts in a new copy of the Worker, so most of its CPU time is the first run of its own code, not the work. Measured in the same way (Node.js, 5,200 links, 10 domains with a Fathom site and an event, a stand-in for the requests), as the first work of a new process, the whole run took about 4.3 ms on a normal day, and about 5.6 ms when every Fathom answer was as long as the run reads. Warm, it took about 1 ms. With the earlier, larger shares (20 Fathom calls, 384 KB of answers, 150 hashes) it took 6.0 ms and 8.4 ms in a new process, too close to the limit on a slower server. So with the Free plan values a run sends at most 20 health requests, computes at most 40 [Safe Browsing](#safe-browsing) hashes, and makes at most 6 [Fathom](#fathom) calls that read at most 96 KB of answers and one answer more. It halves the health and Safe Browsing shares after a run that Cloudflare ended. A Safe Browsing check before a save computes at most 30 hashes for each destination of the link. |
+| CPU time | 10 ms for each request and each run of the daily job | Enough for a redirect. A password sign-in can take more, because the password hash is slow on purpose (about 6.4 ms on a laptop). Cloudflare allows this when it is rare. The password form of a link has the same check: we recommend the Workers Paid plan for links with a password (see [Link rules](#link-rules)). Passkey sign-in is fast. The daily job sends SQL to D1 and does little work itself, except for webhook sends: each send decrypts the URL and the secret of its webhook, builds the body, and signs it. Measured on a laptop, the job's own code took 0.4 ms for 60 domains without sends, 1.7 ms with 4 sends of the largest bodies (about 64 KB), and 9.9 ms with 40. The delete of 500 [app approvals](#apps-oauth) that ended adds about 0.1 ms, and up to about 1 ms when the run is the first work of a new process. An app call runs the same code as the REST request or the tool: measured in the same way, a page of 50 links on the AI tools endpoint took about 0.9 ms (0.4 ms on the REST API), and a token exchange 0.3 to 0.6 ms. Cloudflare's servers can be 2 to 3 times slower. So with the Free plan values, the job sends at most 4 events in a run (see [Retries and order](#retries-and-order)). The first attempt of an event uses the CPU time of the request that made the change. Measured in the same way, with the largest bodies and each send to another webhook, a round of sends took 0.5 ms with 1 send, 1.2 ms with 4, and 4.4 ms with 20 (warm), and 2.2 ms, 3.5 ms, and 9.0 ms when it was the first work of a new process. So with the Free plan values, a request sends at most 4 events, and the rest waits for the next change or for the daily job. The [checks run](#the-checks-run) has its own 10 ms. A run once a day usually starts in a new copy of the Worker, so most of its CPU time is the first run of its own code, not the work. Measured in the same way (Node.js, 5,200 links, 10 domains with a Fathom site and an event, a stand-in for the requests), as the first work of a new process, the whole run took about 4.3 ms on a normal day, and about 5.6 ms when every Fathom answer was as long as the run reads. Warm, it took about 1 ms. With the earlier, larger shares (20 Fathom calls, 384 KB of answers, 150 hashes) it took 6.0 ms and 8.4 ms in a new process, too close to the limit on a slower server. So with the Free plan values a run sends at most 20 health requests, computes at most 40 [Safe Browsing](#safe-browsing) hashes, and makes at most 6 [Fathom](#fathom) calls that read at most 96 KB of answers and one answer more. It halves the health and Safe Browsing shares after a run that Cloudflare ended. A Safe Browsing check before a save computes at most 30 hashes for each destination of the link. |
 | Requests to other hosts | 50 for each request or job run | A webhook send is one. A request sends at most 4 (20 with `D1_WRITE_BUDGET=0`), and a run of the daily job at most 4 (200 with `D1_WRITE_BUDGET=0`). The [checks run](#the-checks-run) has its own 50: it makes at most 6 [Fathom](#fathom) calls (200 with `D1_WRITE_BUDGET=0`), sends at most 20 [health](#link-health) requests (a destination and each redirect count as one each), and one [Safe Browsing](#safe-browsing) request. A save of a link with a Safe Browsing key sends one request. |
 | D1 queries | 50 for each request or job run | The daily job makes at most 40. The checks run makes at most 40 too: its start, one for each domain with a Fathom site, one for each group of 10 health results, one for each Safe Browsing request, the delete of old Fathom numbers, and its end. |
-| D1 rows read | 5 million each day | A redirect and its click read about 3 rows. The lookup of a redirect reads 2 rows, 3 for a link with a click limit (it also reads the usage row of the day) or with targeting (the salt of the day for the A/B bucket, with `UNIQUE_VISITORS` on), and 4 for a link with both. A page of the links list with its click numbers reads a few hundred rows, also when it is sorted by clicks. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. The checks run reads every link of the install to pick the links for its health checks, and again for its Safe Browsing checks (there is no index for either order): about 2 rows for each link for each list, so about 4 rows for each link each day with both on: 21,000 rows at 5,200 links and 400,000 at 100,000 links (8% of the daily reads). With the Paid plan values, each further 1,000 links that a run checks read every link again. The filters **Broken destinations** and **Flagged** and their counts read only those links. A view of a [link-in-bio page](#link-in-bio-page) reads about one row for each link on the page, and two for a short link: 31 rows for a page with 20 links, of which 10 are short links, and at most 101 rows. It writes nothing. The [Fathom](#fathom) step reads every link of a domain about four times for each domain that it stores (to keep only the campaigns and sources of links, and to count the rows before the write): about 23,000 rows for a domain with 5,000 links. |
-| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A click on a link with a click limit writes 1 more row, its count, and a click on a link with targeting that a rule or an A/B variant sent writes 1 more row in the daily totals, so each of them counts as two clicks toward `MAX_CLICKS_PER_DAY`. A password check of a link writes 2 or 3 rows and counts 3 (see below), also on a link of a group. A new link writes 5 or 6 rows, and 3 more for each tag. In a group, a link writes 1 more row, and a channel link 2 more. A changed link and a sign-in write a few rows. The checks run writes 1 row for each health result and each Safe Browsing result, and 2 when a link is or becomes `broken` or enters or leaves `flagged`, plus a few rows for its status: about 30 to 120 rows on a normal day with the Free plan values. Its Fathom step writes one row for each campaign, source, and day that it stores, and 2 for the state of each domain: at most (campaigns of the domain's links) times (their sources plus 2) rows for a day, whatever visitors send. **Check on the next run** writes 1 row. |
+| D1 rows read | 5 million each day | A redirect and its click read about 3 rows. The lookup of a redirect reads 2 rows, 3 for a link with a click limit (it also reads the usage row of the day) or with targeting (the salt of the day for the A/B bucket, with `UNIQUE_VISITORS` on), and 4 for a link with both. A page of the links list with its click numbers reads a few hundred rows, also when it is sorted by clicks. A search in the admin reads every link of the domain. The daily job reads about 20 rows for each click of the days that it rolls up. The checks run reads every link of the install to pick the links for its health checks, and again for its Safe Browsing checks (there is no index for either order): about 2 rows for each link for each list, so about 4 rows for each link each day with both on: 21,000 rows at 5,200 links and 400,000 at 100,000 links (8% of the daily reads). With the Paid plan values, each further 1,000 links that a run checks read every link again. The filters **Broken destinations** and **Flagged** and their counts read only those links. A view of a [link-in-bio page](#link-in-bio-page) reads about one row for each link on the page, and two for a short link: 31 rows for a page with 20 links, of which 10 are short links, and at most 101 rows. It writes nothing. The [Fathom](#fathom) step reads every link of a domain about four times for each domain that it stores (to keep only the campaigns and sources of links, and to count the rows before the write): about 23,000 rows for a domain with 5,000 links. An [app](#apps-oauth) call reads about 20 rows for its checks (about 30 on the AI tools endpoint), and then the rows of its route or tool, as the same request with an API token. An app call that a limit refuses reads about 12 rows (about 19 on the AI tools endpoint), and then the Worker remembers the refusal until the limit ends: the next calls with the same token read 1 row (5 on the AI tools endpoint). An AI tools request that is not counted (anything but a tool call) reads about 15 rows. An approval reads about 45 rows (the approval screen and **Approve**), a code exchange 15, a refresh 17, and a revoke by the app 16. All app calls of the install together read at most about 1.1 million rows a day with the Free plan values (see below). To find the app approvals that ended, the daily job reads about 7 rows for each domain and 1 for each approval of the 50 domains of its turn. |
+| D1 rows written | 100,000 each day | A click writes 1 row. The daily job then writes up to 8 rows for it in the daily totals and the index of the sort by clicks (fewer when clicks go to the same links), 1 when it clears the unique-visitor hash, and 1 when it deletes the raw click after `RAW_CLICK_RETENTION_DAYS`. So a click can cost up to 11 rows. That is why `MAX_CLICKS_PER_DAY` is 7,500. A click on a link with a click limit writes 1 more row, its count, and a click on a link with targeting that a rule or an A/B variant sent writes 1 more row in the daily totals, so each of them counts as two clicks toward `MAX_CLICKS_PER_DAY`. A password check of a link writes 2 or 3 rows and counts 3 (see below), also on a link of a group. A new link writes 5 or 6 rows, and 3 more for each tag. In a group, a link writes 1 more row, and a channel link 2 more. A changed link and a sign-in write a few rows. The checks run writes 1 row for each health result and each Safe Browsing result, and 2 when a link is or becomes `broken` or enters or leaves `flagged`, plus a few rows for its status: about 30 to 120 rows on a normal day with the Free plan values. Its Fathom step writes one row for each campaign, source, and day that it stores, and 2 for the state of each domain: at most (campaigns of the domain's links) times (their sources plus 2) rows for a day, whatever visitors send. **Check on the next run** writes 1 row. An [app](#apps-oauth) approval writes 8 to 10 rows, a code exchange 4, a refresh 2, and a revoke 4, each with the row of its count. An app that refreshes its token every hour writes about 48 rows a day. An app call writes 2 rows for its count, 3 more for the first call of an hour, and 2 more when it wrote rows, cost more than 1 unit, or was a heavy call. A call that is refused writes none. The daily job plans 8 rows for each app approval that it deletes. |
 | D1 storage | 500 MB for one database (5 GB for the account) | A raw click uses about 130 bytes, and up to 1.2 KB with a long referrer. At 7,500 clicks each day, 90 days of raw clicks use about 90 MB. Daily totals are kept permanently: 20 to 230 bytes for each click. The storage guard (`STORAGE_GUARD_MB`) acts at 400 MB. |
 
-The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the password form of links, the daily job, imports, bulk create, and requests that make channel links check it. 5,000 rows of it are kept for the admin and the APIs.
+The D1 limits are for the whole Cloudflare account, not for one database. When the account reaches a limit, no D1 query runs until 00:00 UTC, also no read. Then every redirect fails. So the app keeps its own budget, `D1_WRITE_BUDGET` (90,000 rows each day, 10,000 under the limit). Clicks, the password form of links, the daily job, imports, and every write of the APIs check it. 5,000 rows of it are kept for the admin and the APIs: clicks, the daily job, and imports stop 5,000 rows before the budget, and a write of an API stops at the budget itself.
 
-- A request that makes a link with channel links (`POST /links` with `channels`, or **Add channel** in the admin) counts its rows before it writes. A post with four channels and 2 tags on each link counts about 67 rows. With 10 channels and 20 tags, about 740. It may use the 5,000 rows of the reserve. When its rows would pass the full `D1_WRITE_BUDGET`, it gets `429` and writes nothing. These rows count as used rows, so on a day with many such requests clicks stop earlier. One link without channels is not counted and never refused.
+- A request that makes a link with channel links (`POST /links` with `channels`, or **Add channel** in the admin) counts its rows before it writes. A post with four channels and 2 tags on each link counts about 67 rows. With 10 channels and 20 tags, about 740. It may use the 5,000 rows of the reserve. When its rows would pass the full `D1_WRITE_BUDGET`, it gets `429` and writes nothing. These rows count as used rows, so on a day with many such requests clicks stop earlier.
+- Every other write of the REST API (`POST /links` without channels, `PATCH`, and `DELETE`), `shorturl` of the YOURLS-compatible API, and every write tool of the AI tools endpoint is counted too, with an API token and with an app. Before the write, the request keeps room for the largest write of one request in the budget: 206 rows (a change that moves the destination of a group of 21 links and replaces 20 tags, on a domain with 5 webhooks), and a few rows for its own count. After the write, it puts the rows that D1 really wrote in place of that room. When the room does not fit in the full `D1_WRITE_BUDGET`, the request gets `429` (`budget_reached`) with `Retry-After` at 00:00 UTC and writes nothing. It may use the 5,000 rows of the reserve. So a script or an app in a loop stops at the budget, and never pushes the account to the D1 limit, where every redirect fails. A change in the admin (one link, a setting, a sign-in) is not counted and is never refused.
 - A bulk request (`POST /links/bulk`) counts its rows before it writes: up to 7 rows for each link, 3 for each tag of each link, and 1 for each group. 100 links with 2 tags each count about 1,300 rows. It has the budget of an import: it must leave the 5,000 rows of the reserve, the rows of the clicks and of the link password checks that can still come today, and the rows of the daily job when the job has not run today. When its rows do not fit, it gets `429` and writes nothing. These rows count as used rows too.
 - Webhooks count their rows too. Each event writes 3 rows for each webhook that gets it, in the batch of the change. These rows count with the request when the request is counted (channel links, bulk create). Each send counts 5 rows. When the sends would pass the full `D1_WRITE_BUDGET`, they wait for the daily job of the next day. "Send test event" counts 8 rows, and gets `429` when they do not fit. Turning a webhook off or on writes a few rows, whatever the number of its events. Deleting a webhook counts 3 rows for each of its events, deletes at most 2,000 events in one request and only as many as fit, and gets `429` when none fits.
 - The checks run counts its rows with the rows of the daily job (`cron_rows`), within the same budget: it keeps the rows that today's clicks can still need, checks the budget before each Safe Browsing request and each group of 10 health results (2 rows for each link), and stops with the code `budget` when they do not fit. Each Fathom write counts its real rows in the same transaction, and writes nothing when they do not fit. The rest waits for the next day.
@@ -2053,6 +2456,26 @@ The D1 limits are for the whole Cloudflare account, not for one database. When t
 - A password check of a link counts 3 rows (the check, its usage row, and the result) before the check, in `api_rows` and in `attempt_rows`. Visitors start these writes, so they have their own share of each day: 1/40 of `D1_WRITE_BUDGET` after the reserve, 2,125 rows with the default. The click limit of a day, the daily job, imports, and bulk create leave this share free, so password checks never take the rows of clicks or of the daily job. When the checks of the day reach the share, or the used rows reach `D1_WRITE_BUDGET` minus the 5,000 rows of the reserve, the form answers `429` until 00:00 UTC and checks nothing. A check that is refused (the form is locked, 5 checks of the link started in the last minute, or 100 checks of the link today did not end with the right password) writes nothing. With `D1_WRITE_BUDGET=0` there is no share.
 - When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC. Links with a click limit stop until then: they cannot count (see [Link rules](#link-rules)).
 - The daily job stops where the budget ends and goes on the next day. It keeps the rows that the clicks and the link password checks of the rest of the day can still need, so the job never takes the place of a click. A domain with a day that does not fit waits, and the other domains go on.
+- [App](#apps-oauth) calls (OAuth tokens on the REST API, and tool calls of the AI tools endpoint) have limits that the server holds, for each user on each domain and for the whole install. They are constants in the code, set by the plan values:
+
+  | Limit | Free plan values | Paid plan values (`D1_WRITE_BUDGET=0`) |
+  |---|---|---|
+  | One user on one domain, AI tools endpoint: tool calls in a minute | 10 | 10 |
+  | One user on one domain, AI tools endpoint: units in a UTC day | 200 | 200 |
+  | One user on one domain, REST API: requests in a minute | 30 | 60 |
+  | One user on one domain, REST API: units in a UTC day | 300 | 2,000 |
+  | The whole install, all users and apps, both resources: units in a UTC day | 1,000 | 100,000 |
+
+  A call costs 1 unit when it starts. After the call, the app counts the rows that the call's own statements read and wrote (as D1 counts them): 1 unit for each 1,000 rows read and 1 unit for each 25 rows written, each rounded up. It adds the units after the first one. A search on a domain with 5,000 links costs 5 or 6 units, and one on a domain with 200 links costs 1. A change that writes about 100 rows costs 5. A call that would start at or over a limit is refused and writes nothing, so a call can pass a limit only by its own rows. All the apps of a user share the limits of that user on the domain.
+
+  A list with a search or a filter, and every stats call, is a heavy call. One user on one domain has one open heavy call at a time, and with the Free plan values the install has at most 4. A second one is refused with `Retry-After: 5`. So a burst of calls that start together cannot all pass a limit: at most 4 calls of the install can pass it, each by its own rows. A heavy call that never ended counts as closed after 60 seconds.
+
+  With the Free plan values, all app calls of the install read at most about 1,000 units of 1,000 rows, and about 20 rows of checks for each call: about 1.1 million rows a day (a fifth of the 5 million), whatever the number of users, apps, and domains. They write at most about 1,000 units of 25 rows, and up to 7 rows for the count of each call: at most about 32,000 rows a day, every one counted in the write budget. A call that can write starts only while the budget has room for the largest write (212 rows with its count), so app calls never pass the budget, also when many start together. When the day's budget is used up, no app call runs (`budget_reached`), so apps never take the last rows of the day from redirects. The approval of an app, a code exchange, and a refresh count their rows in the same budget. At the budget, the approval gets `429` (`budget_reached`), and the token endpoint answers `503` with `temporarily_unavailable` and `Retry-After` at 00:00 UTC, and writes nothing: the app keeps its refresh token and tries again the next day. A revoke is never refused: taking access away always works, and its rows are counted.
+
+  A call that a limit refused reads about 12 rows (about 19 on the AI tools endpoint) and writes none. The Worker then remembers the refusal for that token until the limit ends, in its own memory, by the hash of the token: the next calls read 1 row (5 on the AI tools endpoint). It remembers at most 1,000 refusals, and never an address of the caller. A request that is not counted (the tool list, `initialize`, `ping`) reads about 15 rows and writes none. Only the holder of a valid token can make such requests.
+
+  These units count the rows of the request itself. The first attempt of a [webhook](#webhooks) event runs after the response, and has its own counts and limits: at most 4 sends for a request with the Free plan values, 5 rows counted for each send, and no send when the write budget has no room (see above).
+- The daily job deletes app approvals one day after they ended: after their 90 days, after 30 days without a refresh, or after a code that the app never exchanged expired. It deletes at most 100 on one domain and 500 in a run, oldest first, and plans 8 rows for each within its budget. It looks at 50 domains in a run; an install with more domains takes them in turns over the days. The rest waits for the next run. An approval that ended works for nothing before it is deleted. In the same step, the job clears the stored hash of a code that an app exchanged more than a day ago, on approvals that go on (2 rows planned for each, with the same limits).
 - If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
 - The budget also limits the clicks of a day, so that the daily job can always roll up one day of clicks inside one day's budget. The app records at most (`D1_WRITE_BUDGET` minus 5,000, minus the share of password checks) divided by 11 clicks each day, also when `MAX_CLICKS_PER_DAY` is higher or `0`. With `50000`, that is 3,988 clicks. With the default `90000`, it is 7,534, so the default `MAX_CLICKS_PER_DAY` of 7,500 applies. `npm run deploy` and `npm run cf -- vars set` warn when the budget sets the limit.
 - A `D1_WRITE_BUDGET` from `1` to `5010` leaves no room for a click. The app then records no click. Redirects still work, except for links with a click limit. With a budget up to `5119`, the share of password checks has no room for one check (3 rows), so the password form of a link checks no password either.
@@ -2078,10 +2501,11 @@ With these values:
 - Every click is recorded.
 - The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 140 domain-days. A longer backlog takes more runs. It sends up to 200 webhook events in a run, not 4. A request sends up to 20 events right after its change, not 4.
 - An import has no daily limit. **Rows to write each day** in the admin, or `--max-rows` on the command line, still sets one.
-- A request that makes channel links, and a bulk request, are never refused by the budget.
+- No write of the APIs is refused by the budget: a request that makes channel links, a bulk request, and every other write with an API token or an app.
 - The storage guard acts at 8,000 MB, under the 10 GB of a database.
 - The app still counts its rows in the database, so a change back to the Free plan sees the rows of the day.
 - A click can cost up to 11 rows written (see the table above). 50 million rows each month are about 150,000 clicks each day in the worst case, and more when clicks go to a few links.
+- [App](#apps-oauth) calls have the larger limits of the Paid plan values (see the table above): 60 REST API requests a minute and 2,000 units a day for a user on a domain, and 100,000 units a day for the install. The limits of the AI tools endpoint stay the same. One user on one domain still has one open heavy call at a time, and the install has no limit of open heavy calls. The token endpoint is never refused for the budget.
 
 Before the account moves back to the Free plan, set the Free plan values first:
 
@@ -2125,10 +2549,11 @@ The Free plan allows 500 MB for a database. If the database is larger, lower `RA
 | The Cloudflare screen says that the token cannot read a Worker | `vars.WORKER_NAME` is not the `name` in `wrangler.jsonc` | Run `npm run cf -- vars set WORKER_NAME <name>`. |
 | The Cloudflare screen says "Missing" for a feature | The admin token does not have that permission | Add the permission that the screen names to the admin token. |
 | A Cloudflare change says "sign in again" | Changes need a sign-in in the last 15 minutes | Sign out, sign in, and try again. |
+| An app or an AI tool does not connect, or its approval fails | See the table of [When an app does not connect](#when-an-app-does-not-connect) | |
 
 ### The daily job
 
-The daily job runs at 06:17 UTC. It rolls up the clicks of past days into daily totals and clears their unique-visitor hashes, and it makes the [click-threshold events](#events) of those days. It deletes raw clicks after `RAW_CLICK_RETENTION_DAYS`, deletes old salts, and runs the storage guard. It sends the [webhook events](#webhooks) that are due, and ends events whose first attempt is more than 3 days old. It deletes expired sign-in data, and webhook events 7 days after they ended. It logs nothing. It stores the result of its last run in the database. The admin shows a warning on the links screen when the last good run is more than 36 hours ago, when a domain is more than one day behind, when a step did not end with `ok`, or when one of the three webhook numbers below is more than 0.
+The daily job runs at 06:17 UTC. It rolls up the clicks of past days into daily totals and clears their unique-visitor hashes, and it makes the [click-threshold events](#events) of those days. It deletes raw clicks after `RAW_CLICK_RETENTION_DAYS`, deletes old salts, and runs the storage guard. It sends the [webhook events](#webhooks) that are due, and ends events whose first attempt is more than 3 days old. It deletes expired sign-in data, [app approvals](#apps-oauth) one day after they ended, and webhook events 7 days after they ended. It logs nothing. It stores the result of its last run in the database. The admin shows a warning on the links screen when the last good run is more than 36 hours ago, when a domain is more than one day behind, when a step did not end with `ok`, or when one of the three webhook numbers below is more than 0.
 
 To read the result yourself:
 

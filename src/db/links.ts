@@ -46,6 +46,8 @@ export interface NewLink {
    */
   safety_status?: "ok" | "pending" | null;
   safety_checked_at?: number | null;
+  /** 1: an app made the link (Q182). The checks run sends no request to it. */
+  app_hold?: 1 | null;
 }
 
 /** The redirect rules of a new link without rules. */
@@ -130,8 +132,9 @@ export function insertLinkStatement(
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
        external_key, created_by, created_at, updated_at, group_id, expires_at, max_clicks,
-       password_hash, preview, path_passthrough, targeting, safety_status, safety_checked_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       password_hash, preview, path_passthrough, targeting, safety_status, safety_checked_at,
+       app_hold)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      RETURNING *`,
     domainId,
     link.slug,
@@ -160,6 +163,7 @@ export function insertLinkStatement(
     link.targeting,
     link.safety_status ?? null,
     link.safety_checked_at ?? null,
+    link.app_hold ?? null,
   );
 }
 
@@ -285,6 +289,18 @@ export interface LinkChanges {
   path_passthrough?: 0 | 1;
   targeting?: string | null;
   /**
+   * `app_hold` (Q182): 1 when an app changes the destination, null for a save of a person in
+   * the admin. With a destination change, the links of the group get it too: their
+   * destination moves with the link.
+   */
+  app_hold?: 1 | null;
+  /**
+   * With `app_hold: null`: the destination that the person's request read. The hold is cleared
+   * only on a row that still has it when the batch runs (Phase 6 review, R3). So a destination
+   * that an app wrote after the read keeps its hold.
+   */
+  hold_seen?: string;
+  /**
    * The Safe Browsing result of a change of the destination or of the targeting (Q115). Set
    * whenever one of them changes: without a key it clears the result (NULL), so a result never
    * describes a destination that it was not made for.
@@ -340,6 +356,7 @@ const CHANGE_COLUMNS = [
   "preview",
   "path_passthrough",
   "targeting",
+  "app_hold",
 ] as const;
 
 /**
@@ -462,6 +479,13 @@ export async function updateLinkWithEvent(
   const params: Param[] = [];
   for (const col of CHANGE_COLUMNS) {
     if (col === "destination") continue;
+    if (col === "app_hold" && changes.app_hold === null) {
+      // A clear: only while the row has the destination that the person saw. After a
+      // destination change of this batch, the group statement before this one decided.
+      sets.push("app_hold = CASE WHEN destination = ? THEN NULL ELSE app_hold END");
+      params.push(changes.hold_seen ?? null);
+      continue;
+    }
     if (changes[col] !== undefined) {
       sets.push(`${col} = ?`);
       params.push(changes[col] ?? null);
@@ -530,7 +554,10 @@ export async function updateLinkWithEvent(
         db,
         `UPDATE links SET destination = ?3, updated_at = ?4, ${CLEAR_HEALTH},
            safety_status = CASE WHEN targeting IS ?5 THEN ?6 ELSE ?7 END,
-           safety_checked_at = ?8, safety_threat = NULL
+           safety_checked_at = ?8, safety_threat = NULL,
+           app_hold = CASE ?9 WHEN 'hold' THEN 1
+                               WHEN 'clear' THEN CASE WHEN destination = ?10 THEN NULL ELSE app_hold END
+                               ELSE app_hold END
          WHERE +domain_id = ?1 AND destination <> ?3
            AND id IN (${GROUP_OF_LINK})`,
         domainId,
@@ -541,6 +568,10 @@ export async function updateLinkWithEvent(
         changes.safety?.status ?? null,
         changes.safety?.other ?? null,
         changes.safety?.checkedAt ?? null,
+        changes.app_hold === 1 ? "hold" : changes.app_hold === null ? "clear" : "keep",
+        // The destination that the person saw (the values on the right of `=` are those of
+        // the row before this statement).
+        changes.hold_seen ?? null,
       ),
       stmt(
         db,
@@ -1217,9 +1248,14 @@ function filterWhere(f: ListFilter): { where: string[]; params: Param[] } {
  */
 export function listLinks(db: D1Database, domainId: number, f: ListFilter): Promise<LinkRow[]> {
   const { where, params } = filterWhere(f);
+  // The position is a row value, as in the order by clicks (`listLinksByClicks()`): SQLite
+  // seeks to it in `links_domain_created` (or `links_channel`), so a page reads about its own
+  // rows. Written as `created_at < ? OR (created_at = ? AND id < ?)`, SQLite walked the index
+  // from the newest link on every page: page N read about N pages of rows, and paging through
+  // 5,000 links read about 250,000 rows (Phase 6 review, C9; on `main` since Phase 1).
   if (f.before) {
-    where.push("(created_at < ? OR (created_at = ? AND id < ?))");
-    params.push(f.before.createdAt, f.before.createdAt, f.before.id);
+    where.push("(created_at, id) < (?, ?)");
+    params.push(f.before.createdAt, f.before.id);
   }
   const order = f.group === undefined ? "created_at DESC, id DESC" : "+created_at DESC, +id DESC";
   const onlyChannels = f.channels === "only" && f.group === undefined && !f.channel;
@@ -1338,7 +1374,19 @@ export async function utmValues(
 
 export type LinkWithHost = LinkRow & { hostname: string };
 
-/** The read-only "All domains" list: links of the user's domains, newest first. */
+/**
+ * The read-only "All domains" list: links of the user's domains, newest first.
+ *
+ * No index has the order of this list over every domain, so one statement over `links` read
+ * and sorted every link of every domain for each page (Phase 6 review, C9). The newest
+ * `limit + 1` links of the list are among the newest `limit + 1` links of each domain. So the
+ * statement takes each domain (`CROSS JOIN` keeps the domains as the outer loop), reads that
+ * many links of it from `links_domain_created`, from the position on (a row value, as in
+ * `listLinks()`), and sorts only those. A page reads about `limit` links for each domain. The
+ * `+` keeps SQLite off the index of the domain for the outer `links`, so it reads the links
+ * that the subquery named, by their IDs. With a search, a domain is walked until it has
+ * `limit + 1` matches, as in `listLinks()`.
+ */
 export function listAllDomainLinks(
   db: D1Database,
   f: {
@@ -1349,29 +1397,34 @@ export function listAllDomainLinks(
     limit: number;
   },
 ): Promise<LinkWithHost[]> {
-  const where: string[] = [];
+  const domains: string[] = [];
+  const inner: string[] = [];
   const params: Param[] = [];
   if (f.memberOf !== null) {
-    where.push("l.domain_id IN (SELECT ud.domain_id FROM user_domains ud WHERE ud.user_id = ?)");
+    domains.push("AND d.id IN (SELECT ud.domain_id FROM user_domains ud WHERE ud.user_id = ?)");
     params.push(f.memberOf);
   }
   if (f.q) {
     const p = likePattern(f.q);
-    where.push(
-      "(l.slug LIKE ? ESCAPE '\\' OR l.destination LIKE ? ESCAPE '\\' OR l.title LIKE ? ESCAPE '\\')",
+    inner.push(
+      "(x.slug LIKE ? ESCAPE '\\' OR x.destination LIKE ? ESCAPE '\\' OR x.title LIKE ? ESCAPE '\\')",
     );
     params.push(p, p, p);
   }
   if (f.before) {
-    where.push("(l.created_at < ? OR (l.created_at = ? AND l.id < ?))");
-    params.push(f.before.createdAt, f.before.createdAt, f.before.id);
+    inner.push("(x.created_at, x.id) < (?, ?)");
+    params.push(f.before.createdAt, f.before.id);
   }
-  params.push(f.limit + 1);
+  params.push(f.limit + 1, f.limit + 1);
   return all<LinkWithHost>(
     db,
-    `SELECT l.*, d.hostname FROM links l JOIN domains d ON d.id = l.domain_id
-     WHERE l.deleted_at IS NULL
-     ${where.map((w) => `AND ${w}`).join("\n")}
+    `SELECT l.*, d.hostname FROM domains d CROSS JOIN links l
+     WHERE +l.domain_id = d.id
+     ${domains.join("\n")}
+       AND l.id IN (SELECT x.id FROM links x
+                    WHERE x.domain_id = d.id AND x.deleted_at IS NULL
+                    ${inner.map((w) => `AND ${w}`).join("\n")}
+                    ORDER BY x.created_at DESC, x.id DESC LIMIT ?)
      ORDER BY l.created_at DESC, l.id DESC LIMIT ?`,
     ...params,
   );
@@ -1402,7 +1455,9 @@ export interface HealthLink {
 }
 
 /**
- * The links of the health step, for the whole install: not deleted and not expired. Never
+ * The links of the health step, for the whole install: not deleted, not expired, and not held
+ * for a person (`app_hold`, Q182: a link that an app made, or whose destination an app
+ * changed, gets no request until a person saves it in the admin). Never
  * checked (or queued by "Check on the next run") first, then the links with the status
  * `failing`, then the oldest `health_checked_at`. There is no index for this order, so the
  * statement reads every link of the install and sorts (measured: about 2 rows for each link).
@@ -1418,6 +1473,7 @@ export function healthListStatement(
     `SELECT l.domain_id, l.id, l.destination, l.health_status, l.health_fails FROM links l
      WHERE l.domain_id IN (SELECT d.id FROM domains d)
        AND l.deleted_at IS NULL AND (l.expires_at IS NULL OR l.expires_at > ?1)
+       AND l.app_hold IS NULL
      ORDER BY l.health_checked_at IS NOT NULL, l.health_status IS NOT 'failing',
        l.health_checked_at, l.id
      LIMIT ?2`,
@@ -1471,9 +1527,13 @@ export function healthResultStatement(db: D1Database, r: HealthResultRow): D1Pre
 
 /**
  * "Check on the next run" (Q113): the link is first in the next checks run. It sends no
- * request. 1 row written. Null when the link is not on the domain or is deleted.
+ * request. 1 row written. Null when the link is not on the domain or is deleted, or when its
+ * destination is not `destination`, the one that the person's page showed (Phase 6 review, R2):
+ * an app can change the destination after the page was loaded, and a person must never clear
+ * the hold of a destination that they did not see. Then nothing is written.
  *
- * - `health`: `health_checked_at` becomes NULL.
+ * - `health`: `health_checked_at` becomes NULL, and `app_hold` too (Q182): a person asked for
+ *   the check of the destination that an app chose.
  * - `safety`: `safety_checked_at` becomes NULL and the status stays, so the link is in front of
  *   the Safe Browsing list. A `pending` link keeps its time: it is first in that list already,
  *   and the 24 hours of the "not checked yet" page count from that time (Q116).
@@ -1483,18 +1543,22 @@ export async function queueLinkCheck(
   domainId: number,
   id: number,
   steps: { health: boolean; safety: boolean },
+  destination: string,
 ): Promise<{ id: number } | null> {
   return first<{ id: number }>(
     db,
     `UPDATE links SET
        health_checked_at = CASE WHEN ?3 = 1 THEN NULL ELSE health_checked_at END,
+       app_hold = CASE WHEN ?3 = 1 THEN NULL ELSE app_hold END,
        safety_checked_at = CASE WHEN ?4 = 1 AND safety_status IS NOT 'pending' THEN NULL
                                 ELSE safety_checked_at END
-     WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL RETURNING id`,
+     WHERE domain_id = ?1 AND id = ?2 AND deleted_at IS NULL AND destination = ?5
+     RETURNING id`,
     domainId,
     id,
     steps.health ? 1 : 0,
     steps.safety ? 1 : 0,
+    destination,
   );
 }
 

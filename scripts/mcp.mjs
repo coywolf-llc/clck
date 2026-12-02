@@ -471,7 +471,13 @@ export function createRestClient({
       let body;
       if (req.body !== undefined) {
         headers["Content-Type"] = "application/json";
-        body = JSON.stringify(req.body);
+        // A link that a tool makes is held from the link health check until a person saves it
+        // in the admin (AGENTS.md: a tool must not be able to make the Worker send a request
+        // to a host of its choice). The client sets it, last, on every create. It is no field
+        // of a tool, so a model cannot leave it out or change it.
+        body = JSON.stringify(
+          req.method === "POST" && req.path === "/links" ? { ...req.body, hold: true } : req.body,
+        );
       }
       const timeout = AbortSignal.timeout(timeoutMs);
       const both = AbortSignal.any([signal, timeout]);

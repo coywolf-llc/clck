@@ -417,6 +417,7 @@ describe("the rows of an export", () => {
         segment,
         segment.toUpperCase(),
         `${segment[0]?.toUpperCase()}${segment.slice(1)}`,
+        segment.replace(/[a-z]/, (c) => c.toUpperCase()),
       ]) {
         lines.push(
           `https://brand.example/${half},,1/2/2026,T,https://example.com/${half},1,Active`,

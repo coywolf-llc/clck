@@ -261,6 +261,51 @@ describe("Users screen", () => {
     });
   });
 
+  it("repeats a removal while app approvals of the user are left to end (Phase 6, 202)", async () => {
+    let left = 2;
+    const { calls } = mockApi(
+      usersRoutes({
+        "DELETE /users/5": () => {
+          if (left === 0) return { status: 204 };
+          left -= 1;
+          return { status: 202, body: { done: false, grantsLeft: left * 100 } };
+        },
+      }),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove user ed@example.com" }));
+    const dialog = await screen.findByRole("dialog", { name: "Remove ed@example.com?" });
+    fireEvent.input(within(dialog).getByLabelText(/To confirm, type/), {
+      target: { value: "ed@example.com" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove user" }));
+    expect(await screen.findByText("Removed ed@example.com.")).toBeTruthy();
+    const deletes = calls.filter((c) => c.method === "DELETE" && c.path === "/users/5");
+    expect(deletes).toHaveLength(3);
+    expect(deletes.every((d) => JSON.stringify(d.body) === '{"confirm":"ed@example.com"}')).toBe(
+      true,
+    );
+  });
+
+  it("repeats a role change while app approvals of removed roles are left to end", async () => {
+    let left = 1;
+    const { calls } = mockApi(
+      usersRoutes({
+        "PATCH /users/5": () => {
+          if (left === 0) return { body: { ok: true } };
+          left -= 1;
+          return { status: 202, body: { done: false, grantsLeft: 40 } };
+        },
+      }),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Change roles of ed@example.com" }));
+    const form = await screen.findByRole("form", { name: "Roles of ed@example.com" });
+    fireEvent.click(within(form).getByRole("button", { name: "Save roles" }));
+    expect(await screen.findByText("Saved the roles of ed@example.com.")).toBeTruthy();
+    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(2);
+  });
+
   it("changes the roles of a user for each domain", async () => {
     const { calls } = mockApi(usersRoutes({ "PATCH /users/5": () => ({ body: { ok: true } }) }));
     render(<App />);

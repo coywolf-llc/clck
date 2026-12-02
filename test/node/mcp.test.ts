@@ -949,7 +949,10 @@ describe("the tools", () => {
     ]);
     const bodies = api.requests.map((r) => (r.body === "" ? null : JSON.parse(r.body)));
     expect(bodies.slice(0, 6)).toEqual([null, null, null, null, null, null]);
-    expect(bodies[6]).toEqual(calls[6]?.[1]);
+    // The REST client of the script adds `hold: true` to every create, as the last key
+    // (review R1): the link is not health-checked until a person saves it.
+    expect(bodies[6]).toEqual({ ...(calls[6]?.[1] as Json), hold: true });
+    expect(Object.keys(bodies[6]).at(-1)).toBe("hold");
     // The PATCH body has exactly the three keys that update_link can change.
     expect(bodies[7]).toEqual({ title: "T", note: null, tags: ["a", "b"] });
     expect(Object.keys(bodies[7])).toEqual(["title", "note", "tags"]);
@@ -988,7 +991,9 @@ describe("the tools", () => {
     // create_link has no external_key: a model must not choose the key of another
     // integration (S4). It is refused as a field that the tool does not take.
     p.send(call(102, "create_link", { destination: "https://example.com/", external_key: "k" }));
-    for (const id of [...ids, 100, 101, 102]) {
+    // `hold` is no field of a tool: a model cannot turn it off.
+    p.send(call(103, "create_link", { destination: "https://example.com/", hold: false }));
+    for (const id of [...ids, 100, 101, 102, 103]) {
       const r = resultOf(await p.answer(id));
       expect(r.isError).toBe(true);
       expect((textJson(await p.answer(id)).error as Json).code).toBe("invalid_arguments");
@@ -1276,6 +1281,68 @@ describe("the tools", () => {
     });
   });
 
+  it("puts the one JSON text of a shaped result into its line, with the same values as a plain encoding", async () => {
+    // Every kind of character that the escape changes, quotes, backslashes, and the token.
+    const title = `A "quote" \\ back‮slash​  ${TOKEN} end`;
+    const host = createToolHost({
+      api: {
+        request: async () => ({
+          status: 200,
+          body: {
+            links: Array.from({ length: 50 }, (_, i) =>
+              apiLink(i + 1, { title, tags: [`t\u0007${i}`] }),
+            ),
+            next_cursor: null,
+          },
+        }),
+      },
+      limiter: { take: async () => ({ ok: true }) },
+      switches: { write: false, update: false },
+      secrets: [TOKEN],
+    });
+    const r = await host.call("list_links", { limit: 50 }, new AbortController().signal);
+    expect(r.isError).toBeUndefined();
+    for (const message of [
+      { jsonrpc: "2.0", id: "x‮", result: { resultType: "complete", ...r, _meta: { a: 1 } } },
+      { jsonrpc: "2.0", id: 7, result: { ...r } },
+    ]) {
+      const line = encodeMessage(message, [TOKEN]);
+      // The plain form: the whole message stringified, without the token, and escaped.
+      const plain = escapeJsonText(JSON.stringify(message).split(TOKEN).join("[redacted]"));
+      expect(JSON.parse(line)).toEqual(JSON.parse(plain));
+      expect(Buffer.byteLength(line)).toBe(Buffer.byteLength(plain));
+      expect(hasHidden(line)).toBe(false);
+      expect(line).not.toContain(TOKEN);
+      // The text block is the structured content, escaped one time.
+      const parsed = JSON.parse(line) as { result: Record<string, unknown> };
+      const content = parsed.result.content as { text: string }[];
+      expect(JSON.parse(content[0]?.text ?? "")).toEqual(parsed.result.structuredContent);
+    }
+    // A secret that only the transport knows is taken out of the line too.
+    const other = "secret-of-the-transport";
+    const withOther = await createToolHost({
+      api: {
+        request: async () => ({
+          status: 200,
+          body: { links: [apiLink(1, { title: other })], next_cursor: null },
+        }),
+      },
+      limiter: { take: async () => ({ ok: true }) },
+      switches: { write: false, update: false },
+      secrets: [],
+    }).call("list_links", {}, new AbortController().signal);
+    const line = encodeMessage({ jsonrpc: "2.0", id: 1, result: { ...withOther } }, [other]);
+    expect(line).not.toContain(other);
+    expect(line).toContain("[redacted]");
+    // A result whose text block was changed is encoded as a plain message.
+    const changed = { ...r, content: [{ type: "text" as const, text: "changed" }] };
+    const plainLine = encodeMessage({ jsonrpc: "2.0", id: 1, result: changed }, [TOKEN]);
+    expect(
+      (JSON.parse(plainLine) as { result: { content: { text: string }[] } }).result.content[0]
+        ?.text,
+    ).toBe("changed");
+  });
+
   const clean = (text: string) => text;
 
   it("cuts a hostile answer of thousands of small lists in linear time, and gives up after its passes (S1)", () => {
@@ -1467,11 +1534,13 @@ describe("the tool schemas and the OpenAPI document", () => {
     }
   });
 
-  it("create_link takes every field of POST /links but password and external_key, with the same limits", () => {
+  it("create_link takes every field of POST /links but password, external_key, and hold, with the same limits", () => {
     const input = props("LinkInput");
     expect(Object.keys(input)).toContain("external_key");
+    // `hold` is no field of a tool: the REST client of the script sets it (review R1).
+    expect(Object.keys(input)).toContain("hold");
     const expected = Object.keys(input)
-      .filter((k) => k !== "password" && k !== "external_key")
+      .filter((k) => k !== "password" && k !== "external_key" && k !== "hold")
       .sort();
     expect(keys(tool("create_link").inputSchema)).toEqual(expected);
     const mine = tool("create_link").inputSchema.properties as Record<string, Json>;

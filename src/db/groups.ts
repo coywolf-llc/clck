@@ -40,6 +40,8 @@ export interface NewChannelLink {
   main: string;
   link_source: LinkSource;
   created_by: number | null;
+  /** 1: an app made the link (Q182). Without it, the channel link has the hold of its main link. */
+  app_hold?: 1 | null;
 }
 
 /** A new main link: the columns of `NewLink`, and its new group or null. */
@@ -87,7 +89,8 @@ export function insertMainLinksStatement(
     `INSERT INTO links (domain_id, slug, destination, title, status_code, query_mode,
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, note, source,
        external_key, created_by, created_at, updated_at, group_id, expires_at, max_clicks,
-       password_hash, preview, path_passthrough, targeting, safety_status, safety_checked_at)
+       password_hash, preview, path_passthrough, targeting, safety_status, safety_checked_at,
+       app_hold)
      SELECT ?1, json_extract(j.value, '$.slug'), json_extract(j.value, '$.destination'),
        json_extract(j.value, '$.title'), json_extract(j.value, '$.status_code'),
        json_extract(j.value, '$.query_mode'), json_extract(j.value, '$.utm_source'),
@@ -99,7 +102,8 @@ export function insertMainLinksStatement(
        json_extract(j.value, '$.expires_at'), json_extract(j.value, '$.max_clicks'),
        json_extract(j.value, '$.password_hash'), json_extract(j.value, '$.preview'),
        json_extract(j.value, '$.path_passthrough'), json_extract(j.value, '$.targeting'),
-       json_extract(j.value, '$.safety_status'), json_extract(j.value, '$.safety_checked_at')
+       json_extract(j.value, '$.safety_status'), json_extract(j.value, '$.safety_checked_at'),
+       json_extract(j.value, '$.app_hold')
      FROM json_each(?2) j`,
     domainId,
     JSON.stringify(links),
@@ -237,7 +241,7 @@ export function insertChannelLinksStatement(
        utm_source, utm_medium, utm_campaign, utm_term, utm_content, utm_extra, source,
        external_key, created_by, created_at, updated_at, group_id, channel, expires_at,
        max_clicks, password_hash, preview, path_passthrough, targeting, safety_status,
-       safety_checked_at, safety_threat, safety_valid_until)
+       safety_checked_at, safety_threat, safety_valid_until, app_hold)
      SELECT m.domain_id, json_extract(j.value, '$.slug'), m.destination, m.title,
        m.status_code, m.query_mode, json_extract(j.value, '$.source'),
        COALESCE(json_extract(j.value, '$.medium'), m.utm_medium), m.utm_campaign,
@@ -245,7 +249,8 @@ export function insertChannelLinksStatement(
        json_extract(j.value, '$.external_key'), json_extract(j.value, '$.created_by'), ?3, ?3,
        m.group_id, json_extract(j.value, '$.channel'), m.expires_at, m.max_clicks,
        m.password_hash, m.preview, m.path_passthrough, m.targeting, m.safety_status,
-       m.safety_checked_at, m.safety_threat, m.safety_valid_until
+       m.safety_checked_at, m.safety_threat, m.safety_valid_until,
+       COALESCE(json_extract(j.value, '$.app_hold'), m.app_hold)
      FROM json_each(?2) j
      CROSS JOIN links m
      WHERE m.domain_id = ?1 AND m.slug = json_extract(j.value, '$.main')

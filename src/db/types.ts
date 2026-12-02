@@ -166,6 +166,14 @@ export interface LinkRow {
    * NULL for every other link (Q130). Read only by the import statements, and shown read-only.
    */
   import_kind: string | null;
+  /*
+   * Phase 6 (migrations/0020_oauth.sql).
+   */
+  /**
+   * 1: an app (an OAuth access token) made the link or changed its destination, and no person
+   * saved it since. The checks run sends no request to its destination (Q182). NULL else.
+   */
+  app_hold: number | null;
 }
 
 export interface ApiTokenRow {
@@ -469,4 +477,82 @@ export interface BioItemRow {
   label: string;
   link_id: number | null;
   url: string | null;
+}
+
+/* Row types for the Phase 6 tables (migrations/0020_oauth.sql). */
+
+/** What a grant is for: the MCP endpoint (`/api/mcp`) or the REST API (`/api/v1`) of a domain. */
+export type OAuthResource = "mcp" | "api";
+
+/** A registered app (the owner typed it) or a document app (allowed by its address, Q154). */
+export type OAuthClientKind = "registered" | "document";
+
+/** An app (an OAuth client). A table of the install: no `domain_id`. */
+export interface OAuthClientRow {
+  id: number;
+  /** `clck_app_` + 22 characters, or the `https` URL of a Client ID Metadata Document. */
+  client_id: string;
+  kind: OAuthClientKind;
+  name: string;
+  /** A JSON array of exact strings, at most 10. */
+  redirect_uris: string;
+  /** SHA-256 of the client secret, or NULL for a public app. Never in an answer. */
+  secret_hash: string | null;
+  /** 1: users who are not the owner may approve and use the app (Q161). */
+  members: 0 | 1;
+  /** SHA-256 of the document as the owner allowed it (a document app only). */
+  document_hash: string | null;
+  document_read_at: number | null;
+  disabled_at: number | null;
+  created_by: number | null;
+  created_at: number;
+  updated_at: number;
+  last_used_at: number | null;
+}
+
+/**
+ * One approval of one app by one user for one domain and one resource. Codes and tokens are
+ * stored as hashes only: never in an answer, a log, or an audit row.
+ */
+export interface OAuthGrantRow {
+  id: number;
+  domain_id: number;
+  user_id: number;
+  /** `oauth_clients.id`, not the client ID text. */
+  client_id: number;
+  resource: OAuthResource;
+  /** Space-separated, as approved (or narrowed by a refresh, Q178). */
+  scopes: string;
+  redirect_uri: string;
+  code_hash: string | null;
+  code_challenge: string | null;
+  code_expires_at: number | null;
+  code_used_at: number | null;
+  access_handle_hash: string | null;
+  access_hash: string | null;
+  access_expires_at: number | null;
+  prev_access_hash: string | null;
+  prev_access_expires_at: number | null;
+  refresh_handle_hash: string | null;
+  refresh_hash: string | null;
+  refresh_expires_at: number | null;
+  refresh_day: number;
+  day_refreshes: number;
+  created_at: number;
+  expires_at: number;
+  last_used_at: number | null;
+}
+
+/** The call limit of one user on one domain and one resource (Q167). */
+export interface OAuthUsageRow {
+  domain_id: number;
+  user_id: number;
+  resource: OAuthResource;
+  minute_start: number;
+  minute_calls: number;
+  usage_day: number;
+  day_units: number;
+  call_mark: string | null;
+  /** When the open heavy call of this row started, or null (migrations/0022_oauth_heavy.sql). */
+  heavy_at: number | null;
 }

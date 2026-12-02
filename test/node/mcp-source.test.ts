@@ -70,16 +70,34 @@ describe("the MCP script in the source", () => {
     }
   });
 
-  it("no file of the Worker, the admin, the scripts, or shared/ imports the official MCP packages", () => {
+  it("no file of the Worker, the admin, the scripts, or shared/ imports the outside clients", () => {
+    // The official MCP packages (Q145) and oauth4webapi (docs/plan-phase-6.md, Q173) are dev
+    // packages for the tests with outside clients only.
+    const outside = /@modelcontextprotocol\/|\boauth4webapi\b/;
     const sources = ["src", "admin/src", "scripts", "shared"].flatMap((d) =>
       files(d, /\.(ts|tsx|mjs|js)$/),
     );
-    const users = sources.filter((f) => /@modelcontextprotocol\//.test(readFileSync(f, "utf8")));
+    const users = sources.filter((f) => outside.test(readFileSync(f, "utf8")));
     expect(users).toEqual([]);
     const tests = files("test", /\.(ts|tsx)$/).filter((f) =>
-      /@modelcontextprotocol\//.test(code(readFileSync(f, "utf8"))),
+      imports(readFileSync(f, "utf8")).some((m) => outside.test(m)),
     );
-    expect(tests).toEqual([join("test", "node", "mcp-sdk-client.test.ts")]);
+    expect(tests.sort()).toEqual(
+      [
+        join("test", "node", "mcp-sdk-client.test.ts"),
+        join("test", "worker", "mcp-sdk-http.test.ts"),
+        join("test", "worker", "oauth-client-flow.test.ts"),
+      ].sort(),
+    );
+    // Dev packages only, each pinned to one version.
+    const pkg = JSON.parse(readFileSync("package.json", "utf8")) as {
+      dependencies: Record<string, string>;
+      devDependencies: Record<string, string>;
+    };
+    for (const name of ["@modelcontextprotocol/client", "oauth4webapi"]) {
+      expect(pkg.dependencies[name], name).toBeUndefined();
+      expect(pkg.devDependencies[name], name).toMatch(/^\d+\.\d+\.\d+$/);
+    }
   });
 
   it("sends no DELETE: there is no tool that deletes a link (Q144)", () => {
@@ -218,6 +236,37 @@ describe("the MCP script in the source", () => {
     );
     expect(checks).toContain("Nothing in them writes to your database.");
     expect(setup).not.toContain("except the test import");
+  });
+
+  it("src/mcp/ has no tool list, schema, escape, or PATCH body builder of its own (Phase 6, Task 9)", () => {
+    // The hosted endpoint (src/mcp/) uses the one core in shared/mcp/: a second copy of the
+    // tools, of the escape, or of the update body would let the two drift apart.
+    const endpoint = files(join("src", "mcp"), /\.(ts|tsx|mjs|js)$/);
+    for (const file of endpoint) {
+      const source = code(readFileSync(file, "utf8"));
+      expect(source, file).not.toMatch(/\b(inputSchema|outputSchema|annotations)\s*:/);
+      expect(source, file).not.toMatch(/readOnlyHint|destructiveHint/);
+      // The characters of the escape (shared/mcp/text.ts) and a JSON-RPC line writer.
+      expect(source, file).not.toMatch(/\\p\{C[cf]\}|Default_Ignorable|\\u202[a-e]|\\u200[b-f]/i);
+      expect(source, file).not.toMatch(/function\s+(escape|cut|shape|project)/i);
+      // No update body of its own, and no delete of a link.
+      expect(source, file).not.toMatch(/["'`]PATCH["'`]/);
+      expect(source, file).not.toMatch(/UPDATE_FIELDS\s*=|\bremoveLink\b/);
+      expect((source.match(/\bchangeLink\s*\(/g) ?? []).length, file).toBeLessThanOrEqual(1);
+      // No request to another host, and none to the REST API: the tools call the services.
+      expect(source, file).not.toMatch(/\bfetch\s*\(|sendOutbound|\/api\/v1/);
+      // Only the core of shared/mcp/, never the official packages.
+      expect(source, file).not.toMatch(/@modelcontextprotocol\//);
+    }
+    // The endpoint has its files, and updates a link in exactly one place (Task 11).
+    expect(endpoint.map((f) => f.split(/[\\/]/).pop()).sort()).toEqual(["http.ts", "tools.ts"]);
+    const all = endpoint.map((f) => code(readFileSync(f, "utf8"))).join("\n");
+    expect(all.match(/\bchangeLink\s*\(/g)).toHaveLength(1);
+    expect(all).not.toMatch(/\bremoveLink\b|\bcreateBulk\b/);
+    // The core files that the endpoint needs are there.
+    for (const name of ["api.ts", "check.ts", "http.ts", "protocol.ts", "text.ts", "tools.ts"]) {
+      expect(coreFiles, name).toContain(join(CORE, name));
+    }
   });
 
   it("removes CLCK_API_TOKEN from its environment after it read it", () => {

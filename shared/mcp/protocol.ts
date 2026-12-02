@@ -8,12 +8,17 @@
  *   `tools/call`. Every result has `resultType: "complete"` and the server's name and version
  *   in `_meta`. `server/discover` and `tools/list` have `ttlMs` and `cacheScope`.
  * - The legacy form (2025-11-25 and 2025-06-18): an `initialize` request selects it for the
- *   process. Then `notifications/initialized`, `ping`, `tools/list`, and `tools/call`.
+ *   process. Then `notifications/initialized`, `ping`, `tools/list`, and `tools/call`. A
+ *   transport with no state (the hosted endpoint, Phase 6) gives the legacy version of each
+ *   request in `ReceiveOptions.legacyVersion` instead (docs/plan-phase-6.md, M3).
  * - A notification (a message without `id`) never gets an answer, not even an error.
  *   `notifications/cancelled` aborts a running tool call, and nothing is sent for it after.
  *
- * No runtime API: the Node script (scripts/mcp.mjs) and, later, the Worker load this file.
- * The transport gives parsed messages to a session and writes what it returns.
+ * - A request ID is a string of at most 256 characters or a safe integer. Any other ID gets
+ *   -32600 with no `id`, so an answer can never grow from the ID (Phase 5 review).
+ *
+ * No runtime API: the Node script (scripts/mcp.mjs) and the Worker (src/mcp/http.ts) load
+ * this file. The transport gives parsed messages to a session and writes what it returns.
  */
 
 import { DATA_NOTE, type ToolHost, type ToolResult, UnknownToolError } from "./tools.ts";
@@ -32,10 +37,16 @@ export const METHOD_NOT_FOUND = -32601;
 export const INVALID_PARAMS = -32602;
 export const INTERNAL_ERROR = -32603;
 export const UNSUPPORTED_PROTOCOL_VERSION = -32022;
+/** The HTTP headers of a request do not match its body, or one is missing (Streamable HTTP). */
+export const HEADER_MISMATCH = -32020;
 
-const META_VERSION = "io.modelcontextprotocol/protocolVersion";
-const META_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
+export const META_VERSION = "io.modelcontextprotocol/protocolVersion";
+export const META_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+
+/** The longest request ID that is a string. A longer one, and a number that is not a safe
+ * integer, gets -32600 (Phase 5 review, round B, open question 3). */
+export const ID_MAX = 256;
 
 /** How long a client may keep the answer of `server/discover` and `tools/list`. */
 export const CACHE_TTL_MS = 300_000;
@@ -52,7 +63,7 @@ export const SERVER_INFO: Implementation = { name: "clck", title: "CLCK", versio
 export const INSTRUCTIONS = `Tools for the links of one CLCK domain, through its REST API. The tools can read links and their clicks. With the switches of the owner, they can make links and change the title, note, and tags of a link. No tool deletes a link or changes where a link goes. ${DATA_NOTE}`;
 
 export type Message = Record<string, unknown>;
-type Id = string | number;
+export type Id = string | number;
 
 export interface SessionOptions {
   host: ToolHost;
@@ -60,12 +71,24 @@ export interface SessionOptions {
   instructions?: string;
 }
 
+/** What a transport knows about one message besides its body. */
+export interface ReceiveOptions {
+  /**
+   * The legacy version of this request, for a transport with no state: the Streamable HTTP
+   * endpoint takes it from the `MCP-Protocol-Version` header. A request without the modern
+   * `_meta` is then served in the legacy form of this version, with nothing kept between
+   * requests. A version that is not in `LEGACY_VERSIONS` is ignored. The stdio script never
+   * sets it: there, `initialize` selects the legacy form of the process.
+   */
+  legacyVersion?: string;
+}
+
 export interface Session {
   /**
    * Handles one parsed message. Resolves to the message to send, or null when nothing is sent:
    * for a notification, for an answer of the client, and for a cancelled call.
    */
-  receive(message: unknown): Promise<Message | null>;
+  receive(message: unknown, options?: ReceiveOptions): Promise<Message | null>;
   /** Aborts every running tool call. Nothing is sent for them. */
   cancelAll(): void;
   /** The tool calls that are still running. */
@@ -76,8 +99,10 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-const isId = (value: unknown): value is Id =>
-  typeof value === "string" || (typeof value === "number" && Number.isSafeInteger(value));
+/** A request ID that is served: a string of at most `ID_MAX` characters, or a safe integer. */
+export const isId = (value: unknown): value is Id =>
+  (typeof value === "string" && value.length <= ID_MAX) ||
+  (typeof value === "number" && Number.isSafeInteger(value));
 
 /** A key of a request ID: `1` and `"1"` are two IDs. */
 const idKey = (id: Id) => `${typeof id}:${id}`;
@@ -273,7 +298,7 @@ export function createSession(options: SessionOptions): Session {
     });
   }
 
-  function receive(message: unknown): Promise<Message | null> {
+  function receive(message: unknown, options: ReceiveOptions = {}): Promise<Message | null> {
     if (Array.isArray(message)) {
       return Promise.resolve(
         errorMessage(null, INVALID_REQUEST, "Invalid request: batches are not supported."),
@@ -316,7 +341,12 @@ export function createSession(options: SessionOptions): Session {
     }
     // Without the modern `_meta`: the legacy form. A ping may come before `initialize`.
     if (method === "ping") return Promise.resolve(result(id, {}));
-    if (legacy !== null) return Promise.resolve(legacyRequest(id, method, params));
+    // The version of `initialize` in this session, or the one that the transport gives for
+    // this request alone (M3).
+    const given = options.legacyVersion;
+    const version =
+      legacy ?? (given !== undefined && LEGACY_VERSIONS.includes(given) ? given : null);
+    if (version !== null) return Promise.resolve(legacyRequest(id, method, params));
     if (method === "server/discover" || method === "tools/list" || method === "tools/call") {
       return Promise.resolve(
         errorMessage(id, INVALID_PARAMS, `Invalid params: _meta.${META_VERSION} is required.`),

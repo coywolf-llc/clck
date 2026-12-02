@@ -94,6 +94,13 @@ const OWNER_ONLY = new Set([
   "POST /domains/:domainId/webhooks/:webhookId/test",
 ]);
 
+/**
+ * Routes that every member of a domain may use on the member's own rows, viewers too: the
+ * revoke of an app approval ("Connected apps", Phase 6, Task 13). A revoke only takes access
+ * away. `test/worker/oauth-connected.test.ts` tests who may revoke which grant.
+ */
+const OWN_ROWS = new Set(["DELETE /domains/:domainId/oauth/grants/:grantId"]);
+
 /** Every webhook route, reads too, is for the owner only (Q88). */
 const WEBHOOK_ROUTES = [
   "GET /domains/:domainId/webhooks",
@@ -122,6 +129,8 @@ const BODIES: Record<string, unknown> = {
   // "Add channel" (Phase 3, Task 3): editors add channel links.
   "POST /domains/:domainId/links/:id/channels": { channels: ["seeded"] },
   "PATCH /domains/:domainId/links/:id": { title: "Changed", ...RULES },
+  // "Check on the next run" names the destination that the page showed (review R2).
+  "POST /domains/:domainId/links/:id/check": { destination: "https://example.com/a" },
   // UTM templates and channels (Phase 3, Task 2): editors change them (Q88).
   "POST /domains/:domainId/channels": { key: "made", name: "Made", source: "made", suffix: "md" },
   "PATCH /domains/:domainId/channels/:key": { name: "Changed" },
@@ -208,6 +217,9 @@ describe("roles for each domain", () => {
       "DELETE /domains/:domainId/bio",
       ...OWNER_ONLY,
       ...WEBHOOK_ROUTES,
+      // "Connected apps" (Phase 6, Task 13): members list and revoke their own approvals.
+      "GET /domains/:domainId/oauth/grants",
+      ...OWN_ROWS,
     ]) {
       expect(keys).toContain(k);
     }
@@ -241,7 +253,9 @@ describe("roles for each domain", () => {
 
   it("gives 403 on every route of a viewer's domain that changes data, and works for the editor", async () => {
     const user = await memberSession("mixed@example.com", { [a]: "editor", [b]: "viewer" });
-    const mutating = domainRoutes().filter((r) => MUTATING.has(r.method));
+    const mutating = domainRoutes().filter(
+      (r) => MUTATING.has(r.method) && !OWN_ROWS.has(`${r.method} ${r.path}`),
+    );
     expect(mutating.length).toBeGreaterThanOrEqual(14);
     const paramsA = await seedTemplateAndChannel(a);
     const paramsB = await seedTemplateAndChannel(b);
@@ -341,6 +355,7 @@ describe("roles for each domain", () => {
       `/domains/${b}/channels`,
       `/domains/${b}/utm-templates`,
       `/domains/${b}/bio`,
+      `/domains/${b}/oauth/grants?mine=1`,
     ]) {
       expect((await api(path, { cookie: viewer.cookie })).status, path).toBe(200);
     }
@@ -683,5 +698,98 @@ describe("roles for each domain", () => {
       cookie: user.cookie,
     });
     expect(res.status).toBe(403);
+  });
+});
+
+describe("the app registry and the switches (Phase 6, Task 4)", () => {
+  /** Every route of the admin API under `/oauth/apps` and `/oauth/settings`, from the router. */
+  function oauthOwnerRoutes(): { method: string; path: string }[] {
+    const seen = new Set<string>();
+    const out: { method: string; path: string }[] = [];
+    for (const r of adminApi.routes) {
+      if (r.method === "ALL") continue;
+      const path = r.path.replace(/^\/admin\/api/, "");
+      if (!/^\/oauth\/(apps|settings)(\/|$)/.test(path)) continue;
+      const key = `${r.method} ${path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ method: r.method, path });
+    }
+    return out;
+  }
+
+  it("gives 403 to an editor and a viewer on every route, reads too, and changes nothing", async () => {
+    await resetDb();
+    owner = await setupOwner();
+    a = (await env.DB.prepare("SELECT id FROM domains WHERE is_primary = 1").first<number>(
+      "id",
+    )) as number;
+    const routes = oauthOwnerRoutes();
+    expect(routes.map((r) => `${r.method} ${r.path}`).sort()).toEqual(
+      [
+        "GET /oauth/apps",
+        "POST /oauth/apps",
+        "POST /oauth/apps/document/read",
+        "POST /oauth/apps/document",
+        "PATCH /oauth/apps/:appId",
+        "POST /oauth/apps/:appId/secret",
+        "DELETE /oauth/apps/:appId",
+        "GET /oauth/settings",
+        "PUT /oauth/settings",
+      ].sort(),
+    );
+    const now = Date.now();
+    const appId = await env.DB.prepare(
+      `INSERT INTO oauth_clients (client_id, kind, name, redirect_uris, secret_hash, members,
+         created_at, updated_at)
+       VALUES ('clck_app_AAAAAAAAAAAAAAAAAAAAAA', 'registered', 'Seeded',
+         '["https://app.example.com/cb"]', 'hash', 1, ?, ?) RETURNING id`,
+    )
+      .bind(now, now)
+      .first<number>("id");
+    const before = JSON.stringify([
+      (await env.DB.prepare("SELECT * FROM oauth_clients").all()).results,
+      (await env.DB.prepare("SELECT * FROM settings").all()).results,
+    ]);
+    const editor = await memberSession("ed@example.com", { [a]: "editor" });
+    const viewer = await memberSession("vi@example.com", { [a]: "viewer" });
+    const bodies: Record<string, unknown> = {
+      "POST /oauth/apps": {
+        name: "x",
+        redirect_uris: ["https://app.example.com/x"],
+        confidential: true,
+      },
+      "PATCH /oauth/apps/:appId": { members: false },
+      "DELETE /oauth/apps/:appId": { confirm: "Seeded" },
+      "PUT /oauth/settings": { key: "oauth", on: true },
+      "POST /oauth/apps/document/read": { url: "https://client.example.com/c.json" },
+    };
+    for (const user of [editor, viewer]) {
+      for (const r of routes) {
+        const key = `${r.method} ${r.path}`;
+        const res = await call(
+          r.method,
+          r.path.replace(":appId", String(appId)),
+          user.cookie,
+          bodies[key],
+        );
+        expect(res.status, key).toBe(403);
+        expect(await res.json(), key).toMatchObject({ error: { code: "forbidden" } });
+      }
+    }
+    expect(
+      JSON.stringify([
+        (await env.DB.prepare("SELECT * FROM oauth_clients").all()).results,
+        (await env.DB.prepare("SELECT * FROM settings").all()).results,
+      ]),
+    ).toBe(before);
+    // Without a session: 401.
+    for (const r of routes) {
+      const res = await api(r.path.replace(":appId", String(appId)), {
+        method: r.method,
+        ...(MUTATING.has(r.method) ? { body: {} } : {}),
+      });
+      expect(res.status, `${r.method} ${r.path}`).toBe(401);
+    }
   });
 });

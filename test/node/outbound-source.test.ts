@@ -54,7 +54,7 @@ function callsFetch(source: string): boolean {
 }
 
 /** The folders of Phase 4 whose requests to other hosts go through src/outbound/fetch.ts. */
-const PHASE_4_DIRS = ["health", "safety", "fathom", "bio", "cron", "outbound"].map((d) =>
+const PHASE_4_DIRS = ["health", "safety", "fathom", "bio", "cron", "outbound", "oauth"].map((d) =>
   join("src", d),
 );
 
@@ -297,6 +297,34 @@ describe("requests to other hosts in the source", () => {
       const text = code(readFileSync(file, "utf8"));
       expect(callsFetch(text)).toBe(false);
       expect(text).not.toMatch(/console\.|sendOutbound\(/);
+    }
+  });
+
+  it("reads an app's metadata document from one place, which only the owner's routes call (Phase 6, Q155)", () => {
+    const all = files("src");
+    const kind = all.filter((f) => code(readFileSync(f, "utf8")).includes('"client_document"'));
+    // The kind is named by its sender and in the one call site.
+    expect(kind.sort()).toEqual([
+      join("src", "oauth", "document.ts"),
+      join("src", "outbound", "fetch.ts"),
+    ]);
+    const reader = code(readFileSync(join("src", "oauth", "document.ts"), "utf8"));
+    expect(reader.match(/sendOutbound\(/g)).toHaveLength(1);
+    expect(reader.match(/kind: "client_document"/g)).toHaveLength(1);
+    expect(reader).not.toMatch(/\bkey:/);
+    // Only the owner's admin routes start a read: no route of an authorization request, of the
+    // token endpoint, of the MCP endpoint, of a visitor, and no job.
+    const callers = all
+      .filter((f) => f !== join("src", "oauth", "document.ts"))
+      .filter((f) => /\breadClientDocument\s*\(/.test(code(readFileSync(f, "utf8"))));
+    expect(callers).toEqual([join("src", "routes", "admin-api", "oauth.ts")]);
+    const routes = code(readFileSync(join("src", "routes", "admin-api", "oauth.ts"), "utf8"));
+    expect(routes).toContain('app.use(path, requireSession("owner"));');
+    for (const path of [
+      '"/oauth/apps/document/read", requireFresh',
+      '"/oauth/apps/document", requireFresh',
+    ]) {
+      expect(routes, path).toContain(path);
     }
   });
 });

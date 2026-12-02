@@ -26,6 +26,7 @@ import { createIo } from "../../scripts/lib/io.mjs";
 // @ts-expect-error plain JavaScript module without types
 import * as perms from "../../scripts/lib/permissions.mjs";
 import {
+  APP_HOLDS_LEVEL,
   LINK_RULES_LEVEL,
   schemaLevel,
   tagLevel,
@@ -785,7 +786,7 @@ describe("npm run cf", () => {
   }
 
   it("runs wrangler for versions and rollback, with the token in the env only", async () => {
-    const { spawn, calls } = versionsSpawn({ [VERSION]: "clck-schema-0017" });
+    const { spawn, calls } = versionsSpawn({ [VERSION]: "clck-schema-0020" });
     const { io } = fakeIo();
     expect(await runCf(["versions", "list"], deps({ fetch: base().fetch, spawn, io }))).toBe(0);
     // A rollback needs "rollback" typed. --yes is not enough.
@@ -802,7 +803,7 @@ describe("npm run cf", () => {
     const wrong = fakeIo(["yes"], true);
     expect(await runCf(["rollback"], deps({ fetch: base().fetch, spawn, io: wrong.io }))).toBe(1);
     expect(calls.map((c) => c.args)).toEqual([["wrangler", "versions", "list"]]);
-    // A version with the mark of the link rules needs no more than "rollback".
+    // A version with the mark of the link rules and of apps needs no more than "rollback".
     const marked = fakeIo();
     expect(
       await runCf(
@@ -810,8 +811,10 @@ describe("npm run cf", () => {
         deps({ fetch: base().fetch, spawn, io: marked.io }),
       ),
     ).toBe(0);
-    expect(marked.out.join("\n")).toContain("clck-schema-0017: it knows the link rules");
+    expect(marked.out.join("\n")).toContain("clck-schema-0020: it knows the link rules");
     expect(marked.out.join("\n")).not.toContain("turn off link rules");
+    expect(marked.out.join("\n")).not.toContain("turn off app holds");
+    expect(marked.out.join("\n")).not.toContain("It is from before apps");
     expect(await runCf(["rollback", "x; rm -rf /"], deps({ fetch: base().fetch, spawn, io }))).toBe(
       1,
     );
@@ -861,8 +864,28 @@ describe("npm run cf", () => {
         );
         expect(rolledBack(calls)).toEqual([]);
       }
+      // Such a version is from before apps too (review Q1): the text of the link rules alone
+      // is not enough, typed or passed.
+      const half = versionsSpawn({ [VERSION]: tag });
+      const halfIo = fakeIo(["rollback", "turn off link rules", "turn off link rules"], true);
+      expect(
+        await runCf(
+          ["rollback", VERSION],
+          deps({ fetch: base().fetch, spawn: half.spawn, io: halfIo.io }),
+        ),
+      ).toBe(1);
+      expect(halfIo.out.join("\n")).toContain("ignores the hold on the links that apps made");
+      const halfFlags = fakeIo([], false);
+      expect(
+        await runCf(
+          ["rollback", VERSION, "--confirm", "rollback", "--confirm", "turn off link rules"],
+          deps({ fetch: base().fetch, spawn: half.spawn, io: halfFlags.io }),
+        ),
+      ).toBe(1);
+      expect(halfFlags.out.join("\n")).toContain("--confirm must be turn off app holds.");
+      expect(rolledBack(half.calls)).toEqual([]);
       const typed = versionsSpawn({ [VERSION]: tag });
-      const terminal = fakeIo(["rollback", "turn off link rules"], true);
+      const terminal = fakeIo(["rollback", "turn off link rules", "turn off app holds"], true);
       expect(
         await runCf(
           ["rollback", VERSION],
@@ -872,7 +895,7 @@ describe("npm run cf", () => {
       expect(rolledBack(typed.calls).map((c) => c.args)).toEqual([
         ["wrangler", "rollback", VERSION],
       ]);
-      // Without a terminal: both confirms.
+      // Without a terminal: the three confirms.
       const flags = versionsSpawn({ [VERSION]: tag });
       expect(
         await runCf(
@@ -883,12 +906,99 @@ describe("npm run cf", () => {
             "rollback",
             "--confirm",
             "turn off link rules",
+            "--confirm",
+            "turn off app holds",
             "--yes",
           ],
           deps({ fetch: base().fetch, spawn: flags.spawn, io: fakeIo().io }),
         ),
       ).toBe(0);
       expect(rolledBack(flags.calls)).toHaveLength(1);
+    }
+  });
+
+  it("refuses a rollback to a version from before apps unless the exact phrase is typed (review Q1)", async () => {
+    const rolledBack = (calls: SpawnCall[]) => calls.filter((c) => c.args[1] === "rollback");
+    expect(APP_HOLDS_LEVEL).toBe(20);
+    for (const tag of ["clck-schema-0011", "clck-schema-0018", "clck-schema-0019"]) {
+      // "rollback" alone, --yes, an empty text, the text of the link rules, and another text
+      // never confirm.
+      for (const extra of [
+        [],
+        ["--yes"],
+        ["--confirm", ""],
+        ["--confirm", "turn off"],
+        ["--confirm", "Turn Off App Holds"],
+        ["--confirm", "turn off link rules"],
+        ["--confirm", "yes"],
+      ]) {
+        const { spawn, calls } = versionsSpawn({ [VERSION]: tag });
+        const { io, out } = fakeIo([], false);
+        expect(
+          await runCf(
+            ["rollback", VERSION, "--confirm", "rollback", ...extra],
+            deps({ fetch: base().fetch, spawn, io }),
+          ),
+          `${tag} ${extra.join(" ")}`,
+        ).toBe(1);
+        expect(rolledBack(calls)).toEqual([]);
+        const text = out.join("\n");
+        expect(text).toContain(`${tag}: it knows the link rules`);
+        expect(text).toContain("It is from before apps, which start at clck-schema-0020");
+        // What such a version does, with the sentence of review F2.
+        expect(text).toContain("ignores the hold on the links that apps made (app_hold)");
+        expect(text).toContain(
+          "its daily link health check sends requests to the destinations of those links",
+        );
+        expect(text).toContain("It also ignores OAuth and /api/mcp");
+        expect(text).toContain(
+          "a user or a domain with app approvals cannot be removed until the next npm run deploy",
+        );
+        // It knows the link rules: their list is not shown, and their text is not asked for.
+        expect(text).not.toContain("redirect without the password form");
+      }
+      // Typed on a terminal: a wrong text, an empty line, and the other phrase do not confirm.
+      for (const typed of ["rollback", "", "y", "turn off link rules"]) {
+        const { spawn, calls } = versionsSpawn({ [VERSION]: tag });
+        const { io } = fakeIo(["rollback", typed], true);
+        expect(await runCf(["rollback", VERSION], deps({ fetch: base().fetch, spawn, io }))).toBe(
+          1,
+        );
+        expect(rolledBack(calls)).toEqual([]);
+      }
+      const typed = versionsSpawn({ [VERSION]: tag });
+      const terminal = fakeIo(["rollback", "turn off app holds"], true);
+      expect(
+        await runCf(
+          ["rollback", VERSION],
+          deps({ fetch: base().fetch, spawn: typed.spawn, io: terminal.io }),
+        ),
+      ).toBe(0);
+      expect(rolledBack(typed.calls).map((c) => c.args)).toEqual([
+        ["wrangler", "rollback", VERSION],
+      ]);
+      const flags = versionsSpawn({ [VERSION]: tag });
+      expect(
+        await runCf(
+          ["rollback", VERSION, "--confirm", "rollback", "--confirm", "turn off app holds"],
+          deps({ fetch: base().fetch, spawn: flags.spawn, io: fakeIo().io }),
+        ),
+      ).toBe(0);
+      expect(rolledBack(flags.calls)).toHaveLength(1);
+    }
+    // A version with apps needs "rollback" only.
+    for (const tag of ["clck-schema-0020", "clck-schema-0021", "clck-schema-0022"]) {
+      const { spawn, calls } = versionsSpawn({ [VERSION]: tag });
+      const { io, out } = fakeIo([], false);
+      expect(
+        await runCf(
+          ["rollback", VERSION, "--confirm", "rollback"],
+          deps({ fetch: base().fetch, spawn, io }),
+        ),
+        tag,
+      ).toBe(0);
+      expect(rolledBack(calls)).toHaveLength(1);
+      expect(out.join("\n")).not.toContain("app holds");
     }
   });
 
@@ -917,9 +1027,10 @@ describe("npm run cf", () => {
       ["wrangler", "deployments", "list", "--json"],
       ["wrangler", "versions", "view", OLDER, "--json"],
     ]);
+    const both = ["--confirm", "turn off link rules", "--confirm", "turn off app holds"];
     expect(
       await runCf(
-        ["rollback", "--confirm", "rollback", "--confirm", "turn off link rules"],
+        ["rollback", "--confirm", "rollback", ...both],
         deps({ fetch: base().fetch, spawn, io: fakeIo().io }),
       ),
     ).toBe(0);
@@ -928,14 +1039,14 @@ describe("npm run cf", () => {
     const none = versionsSpawn({}, [deployments[1]]);
     expect(
       await runCf(
-        ["rollback", "--confirm", "rollback", "--confirm", "turn off link rules"],
+        ["rollback", "--confirm", "rollback", ...both],
         deps({ fetch: base().fetch, spawn: none.spawn, io: fakeIo().io }),
       ),
     ).toBe(1);
     const unknown = versionsSpawn({});
     expect(
       await runCf(
-        ["rollback", VERSION, "--confirm", "rollback", "--confirm", "turn off link rules"],
+        ["rollback", VERSION, "--confirm", "rollback", ...both],
         deps({ fetch: base().fetch, spawn: unknown.spawn, io: fakeIo().io }),
       ),
     ).toBe(1);

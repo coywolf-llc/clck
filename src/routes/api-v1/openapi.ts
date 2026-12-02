@@ -207,6 +207,11 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         description:
           'Makes the call idempotent. The same key returns the existing link with 200. The key of a deleted link returns 409. With channels, the channel link of channel c gets the key <external_key>:<c>, so the key, ":", and each channel key fit in 200 characters.',
       },
+      hold: {
+        const: true,
+        description:
+          'When a link is made only. true holds the new links from the link health check: CLCK sends no request to their destination until a person saves the link in the admin, or clicks "Check on the next run" there. Send it when a program that reads text from other people (an AI tool) chose the destination. Only true is taken, a change of a link refuses the field, and no API request ends a hold. A link that an app makes with OAuth is always held.',
+      },
       template: {
         type: "integer",
         description:
@@ -416,6 +421,15 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
       description: "The token belongs to another domain, or has no such scope",
       content: { "application/json": { schema: error } },
     },
+  };
+  /**
+   * The answer of a write when today's write budget has no room for it (Phase 6 review, C2):
+   * every write keeps the room of the largest write of one request before it writes.
+   */
+  const noRoom = {
+    description:
+      "budget_reached: today's write budget has no room for a write. Every POST, PATCH, and DELETE keeps room for the largest write of one request before it writes, and then counts the rows that it wrote. Nothing was written. Retry-After gives the seconds to 00:00 UTC. With an OAuth access token also call_limit or install_limit: the calls of this minute, the units of this day, or an open search or report of this user (Retry-After gives the seconds to wait).",
+    content: { "application/json": { schema: error } },
   };
   const id = { name: "id", in: "path", required: true, schema: { type: "integer" } };
   const count = { type: "integer", minimum: 0 };
@@ -767,7 +781,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             },
             "400": {
               description:
-                "Not valid: invalid_request, invalid_destination, invalid_utm, invalid_tag, slug_invalid, slug_reserved, unknown_template, unknown_channel, external_key_too_long, invalid_expiry, invalid_max_clicks, invalid_password, invalid_targeting (field names the place of the problem), final_url_too_long (the address that the link sends, with its UTM values, would have more than 8,192 characters)",
+                "Not valid: invalid_request, invalid_destination, invalid_utm, invalid_tag, slug_invalid, slug_reserved, unknown_template, unknown_channel, external_key_too_long, external_key_reserved (an app with OAuth sent a key that starts with emdash:), invalid_expiry, invalid_max_clicks, invalid_password, invalid_targeting (field names the place of the problem), final_url_too_long (the address that the link sends, with its UTM values, would have more than 8,192 characters)",
               content: { "application/json": { schema: error } },
             },
             "409": {
@@ -778,7 +792,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             "422": unsafe,
             "429": {
               description:
-                "budget_reached: the rows of a request with channels do not fit in today's write budget. Retry-After gives the seconds to 00:00 UTC.",
+                "budget_reached: today's write budget has no room for the write. Every write keeps room for the largest write of one request before it writes, and a request with channels counts its own rows, which must fit too. Nothing was written. Retry-After gives the seconds to 00:00 UTC. With an OAuth access token also call_limit or install_limit (Retry-After gives the seconds to wait).",
               content: { "application/json": { schema: error } },
             },
             "503": {
@@ -864,7 +878,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
         patch: {
           summary: "Change a link",
           description:
-            'Scope: links:write. Only the fields in the request change. A destination change is kept in the history. A destination change of a link in a group changes every link of the group and the group, with one history row for each link: the links of a group always have one destination. In `utm`, only the fields that you send change: a field set to null or "" is removed, the other fields keep their values, and `extra`, when you send it, replaces all custom parameters. `utm: null` removes all UTM values. `null` removes an expiry, a click limit, a password, or the targeting. A click limit on a link that had none counts from 0; a new limit on a link with a limit keeps the count. A new password also ends the lock of the password form. The slug and the external key cannot change, and a template and channels are used only when a link is made: a request with `slug`, `external_key`, `template`, or `channels` gets 400.',
+            'Scope: links:write. Only the fields in the request change. A destination change is kept in the history. A destination change of a link in a group changes every link of the group and the group, with one history row for each link: the links of a group always have one destination. In `utm`, only the fields that you send change: a field set to null or "" is removed, the other fields keep their values, and `extra`, when you send it, replaces all custom parameters. `utm: null` removes all UTM values. `null` removes an expiry, a click limit, a password, or the targeting. A click limit on a link that had none counts from 0; a new limit on a link with a limit keeps the count. A new password also ends the lock of the password form. The slug and the external key cannot change, and a template, channels, and `hold` are used only when a link is made: a request with `slug`, `external_key`, `template`, `channels`, or `hold` gets 400.',
           parameters: [id],
           requestBody: {
             content: { "application/json": { schema: { $ref: "#/components/schemas/LinkInput" } } },
@@ -873,6 +887,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
             "200": { description: "The changed link" },
             "404": { description: "Not found" },
             "422": unsafe,
+            "429": noRoom,
             ...errors,
             "503": {
               description:
@@ -889,6 +904,7 @@ export function openApiDocument(baseUrl: string): Record<string, unknown> {
           responses: {
             "204": { description: "Deleted" },
             "404": { description: "Not found" },
+            "429": noRoom,
             ...errors,
           },
         },

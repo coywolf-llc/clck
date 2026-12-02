@@ -176,7 +176,28 @@ describe("navigation", () => {
       "/admin/users",
       "/admin/import",
       "/admin/cloudflare",
+      "/admin/apps",
       "/admin/account",
     ]);
+  });
+
+  it("shows Apps to every member, viewers included (Phase 6, Task 13)", async () => {
+    for (const me of [ME, memberMe({ 1: "editor" }), memberMe({ 1: "viewer" })]) {
+      goTo("/admin/apps");
+      mockApi({
+        ...routes(me),
+        "GET /domains/1/oauth/grants?mine=1": () => ({ body: { grants: [], oauth: true } }),
+        "GET /domains/2/oauth/grants?mine=1": () => ({ body: { grants: [], oauth: true } }),
+        "GET /domains/1/oauth/grants": () => ({ body: { grants: [], oauth: true } }),
+        "GET /oauth/apps": () => ({ body: { apps: [], max: 50 } }),
+        "GET /oauth/settings": () => ({ body: { oauth: false, domains: [] } }),
+      });
+      render(<App />);
+      const link = await screen.findByRole("link", { name: "Apps" });
+      expect(link.getAttribute("href")).toBe("/admin/apps");
+      expect(link.getAttribute("aria-current")).toBe("page");
+      expect(await screen.findByRole("heading", { level: 1, name: "Apps" })).toBeTruthy();
+      cleanup();
+    }
   });
 });

@@ -14,6 +14,12 @@ import { readdirSync } from "node:fs";
 /** The first schema level whose code knows the link rules (migration 0011, Phase 4). */
 export const LINK_RULES_LEVEL = 11;
 
+/**
+ * The first schema level whose code knows apps (migration 0020, Phase 6): the hold on the links
+ * that apps made (`links.app_hold`), OAuth, and the hosted MCP endpoint.
+ */
+export const APP_HOLDS_LEVEL = 20;
+
 const TAG = /^clck-schema-(\d{4})$/;
 
 /** The highest migration number in a folder, or null when it has no migration. */

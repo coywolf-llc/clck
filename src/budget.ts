@@ -9,8 +9,15 @@ import type { Config } from "./config";
  * - `write_usage` has one row for each UTC day. Used today is
  *   `click_rows + import_rows + cron_rows + api_rows`. `click_rows` is an estimate: 1 click
  *   in `CLICK_USAGE_SAMPLE` adds `CLICK_USAGE_SAMPLE`.
- * - `ADMIN_RESERVE_ROWS` of the budget are kept for the admin and the APIs. A small write
- *   (one link, a change, a sign-in) is not counted and is never refused by the budget.
+ * - `ADMIN_RESERVE_ROWS` of the budget are kept for the admin and the APIs. A small write in
+ *   the admin (one link, a change, a sign-in) is not counted and is never refused by the
+ *   budget.
+ * - A write with a token (the REST API, `shorturl`, and the write tools of the MCP endpoint,
+ *   with an API token or an OAuth token) keeps the room of the largest write of one request in
+ *   `api_rows` before it writes, in one statement with the check against the full
+ *   `D1_WRITE_BUDGET`, and puts the rows that D1 really wrote in its place after
+ *   (`withWriteRoom()` in src/links/write-room.ts, and the limit statement of an app call in
+ *   src/db/oauth-usage.ts; Phase 6 review, C2). It may use the reserve.
  * - An API write of many rows (a main link with channel links, "Add channel", Q79) counts
  *   its rows before the write and adds them to `api_rows` in the same batch. It may use the
  *   reserve, and a gate statement refuses it at the full `D1_WRITE_BUDGET`
@@ -32,7 +39,7 @@ import type { Config } from "./config";
  *   budget with no room for one click (`clicksOff()`) records no click at all.
  * - The daily job checks the budget before each domain-day of the rollup (with its
  *   click-threshold events), before pruning, before the storage guard deletes, before its
- *   webhook sends and expiries, and before it deletes old webhook deliveries (src/cron/). It also keeps the rows that today's
+ *   webhook sends and expiries, and before it deletes ended app grants and old webhook deliveries (src/cron/). It also keeps the rows that today's
  *   clicks can still need (`jobRowsLeft()`), as the import gate does
  *   (shared/importers/sql.ts), so the job never takes a click's row. What does not fit
  *   waits for the next day.

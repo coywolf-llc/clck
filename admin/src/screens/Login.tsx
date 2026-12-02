@@ -16,10 +16,60 @@ interface OptionsResponse {
   options: Json & { rpId?: string };
 }
 
-/** Only paths inside the admin are allowed as the page after sign-in. */
+/** The page after sign-in when `next` is missing or not allowed. */
+const DEFAULT_NEXT = "/admin/links";
+
+/** The approval screen of an app (docs/plan-phase-6.md, "The authorization request"). */
+export const AUTHORIZE_PATH = "/admin/oauth/authorize";
+
+/** The longest query of an authorization request (row 2 of the server's check). */
+export const AUTHORIZE_QUERY_MAX = 4_096;
+
+/** What the sign-in page says for a `next` of the approval screen that does not pass. */
+export const BAD_APP_REQUEST =
+  "The request of the app is too long or not valid. Go back to the app and try again.";
+
+/**
+ * `next` for the approval screen: exactly its path, and a query of at most 4,096 characters,
+ * each a visible ASCII character (no space, no control character, no `#`). The path is fixed,
+ * so the sign-in page cannot send anybody to another page or another site. Returns `null`
+ * when `next` is not for the approval screen, and `"bad"` when it starts with the path of the
+ * screen and does not pass: the sign-in page then shows `BAD_APP_REQUEST` and signs nobody in,
+ * and it never falls back to the links list.
+ */
+export function authorizeNext(value: string | undefined): string | "bad" | null {
+  if (value === undefined || !value.startsWith(AUTHORIZE_PATH)) return null;
+  const rest = value.slice(AUTHORIZE_PATH.length);
+  if (rest === "") return value;
+  if (!rest.startsWith("?")) return "bad";
+  const query = rest.slice(1);
+  if (query.length > AUTHORIZE_QUERY_MAX || !/^[\x21-\x22\x24-\x7e]*$/.test(query)) return "bad";
+  return value;
+}
+
+/** True when a path has a `.` or `..` segment, also written with `%2e`. */
+function hasDotSegment(value: string): boolean {
+  const path = value.split("?")[0] ?? "";
+  return path.split("/").some((segment) => /^(\.|%2e){1,2}$/i.test(segment));
+}
+
+/**
+ * Only paths inside the admin are allowed as the page after sign-in: the approval screen of an
+ * app with its query (`authorizeNext()`), or an admin path of a small set of characters with
+ * no `.` or `..` segment.
+ */
 export function safeNext(value: string | undefined): string {
-  if (value && /^\/admin(\/[\w\-./?=&%]*)?$/.test(value) && !value.startsWith("//")) return value;
-  return "/admin/links";
+  const authorize = authorizeNext(value);
+  if (authorize !== null) return authorize === "bad" ? DEFAULT_NEXT : authorize;
+  if (
+    value &&
+    /^\/admin(\/[\w\-./?=&%]*)?$/.test(value) &&
+    !value.startsWith("//") &&
+    !hasDotSegment(value)
+  ) {
+    return value;
+  }
+  return DEFAULT_NEXT;
 }
 
 function isAbort(error: unknown): boolean {
@@ -27,8 +77,30 @@ function isAbort(error: unknown): boolean {
 }
 
 export function Login() {
-  const { query, route } = useLocation();
-  const next = safeNext(query.next);
+  const { query } = useLocation();
+  // The request of an app that does not pass: no sign-in is offered, so nobody signs in and
+  // lands somewhere else than the approval screen.
+  if (authorizeNext(query.next) === "bad") return <BadAppRequest />;
+  return <SignIn next={safeNext(query.next)} />;
+}
+
+function BadAppRequest() {
+  return (
+    <div class="center-page">
+      <Brand />
+      <section class="card card-lg stack" aria-labelledby="page-title">
+        <PageHeading title="Sign in" />
+        <p class="error-text" role="alert">
+          {BAD_APP_REQUEST}
+        </p>
+      </section>
+    </div>
+  );
+}
+
+function SignIn(props: { next: string }) {
+  const { route } = useLocation();
+  const { next } = props;
   const [step, setStep] = useState<"start" | "code" | "recovery">("start");
   const [pendingId, setPendingId] = useState("");
   const [method, setMethod] = useState<"totp" | "recovery">("totp");

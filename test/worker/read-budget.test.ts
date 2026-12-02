@@ -1,11 +1,41 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { dayOf } from "../../shared/day";
 import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
+import { deleteDomainStatements } from "../../src/db/domains";
 import { healthListStatement, safetyListStatement } from "../../src/db/links";
+import { deleteClientStatement } from "../../src/db/oauth-clients";
+import {
+  approvalCounts,
+  approveGrant,
+  countGrantSet,
+  deadUserGrantsStatement,
+  endGrantSetStatements,
+  endGrantStatements,
+  endUserGrantsStatements,
+  exchangeCode,
+  findGrantByAccessHandle,
+  findGrantByCode,
+  findGrantByRefreshHandle,
+  listUserGrants,
+  refreshGrant,
+  revokeGrant,
+  userGrantReads,
+} from "../../src/db/oauth-grants";
+import { callLimits, countCall, settleStatements } from "../../src/db/oauth-usage";
 import type { AppEnv } from "../../src/env";
-import { groupErrors, resetDb, sortClicksErrors } from "./helpers/db";
+import { encodeCursor } from "../../src/links/service";
+import { groupErrors, resetDb, seedDomain, sortClicksErrors } from "./helpers/db";
 import { seedChannels, seedTemplate } from "./helpers/groups";
+import {
+  seedClient,
+  seedGrant,
+  seedMember,
+  seedOwner,
+  seedTokenGrant,
+  setSwitch,
+} from "./helpers/oauth";
 import { type ReadMeter, readMeter } from "./helpers/reports";
 import { type Owner, PRIMARY, setupOwner } from "./helpers/request";
 import { apiToken, fakeRouteFetch, makeWebhook, receiver } from "./helpers/webhooks";
@@ -204,6 +234,29 @@ describe("rows read on a domain with many links", () => {
     expect(await sortClicksErrors()).toEqual([]);
   });
 
+  it("an app call for one link reads a few rows more than an API token call (Phase 6, Task 8)", async () => {
+    const made = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
+      destination: "https://example.com/app",
+      slug: "app-read",
+    });
+    const id = (made.links[0] as Made).id;
+    const byToken = await call("GET", `/api/v1/links/${id}`);
+    expect(byToken.res.status).toBe(200);
+    await setSwitch(0, "oauth", true);
+    const app = await seedClient({ name: "App", members: 1 });
+    const grant = await seedTokenGrant({ domainId, userId: owner.userId, clientId: app });
+    const saved = token;
+    token = grant.accessToken;
+    try {
+      // The check and the count of the call: one batch, through indexes.
+      await within(200, "GET", `/api/v1/links/${id}`);
+      const byApp = await call("GET", `/api/v1/links/${id}`);
+      expect(byApp.rows - byToken.rows, `${byToken.log}\n${byApp.log}`).toBeLessThan(40);
+    } finally {
+      token = saved;
+    }
+  });
+
   it("the links of a group read a few rows (G2)", async () => {
     const group = await makeGroup("post");
     const g = (group[0] as Made).group_id;
@@ -259,10 +312,12 @@ describe("rows read on a domain with many links", () => {
     const plain = await within<{ broken: number }>(200, "GET", `${d}/links?limit=10`);
     expect(plain.broken).toBe(3);
     // "Check on the next run" reads the link by its ID.
-    const one = await env.DB.prepare("SELECT id FROM links WHERE domain_id = ? AND slug = 'old1'")
+    const one = await env.DB.prepare(
+      "SELECT id, destination FROM links WHERE domain_id = ? AND slug = 'old1'",
+    )
       .bind(domainId)
-      .first<number>("id");
-    await within(200, "POST", `${d}/links/${one}/check`, {});
+      .first<{ id: number; destination: string }>();
+    await within(200, "POST", `${d}/links/${one?.id}/check`, { destination: one?.destination });
   });
 
   it("the health list of the checks run reads about 2 rows for each link of the install (docs/setup.md)", async () => {
@@ -505,6 +560,250 @@ describe("rows read by an import batch on a domain with many links (Phase 5)", (
   });
 });
 
+describe("rows read by the OAuth statements (Phase 6, Task 2)", () => {
+  /** The most that a statement may read more at 500 grants than at 5. */
+  const GROWTH = 3;
+  /** The most rows that one statement of one grant may read. */
+  const STATEMENT_ROWS = 30;
+  const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
+  const DAY = dayOf(NOW);
+
+  /**
+   * Every statement on one grant, one user, or one app, on a domain with `size` grants of the
+   * same app for 25 other users (and as many on another domain). Returns the rows that each
+   * statement read, by name. The lists of a whole domain (`listDomainGrants()`,
+   * `grantCountsByClient()`) and the counts of a whole app or domain read the grants that they
+   * return or count, and are not here.
+   */
+  async function readsAt(size: number): Promise<Map<string, number>> {
+    await resetDb();
+    const d1 = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const d2 = await seedDomain({ hostname: "two.example.net" });
+    const owner = await seedOwner();
+    const editor = await seedMember("editor@example.com", { [d1]: "editor" });
+    const app = await seedClient({ name: "Claude", members: 1 });
+    const spare = await seedClient({ name: "Spare" });
+    await setSwitch(0, "oauth", true);
+    await setSwitch(d1, "mcp", true);
+    for (let u = 0; u < 25; u++) await seedMember(`filler${u}@example.com`, { [d1]: "viewer" });
+    for (const domain of [d1, d2]) {
+      await env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+         INSERT INTO oauth_grants (domain_id, user_id, client_id, resource, scopes, redirect_uri,
+           code_hash, code_challenge, code_expires_at, code_used_at, access_handle_hash,
+           access_hash, access_expires_at, refresh_handle_hash, refresh_hash,
+           refresh_expires_at, created_at, expires_at)
+         SELECT ?1, (SELECT u.id FROM users u WHERE u.email = 'filler' || (i % 25) || '@example.com'),
+           ?2, 'mcp', 'links:read', 'https://app.example/callback', 'fc-' || ?1 || '-' || i,
+           'c', ?4, ?4, 'fah-' || ?1 || '-' || i, 'fat', ?5, 'frh-' || ?1 || '-' || i, 'frt',
+           ?5, ?4, ?5 FROM n`,
+      )
+        .bind(domain, app, size, NOW, NOW + 86_400_000)
+        .run();
+    }
+    for (let i = 0; i < 3; i++) {
+      await seedGrant({ domainId: d1, userId: editor, clientId: app, name: `e${i}`, now: NOW });
+    }
+    const meter = readMeter();
+    const db = meter.db;
+    const reads = new Map<string, number>();
+    const measure = async (name: string, f: () => Promise<unknown>) => {
+      meter.reset();
+      await f();
+      reads.set(name, meter.rowsRead);
+      // Each statement of a batch by itself, too.
+      meter.log.forEach((l, i) => {
+        reads.set(`${name} #${i + 1}`, l.rowsRead);
+      });
+    };
+    const tokens = (n: string) => ({
+      accessHash: `at-${n}`,
+      accessExpiresAt: NOW + 3_600_000,
+      refreshHash: `rt-${n}`,
+      refreshExpiresAt: NOW + 30 * 86_400_000,
+    });
+    let made: { id: number } | null = null;
+    await measure("approve", async () => {
+      made = await approveGrant(db, {
+        domainId: d1,
+        userId: editor,
+        clientId: app,
+        resource: "mcp",
+        scopes: "links:read",
+        redirectUri: "https://app.example/callback",
+        codeHash: "code-new",
+        codeChallenge: "c",
+        codeExpiresAt: NOW + 60_000,
+        expiresAt: NOW + 90 * 86_400_000,
+        now: NOW,
+        ua: null,
+      });
+    });
+    expect(made).not.toBeNull();
+    const id = (made as unknown as { id: number }).id;
+    await measure("approval counts", () => approvalCounts(db, d1, editor, app, "mcp"));
+    await measure("grant by code", () => findGrantByCode(db, "code-new"));
+    await measure("exchange", () =>
+      exchangeCode(db, {
+        domainId: d1,
+        id,
+        codeHash: "code-new",
+        now: NOW + 1,
+        accessHandleHash: "ah-new",
+        refreshHandleHash: "rh-new",
+        tokens: tokens("new"),
+      }),
+    );
+    await measure("grant by refresh handle", () => findGrantByRefreshHandle(db, "rh-new"));
+    await measure("refresh", () =>
+      refreshGrant(db, {
+        domainId: d1,
+        id,
+        oldRefreshHash: "rt-new",
+        scopes: "links:read",
+        now: NOW + 2,
+        day: DAY,
+        tokens: tokens("new2"),
+      }),
+    );
+    const call = {
+      domainId: d1,
+      handleHash: "ah-new",
+      tokenHash: "at-new2",
+      resource: "mcp" as const,
+      scope: "links:read",
+      writeSwitch: null,
+      now: NOW + 3,
+      day: DAY,
+      limits: callLimits(90_000, "mcp"),
+      d1WriteBudget: 90_000,
+      mark: "m1",
+    };
+    await measure("counted call", () => countCall(db, call));
+    await measure("refused call", () =>
+      countCall(db, { ...call, scope: "stats:read", mark: "m2" }),
+    );
+    await measure("grant by access handle", () =>
+      findGrantByAccessHandle(db, {
+        handleHash: "ah-new",
+        tokenHash: "at-new2",
+        now: NOW,
+        day: DAY,
+      }),
+    );
+    await measure("after-count", () =>
+      db.batch(
+        settleStatements(db, {
+          domainId: d1,
+          userId: editor,
+          resource: "mcp",
+          day: DAY,
+          units: 2,
+          rows: 0,
+          heavyAt: NOW + 3,
+          now: NOW + 4,
+          touchGrant: id,
+          touchClient: app,
+        }),
+      ),
+    );
+    await measure("user's grants", () => listUserGrants(db, d1, editor));
+    await measure("count of a user's grants", () =>
+      countGrantSet(db, d1, { kind: "user", userId: editor }),
+    );
+    await measure("count of grants by ID", () => countGrantSet(db, d1, { kind: "ids", ids: [id] }));
+    await measure("delete of an app without grants", () => deleteClientStatement(db, spare).run());
+    // The checks of the foreign keys of `oauth_grants` read through an index too.
+    const gone = await seedMember("gone@example.com", { [d1]: "viewer" });
+    await measure("delete of a user without grants", () =>
+      db.batch([
+        db.prepare("DELETE FROM user_domains WHERE user_id = ?").bind(gone),
+        db.prepare("DELETE FROM users WHERE id = ?").bind(gone),
+      ]),
+    );
+    await measure("delete of a domain (refused: it has grants)", () =>
+      db.batch(deleteDomainStatements(db, d1, { userId: owner, now: NOW, ua: null })),
+    );
+    const e0 = (await env.DB.prepare(
+      "SELECT id FROM oauth_grants WHERE code_hash = 'code-e0'",
+    ).first<number>("id")) as number;
+    const e1 = (await env.DB.prepare(
+      "SELECT id FROM oauth_grants WHERE code_hash = 'code-e1'",
+    ).first<number>("id")) as number;
+    await measure("end a grant", () =>
+      db.batch(
+        endGrantStatements(db, d1, e0, "oauth_code_reused", { userId: null, ua: null, now: NOW }),
+      ),
+    );
+    await measure("revoke", () => revokeGrant(db, d1, e1, { userId: editor, ua: null, now: NOW }));
+    await measure("end a user's grants", () =>
+      db.batch(
+        endGrantSetStatements(
+          db,
+          d1,
+          { kind: "user", userId: editor },
+          2,
+          { day: DAY, d1WriteBudget: 90_000 },
+          { userId: owner, ua: null, now: NOW, target: "editor@example.com" },
+        ),
+      ),
+    );
+    // A role change and the removal of a user (review O1 and O2): the reads of the user's
+    // roles and grants, the grants that no role covers, and every grant on a list of domains.
+    await seedGrant({ domainId: d1, userId: editor, clientId: app, name: "e9", now: NOW });
+    const person = { id: editor, email: "editor@example.com" };
+    const budget = { day: DAY, d1WriteBudget: 90_000 };
+    const actor = { userId: owner, ua: null, now: NOW };
+    await measure("a user's roles and grants", () => userGrantReads(db, editor));
+    await measure("end a user's uncovered grants on two domains", () =>
+      db.batch([
+        ...endUserGrantsStatements(
+          db,
+          person,
+          [d1, d2],
+          { gatedDomains: 1, onlyDead: true },
+          budget,
+          actor,
+        ),
+        deadUserGrantsStatement(db, editor),
+      ]),
+    );
+    await measure("end every grant of a user on two domains", () =>
+      db.batch(
+        endUserGrantsStatements(
+          db,
+          person,
+          [d1, d2],
+          { gatedDomains: 1, onlyDead: false },
+          budget,
+          actor,
+        ),
+      ),
+    );
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM oauth_grants WHERE user_id = ?")
+        .bind(editor)
+        .first("n"),
+    ).toBe(0);
+    return reads;
+  }
+
+  it("does not read more at 500 grants than at 5, and no statement walks the grants", async () => {
+    const small = await readsAt(5);
+    const large = await readsAt(500);
+    expect([...large.keys()]).toEqual([...small.keys()]);
+    const log = [...large].map(([k, v]) => `${String(v).padStart(5)} ${k}`).join("\n");
+    for (const [name, rows] of large) {
+      expect(rows - (small.get(name) ?? 0), `${name}\n${log}`).toBeLessThanOrEqual(GROWTH);
+      // The deletes of a user and of a domain check every table of the user or the domain,
+      // not only the grants: only their growth counts here.
+      if (name.includes("#") && !/^delete of a (user|domain)/.test(name)) {
+        expect(rows, `${name}\n${log}`).toBeLessThanOrEqual(STATEMENT_ROWS);
+      }
+    }
+  });
+});
+
 /**
  * The rows that the tag filter of the links list reads (review finding C1). D1 counts every
  * row that a statement visits, and the account has a limit of rows read for each day: 5
@@ -718,5 +1017,218 @@ describe("rows read by the tag filter of the links list", () => {
       );
       expect(details).not.toMatch(/LIST SUBQUERY|TEMP B-TREE|link_tags_domain_tag/);
     }
+  });
+});
+
+/**
+ * The rows that a later page of the order "newest" reads (review finding C9, on `main` since
+ * Phase 1). The position was written as `created_at < ? OR (created_at = ? AND id < ?)`.
+ * SQLite cannot seek to that in `links_domain_created`, so it walked the index from the newest
+ * link on every page: page N read about N pages of rows, and paging through 5,000 links read
+ * about 250,000 rows. With a row value, `(created_at, id) < (?, ?)`, each page reads about its
+ * own rows.
+ */
+describe("rows read by a later page of the links list (C9)", () => {
+  const LINKS = 5_000;
+  const PAGE = 50;
+  let owner: Owner;
+  let domainId: number;
+  let otherId: number;
+  let token: string;
+  const meter = readMeter();
+
+  interface Page {
+    links: { slug: string }[];
+    nextCursor?: string | null;
+    next_cursor?: string | null;
+  }
+
+  /** One list request with the metered database: the page, and the rows that it read. */
+  async function list(path: string): Promise<{ page: Page; rows: number; log: string }> {
+    const headers: Record<string, string> = path.startsWith("/admin/")
+      ? { Cookie: owner.cookie }
+      : { Authorization: `Bearer ${token}` };
+    meter.reset();
+    const ctx = createExecutionContext();
+    const res = await handleRequest(
+      new Request(`${PRIMARY}${path}`, { headers, redirect: "manual" }),
+      { ...env, DB: meter.db } as AppEnv,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    const text = await res.text();
+    const log = [
+      `GET ${path}`,
+      ...meter.log.map((l) => `${String(l.rowsRead).padStart(8)} ${l.sql}`),
+    ].join("\n");
+    expect(res.status, `${log}\n${text}`).toBe(200);
+    return { page: JSON.parse(text) as Page, rows: meter.rowsRead, log };
+  }
+
+  /** The cursor after the link that was made at time `i` (page `n` starts after `LINKS - (n - 1) * PAGE`). */
+  async function cursorAfter(i: number): Promise<string> {
+    const row = (await env.DB.prepare("SELECT * FROM links WHERE domain_id = ? AND slug = ?")
+      .bind(domainId, `t${i}`)
+      .first()) as unknown as Parameters<typeof encodeCursor>[0];
+    return encodeCursor(row);
+  }
+
+  beforeAll(async () => {
+    await resetDb();
+    owner = await setupOwner();
+    domainId = (await env.DB.prepare("SELECT id FROM domains WHERE is_primary = 1").first<number>(
+      "id",
+    )) as number;
+    otherId = await seedDomain({ hostname: "other.example.net" });
+    token = (
+      await createApiToken(env.DB, domainId, {
+        name: "Test",
+        scopes: ["links:read"],
+        expiresAt: null,
+        createdBy: null,
+      })
+    ).token;
+    // Link `t<i>` is made at time `i`. Every link has the tag `every`. The other domain has
+    // 500 links, made at the same times as the oldest links here.
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+       INSERT INTO links (domain_id, slug, destination, status_code, created_at, updated_at)
+       SELECT ?1, 't' || i, 'https://example.com/t', 301, i, i FROM n
+       UNION ALL
+       SELECT ?3, 'o' || i, 'https://example.com/o', 301, i, i FROM n WHERE i <= 500`,
+    )
+      .bind(domainId, LINKS, otherId)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO link_totals (domain_id, link_id, sort_clicks)
+       SELECT domain_id, id, created_at FROM links`,
+    ).run();
+    await env.DB.prepare(
+      `INSERT INTO link_tags (domain_id, link_id, tag)
+       SELECT domain_id, id, 'every' FROM links WHERE domain_id = ?`,
+    )
+      .bind(domainId)
+      .run();
+  });
+
+  it("pages 1, 2, and 50 each read about one page of rows, with and without a tag", async () => {
+    const lists = [
+      "/api/v1/links?",
+      "/api/v1/links?tag=every&",
+      `/admin/api/domains/${domainId}/links?`,
+      `/admin/api/domains/${domainId}/links?tag=every&`,
+      `/admin/api/domains/${domainId}/links?channels=all&tag=every&`,
+    ];
+    const lines: string[] = [];
+    for (const base of lists) {
+      const first = await list(base);
+      expect(first.page.links.map((l) => l.slug)).toEqual(
+        Array.from({ length: PAGE }, (_, i) => `t${LINKS - i}`),
+      );
+      const second = await list(`${base}cursor=${first.page.nextCursor ?? first.page.next_cursor}`);
+      expect(second.page.links[0]?.slug).toBe(`t${LINKS - PAGE}`);
+      // Page 50 starts after link 2,550.
+      const fiftieth = await list(`${base}cursor=${await cursorAfter(LINKS - 49 * PAGE + 1)}`);
+      expect(fiftieth.page.links.map((l) => l.slug)).toEqual(
+        Array.from({ length: PAGE }, (_, i) => `t${LINKS - 49 * PAGE - i}`),
+      );
+      lines.push(`${base} ${first.rows}, ${second.rows}, ${fiftieth.rows}`);
+      // The page of links (and a tag row and an index row for each), the tags of the page, and
+      // the token or the session. Before: page 2 read about 100 more, and page 50 about 5,000.
+      for (const p of [first, second, fiftieth]) {
+        expect(p.rows, `${lines.join("\n")}\n${p.log}`).toBeLessThan(8 * PAGE);
+      }
+      expect(Math.abs(fiftieth.rows - first.rows), lines.join("\n")).toBeLessThanOrEqual(10);
+    }
+  });
+
+  it("seeks to the position in the index of the list", async () => {
+    // The plan of the list statement as the router ran it, with its own parameters.
+    const ran: { sql: string; args: unknown[] }[] = [];
+    const db = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop !== "prepare") {
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+        return (sql: string) => {
+          const statement = target.prepare(sql);
+          return new Proxy(statement, {
+            get(st, p) {
+              if (p === "bind") {
+                return (...args: unknown[]) => {
+                  ran.push({ sql, args });
+                  return st.bind(...args);
+                };
+              }
+              const value = Reflect.get(st, p, st);
+              return typeof value === "function" ? value.bind(st) : value;
+            },
+          });
+        };
+      },
+    });
+    const cursor = await cursorAfter(2_551);
+    for (const path of [
+      `/api/v1/links?cursor=${cursor}`,
+      `/api/v1/links?tag=every&cursor=${cursor}`,
+    ]) {
+      const ctx = createExecutionContext();
+      const res = await handleRequest(
+        new Request(`${PRIMARY}${path}`, { headers: { Authorization: `Bearer ${token}` } }),
+        { ...env, DB: db } as AppEnv,
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+    }
+    const listed = ran.filter((r) =>
+      /^SELECT \* FROM links\b[^;]*ORDER BY created_at DESC/.test(r.sql),
+    );
+    expect(listed).toHaveLength(2);
+    for (const { sql, args } of listed) {
+      expect(sql).toContain("(created_at, id) < (?, ?)");
+      const plan = await env.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .bind(...args)
+        .all<{ detail: string }>();
+      const details = plan.results.map((r) => r.detail).join("\n");
+      // The range of the index starts at the time of the position, not at the newest link.
+      expect(details).toMatch(
+        /SEARCH links USING INDEX links_domain_created \(domain_id=\? AND created_at<\?\)/,
+      );
+      expect(details).not.toMatch(/TEMP B-TREE/);
+    }
+  });
+
+  it("the read-only list of all domains reads about one page for each domain", async () => {
+    const first = await list("/admin/api/links?scope=all");
+    expect(first.page.links.map((l) => l.slug)).toEqual(
+      Array.from({ length: PAGE }, (_, i) => `t${LINKS - i}`),
+    );
+    const second = await list(`/admin/api/links?scope=all&cursor=${first.page.nextCursor}`);
+    expect(second.page.links[0]?.slug).toBe(`t${LINKS - PAGE}`);
+    // The links `t<i>` and `o<i>` were made at the same time `i`: both domains are in a page.
+    const late = await list(`/admin/api/links?scope=all&cursor=${await cursorAfter(101)}`);
+    const slugs = late.page.links.map((l) => l.slug);
+    expect(slugs).toHaveLength(PAGE);
+    // `o<i>` has the higher ID, so it comes before `t<i>`; `o101` is before the position.
+    expect(slugs.slice(0, 4)).toEqual(["o100", "t100", "o99", "t99"]);
+    expect(slugs.filter((x) => x.startsWith("o")).length).toBeGreaterThanOrEqual(24);
+    // Walking the whole list gives every link one time, in the order of the list.
+    let cursor: string | null | undefined = await cursorAfter(121);
+    const walked: string[] = [];
+    while (cursor) {
+      const page = await list(`/admin/api/links?scope=all&limit=100&cursor=${cursor}`);
+      walked.push(...page.page.links.map((l) => l.slug));
+      cursor = page.page.nextCursor;
+    }
+    // 120 links of each domain come after `t121` in the list.
+    expect(walked).toHaveLength(240);
+    expect(new Set(walked).size).toBe(240);
+    const time = (slug: string) => Number(slug.slice(1));
+    expect(walked.every((x, i) => i === 0 || time(walked[i - 1] as string) >= time(x))).toBe(true);
+    // Two domains: a page reads 51 links of each, with about 4 rows for a link (measured:
+    // 412 rows for a request). Before, every page read and sorted the 5,500 links of both.
+    for (const p of [first, second, late]) expect(p.rows, p.log).toBeLessThan(2 * 5 * PAGE);
   });
 });

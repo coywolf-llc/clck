@@ -700,7 +700,11 @@ describe("the check before a write (Q115)", () => {
     const pendingId = await seedLink(domainId, "pq", "https://pq.example/");
     await setSafety(pendingId, "pending", 2_000);
     const queue = (id: number, vars: Partial<AppEnv>) =>
-      api(`/domains/${domainId}/links/${id}/check`, { cookie: owner.cookie, body: {}, env: vars });
+      api(`/domains/${domainId}/links/${id}/check`, {
+        cookie: owner.cookie,
+        body: { destination: id === okId ? "https://okq.example/" : "https://pq.example/" },
+        env: vars,
+      });
     // With the key and LINK_HEALTH=off, only Safe Browsing is queued.
     const res = await queue(okId, { ...WITH_KEY, LINK_HEALTH: "off" } as Partial<AppEnv>);
     expect(res.status).toBe(200);

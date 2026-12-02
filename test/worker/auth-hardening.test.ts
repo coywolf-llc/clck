@@ -218,14 +218,10 @@ describe("passkey sign-in challenge", () => {
     const forged = btoa(
       JSON.stringify({ k: "passkey_auth", c: options.challenge, e: Date.now() + 60_000 }),
     ).replace(/=+$/, "");
-    for (const bad of [
-      `${payload}.${signature.slice(0, -2)}AA`,
-      `${forged}.${signature}`,
-      other,
-      payload,
-      "",
-      "x".repeat(2000),
-    ]) {
+    // The last character holds 2 unused bits, so change the one before it.
+    const changed = `${payload}.${signature.slice(0, -2)}${signature.at(-2) === "A" ? "B" : "A"}${signature.slice(-1)}`;
+    expect(changed).not.toBe(challengeId);
+    for (const bad of [changed, `${forged}.${signature}`, other, payload, "", "x".repeat(2000)]) {
       const res = await api("/auth/passkey/verify", { body: { challengeId: bad, response } });
       expect(res.status).toBe(400);
       expect(await res.json()).toMatchObject({ error: { code: "challenge_expired" } });

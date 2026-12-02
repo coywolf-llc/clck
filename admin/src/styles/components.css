@@ -287,6 +287,90 @@
     border: 2px solid var(--danger);
   }
 
+  /* The approval screen of an app (Phase 6): "Deny" and "Approve" side by side, the same
+     size, and one under the other at phone width. "Deny" is first. */
+  .consent-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+  }
+  .consent-actions > * {
+    flex: 1 1 10rem;
+  }
+  /* A long ID or address that may wrap anywhere, so nothing is cut off at phone width. */
+  .break {
+    overflow-wrap: anywhere;
+  }
+
+  /* The Apps screen (Phase 6). The registry is a list of apps, each with its facts and
+     buttons; a fact list is two columns where there is room and one at phone width. */
+  .app-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .app-row {
+    padding-block-start: var(--space-4);
+    border-block-start: 1px solid var(--border);
+  }
+  .app-row h3 {
+    overflow-wrap: anywhere;
+  }
+  .app-panel {
+    padding: var(--space-4);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-control);
+    background: var(--surface-sunk);
+  }
+  .facts {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: var(--space-1) var(--space-4);
+    margin: 0;
+  }
+  .facts dt {
+    font-weight: 500;
+    font-size: var(--step--1);
+    color: var(--text-muted);
+  }
+  .facts dd {
+    margin: 0;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+  @media (width < 36rem) {
+    .facts {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .facts dd + dt {
+      margin-block-start: var(--space-2);
+    }
+  }
+  /* Eight columns: the table scrolls in its box at narrow widths, and no cell is squeezed
+     to a few letters (an email address or a date wraps only where it must). */
+  .grants-table {
+    min-inline-size: 62rem;
+  }
+  .grant-who {
+    min-inline-size: 11rem;
+  }
+  .grant-date {
+    min-inline-size: 7rem;
+  }
+  .switch-group {
+    padding-block-start: var(--space-3);
+    border-block-start: 1px solid var(--border);
+  }
+  .switch-field > .choice {
+    font-weight: 600;
+  }
+  .paste-url code {
+    min-inline-size: 0;
+  }
+
   /* Step lists (domain checks) */
   .steps {
     display: flex;

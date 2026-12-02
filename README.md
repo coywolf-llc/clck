@@ -23,10 +23,11 @@ You install it in your own Cloudflare account. Your links and click data stay in
 - Imports from YOURLS, Bitly, and CSV files, plus a YOURLS-compatible API (`/yourls-api.php`).
 - PDF reports of a link or a domain, made by your browser's **Save as PDF**.
 - An MCP server for AI tools on your computer, such as Claude Code and Claude Desktop. Read-only by default.
+- Apps (OAuth), and an AI tools endpoint (MCP) for hosted AI tools such as claude.ai and Claude Code: an app or an AI tool gets access to one domain after a user approves it on CLCK's own approval screen, with no token to paste. The owner registers or allows each app, and each user sees and revokes their approvals in **Apps**. Off until the owner turns it on.
 
 ## Status
 
-CLCK is built in phases. Phases 1 to 5 are done. Built:
+CLCK is built in phases. Phases 1 to 6 are done. Built:
 
 - Short links on one or more domains, with each domain's root and not-found settings.
 - Passkey sign-in, authenticator-app codes, recovery codes, and a password as a fallback.
@@ -57,13 +58,15 @@ CLCK is built in phases. Phases 1 to 5 are done. Built:
 
 - PDF reports: a report view of a link or of a domain, for a range of days, made for paper. Your browser's **Save as PDF** makes the file: CLCK has no PDF code, and nothing is sent anywhere for it. Each chart is followed by a table with its numbers. Checked in Chrome 158: the PDF has accessibility tags. Firefox 157 made a PDF without tags, and Safari and Edge were not checked. See [docs/setup.md](docs/setup.md#save-a-report-as-a-pdf).
 
+- Apps (OAuth) and an AI tools endpoint (`/api/mcp`) on each domain: an app or a hosted AI tool (claude.ai, Claude Desktop, Claude Code, ChatGPT) gets a token for one domain after a user approves it on CLCK's own approval screen. PKCE, exact redirect addresses, tokens that last 60 minutes and refresh tokens that work one time, the scopes that the user's role allows at each request, and call limits for each user and for the install. The owner registers or allows each app, and turns on the endpoint and its write tools for each domain. No tool deletes a link, and a link that an AI tool makes is not health-checked until a person saves it. Each user sees and revokes their approvals in **Apps**. Everything is off until the owner turns it on. See [docs/setup.md](docs/setup.md#connect-an-app-or-a-hosted-ai-tool).
+
 Not built yet: a read-only MySQL connection for the YOURLS import. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 
 The app runs on the Cloudflare Workers Free plan and on the Workers Paid plan. It uses one Worker, one D1 database, and two Cron Triggers (the daily job, and the checks run for the requests to other hosts). A Workers Free account allows 5 Cron Triggers in all.
 
-The Free plan has daily limits. The D1 limits are for the whole account: when the account reaches one, no D1 query runs until 00:00 UTC, so redirects stop too. The app stops recording clicks before the limit, so redirects go on. The limit is shared by every D1 database in the account. On the Free plan, the app records about 7,500 clicks each day, and a large YOURLS import takes several days.
+The Free plan has daily limits. The D1 limits are for the whole account: when the account reaches one, no D1 query runs until 00:00 UTC, so redirects stop too. The app stops recording clicks before the limit, so redirects go on. Writes of the APIs, of apps, and of AI tools are counted too, and they are refused before the limit. The limit is shared by every D1 database in the account. On the Free plan, the app records about 7,500 clicks each day, and a large YOURLS import takes several days.
 
 For a domain with real traffic, we recommend the Workers Paid plan. Then turn off the daily limits of the app:
 

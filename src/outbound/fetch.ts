@@ -4,9 +4,12 @@ import { WORKERS_CLIENT_IP } from "../webhooks/deliver";
  * The one function that sends the requests of Phase 4 to other hosts (docs/plan-phase-4.md,
  * section 1, "Rules for the layout"): the link health checks of the checks run, the Safe
  * Browsing check (before a save, and in the checks run), and the Fathom calls (the pull of the
- * checks run, and the site and event lists of the owner).
- * No other file in src/health/, src/safety/, src/fathom/, src/bio/, or src/cron/ calls
- * `fetch()` (a test reads the source).
+ * checks run, and the site and event lists of the owner). Phase 6 adds one kind: the read of
+ * an app's Client ID Metadata Document (`client_document`, src/oauth/document.ts), which only
+ * the owner starts, with a fresh session, from a URL that the owner typed (Q155). No OAuth
+ * request and no MCP request sends a request to another host.
+ * No other file in src/health/, src/safety/, src/fathom/, src/bio/, src/cron/, or src/oauth/
+ * calls `fetch()` (a test reads the source).
  * Webhook sends keep their own sender (src/webhooks/deliver.ts).
  *
  * - `GET` only, with no request body.
@@ -34,7 +37,7 @@ import { WORKERS_CLIENT_IP } from "../webhooks/deliver";
  */
 
 /** What a request is for. Each kind has its own fixed headers (`KIND_HEADERS`). */
-export type OutboundKind = "health" | "safe_browsing" | "fathom";
+export type OutboundKind = "health" | "safe_browsing" | "fathom" | "client_document";
 
 /** The user agent of a link health check (Q111): a clear name, so a site can tell. */
 export const HEALTH_USER_AGENT = "CLCK-LinkCheck/1";
@@ -44,6 +47,9 @@ export const SAFE_BROWSING_USER_AGENT = "CLCK-SafeBrowsing/1";
 
 /** The user agent of a Fathom API request: a clear name. */
 export const FATHOM_USER_AGENT = "CLCK-Fathom/1";
+
+/** The user agent of the read of an app's metadata document (Q155): a clear name. */
+export const CLIENT_DOCUMENT_USER_AGENT = "CLCK-ClientDocument/1";
 
 /** The headers of each kind, besides `X-Real-IP` and the key header. Nothing else is sent. */
 const KIND_HEADERS: Record<OutboundKind, Readonly<Record<string, string>>> = {
@@ -59,6 +65,12 @@ const KIND_HEADERS: Record<OutboundKind, Readonly<Record<string, string>>> = {
   // The Fathom API (src/fathom/client.ts): JSON answers, and errors as JSON too.
   fathom: {
     "User-Agent": FATHOM_USER_AGENT,
+    Accept: "application/json",
+  },
+  // An app's Client ID Metadata Document (src/oauth/document.ts): JSON (the draft: "SHOULD
+  // send an Accept header of application/json"). No key.
+  client_document: {
+    "User-Agent": CLIENT_DOCUMENT_USER_AGENT,
     Accept: "application/json",
   },
 };

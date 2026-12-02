@@ -433,6 +433,7 @@ describe("the rows of a file", () => {
         segment,
         segment.toUpperCase(),
         `${segment[0]?.toUpperCase()}${segment.slice(1)}`,
+        segment.replace(/[a-z]/, (c) => c.toUpperCase()),
         ` ${segment} `,
       ]) {
         lines.push(`"${slug}",https://example.com/${encodeURIComponent(slug.trim())}`);

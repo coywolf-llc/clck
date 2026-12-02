@@ -14,6 +14,12 @@ export class ApiError extends Error {
     readonly field: string | null = null,
     /** For `unsafe_destination` (Safe Browsing): the threat type that Google lists. */
     readonly threat: string | null = null,
+    /**
+     * For a refused authorization request of an app (Phase 6, the approval screen): the address
+     * of the app that the server checked, with the error, for "Go back to the app". Only a
+     * request whose redirect address passed the server's checks has one.
+     */
+    readonly redirectTo: string | null = null,
   ) {
     super(message);
   }
@@ -23,6 +29,34 @@ export interface RequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   signal?: AbortSignal;
+}
+
+/** The most requests of one change that the server does in steps (`apiSteps()`). */
+export const STEPS_MAX = 50;
+
+/**
+ * Sends the same request again while the server answers `202 { done: false }`: a removal of a
+ * user, a role, or a domain ends its app grants in counted steps (Phase 6), at most 100 grants
+ * in one request. Returns the last answer. After `STEPS_MAX` requests it stops with an error,
+ * and the same action goes on from where it stopped.
+ */
+export async function apiSteps<T>(
+  path: string,
+  options: RequestOptions,
+  /** Called after each `202` with the grants that are left, so a screen can show the progress. */
+  onStep?: (grantsLeft: number) => void,
+): Promise<T> {
+  for (let step = 0; step < STEPS_MAX; step++) {
+    const answer = await apiFetch<T>(path, options);
+    const step202 = answer as { done?: unknown; grantsLeft?: unknown } | undefined;
+    if (step202?.done !== false) return answer;
+    if (onStep && typeof step202.grantsLeft === "number") onStep(step202.grantsLeft);
+  }
+  throw new ApiError(
+    409,
+    "steps_left",
+    "Part of the change is done, and app approvals are left to end. Do it again to go on.",
+  );
 }
 
 export async function apiFetch<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -48,6 +82,7 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
     data = null;
   }
   if (!res.ok) {
+    const redirectTo = (data as { redirect_to?: unknown } | null)?.redirect_to;
     const error = (
       data as {
         error?: {
@@ -75,6 +110,7 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
       retryAt,
       typeof error?.field === "string" ? error.field : null,
       typeof error?.threat === "string" ? error.threat : null,
+      typeof redirectTo === "string" ? redirectTo : null,
     );
   }
   return data as T;

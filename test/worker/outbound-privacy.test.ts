@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CLIENT_DOCUMENT_USER_AGENT,
   HEALTH_USER_AGENT,
   SAFE_BROWSING_USER_AGENT,
   sendOutbound,
@@ -87,6 +88,47 @@ describe("requests to other hosts (src/outbound/fetch.ts)", () => {
     expect(Object.values(headers).filter((v) => /\d+\.\d+\.\d+\.\d+|:.*:/.test(v))).toEqual([
       WORKERS_CLIENT_IP,
     ]);
+  });
+
+  it("sends only the fixed headers of an app's metadata document read, with no key (Phase 6)", async () => {
+    const seen: { url: string; init: RequestInit }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      seen.push({ url: String(input), init: init ?? {} });
+      return new Response("{}");
+    });
+    const handler = async (request: Request) => {
+      void request;
+      return sendOutbound({
+        kind: "client_document",
+        url: "https://client.example.com/oauth/client.json",
+        timeoutMs: 5_000,
+        maxBodyBytes: 5_120,
+      });
+    };
+    const answer = await handler(incomingRequest());
+    expect(answer.ok && new TextDecoder().decode(answer.body ?? new Uint8Array())).toBe("{}");
+    const call = seen[0] as { url: string; init: RequestInit };
+    expect([call.init.method, call.init.redirect]).toEqual(["GET", "manual"]);
+    const headers: Record<string, string> = {};
+    new Headers(call.init.headers).forEach((v, k) => {
+      headers[k] = v;
+    });
+    expect(headers).toEqual({
+      "user-agent": CLIENT_DOCUMENT_USER_AGENT,
+      accept: "application/json",
+      "x-real-ip": WORKERS_CLIENT_IP,
+    });
+    const text = JSON.stringify({ url: call.url, headers });
+    for (const value of Object.values(VISITOR)) expect(text).not.toContain(value);
+    // The kind has no key header: a key sends nothing.
+    const keyed = await sendOutbound({
+      kind: "client_document",
+      url: "https://client.example.com/oauth/client.json",
+      timeoutMs: 5_000,
+      key: "secret",
+    });
+    expect(keyed).toEqual({ ok: false, code: "blocked" });
+    expect(seen).toHaveLength(1);
   });
 
   it("does not follow a redirect: it returns the status and the Location of a 3xx only", async () => {

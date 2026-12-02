@@ -6,6 +6,7 @@ import type { DomainRow, LinkRow } from "../db/types";
 import type { AppEnv } from "../env";
 import { domainBaseUrl } from "../http/context";
 import { checkDestination, createLink, ServiceError } from "../links/service";
+import { withWriteRoom } from "../links/write-room";
 import {
   allTimeClicksPart,
   type DomainLinkTotals,
@@ -210,13 +211,17 @@ async function shorturl(
   }
   try {
     // Safe Browsing (Q115), as every create of one link: a match is refused.
-    const { link, outbox } = await createLink(
-      env.DB,
-      domain,
-      { destination, slug: keyword || null, title: title || null },
-      { userId: null, source: "api" },
-      undefined,
-      requestSafety(env),
+    // The write keeps its room in today's write budget, as a write of the REST API (Phase 6
+    // review, C2): at the budget the answer is the error of this action, and nothing is written.
+    const { link, outbox } = await withWriteRoom(env, ctx, Date.now(), (db) =>
+      createLink(
+        db,
+        domain,
+        { destination, slug: keyword || null, title: title || null },
+        { userId: null, source: "api" },
+        undefined,
+        requestSafety(env),
+      ),
     );
     // The `links.created` event of the link goes out after the response.
     deliverAfterResponse(ctx, env, domain.id, outbox);
@@ -445,6 +450,12 @@ export async function yourlsApi(
   const name = p.get("action") ?? "";
   const action = Object.hasOwn(ACTIONS, name) ? ACTIONS[name] : undefined;
   const signature = p.get("signature");
+  // Q165: never an OAuth token (`clck_at_`, `clck_rt_`, or any other `clck_xx_` form). A token
+  // in a URL or a form is in logs and in browser history. No D1 call for it.
+  if (signature !== null && /^clck_[A-Za-z0-9]*_/.test(signature)) {
+    const message = "Invalid username or password";
+    return output(format, { simple: message, message, errorCode: 403 });
+  }
   const check = await checkToken(env.DB, signature, domain, action?.scopes ?? null, ctx);
   if (!check.ok) {
     const message = signature ? "Invalid username or password" : "Please log in";

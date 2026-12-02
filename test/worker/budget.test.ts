@@ -4,14 +4,21 @@ import { dayOf, dayStart } from "../../shared/day";
 import { handleRequest } from "../../src/app";
 import { createApiToken } from "../../src/auth/api-tokens";
 import { JUMP_LIMIT, jumpLinks, type ListFilter, listLinksByClicks } from "../../src/db/links";
+import {
+  deleteEndedGrants,
+  endedGrantTurn,
+  JOB_GRANT_DOMAINS,
+  JOB_GRANTS_PER_DOMAIN,
+} from "../../src/db/oauth-grants";
 import type { AppEnv } from "../../src/env";
 import { resetDb } from "./helpers/db";
 import { type ReadMeter, readMeter, setRollupDay } from "./helpers/reports";
 import { api, type Owner, PRIMARY, setupOwner } from "./helpers/request";
 
 /**
- * The rows-read budget of the reports (docs/plan-phase-2.md, Task 5) and of the command
- * palette (docs/plan-phase-3.md, Task 12). The D1 read limit is for the whole account, and at
+ * The rows-read budget of the reports (docs/plan-phase-2.md, Task 5), of the command
+ * palette (docs/plan-phase-3.md, Task 12), and of the daily job's delete of ended app grants
+ * (docs/plan-phase-6.md, Task 14). The D1 read limit is for the whole account, and at
  * the limit every redirect fails (R10). So each call must read a bounded number of rows, not
  * the history of a domain.
  *
@@ -440,5 +447,85 @@ describe("rows read by the reports", () => {
     expect(await rest("/stats")).toBeLessThan(BUDGET.dashboard);
     expect(await rest(`/links/${busyLink}/stats`)).toBeLessThan(BUDGET.linkAnalytics30);
     expect(await rest(`/links/${firstLink}/stats`)).toBeLessThan(BUDGET.linkGroup30);
+  });
+});
+
+describe("rows read by the daily job's delete of ended app grants (Phase 6, Task 14)", () => {
+  /** A day whose turn starts at the first domain: `day * 50` is a multiple of 60. */
+  const DAY = 6;
+  let domains: number[];
+
+  /** `n` grants on one domain, made in SQL: ended long ago, or live. */
+  async function addGrants(domainId: number, n: number, ended: boolean): Promise<void> {
+    const end = ended ? 1_000 : NOW + 86_400_000;
+    await env.DB.prepare(
+      `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ?2)
+       INSERT INTO oauth_grants (domain_id, user_id, client_id, resource, scopes, redirect_uri,
+         code_expires_at, code_used_at, access_handle_hash, access_hash, access_expires_at,
+         refresh_handle_hash, refresh_hash, refresh_expires_at, created_at, expires_at)
+       SELECT ?1, 1, 1, 'api', 'links:read', 'https://app.example/callback', 0, 0,
+         hex(randomblob(16)), 'a', 0, hex(randomblob(16)), 'r', ?3, 0, ?3 + 86400000
+       FROM seq`,
+    )
+      .bind(domainId, n, end)
+      .run();
+  }
+
+  beforeAll(async () => {
+    await resetDb();
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO users (id, email, webauthn_user_id, role, created_at) VALUES (1, 'o@example.com', 'h', 'owner', 0)",
+      ),
+      env.DB.prepare(
+        `INSERT INTO oauth_clients (id, client_id, kind, name, redirect_uris, members, created_at,
+           updated_at)
+         VALUES (1, 'clck_app_AAAAAAAAAAAAAAAAAAAAAA', 'registered', 'A', '[]', 1, 0, 0)`,
+      ),
+      env.DB.prepare(
+        `WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 60)
+         INSERT INTO domains (hostname, is_primary, created_at)
+         SELECT 'd' || i || '.example.com', i = 1, 0 FROM seq`,
+      ),
+    ]);
+    domains = (
+      await env.DB.prepare("SELECT id FROM domains ORDER BY id").all<{ id: number }>()
+    ).results.map((r) => r.id);
+    // In the turn of DAY: the first 50 domains. Outside it: the last 10.
+    await addGrants(domains[0] as number, 150, true);
+    await addGrants(domains[0] as number, 100, false);
+    await addGrants(domains[1] as number, 300, false);
+    await addGrants(domains[55] as number, 3_000, true);
+  }, 60_000);
+
+  it("the turn read reads the domains and the grants of the domains in the turn only", async () => {
+    const meter = readMeter();
+    const result = await endedGrantTurn(meter.db, NOW, DAY).all<{ domain_id: number; n: number }>();
+    const counts = result.results.filter((r) => r.n > 0);
+    expect(counts).toEqual([{ domain_id: domains[0], n: 150, codes: 0 }]);
+    expect(result.results).toHaveLength(JOB_GRANT_DOMAINS);
+    // About 7 rows for each domain (the order of the turn: measured 412 at 60 domains and 1,252
+    // at 200 domains with no grant), and 1 for each grant of a domain in the turn: the 550 of
+    // the first two. Never the 3,000 of a domain outside the turn.
+    expect(meter.rowsRead).toBeGreaterThanOrEqual(550);
+    expect(meter.rowsRead).toBeLessThan(7 * 60 + 550 + 50);
+  });
+
+  it("the delete of one domain reads the grants of that domain only", async () => {
+    const meter = readMeter();
+    const result = await deleteEndedGrants(
+      meter.db,
+      domains[0] as number,
+      NOW,
+      JOB_GRANTS_PER_DOMAIN,
+    ).run();
+    expect(result.meta.changes).toBe(JOB_GRANTS_PER_DOMAIN);
+    // The 250 grants of the domain, and the 100 rows that it deletes, with their indexes.
+    expect(meter.rowsRead).toBeLessThan(250 + 8 * JOB_GRANTS_PER_DOMAIN);
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM oauth_grants WHERE domain_id = ?")
+        .bind(domains[55] as number)
+        .first<number>("n"),
+    ).toBe(3_000);
   });
 });

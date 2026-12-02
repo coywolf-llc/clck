@@ -38,3 +38,15 @@ export function primaryUrl(env: AppEnv, url: URL): string {
   }
   return `https://${primary}${url.pathname}${url.search}`;
 }
+
+/**
+ * The issuer of the OAuth server (docs/plan-phase-6.md, section 3): `https://<PRIMARY_DOMAIN>`,
+ * the same on every domain of the install. In local mode, the request's protocol and port, as
+ * `domainBaseUrl()` and `primaryUrl()` do. It has no path and no slash at the end, so it is the
+ * URL of the issuer's metadata without the well-known part (RFC 8414 section 3.3).
+ */
+export function issuerOrigin(env: AppEnv, url: URL): string {
+  const primary = primaryHostname(env);
+  if (isLocalMode(env)) return `${url.protocol}//${primary}${url.port ? `:${url.port}` : ""}`;
+  return `https://${primary}`;
+}

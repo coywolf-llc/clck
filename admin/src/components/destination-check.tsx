@@ -6,7 +6,7 @@ import {
   type ThreatType,
   threatName,
 } from "../../../shared/safe-browsing";
-import { apiFetch, errorMessage } from "../api/client";
+import { ApiError, apiFetch, errorMessage } from "../api/client";
 import {
   CHECKS_RUN_TIME,
   type CheckBadge,
@@ -129,15 +129,31 @@ export function refusalText(message: string): string {
   return message.replace(/\s*Advisory provided by Google\.?$/, "");
 }
 
+/** The note of a link that an app made or moved (Q182), until a person saves it. */
+export const APP_HOLD_TEXT = "Made by an app. Not checked until you save it.";
+
 export interface DestinationCheckProps {
   /** The link that exists, or null for a new link. */
-  link: { id: number; health?: HealthResult; safety?: SafetyResult } | null;
+  link: {
+    id: number;
+    /** The saved destination, as this page shows it. "Check on the next run" sends it. */
+    destination: string;
+    health?: HealthResult;
+    safety?: SafetyResult;
+    /** An app made the link or changed its destination (Q182). */
+    app_hold?: boolean;
+  } | null;
   domainId: number;
   on: ChecksOn;
   /** An editor can queue the link. */
   canQueue: boolean;
   /** The destination in the form differs from the saved one: the results are for the old one. */
   changed?: boolean;
+  /**
+   * The server refused "Check on the next run" because the link has another destination now
+   * (an app or another person changed it): the screen reads the link again.
+   */
+  onStale?: () => void;
 }
 
 /**
@@ -149,6 +165,8 @@ export function DestinationCheck(props: DestinationCheckProps) {
   const { link, on } = props;
   const [queued, setQueued] = useState<string>("");
   const [busy, setBusy] = useState(false);
+  // "Check on the next run" ends the hold of an app's link (the server clears it).
+  const [released, setReleased] = useState(false);
   if (!on.health && !on.safety) return null;
 
   if (!link) {
@@ -191,10 +209,23 @@ export function DestinationCheck(props: DestinationCheckProps) {
     setBusy(true);
     setQueued("");
     try {
-      await apiFetch(`/domains/${props.domainId}/links/${link.id}/check`, { method: "POST" });
+      // The destination that this page shows: the server queues the link, and ends the hold of
+      // an app's link, only while the link still has it.
+      await apiFetch(`/domains/${props.domainId}/links/${link.id}/check`, {
+        method: "POST",
+        body: { destination: link.destination },
+      });
       setQueued(`Queued for the next run (${CHECKS_RUN_TIME}).`);
+      setReleased(true);
     } catch (error) {
-      setQueued(`Not queued. ${errorMessage(error)}`);
+      if (error instanceof ApiError && error.code === "destination_changed") {
+        setQueued(
+          "Not queued. The destination of this link changed after this page was loaded. The page now shows the link as it is. Read the destination, then click again.",
+        );
+        props.onStale?.();
+      } else {
+        setQueued(`Not queued. ${errorMessage(error)}`);
+      }
     } finally {
       setBusy(false);
     }
@@ -208,6 +239,12 @@ export function DestinationCheck(props: DestinationCheckProps) {
         ))}
       </ul>
       {times.length > 0 ? <p class="small muted">{times.join(" ")}</p> : null}
+      {on.health && link.app_hold && !released ? (
+        <p class="small">
+          <strong>{APP_HOLD_TEXT}</strong> Link health sends no request to a destination that an app
+          chose until a person saves the link or clicks "Check on the next run".
+        </p>
+      ) : null}
       {props.changed ? (
         <p class="small muted">
           These results are for the saved destination. A new destination is checked after you save.

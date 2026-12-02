@@ -247,7 +247,13 @@ export function LinkDetail(props: { id: number }) {
         // editors. Nothing is asked from the destination or from Google here.
         <section class="card stack-sm" aria-labelledby="checks-title">
           <h2 id="checks-title">Destination checks</h2>
-          <DestinationCheck link={report.link} domainId={active} on={on} canQueue={canEditLinks} />
+          <DestinationCheck
+            link={report.link}
+            domainId={active}
+            on={on}
+            canQueue={canEditLinks}
+            onStale={() => setVersion((v) => v + 1)}
+          />
         </section>
       ) : null}
 

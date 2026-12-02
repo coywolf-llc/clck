@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
 import { RESERVED_PATHS } from "../../../shared/reserved";
-import { ApiError, apiFetch, errorMessage } from "../api/client";
+import { ApiError, apiFetch, apiSteps, errorMessage } from "../api/client";
 import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
@@ -903,7 +903,8 @@ function RemoveDomain(props: { domain: DomainInfo; onRemoved: () => Promise<void
     setOpen(false);
     setProblem(null);
     try {
-      await apiFetch(`/domains/${d.id}`, { method: "DELETE", body: { confirm: typed } });
+      // The app approvals of the domain end first, in steps (Phase 6).
+      await apiSteps(`/domains/${d.id}`, { method: "DELETE", body: { confirm: typed } });
       await props.onRemoved();
     } catch (err) {
       setProblem(errorMessage(err));

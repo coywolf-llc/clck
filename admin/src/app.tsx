@@ -6,6 +6,7 @@ import { Palette, usePaletteShortcut } from "./components/palette";
 import { Sidebar } from "./components/sidebar";
 import { lazyScreen } from "./lazy";
 import { Account } from "./screens/Account";
+import { Authorize } from "./screens/Authorize";
 import { Bio } from "./screens/Bio";
 import { Cloudflare } from "./screens/Cloudflare";
 import { Domains } from "./screens/Domains";
@@ -25,6 +26,9 @@ import { AppProvider, loadMe, type Me, useApp } from "./state";
 const Import = lazyScreen(() => import("./screens/Import").then((m) => m.Import));
 const LinkReport = lazyScreen(() => import("./screens/LinkReport").then((m) => m.LinkReport));
 const DomainReport = lazyScreen(() => import("./screens/DomainReport").then((m) => m.DomainReport));
+// Apps (Phase 6, Task 13): connected apps for every user, and the registry and the switches
+// for the owner.
+const Apps = lazyScreen(() => import("./screens/Apps").then((m) => m.Apps));
 
 export function App() {
   return (
@@ -40,6 +44,9 @@ function Routes() {
   if (path === "/admin/setup") return <Setup />;
   // No session: the invited person has no account yet.
   if (path === "/admin/invite") return <Invite />;
+  // The approval screen of an app (Phase 6): one card, outside the sidebar frame. It reads the
+  // session itself, and sends a user without one to the sign-in page and back.
+  if (path === "/admin/oauth/authorize") return <Authorize />;
   if (path === "/admin" || path.startsWith("/admin/")) return <Shell />;
   return (
     <main class="center-page">
@@ -146,6 +153,8 @@ function Screen() {
         <Import />
       </OwnerOnly>
     );
+  // Every user: "Connected apps". The owner's cards are inside (the server checks again).
+  if (path === "/admin/apps") return <Apps />;
   if (path === "/admin/account") return <Account />;
   if (path === "/admin/cloudflare")
     return (

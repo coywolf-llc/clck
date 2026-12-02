@@ -54,8 +54,18 @@ export interface StorageWarningValue {
   guard_mb: number;
 }
 
-export async function writeStart(job: Job, startedAt: number): Promise<void> {
-  await job.batch([cronStatusStart(job.db, startedAt)]);
+/**
+ * The first call of a run: the start time. `reads` go into the same call, so a later step that
+ * needs them makes no call of its own (the grants that ended, src/cron/housekeeping.ts). Returns
+ * the results of `reads`.
+ */
+export async function writeStart(
+  job: Job,
+  startedAt: number,
+  reads: D1PreparedStatement[] = [],
+): Promise<D1Result[]> {
+  const [, ...results] = await job.batch([cronStatusStart(job.db, startedAt), ...reads]);
+  return results;
 }
 
 /**

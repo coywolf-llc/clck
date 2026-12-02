@@ -92,6 +92,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("a link held for a person (Phase 6, Q182)", () => {
+  it("sends no request to a link that an app made, also when it is the oldest, until a person clears it", async () => {
+    const held = await seedLink(domainId, "held", "https://held.example.org/secret");
+    await env.DB.prepare("UPDATE links SET app_hold = 1, created_at = 1 WHERE id = ?")
+      .bind(held)
+      .run();
+    const free = await seedLink(domainId, "free", "https://free.example.org/");
+    const first = await run(() => new Response("ok"));
+    expect(first.calls.map((c) => c.url)).toEqual(["https://free.example.org/"]);
+    expect((await health(held)).health_checked_at).toBeNull();
+    expect((await health(free)).health_status).toBe("ok");
+    // A person clears the hold ("Check on the next run" or a save): the next run checks it.
+    await env.DB.prepare("UPDATE links SET app_hold = NULL WHERE id = ?").bind(held).run();
+    const second = await run(() => new Response("ok"));
+    expect(second.calls.map((c) => c.url)).toContain("https://held.example.org/secret");
+  });
+});
+
 describe("the check of one destination", () => {
   it("stores ok and the status of a 2xx answer, with no redirect", async () => {
     const id = await seedLink(domainId, "ok", "https://dest.example.org/page");
@@ -608,9 +626,10 @@ describe("Check on the next run, and the health filter", () => {
     )
       .bind(AT, id, foreign)
       .run();
+    const Q = { destination: "https://q.example.org/" };
     const res = await api(`/domains/${primary}/links/${id}/check`, {
       cookie: owner.cookie,
-      body: {},
+      body: Q,
     });
     expect(res.status).toBe(200);
     // No Safe Browsing key in the tests: only link health is queued.
@@ -623,26 +642,36 @@ describe("Check on the next run, and the health filter", () => {
     });
     // A link of another domain, an unknown link, and a body with a field.
     expect(
-      (await api(`/domains/${primary}/links/${foreign}/check`, { cookie: owner.cookie, body: {} }))
-        .status,
+      (
+        await api(`/domains/${primary}/links/${foreign}/check`, {
+          cookie: owner.cookie,
+          body: { destination: "https://f.example.org/" },
+        })
+      ).status,
     ).toBe(404);
     expect((await health(foreign)).health_checked_at).toBe(AT);
     expect(
-      (await api(`/domains/${primary}/links/999999/check`, { cookie: owner.cookie, body: {} }))
+      (await api(`/domains/${primary}/links/999999/check`, { cookie: owner.cookie, body: Q }))
         .status,
     ).toBe(404);
     expect(
       (
         await api(`/domains/${primary}/links/${id}/check`, {
           cookie: owner.cookie,
-          body: { now: true },
+          body: { ...Q, now: true },
         })
       ).status,
     ).toBe(400);
+    // No destination: the page must say what it showed.
+    for (const body of [{}, { destination: "" }, { destination: 7 }]) {
+      expect(
+        (await api(`/domains/${primary}/links/${id}/check`, { cookie: owner.cookie, body })).status,
+      ).toBe(400);
+    }
     // LINK_HEALTH=off.
     const off = await api(`/domains/${primary}/links/${id}/check`, {
       cookie: owner.cookie,
-      body: {},
+      body: Q,
       env: { LINK_HEALTH: "off" } as Partial<AppEnv>,
     });
     expect(off.status).toBe(409);
@@ -652,12 +681,12 @@ describe("Check on the next run, and the health filter", () => {
     // A viewer gets 403, an editor 200.
     const viewer = await memberSession("viewer@example.com", { [primary]: "viewer" });
     expect(
-      (await api(`/domains/${primary}/links/${id}/check`, { cookie: viewer.cookie, body: {} }))
+      (await api(`/domains/${primary}/links/${id}/check`, { cookie: viewer.cookie, body: Q }))
         .status,
     ).toBe(403);
     const editor = await memberSession("editor@example.com", { [primary]: "editor" });
     expect(
-      (await api(`/domains/${primary}/links/${id}/check`, { cookie: editor.cookie, body: {} }))
+      (await api(`/domains/${primary}/links/${id}/check`, { cookie: editor.cookie, body: Q }))
         .status,
     ).toBe(200);
   });
