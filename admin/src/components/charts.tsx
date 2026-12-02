@@ -1,5 +1,5 @@
 import { useId, useState } from "preact/hooks";
-import { formatNumber } from "../reports";
+import { formatNumber, longDate, type SeriesDay, shortDate } from "../reports";
 import { TableWrap } from "./table";
 
 /**
@@ -89,6 +89,24 @@ export interface BarPoint {
   previous?: { long: string; value: number } | undefined;
 }
 
+/**
+ * The columns of a series of days, with the day at the same place in the period before. A
+ * column holds the live and the imported clicks of its day.
+ */
+export function dayPoints(series: SeriesDay[], previous: SeriesDay[]): BarPoint[] {
+  return series.map((d, i) => {
+    const prev = previous[i];
+    return {
+      label: shortDate(d.date),
+      long: longDate(d.date),
+      value: d.clicks + d.imported,
+      previous: prev
+        ? { long: longDate(prev.date), value: prev.clicks + prev.imported }
+        : undefined,
+    };
+  });
+}
+
 /** A round top for the axis: 2, 4, 6, 8, or 10 times a power of 10, so the middle line is whole. */
 export function niceMax(max: number): number {
   if (max <= 2) return 2;
@@ -103,9 +121,31 @@ const SLOT = 12;
 const PLOT_HEIGHT = 100;
 
 /**
+ * The text label of a bar chart: the range, the sum, the day with the most, and the sum of
+ * the previous period. The screen reader reads it, and a PDF takes it as the chart's text.
+ */
+export function barSummary(title: string, points: BarPoint[], compare: boolean): string {
+  const total = points.reduce((a, p) => a + p.value, 0);
+  const peak = points.reduce<BarPoint | null>((a, p) => (!a || p.value > a.value ? p : a), null);
+  const first = points[0];
+  const last = points[points.length - 1];
+  let summary = `${title}, ${first?.long ?? ""} to ${last?.long ?? ""}: ${formatNumber(total)} in all.`;
+  if (peak && peak.value > 0) summary += ` The most: ${formatNumber(peak.value)}, ${peak.long}.`;
+  if (compare) {
+    const before = points.reduce((a, p) => a + (p.previous?.value ?? 0), 0);
+    summary += ` Previous period: ${formatNumber(before)}.`;
+  }
+  return summary;
+}
+
+/**
  * Clicks for each day (or hour) as columns, with the previous period as a gray column next
  * to each one when `compare` is on. The SVG has one text label that sums it up. A "Show as
  * table" button shows the same numbers in a table. Each column also has a tooltip.
+ *
+ * `static` (a report view, docs/plan-phase-5.md, "PDF export"): the table is always shown,
+ * with a visible caption, and there is no button. So the numbers are text on paper and in a
+ * PDF, and the chart is a vector drawing.
  */
 export function BarChart(props: {
   title: string;
@@ -115,9 +155,14 @@ export function BarChart(props: {
   unit: string;
   summary: string;
   busy?: boolean;
+  static?: boolean;
+  /** The caption of the table. The title when it is not given. */
+  caption?: string;
 }) {
   const id = useId();
-  const [table, setTable] = useState(false);
+  const [shown, setTable] = useState(false);
+  const fixed = props.static === true;
+  const table = fixed || shown;
   const { points, compare } = props;
   const highest = Math.max(
     0,
@@ -206,20 +251,24 @@ export function BarChart(props: {
           {points.length > 1 ? <span>{last?.label}</span> : null}
         </div>
       </div>
-      <div class="cluster">
-        <button
-          type="button"
-          class="button small"
-          aria-expanded={table ? "true" : "false"}
-          aria-controls={tableId}
-          onClick={() => setTable((t) => !t)}
-        >
-          {table ? "Hide the table" : "Show as table"}
-        </button>
-      </div>
-      <TableWrap id={tableId} label={props.title} hidden={!table}>
+      {fixed ? null : (
+        <div class="cluster">
+          <button
+            type="button"
+            class="button small"
+            aria-expanded={table ? "true" : "false"}
+            aria-controls={tableId}
+            onClick={() => setTable((t) => !t)}
+          >
+            {table ? "Hide the table" : "Show as table"}
+          </button>
+        </div>
+      )}
+      <TableWrap id={tableId} label={props.caption ?? props.title} hidden={!table}>
         <table>
-          <caption class="visually-hidden">{props.title}</caption>
+          <caption class={fixed ? undefined : "visually-hidden"}>
+            {props.caption ?? props.title}
+          </caption>
           <thead>
             <tr>
               <th scope="col">{props.unit}</th>

@@ -12,6 +12,7 @@ import { Import } from "./screens/Import";
 import { Invite } from "./screens/Invite";
 import { LinkDetail } from "./screens/LinkDetail";
 import { LinkForm } from "./screens/LinkForm";
+import { LinkReport } from "./screens/LinkReport";
 import { Links } from "./screens/Links";
 import { Login } from "./screens/Login";
 import { NotFound } from "./screens/NotFound";
@@ -115,6 +116,9 @@ function Screen() {
   if (edit) return <LinkForm id={Number(edit[1])} />;
   const stats = /^\/admin\/links\/(\d+)\/stats$/.exec(path);
   if (stats) return <LinkDetail id={Number(stats[1])} />;
+  // The report view of a link, for print and "Save as PDF" (Q140). Viewers and up.
+  const report = /^\/admin\/links\/(\d+)\/report$/.exec(path);
+  if (report) return <LinkReport id={Number(report[1])} />;
   if (path === "/admin/templates") return <Templates />;
   if (path === "/admin/bio") return <Bio />;
   if (path === "/admin/domains")

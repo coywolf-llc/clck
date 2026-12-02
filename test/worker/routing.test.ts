@@ -35,7 +35,17 @@ describe("routing", () => {
   });
 
   describe("sign-in and admin on other domains (spec section 17)", () => {
-    for (const path of ["/login", "/admin", "/admin/x?y=1", "/admin/api/me", "/admin/templates"]) {
+    for (const path of [
+      "/login",
+      "/admin",
+      "/admin/x?y=1",
+      "/admin/api/me",
+      "/admin/templates",
+      // The report views (Phase 5, Task 8 and Task 9).
+      "/admin/links/1/report",
+      "/admin/links/1/report?from=2026-11-01&to=2026-11-30",
+      "/admin/report",
+    ]) {
       it(`redirects ${path} to the primary domain`, async () => {
         const res = await get(`${OTHER}${path}`);
         expect(res.status).toBe(302);
@@ -52,6 +62,8 @@ describe("routing", () => {
         "/admin/links/new",
         "/admin/import",
         "/admin/templates",
+        "/admin/links/1/report",
+        "/admin/report",
       ]) {
         const res = await get(`${PRIMARY}${path}`);
         expect(res.status).toBe(200);

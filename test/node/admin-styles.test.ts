@@ -108,4 +108,37 @@ describe("admin styles", () => {
       expect(marks, `${selector} ${property}`).toContain(value);
     }
   });
+  it("prints only the document part of a report view, on the owner's paper (Q142)", () => {
+    expect(readFileSync("admin/src/main.tsx", "utf8")).toContain('import "./styles/print.css";');
+    const css = readFileSync("admin/src/styles/print.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    // 14 mm margins and no page size: the paper of the print settings (A4 or Letter).
+    const page = /@page\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(page).toMatch(/margin:\s*14mm/);
+    expect(css).not.toMatch(/(?<![\w-])size\s*:/);
+    // Nothing from another host, and no rule that hides a part of the document with !important.
+    expect(css).not.toMatch(/url\(|@import|https?:/);
+    expect(css).not.toContain("!important");
+    const print = css.slice(css.indexOf("@media print"));
+    expect(print.length).toBeGreaterThan(100);
+    const hidden = /([^{}]+)\{\s*display:\s*none;\s*\}/.exec(print)?.[1] ?? "";
+    for (const part of [".sidebar", ".skip-link", ".toast", ".report-toolbar"]) {
+      expect(hidden.split(",").map((x) => x.trim())).toContain(part);
+    }
+    // The header row repeats on each page, a row is not cut, and the bars keep their colors.
+    expect(print).toMatch(/thead\s*\{\s*display:\s*table-header-group;/);
+    expect(print).toMatch(/tr,[^{]*\{\s*break-inside:\s*avoid;/);
+    expect(print).toMatch(/\.bars,\s*\.key\s*\{[^}]*print-color-adjust:\s*exact/);
+    // Black on white, and the gray text of the screen gets darker on paper.
+    const vars = new Map(
+      [...print.matchAll(/(--[a-z-]+):\s*(#[0-9a-f]{6});/g)].map((m) => [m[1], m[2]]),
+    );
+    expect(vars.get("--text")).toBe("#000000");
+    expect(vars.get("--surface")).toBe("#ffffff");
+    expect(contrast(vars.get("--text-muted") ?? "", "#ffffff")).toBeGreaterThanOrEqual(7);
+    // The print layer comes after every layer of the screen.
+    expect(print).toBe(css.slice(css.indexOf("@media print")));
+    expect(css).toMatch(/@layer utilities\s*\{\s*@media print/);
+    const base = readFileSync("admin/src/styles/base.css", "utf8");
+    expect(base).toMatch(/@layer reset, tokens, base, layout, components, utilities;/);
+  });
 });

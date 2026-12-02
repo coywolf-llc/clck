@@ -620,6 +620,36 @@ The PDF (69,678 bytes) was read with a short Python script that inflates each st
 
 What this does not show: the print dialog's "Save as PDF" (the same PDF code in Chrome, not run here), the built Preact view, a table over several pages, and any other browser. Task 8 and Task 12 check these.
 
+#### The print check of Task 8
+
+Done on 2026-12-02, before the rest of the screen code, with Google Chrome 158.0.8127.37 on macOS, on the built admin (`npm run build`): the real report view of a link (`/admin/links/7/report`), served with the admin CSP by a local stand-in for the Worker that answered `/admin/api/me` and the link stats route with made-up numbers. The PDFs were read with the script of the spike (inflate each stream, count names), and their pages with PDFKit (the text of each page, and a picture of each page).
+
+| Path | How | Paper | Result |
+|---|---|---|---|
+| Headless | `--headless=new --print-to-pdf`, a range of 120 days | Letter (Chrome's default here) | 7 pages, tagged |
+| Headless, A4 | DevTools `Page.printToPDF` with A4 paper, the same range | A4 | 7 pages, tagged |
+| The print button | A normal Chrome window with `--kiosk-printing` and "Save as PDF" as the remembered destination (a new profile in a scratch folder): the button "Print or save as PDF" calls `window.print()`, and Chrome sends the job to its PDF printer without showing the dialog. That is the code of the dialog's "Save as PDF", without the clicks. A range of 30 days. | Letter | 5 pages, tagged |
+
+In every file:
+
+| In the PDF | Result |
+|---|---|
+| `/StructTreeRoot`, `/MarkInfo`, `/Lang` | Present, `en` |
+| `/Title` | `CLCK report: links.example.com/spring, <from> to <to>`, the `document.title` of the view |
+| `/S /H1`, `/S /H2` | 1, and one for each part (11 with variants, group, and Fathom) |
+| `/S /Table`, `/S /Caption` | One of each for each table (10) |
+| `/S /TH`, `/Scope` | Every header cell has `/Scope` (`/Column` or `/Row`) |
+| `/S /Figure` with `/Alt` | 1. The `/Alt` text is the `aria-label` of the chart, word for word |
+| `/Subtype /Image` | 0: the bars are rectangle commands, a vector drawing |
+| `/Subtype /Link`, `/URI` | 0: no link in the document part, and a referrer host is text |
+| A table over several pages | The header row of the day table is at the top of each page that the table goes on to (`thead { display: table-header-group }`) |
+| The file name | The print-button path saved `CLCK report_ links.example.com_spring, 2026-11-02 to 2026-12-01.pdf`: the title, with `:` and `/` changed to `_` |
+| Colors | With "Background graphics" off (the default of the dialog), the bars and the legend keys print in their colors (`print-color-adjust: exact`), and the gray backgrounds of header cells are left out: black text on white |
+
+So the feature ships with the claim of section 3, for Chrome only: the PDF has tags. Not run: the dialog itself with its clicks (a person must click it), and the other browsers (Task 12).
+
+Built without one item of section 3: "all-time clicks with the offset named". The answer of `GET …/links/:id/stats` has no all-time number and no offset, and link analytics does not show them. Q141 (approved) says a report view reads what the two stats routes return and adds no query, so the link report shows the totals of the range, as the screen does.
+
 Not measured: CPU time of a links batch with tags in the Worker (the YOURLS batch of 100 links is the base, and the tag statement adds one D1 call), and anything on Cloudflare's servers.
 
 D1 calls of one links batch request: the session, the domain, the run state, the link state, the link plan, the tag plan, the batch, and the link state after it. That is 8, under the 50 of the Free plan.
@@ -755,8 +785,8 @@ Nothing was deployed, and nothing will be: no task waits for a result from a dep
 
 - **A real Bitly export.** support.bitly.com lists the fields and not the header row. The header rows in this plan (`Link,Custom Link,Date Created,Title,Destination URL,,Engagements Max History (…),Status` and the older `Bitlink,Custom Bitlink,Date Created,Title,Long URL,Clicks for all time,Clicks for date range,Status`) come from a bug report of another project. Not found at all: the encoding and a byte order mark, lines before the header, the exact date form and its time zone, the `Status` values other than `Deleted` (and so whether "Deleted" is the exact text), how hidden links appear, whether a link with several custom back-halves has several rows, whether the link columns always have a scheme, and which plans can export. **Owner:** export the links of the Bitly account, then run `head -c 600 <file> | xxd | head -20` and `head -3 <file>` and give the lead the header line (not the file). Then run the dry run in the admin and read the counts.
 - **Bitly's older export with two click columns.** The plan reads the first click column that matches. Which of "all time" and "date range" is first is from the same bug report.
-- **Chrome's print dialog.** The spike used headless Chrome 158 (`--print-to-pdf`). "Save as PDF" in the dialog uses the same PDF code, but it was not run. Task 8 checks it first. Also not run: the built Preact view, a table over several pages (`thead` on each page), and `document.title` as the file name.
-- **Edge, Firefox, and Safari.** No file was made. Firefox: only the release note of 158 (tags for "save as PDF", and for printing on Linux and macOS). Safari: only reports from 2019 to 2022, which say no tags. Whether an inline SVG stays a vector drawing in them is unknown. Task 12 checks what can be run, and the docs name only browsers that passed.
+- **Chrome's print dialog.** The spike used headless Chrome 158 (`--print-to-pdf`). Task 8 then checked the built view (section 6, "The print check of Task 8"): headless on Letter and A4, and the print button through Chrome's PDF printer with `--kiosk-printing` (the dialog's "Save as PDF" code, without the dialog). All three PDFs are tagged, the header row repeats on each page, the chart is a vector drawing with its `/Alt` text, and the file name is the document title. Still not run: the dialog itself, clicked by a person, and its "Headers and footers" setting. **Owner:** open a link report in Chrome, select **Print or save as PDF**, choose **Save as PDF**, and open the file.
+- **Edge, Firefox, and Safari.** No file was made. Firefox: only the release note of 158 (tags for "save as PDF", and for printing on Linux and macOS). Safari: only reports from 2019 to 2022, which say no tags. Whether an inline SVG stays a vector drawing in them is unknown. Task 8 ran none of them (Edge is not installed on the build computer; Firefox and Safari were not run). Task 12 checks what can be run, and the docs name only browsers that passed.
 - **The rows of a tombstone.** 5 is expected. Task 1 measures it.
 - **That `import_runs.created_at` can be read inside the link insert** at the planned cost (one more row read for each batch, none written). Task 1 checks it with `meta.rows_read`.
 - **The MCP revision 2026-07-28 on stdio, line by line.** The pages were read in summary for this plan. Not read line by line: how `_meta` carries the version on stdio, the exact form of `server/discover` and of its result (`ttlMs`, `cacheScope`, where `serverInfo` goes), the error codes `-32022` and `-32020` and their data, and what the revision says about `notifications/cancelled` and about `ping` in the legacy form. Task 10 reads them first and corrects section 3.

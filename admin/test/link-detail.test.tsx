@@ -267,6 +267,27 @@ describe("link analytics", () => {
     expect(screen.queryByRole("link", { name: /Export CSV/ })).toBeNull();
   });
 
+  it("opens the report view of the same range with Export PDF, for ranges of days only", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
+    expect(screen.getByRole("link", { name: "Export PDF" }).getAttribute("href")).toBe(
+      "/admin/links/7/report?from=2026-11-02&to=2026-12-01",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "7 days" }));
+    await waitFor(() => expect(statsCalls(calls)).toHaveLength(2));
+    await waitFor(() =>
+      expect(screen.getByRole("link", { name: "Export PDF" }).getAttribute("href")).toBe(
+        "/admin/links/7/report?from=2026-11-25&to=2026-12-01",
+      ),
+    );
+    // The last 24 hours have no report view, as they have no CSV.
+    fireEvent.click(screen.getByRole("button", { name: "24 h" }));
+    expect(await screen.findByRole("heading", { name: "Clicks per hour" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Export PDF" })).toBeNull();
+    expect(screen.getByText(/CSV files and PDF reports are for ranges of days/)).toBeTruthy();
+  });
+
   it("shows referrers as text, never as links", async () => {
     mockApi(routes());
     render(<App />);

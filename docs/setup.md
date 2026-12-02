@@ -436,7 +436,7 @@ The owner can give other people access to the admin. Each user has a role on eac
 
 | Role | What the user can do on the domain |
 |---|---|
-| Viewer | See the links, the reports, the CSV exports, and the UTM templates and channels. |
+| Viewer | See the links, the reports, the CSV exports, the report views for PDF, and the UTM templates and channels. |
 | Editor | Also make, change, and delete links, UTM templates, and channels. |
 | No access | Nothing. The domain does not show for the user. A new domain has no members. |
 
@@ -881,6 +881,24 @@ The PNG size is a target. Each module is a whole number of pixels, so the image 
 The PNG file needs a current browser (it uses `CompressionStream`). In an older browser, the admin says that it cannot make a PNG file, and the SVG file still works.
 
 The QR code of the authenticator app on the **Account** screen only shows on the screen. It has no download, because it holds the secret of the app.
+
+## Save a report as a PDF
+
+A report view is a page of the admin that shows one report as a document, made for paper and for **Save as PDF**. Your browser makes the PDF. CLCK has no PDF code, and nothing is sent anywhere for it.
+
+1. In **Link analytics**, choose a range of days, and select **Include bots** if you want bot clicks in the numbers. Then select **Export PDF**. The report view opens at `/admin/links/<id>/report?from=<first day>&to=<last day>`. The last 24 hours have no report view, as they have no CSV file.
+2. To change the range, set **From (UTC)** and **To (UTC)** and select **Show this range**. A range has at most 366 days.
+3. Select **Print or save as PDF**. In the print dialog, set the destination (or printer) to **Save as PDF**.
+4. Optional: turn off **Headers and footers** (in Chrome, under **More settings**). With them on, the browser prints the date, the report title, the address of the page, and the page number on each page. The address has the primary domain and the ID of the link, and no secret.
+5. Save the file. Chrome names it after the report title, with `_` for `:` and `/`, for example `CLCK report_ links.example.com_spring, 2026-11-02 to 2026-12-01.pdf`.
+
+The paper is the paper of your print settings (A4 or Letter), with 14 mm margins. The PDF has no sidebar and no buttons, and has black text on white. You do not need **Background graphics**: the bars of the chart print in their colors.
+
+The link report has the short link, its title, destination, and state, the range and the previous period, the time the report was made (UTC), and whether bot clicks are counted. Then it has the totals with the previous period, the clicks per day as a chart and as a table, the five breakdowns (referrer hosts, countries, devices, browsers, and operating systems: the 20 values with the most clicks, then the rest as Other), the rules and variants of the link, the channel links of its group, and the Fathom funnel when the domain has a Fathom site. It reads the same numbers as **Link analytics**, and no more.
+
+A report view shows only what the screen shows, to the same people: the owner, and editors and viewers of the domain. The PDF has no IP address, no user agent, and no email address. It does have referrer hosts and campaign names. When you save it, the file leaves the admin and its sign-in, so keep it as safe as the admin.
+
+Checked with Google Chrome 158 on macOS: the PDF has accessibility tags. It has the language, the title, the headings, each table with its caption and header cells, and the chart as a figure with a text description. The chart is a vector drawing, and each of its numbers is also in the table after it. The header row of a long table is at the top of each page. Edge, Firefox, and Safari were not checked, and their PDF may have no tags. With a PDF that has no tags, use the CSV files, or the screen with a screen reader. CLCK does not claim PDF/UA.
 
 ## Jump to (command palette)
 
