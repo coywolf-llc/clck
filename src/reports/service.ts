@@ -609,8 +609,8 @@ export function historyPart(db: D1Database, domainId: number, linkId: number): P
 }
 
 /** The steps of the daily job, as `src/cron/status.ts` writes them. */
-const STEP_NAMES = ["salts", "rollup", "prune", "storage", "housekeeping"] as const;
-const STEP_CODES = ["ok", "budget", "calls", "d1_error"] as const;
+const STEP_NAMES = ["salts", "rollup", "prune", "storage", "webhooks", "housekeeping"] as const;
+const STEP_CODES = ["ok", "budget", "calls", "late", "d1_error"] as const;
 
 /**
  * The usage notes for the owner (Tasks 4 and 7): raw facts, no thresholds. Only known
@@ -628,6 +628,12 @@ export interface UsageNotes {
     last_ok_at: string | null;
     lag_days: number | null;
     steps: Partial<Record<(typeof STEP_NAMES)[number], (typeof STEP_CODES)[number]>>;
+    /** Webhook deliveries that were still due after the run (null before Phase 3). */
+    webhooks_due: number | null;
+    /** Webhook deliveries that expired or failed for the last time in the run. */
+    webhooks_failed: number | null;
+    /** Domain-days whose click-threshold events were cut at 100. */
+    thresholds_capped: number | null;
   } | null;
   /** The last day of this domain whose totals are in the daily tables, or null. */
   rollup_day: string | null;
@@ -693,6 +699,9 @@ export function usagePart(db: D1Database, domainId: number, today: number): Part
             last_ok_at: isoOrNull(v.last_ok_at),
             lag_days: intOrNull(v.lag_days),
             steps,
+            webhooks_due: intOrNull(v.webhooks_due),
+            webhooks_failed: intOrNull(v.webhooks_failed),
+            thresholds_capped: intOrNull(v.thresholds_capped),
           };
         } else if (s.domain_id === domainId && s.key === "rollup_day") {
           const day = Number(s.value);

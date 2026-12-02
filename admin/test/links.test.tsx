@@ -262,6 +262,7 @@ describe("daily job warning", () => {
       rollup: "ok",
       prune: "ok",
       storage: "ok",
+      webhooks: "ok",
       housekeeping: "ok",
     } as const,
   };
@@ -297,6 +298,36 @@ describe("daily job warning", () => {
       quiet,
     );
     expect(failed[0]).toMatch(/prune: d1_error\.$/);
+  });
+
+  it("names webhook events that wait, that failed for good, and days at the threshold limit", () => {
+    const late = jobProblems(
+      usage({
+        ...ok,
+        steps: { ...ok.steps, webhooks: "late" },
+        webhooks_due: 20,
+        webhooks_failed: 1,
+        thresholds_capped: 2,
+      }),
+      now,
+      "2026-12-01",
+      quiet,
+    );
+    expect(late).toEqual([
+      expect.stringMatching(/webhooks: late\.$/),
+      "After its last run, 20 webhook events still waited to be sent.",
+      "In its last run, 1 webhook event failed for good. It is not sent again.",
+      "In its last run, 2 days of a domain reached the limit of 100 click-threshold events. No more events were made for those days.",
+    ]);
+    // Zero, or a status from before Phase 3, adds nothing.
+    expect(
+      jobProblems(
+        usage({ ...ok, webhooks_due: 0, webhooks_failed: 0, thresholds_capped: 0 }),
+        now,
+        "2026-12-01",
+        quiet,
+      ),
+    ).toEqual([]);
   });
 
   it("warns when the job never ran but clicks of earlier days wait", () => {

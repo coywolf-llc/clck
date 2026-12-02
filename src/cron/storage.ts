@@ -30,8 +30,8 @@ export const GUARD_KEEP_DAYS = 7;
 /** Bytes in one MB of `STORAGE_GUARD_MB`. Decimal, so the guard acts a little early. */
 export const MB = 1_000_000;
 
-/** The calls that the steps after the storage guard need: housekeeping 1, status 1. */
-export const CALLS_AFTER_STORAGE = 2;
+/** The calls that the steps after the storage guard need: webhooks 3, housekeeping 1, status 1. */
+export const CALLS_AFTER_STORAGE = 5;
 
 /** What to do with `storage_warning`: store this size, delete it, or keep the stored one. */
 export type StorageWarning = { sizeBytes: number } | "clear" | "keep";

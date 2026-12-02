@@ -15,7 +15,7 @@ import type { StorageWarning } from "./storage";
  */
 
 /** The steps that have a code, in the order they run. */
-export const STEPS = ["salts", "rollup", "prune", "storage", "housekeeping"] as const;
+export const STEPS = ["salts", "rollup", "prune", "storage", "webhooks", "housekeeping"] as const;
 export type Step = (typeof STEPS)[number];
 export type StepCodes = Record<Step, StepCode>;
 
@@ -30,6 +30,18 @@ export interface CronStatus {
   /** The largest lag over all domains: today minus the oldest day that is not rolled up. */
   lag_days?: number;
   steps?: StepCodes;
+  /** Webhook deliveries that are still due after the run (src/cron/webhooks.ts). */
+  webhooks_due?: number;
+  /** Webhook deliveries that expired or failed for the last time in the run. */
+  webhooks_failed?: number;
+  /** Domain-days whose click-threshold events were cut at `THRESHOLD_EVENTS_MAX`. */
+  thresholds_capped?: number;
+}
+
+/** The webhook numbers of a run. Each step adds to them, also when it fails later. */
+export interface RunCounts {
+  webhooksFailed: number;
+  thresholdsCapped: number;
 }
 
 /** The storage warning (settings, domain_id 0) for the admin. */
@@ -46,10 +58,20 @@ export async function writeStart(job: Job, startedAt: number): Promise<void> {
   await job.batch([cronStatusStart(job.db, startedAt)]);
 }
 
-/** The last call of a run: the storage warning, the status, and the count of rows written. */
+/**
+ * The last call of a run: the storage warning, the status, and the count of rows written.
+ * `webhooksAt` is the time of the run's webhook claims, for `webhooks_due`.
+ */
 export async function writeEnd(
   job: Job,
-  s: { startedAt: number; endedAt: number; steps: StepCodes; warning: StorageWarning },
+  s: {
+    startedAt: number;
+    endedAt: number;
+    steps: StepCodes;
+    warning: StorageWarning;
+    webhooksAt: number;
+    counts: RunCounts;
+  },
 ): Promise<void> {
   const statements: D1PreparedStatement[] = [];
   if (s.warning === "clear") statements.push(clearStorageWarning(job.db));
@@ -69,6 +91,9 @@ export async function writeEnd(
       allOk: STEPS.every((k) => steps[k] === "ok"),
       today: job.today,
       stepsJson: JSON.stringify(steps),
+      webhooksAt: s.webhooksAt,
+      webhooksFailed: s.counts.webhooksFailed,
+      thresholdsCapped: s.counts.thresholdsCapped,
     }),
   );
   await job.batch(statements, true);

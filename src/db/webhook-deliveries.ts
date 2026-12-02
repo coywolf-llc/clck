@@ -15,7 +15,11 @@ export const RETRY_AFTER_MS = [60_000, 600_000, 3_600_000, 21_600_000, 86_400_00
 /** At most this many attempts for one event. */
 export const MAX_ATTEMPTS = 6;
 
-/** An event fails as `expired` when its first attempt is this old. Never before an attempt. */
+/**
+ * An event fails as `expired` when its first attempt is more than this old. Never before an
+ * attempt. A row that is exactly this old is still sent, so the daily job alone, which runs at
+ * the same time each day, gives an event 4 attempts on 4 days in a row.
+ */
 export const EXPIRE_AFTER_MS = 3 * 86_400_000;
 
 /** A webhook that failed this long, and at least `DISABLE_AFTER_FAILURES` times in a row, is turned off. */
@@ -54,16 +58,33 @@ export type ClaimedDelivery = Pick<
 >;
 
 /**
- * The claim (Q83): one statement that takes due rows and moves their next attempt, so two
- * invocations at the same time never take the same row, and a Worker that dies after the claim
- * leaves the row for its next retry. The `LIMIT` is in the sub-select, not on the `UPDATE`
- * (`UPDATE … LIMIT` needs a compile option that production D1 may not have).
+ * SQL: `FROM` and `WHERE` of the due rows `q` (with their webhook `w`) at the time `now`, of
+ * the domain `domain` or of every domain when it is 0. `now` and `domain` are parameter names
+ * (for example `?2`) or a number that the code made.
  *
  * A row is due when it is not finished, its time has come, it has had fewer than
  * `MAX_ATTEMPTS` attempts, it is not past its expiry (counted from its first attempt; a row
- * that was never sent never expires), and its webhook is on. The oldest rows come first:
- * `next_attempt_at`, then `created_at`, then the ID (the events of one request have IDs in
- * their order). At most `perWebhook` rows of one webhook, its oldest first.
+ * that was never sent never expires), and its webhook is on.
+ */
+export function dueRowsSql(now: string, domain: string): string {
+  return `FROM webhook_deliveries q
+         JOIN webhooks w ON w.domain_id = q.domain_id AND w.id = q.webhook_id AND w.active = 1
+         WHERE q.domain_id IN (SELECT id FROM domains WHERE ${domain} IN (0, id))
+           AND q.finished_at IS NULL AND q.next_attempt_at <= ${now}
+           AND q.attempts < ${MAX_ATTEMPTS}
+           AND (q.first_attempt_at IS NULL OR q.first_attempt_at >= ${now} - ${EXPIRE_AFTER_MS})`;
+}
+
+/**
+ * The claim (Q83): one statement that takes due rows (`dueRowsSql()`) and moves their next
+ * attempt, so two invocations at the same time never take the same row, and a Worker that
+ * dies after the claim leaves the row for its next retry. The `LIMIT` is in the sub-select,
+ * not on the `UPDATE` (`UPDATE … LIMIT` needs a compile option that production D1 may not
+ * have).
+ *
+ * The oldest rows come first: `next_attempt_at`, then `created_at`, then the ID (the events
+ * of one request have IDs in their order). At most `perWebhook` rows of one webhook, its
+ * oldest first.
  */
 export function claimStatement(db: D1Database, o: ClaimOptions): D1PreparedStatement {
   const delays = RETRY_AFTER_MS.map((ms, i) => `WHEN ${i} THEN ${ms}`).join(" ");
@@ -93,12 +114,7 @@ export function claimStatement(db: D1Database, o: ClaimOptions): D1PreparedState
          SELECT q.domain_id, q.webhook_id, q.id, q.next_attempt_at, q.created_at,
            ROW_NUMBER() OVER (PARTITION BY q.domain_id, q.webhook_id
                               ORDER BY q.created_at, q.id) AS n
-         FROM webhook_deliveries q
-         JOIN webhooks w ON w.domain_id = q.domain_id AND w.id = q.webhook_id AND w.active = 1
-         WHERE q.domain_id IN (SELECT id FROM domains WHERE ?1 IN (0, id))
-           AND q.finished_at IS NULL AND q.next_attempt_at <= ?2
-           AND q.attempts < ${MAX_ATTEMPTS}
-           AND (q.first_attempt_at IS NULL OR q.first_attempt_at > ?2 - ${EXPIRE_AFTER_MS})
+         ${dueRowsSql("?2", "?1")}
            AND (?8 IS NULL OR (q.webhook_id = ?8 AND q.id = ?9))) x
        WHERE x.n <= ?4
        ORDER BY x.next_attempt_at, x.created_at, x.id
@@ -271,24 +287,76 @@ export function webhookRoundStatements(
 }
 
 /**
- * Ends the deliveries whose first attempt is `EXPIRE_AFTER_MS` old with the code `expired`
- * (Q87). A row that was never sent (`first_attempt_at` NULL) never expires. For the daily
- * job: `RETURNING` gives the number of rows that failed for the last time.
+ * Ends the deliveries whose first attempt is more than `EXPIRE_AFTER_MS` old with the code
+ * `expired` (Q87), at most `limit` of them, oldest first (the write budget of the daily job).
+ * A row that was never sent (`first_attempt_at` NULL) never expires. The claim never takes a
+ * row past its expiry, so a row that waits for a later run is not sent either. `RETURNING`
+ * gives the rows that failed for the last time.
  */
 export function expireStatement(
   db: D1Database,
   scope: ClaimScope,
   now: number,
+  limit: number,
 ): D1PreparedStatement {
-  // ?2 is the domain, or 0 for every domain.
+  // ?1 now, ?2 the domain or 0 for every domain, ?3 the limit.
   return stmt(
     db,
     `UPDATE webhook_deliveries SET status = 'failed', last_code = 'expired', finished_at = ?1
-     WHERE domain_id IN (SELECT id FROM domains WHERE ?2 IN (0, id)) AND finished_at IS NULL
-       AND first_attempt_at IS NOT NULL AND first_attempt_at <= ?1 - ${EXPIRE_AFTER_MS}
+     WHERE domain_id IN (SELECT id FROM domains WHERE ?2 IN (0, id))
+       AND (domain_id, webhook_id, id) IN (
+         SELECT e.domain_id, e.webhook_id, e.id FROM webhook_deliveries e
+         WHERE e.domain_id IN (SELECT id FROM domains WHERE ?2 IN (0, id))
+           AND e.finished_at IS NULL AND e.first_attempt_at IS NOT NULL
+           AND e.first_attempt_at < ?1 - ${EXPIRE_AFTER_MS}
+         ORDER BY e.first_attempt_at, e.domain_id, e.webhook_id, e.id
+         LIMIT CAST(?3 AS INTEGER))
      RETURNING domain_id`,
     now,
     scope === "install" ? 0 : scope.domainId,
+    Math.max(0, Math.trunc(limit)),
+  );
+}
+
+/**
+ * The number of due rows (`dueRowsSql()`) at the time `now`, of one domain or of every
+ * domain. The daily job reads it in the batch of its claim, before the claim, so the rows
+ * that are still due after the claim are this number minus the claimed rows.
+ */
+export function dueCountStatement(
+  db: D1Database,
+  scope: ClaimScope,
+  now: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT COUNT(*) AS due ${dueRowsSql("?1", "?2")}`,
+    now,
+    scope === "install" ? 0 : scope.domainId,
+  );
+}
+
+/**
+ * Deletes deliveries that finished before `before` (the housekeeping of the daily job: 7 days
+ * after they finished), at most `limit` of them, oldest first. Open deliveries stay.
+ */
+export function deleteFinishedStatement(
+  db: D1Database,
+  before: number,
+  limit: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `DELETE FROM webhook_deliveries
+     WHERE domain_id IN (SELECT id FROM domains)
+       AND (domain_id, webhook_id, id) IN (
+         SELECT f.domain_id, f.webhook_id, f.id FROM webhook_deliveries f
+         WHERE f.domain_id IN (SELECT id FROM domains)
+           AND f.finished_at IS NOT NULL AND f.finished_at < ?1
+         ORDER BY f.finished_at, f.domain_id, f.webhook_id, f.id
+         LIMIT CAST(?2 AS INTEGER))`,
+    before,
+    Math.max(0, Math.trunc(limit)),
   );
 }
 

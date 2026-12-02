@@ -466,7 +466,7 @@ describe("webhook delivery", () => {
     }
   });
 
-  it("never expires a row that was never sent, and does not send a row whose first attempt is 3 days old", async () => {
+  it("never expires a row that was never sent, and does not send a row whose first attempt is more than 3 days old", async () => {
     await makeWebhook(a.id);
     await event();
     const old = Date.now() - 10 * DAY;
@@ -477,7 +477,8 @@ describe("webhook delivery", () => {
     const rt = testRuntime(fake);
     await deliverDue(env as AppEnv, a.id, rt);
     expect(fake.sent).toHaveLength(1);
-    rt.time += 3 * DAY;
+    // Exactly 3 days after the first attempt it is still due (the daily job's fourth day).
+    rt.time += 3 * DAY + 1;
     expect((await deliverDue(env as AppEnv, a.id, rt))?.claimed).toBe(0);
     expect(fake.sent).toHaveLength(1);
   });

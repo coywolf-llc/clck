@@ -24,8 +24,9 @@ import type { Config } from "./config";
  *   recorded click costs up to `ROWS_PER_CLICK` rows in all (its own row, its rollup, and
  *   its delete), so a day of clicks can always be rolled up inside one day's budget. A
  *   budget with no room for one click (`clicksOff()`) records no click at all.
- * - The daily job checks the budget before each domain-day of the rollup, before pruning,
- *   and before the storage guard deletes (src/cron/). It also keeps the rows that today's
+ * - The daily job checks the budget before each domain-day of the rollup (with its
+ *   click-threshold events), before pruning, before the storage guard deletes, before its
+ *   webhook sends and expiries, and before it deletes old webhook deliveries (src/cron/). It also keeps the rows that today's
  *   clicks can still need (`jobRowsLeft()`), as the import gate does
  *   (shared/importers/sql.ts), so the job never takes a click's row. What does not fit
  *   waits for the next day.
@@ -166,7 +167,42 @@ export function jobRowsLeft(
   return Math.max(0, rowsLeft(config, usedRows(usage) + more) - room);
 }
 
-/** The rows that the rollup of one domain-day may write, from its number of raw clicks. */
-export function rollupEstimate(rawClicks: number): number {
-  return ROLLUP_ROWS_PER_CLICK * rawClicks + ROLLUP_ROWS_PER_DAY;
+/**
+ * The rows that the rollup of one domain-day may write, from its number of raw clicks. With
+ * `thresholds` (the domain has a webhook that is on and has `link.click_threshold`), also
+ * the outbox rows of the click thresholds (`THRESHOLD_ROWS`).
+ */
+export function rollupEstimate(rawClicks: number, thresholds = false): number {
+  return (
+    ROLLUP_ROWS_PER_CLICK * rawClicks + ROLLUP_ROWS_PER_DAY + (thresholds ? THRESHOLD_ROWS : 0)
+  );
+}
+
+/**
+ * The most `link.click_threshold` outbox rows (link, threshold, and webhook) of one domain-day
+ * of the daily job (docs/plan-phase-3.md, section 3, "Delivery", step 10, R46). A cut is
+ * counted in `thresholds_capped` of `cron_status`. (This file imports no values, so the import
+ * command line can load it in Node.js.)
+ */
+export const THRESHOLD_EVENTS_MAX = 100;
+
+/** The rows that the click thresholds of one domain-day may write: each row has two index rows. */
+export const THRESHOLD_ROWS = 3 * THRESHOLD_EVENTS_MAX;
+
+/**
+ * Webhook sends of the daily job (Q83, R38). The job sends in rounds of 3 D1 calls (claim,
+ * read, results), with at most this many sends in each. The Free plan allows 50 requests to
+ * other hosts in one invocation, and in Phase 3 the job makes no other such request. Phase 4
+ * adds link health checks and Fathom calls to the job, and must lower this share (R38). The
+ * step code `late` and `webhooks_due` in `cron_status` show when it is too small.
+ */
+export const JOB_WEBHOOK_SENDS = 40;
+
+/**
+ * Rounds of webhook sends in one run of the daily job: one with a write budget (the Free
+ * plan values), and up to 5 without one (`D1_WRITE_BUDGET=0`, the Workers Paid plan values of
+ * docs/setup.md, which allow far more requests to other hosts), while D1 calls are left.
+ */
+export function jobWebhookRounds(config: Pick<Config, "d1WriteBudget">): number {
+  return config.d1WriteBudget === 0 ? 5 : 1;
 }

@@ -13,8 +13,11 @@ import { addCronRows } from "../db/write-usage";
  */
 export const CALL_LIMIT = 40;
 
-/** The code of a step. Only these fixed codes are stored, never an error message. */
-export type StepCode = "ok" | "budget" | "calls" | "d1_error";
+/**
+ * The code of a step. Only these fixed codes are stored, never an error message. `late` is
+ * for the webhook step only: due deliveries are left after its last round.
+ */
+export type StepCode = "ok" | "budget" | "calls" | "late" | "d1_error";
 
 /** A step wanted a D1 call, and the run has none left. */
 export class CallLimitReached extends Error {}

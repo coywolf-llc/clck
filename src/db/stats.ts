@@ -1,6 +1,10 @@
 import { OTHER_HOSTS, TOP_REFERRER_HOSTS } from "../../shared/referrer";
+import { THRESHOLD_EVENTS_MAX } from "../budget";
+import { clickThresholdStatement } from "../webhooks/events";
 import { stmt } from "./query";
 import type { StatsDim } from "./types";
+import { dueRowsSql } from "./webhook-deliveries";
+import { hasEventSql } from "./webhooks";
 
 /*
  * The statements of the daily job (src/cron/, docs/plan-phase-2.md, Task 4). The job only
@@ -58,14 +62,19 @@ export { OTHER_HOSTS, TOP_REFERRER_HOSTS };
  * 4. `daily_domain_stats`: the sums over the links. Uniques are the sum of the link uniques.
  * 5. `link_totals`: adds the day to the all-time totals and to `sort_clicks`, the column of
  *    the index for the order "Clicks, all time" (Q52). So this row also writes an index row.
- * 6. Sets `visitor_hash` to NULL on the raw clicks of the day, after the uniques are
+ * 6. Only with `thresholdsAt` (the domain has a webhook that is on and has
+ *    `link.click_threshold`): the click-threshold events of the day, with this time
+ *    (`clickThresholdStatement()` in src/webhooks/events.ts, at most `THRESHOLD_EVENTS_MAX`
+ *    rows).
+ * 7. Sets `visitor_hash` to NULL on the raw clicks of the day, after the uniques are
  *    counted (Q70).
- * 7. `rollup_day`.
+ * 8. `rollup_day`.
  */
 export function rollupStatements(
   db: D1Database,
   domainId: number,
   day: number,
+  thresholdsAt?: number,
 ): D1PreparedStatement[] {
   const out: D1PreparedStatement[] = [];
 
@@ -173,6 +182,10 @@ export function rollupStatements(
     ),
   );
 
+  if (thresholdsAt !== undefined) {
+    out.push(clickThresholdStatement(db, domainId, day, thresholdsAt, GUARD, THRESHOLD_EVENTS_MAX));
+  }
+
   out.push(
     stmt(
       db,
@@ -202,12 +215,15 @@ export interface PendingDayRow {
   domain_id: number;
   day: number;
   raw_clicks: number;
+  /** 1 when the domain has a webhook that is on and has `link.click_threshold`. */
+  threshold_hooks: number;
 }
 
 /**
  * The work list of the rollup: for each domain, up to `perDomain` days before `today` that
  * have raw clicks and are after `rollup_day`, oldest first, with their number of raw
- * clicks. Each next day is a seek on the primary key of `clicks`.
+ * clicks, and whether the domain has a webhook for click thresholds. Each next day is a seek
+ * on the primary key of `clicks`.
  */
 export function pendingDays(db: D1Database, today: number, perDomain: number): D1PreparedStatement {
   return stmt(
@@ -230,7 +246,10 @@ export function pendingDays(db: D1Database, today: number, perDomain: number): D
      )
      SELECT p.domain_id, p.day,
        (SELECT COUNT(*) FROM clicks c WHERE c.domain_id = p.domain_id AND c.day = p.day)
-         AS raw_clicks
+         AS raw_clicks,
+       EXISTS (SELECT 1 FROM webhooks w
+               WHERE w.domain_id = p.domain_id AND w.active = 1
+                 AND ${hasEventSql("w", "'link.click_threshold'")}) AS threshold_hooks
      FROM pending p
      WHERE p.day IS NOT NULL
      ORDER BY p.day, p.domain_id`,
@@ -435,15 +454,31 @@ export function cronStatusStart(db: D1Database, startedAt: number): D1PreparedSt
 
 /**
  * Writes `cron_status` at the end of a run: the start and end times, the last time that
- * every step ended with `ok`, the largest lag in days over all domains, and the step codes.
- * `stepsJson` holds only fixed codes, never an error message.
+ * every step ended with `ok`, the largest lag in days over all domains, the step codes, and
+ * the webhook numbers of the run. `stepsJson` holds only fixed codes, never an error message.
  *
  * The lag of a domain is `today` minus its oldest day that has raw clicks and is not rolled
  * up. 0 when every day before today is rolled up. It is computed here, after the rollup.
+ *
+ * The webhook numbers (docs/plan-phase-3.md, section 3, "Delivery", steps 9 and 10):
+ * - `webhooks_due`: the deliveries that are still due at `webhooksAt`, the time of the job's
+ *   claims, over the whole install. Computed here, after the step.
+ * - `webhooks_failed`: the deliveries that expired or failed for the last time in the run.
+ * - `thresholds_capped`: the domain-days whose click thresholds were cut at
+ *   `THRESHOLD_EVENTS_MAX` rows.
  */
 export function cronStatusEnd(
   db: D1Database,
-  s: { startedAt: number; endedAt: number; allOk: boolean; today: number; stepsJson: string },
+  s: {
+    startedAt: number;
+    endedAt: number;
+    allOk: boolean;
+    today: number;
+    stepsJson: string;
+    webhooksAt: number;
+    webhooksFailed: number;
+    thresholdsCapped: number;
+  },
 ): D1PreparedStatement {
   return stmt(
     db,
@@ -462,7 +497,10 @@ export function cronStatusEnd(
                                            WHERE r.domain_id = d.id AND r.key = 'rollup_day'),
                                           -1)) AS next_day
            FROM domains d) w),
-       'steps', json(?5))
+       'steps', json(?5),
+       'webhooks_due', (SELECT COUNT(*) ${dueRowsSql("?6", "0")}),
+       'webhooks_failed', CAST(?7 AS INTEGER),
+       'thresholds_capped', CAST(?8 AS INTEGER))
      WHERE true
      ON CONFLICT (domain_id, key) DO UPDATE SET value = excluded.value`,
     s.startedAt,
@@ -470,6 +508,9 @@ export function cronStatusEnd(
     s.allOk ? 1 : 0,
     s.today,
     s.stepsJson,
+    s.webhooksAt,
+    s.webhooksFailed,
+    s.thresholdsCapped,
   );
 }
 

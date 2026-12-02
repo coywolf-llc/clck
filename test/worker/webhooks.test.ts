@@ -740,8 +740,11 @@ describe("the outbox (Q84)", () => {
     expect(all.outbox).toBe(1);
     const rows = await deliveryRows();
     expect(rows.map((r) => r.event_type)).toEqual(["links.deleted", "links.deleted"]);
-    expect(subjectOf(rows[0] as never)).toEqual({ ids: [ma] });
-    expect(subjectOf(rows[1] as never)).toEqual({ ids: [main, bs] });
+    // Two events of one millisecond have no order in the table: sort them by size.
+    const subjects = rows
+      .map((r) => subjectOf(r))
+      .sort((x, y) => (x.ids?.length ?? 0) - (y.ids?.length ?? 0));
+    expect(subjects).toEqual([{ ids: [ma] }, { ids: [main, bs] }]);
     // A delete that finds nothing writes nothing.
     await expect(removeLink(env.DB, a.id, main)).rejects.toThrow();
     expect(await deliveryRows()).toHaveLength(2);

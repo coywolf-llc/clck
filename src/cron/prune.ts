@@ -14,8 +14,11 @@ import type { Job, StepCode } from "./job";
  * are one `db.batch()`.
  */
 
-/** The calls that the steps after the pruning need: storage guard 2, housekeeping 1, status 1. */
-export const CALLS_AFTER_PRUNE = 4;
+/**
+ * The calls that the steps after the pruning need: storage guard 2, webhooks 3,
+ * housekeeping 1, status 1.
+ */
+export const CALLS_AFTER_PRUNE = 7;
 
 export async function prune(job: Job): Promise<StepCode> {
   const { db, today } = job;

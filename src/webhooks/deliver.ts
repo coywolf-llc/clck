@@ -95,6 +95,12 @@ export const WORKERS_CLIENT_IP = "2a06:98c0:3600::103";
 /** The clock, the random source, and `fetch` of the webhook code. Tests replace them. */
 export interface WebhookRuntime {
   now(): number;
+  /**
+   * The time in `webhook-timestamp`, which a receiver compares with its own clock. Default
+   * `now()`. The daily job keeps one time for its claims (the start of its run) and signs
+   * with the real clock.
+   */
+  signedAt?(): number;
   bytes(n: number): Uint8Array<ArrayBuffer>;
   fetch(url: string, init: RequestInit): Promise<Response>;
 }
@@ -120,6 +126,8 @@ export interface RoundResult {
   /** Rows that the claim took. */
   claimed: number;
   outcomes: DeliveryOutcome[];
+  /** The results of `RoundOptions.before`. */
+  before: D1Result[];
 }
 
 export interface RoundOptions {
@@ -132,6 +140,11 @@ export interface RoundOptions {
   countApiRows: boolean;
   /** Only this delivery ("Send test event"). */
   only?: { webhookId: number; id: number };
+  /**
+   * Statements that run in the batch of the claim, before it (the daily job's expiry and its
+   * count of due rows). Their results are in `RoundResult.before`.
+   */
+  before?: D1PreparedStatement[];
   runtime: WebhookRuntime;
 }
 
@@ -158,7 +171,9 @@ const key = (domainId: number, id: number) => `${domainId}:${id}`;
 export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Promise<RoundResult> {
   const db = env.DB;
   const claimedAt = o.runtime.now();
-  const [claim] = await batch([
+  const before = o.before ?? [];
+  const first = await batch([
+    ...before,
     claimStatement(db, {
       scope: o.scope,
       now: claimedAt,
@@ -170,8 +185,9 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
       ...(o.only ? { only: o.only } : {}),
     }),
   ]);
-  const claimed = rows<ClaimedDelivery>(claim);
-  if (claimed.length === 0) return { claimed: 0, outcomes: [] };
+  const head = first.slice(0, before.length);
+  const claimed = rows<ClaimedDelivery>(first[before.length]);
+  if (claimed.length === 0) return { claimed: 0, outcomes: [], before: head };
 
   // The read: webhooks, hostnames, links, tags.
   const hookPairs = new Map<string, [number, number]>();
@@ -200,6 +216,8 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
   // Each claimed row with its webhook. A row whose webhook was deleted since is gone too.
   // The URL and the secret of each webhook are decrypted one time.
   const targets = new Map<string, Target>();
+  // The rows of one event for each webhook have the same body: it is made one time.
+  const bodies = new Map<string, string | null>();
   const prepared: Prepared[] = [];
   for (const delivery of claimed) {
     const k = key(delivery.domain_id, delivery.webhook_id);
@@ -209,7 +227,7 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
     prepared.push({
       delivery,
       hook,
-      send: await prepare(delivery, targets.get(k) ?? null, hosts, {
+      send: prepare(delivery, targets.get(k) ?? null, hosts, bodies, {
         hostname: hostnameOf.get(delivery.domain_id) ?? "",
         link: (id) => linkOf.get(key(delivery.domain_id, id)),
         tags: (id) => tagsOf.get(key(delivery.domain_id, id)) ?? [],
@@ -277,21 +295,35 @@ export async function runRound(env: AppEnv, batch: Batch, o: RoundOptions): Prom
     );
   }
   if (statements.length > 0) await batch(statements);
-  return { claimed: claimed.length, outcomes: done };
+  return { claimed: claimed.length, outcomes: done, before: head };
 }
 
 /** Decrypts, checks, builds, and signs one attempt, or returns the code that ends it. */
-async function prepare(
+function prepare(
   delivery: ClaimedDelivery,
   target: Target,
   hosts: readonly string[],
+  bodies: Map<string, string | null>,
   ctx: Parameters<typeof renderBody>[1],
-): Promise<Prepared["send"]> {
+): Prepared["send"] {
   if (!target) return { code: "secret_error" };
   const check = checkUrlForSend(target.url, hosts);
   if (!check.ok) return { code: "blocked_url" };
-  const body = renderBody(delivery, ctx);
-  if (new TextEncoder().encode(body).length > WEBHOOK_BODY_MAX) return { code: "too_large" };
+  // Every input of the body is in the key, so a body is used again only for the same event.
+  const k = JSON.stringify([
+    delivery.domain_id,
+    delivery.id,
+    delivery.event_type,
+    delivery.created_at,
+    delivery.subject,
+  ]);
+  let body = bodies.get(k);
+  if (body === undefined) {
+    const made = renderBody(delivery, ctx);
+    body = new TextEncoder().encode(made).length > WEBHOOK_BODY_MAX ? null : made;
+    bodies.set(k, body);
+  }
+  if (body === null) return { code: "too_large" };
   return { url: check.url, secret: target.secret, body };
 }
 
@@ -322,7 +354,7 @@ async function attempt(p: Prepared, runtime: WebhookRuntime): Promise<DeliveryOu
   } else {
     try {
       const id = messageId(d.id);
-      const timestamp = Math.floor(runtime.now() / 1000);
+      const timestamp = Math.floor((runtime.signedAt?.() ?? runtime.now()) / 1000);
       const headers = {
         "Content-Type": "application/json",
         "User-Agent": USER_AGENT,

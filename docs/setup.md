@@ -725,7 +725,7 @@ The app stores the secret and the URL encrypted with `ENCRYPTION_KEY`, because a
 | `links.created` | Links were made: in the admin, with the REST API (also bulk), or with YOURLS `shorturl`. An import makes no event. | `links`: at most 25 links. A request with more links sends more events. |
 | `links.updated` | A link changed: its destination, title, status code, query mode, UTM values, or tags. A change of the note alone sends no event. A new destination of a group is one event with every link of the group. | `links`, `changed` (the field names), and `previous_destination` when the destination changed |
 | `links.deleted` | A link was deleted. A main link and its channel links are one event. | `links` |
-| `link.click_threshold` | The daily job counted that a link passed 100, 1,000, 10,000, 100,000, or 1,000,000 clicks (without bots). | `link` (`id`, `slug`, `short_url`), `threshold`, `clicks`, `day` |
+| `link.click_threshold` | The daily job counted that a link passed 100, 1,000, 10,000, 100,000, or 1,000,000 clicks (without bots), on the day before. `clicks` is the number of the links list: it has the YOURLS counter and imported clicks. An import itself makes no event, and a deleted link gets none. The job sends it in the same run. | `link` (`id`, `slug`, `short_url`), `threshold`, `clicks`, `day` |
 | `webhook.test` | You sent a test event. Only to that webhook. | Empty |
 
 A link in `links` has only these fields: `id`, `slug`, `short_url`, `destination`, `title`, `status_code`, `query_mode`, `utm`, `tags`, `source`, `external_key`, `group_id`, `channel`, `created_at`, `updated_at`, and `deleted_at` for a deleted link. It never has the private note, and no body has an IP address, a user agent, a referrer, a country, or any other value of a click.
@@ -781,7 +781,9 @@ async function verifyWebhook(secret, headers, body) {
 - The first attempt starts right after the change, after the answer to the request that made it. It never makes that request slower.
 - An answer from `200` to `299` is a success. Every other answer is a failure, also a redirect: the app does not follow redirects. The time limit is 5 seconds. The app does not read the body of the answer. Answer at once and do the work later.
 - After a failure, the next attempts are due after 1 minute, 10 minutes, 1 hour, 6 hours, and 24 hours. At most 6 attempts. A retry is sent by the next change on the domain that has an event, or by the daily job, whichever comes first. So a retry can be up to 24 hours late.
-- An event fails for good 3 days after its first attempt. An event that was never sent does not expire.
+- An event fails for good when its first attempt is more than 3 days old. An event that was never sent does not expire. The daily job runs at the same time each day, so an event that only the job sends gets 4 attempts on 4 days.
+- The daily job sends at most 40 events in a run with the Free plan values, because the Free plan allows 50 requests to other hosts in one run. With `D1_WRITE_BUDGET=0` (the [Workers Paid plan](#workers-paid-plan) values), it sends up to 200. The oldest events of all domains go first. The rest waits for the next change on its domain or for the next run.
+- The daily job makes at most 100 `link.click_threshold` events for each domain and day: one for each link, threshold, and webhook, the highest thresholds first. A day that reaches the limit is counted in `thresholds_capped` (see [The daily job](#the-daily-job)), and the admin shows a warning.
 - The app turns a webhook off when it answers `410`, or when it has failed for 3 days and at least 5 times in a row. Its open events end. The audit log has a `webhook_disabled` row. Turn it on again with `PATCH` and `"active": true`. Turning a webhook off ends its open events too, so turning it on again sends no old event.
 - The events of one webhook are sent one after the other, oldest first. A failed event does not hold back the later ones, so after a retry the order can change. When the order matters to you, use `timestamp` of the body and `updated_at` of each link.
 - A failed attempt keeps only the HTTP status or one of these codes: `timeout`, `network`, `redirect`, `blocked_url` (the URL rules refuse the URL now), `too_large` (a body over 256 KB), `secret_error` (the secret or the URL cannot be decrypted, for example after a change of `ENCRYPTION_KEY`), `expired`, `webhook_off` (the webhook was turned off), and `not_sent` (a test event that could not be sent). Never a body or an error message.
@@ -1095,6 +1097,7 @@ The D1 limits are for the whole Cloudflare account, not for one database. When t
 - A request that makes a link with channel links (`POST /links` with `channels`, or **Add channel** in the admin) counts its rows before it writes. A post with four channels and 2 tags on each link counts about 67 rows. With 10 channels and 20 tags, about 740. It may use the 5,000 rows of the reserve. When its rows would pass the full `D1_WRITE_BUDGET`, it gets `429` and writes nothing. These rows count as used rows, so on a day with many such requests clicks stop earlier. One link without channels is not counted and never refused.
 - A bulk request (`POST /links/bulk`) counts its rows before it writes: up to 7 rows for each link, 3 for each tag of each link, and 1 for each group. 100 links with 2 tags each count about 1,300 rows. It has the budget of an import: it must leave the 5,000 rows of the reserve, the rows of the clicks that can still come today, and the rows of the daily job when the job has not run today. When its rows do not fit, it gets `429` and writes nothing. These rows count as used rows too.
 - Webhooks count their rows too. Each event writes 3 rows for each webhook that gets it, in the batch of the change. These rows count with the request when the request is counted (channel links, bulk create). Each send counts 5 rows. When the sends would pass the full `D1_WRITE_BUDGET`, they wait for the daily job of the next day. "Send test event" counts 8 rows, and gets `429` when they do not fit.
+- The daily job counts its webhook rows with its own rows, and within its own budget: 5 rows for each send, up to 300 rows for the click-threshold events of each domain and day, and a few rows for each event that ends or is deleted.
 - When `MAX_CLICKS_PER_DAY` or the budget is reached, redirects go on, but clicks are not recorded until 00:00 UTC.
 - The daily job stops where the budget ends and goes on the next day. It keeps the rows that the clicks of the rest of the day can still need, so the job never takes the place of a click. A domain with a day that does not fit waits, and the other domains go on.
 - If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
@@ -1120,7 +1123,7 @@ npm run deploy
 With these values:
 
 - Every click is recorded.
-- The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 150 domain-days. A longer backlog takes more runs.
+- The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 140 domain-days. A longer backlog takes more runs. It sends up to 200 webhook events in a run, not 40.
 - An import has no daily limit. **Rows to write each day** in the admin, or `--max-rows` on the command line, still sets one.
 - A request that makes channel links, and a bulk request, are never refused by the budget.
 - The storage guard acts at 8,000 MB, under the 10 GB of a database.
@@ -1152,6 +1155,7 @@ The Free plan allows 500 MB for a database. If the database is larger, lower `RA
 | Clicks of today are not counted after some time | The click limit (`MAX_CLICKS_PER_DAY`) or the write budget (`D1_WRITE_BUDGET`) was reached. Redirects still work. | Wait until 00:00 UTC. If it happens often, see [Plan limits](#plan-limits). |
 | Every redirect fails until 00:00 UTC | The account reached a D1 daily limit. The writes and reads of other D1 databases in the account count too. | Lower `D1_WRITE_BUDGET` by the rows that the other databases write each day. Or use the Workers Paid plan. |
 | The admin says that the daily job is late, behind, or has a step that failed | The daily job stopped at a limit, D1 refused a query, or the job did not run | Read the result of the last run. See [The daily job](#the-daily-job). |
+| The admin says that webhook events still wait to be sent, or failed for good | The daily job had more events than it sends in one run, or a receiver failed 6 times or for more than 3 days | See `webhooks` in [The daily job](#the-daily-job), and [Retries and order](#retries-and-order). |
 | The admin shows a storage warning | The database is larger than `STORAGE_GUARD_MB`. The daily job deletes the oldest raw clicks that are already in the daily totals, then the oldest breakdown rows. | Lower `RAW_CLICK_RETENTION_DAYS`, or use the Workers Paid plan. |
 | The admin shows "The SETUP_TOKEN secret is too short" | `SETUP_TOKEN` has fewer than 16 characters | Set a longer token: `npx wrangler secret put SETUP_TOKEN`. |
 | `npm run deploy` prints a WARNING about `PRIMARY_DOMAIN` | `vars.PRIMARY_DOMAIN` is still `links.example.com`, or it is not in `routes` | Set your own domain in `wrangler.jsonc`, in both places. |
@@ -1167,7 +1171,7 @@ The Free plan allows 500 MB for a database. If the database is larger, lower `RA
 
 ### The daily job
 
-The daily job runs at 06:17 UTC. It rolls up the clicks of past days into daily totals and clears their unique-visitor hashes. It deletes raw clicks after `RAW_CLICK_RETENTION_DAYS`, deletes old salts, runs the storage guard, and deletes expired sign-in data. It logs nothing. It stores the result of its last run in the database. The admin shows a warning on the links screen when the last good run is more than 36 hours ago, when a domain is more than one day behind, or when a step did not end with `ok`.
+The daily job runs at 06:17 UTC. It rolls up the clicks of past days into daily totals and clears their unique-visitor hashes, and it makes the [click-threshold events](#events) of those days. It deletes raw clicks after `RAW_CLICK_RETENTION_DAYS`, deletes old salts, and runs the storage guard. It sends the [webhook events](#webhooks) that are due, and ends events whose first attempt is more than 3 days old. It deletes expired sign-in data, and webhook events 7 days after they ended. It logs nothing. It stores the result of its last run in the database. The admin shows a warning on the links screen when the last good run is more than 36 hours ago, when a domain is more than one day behind, when a step did not end with `ok`, or when one of the three webhook numbers below is more than 0.
 
 To read the result yourself:
 
@@ -1183,13 +1187,17 @@ The value has these fields. Times are milliseconds since 1970-01-01 UTC.
 | `ended_at` | The end of the last run. |
 | `last_ok_at` | The end of the last run in which every step had the code `ok`. |
 | `lag_days` | How many days the domain that is the most behind waits for its rollup. `0` means that every day before today is rolled up. |
-| `steps` | One code for each step: `salts`, `rollup`, `prune`, `storage`, `housekeeping`. |
+| `steps` | One code for each step: `salts`, `rollup`, `prune`, `storage`, `webhooks`, `housekeeping`. |
+| `webhooks_due` | Webhook events that were still due to be sent at the end of the run. |
+| `webhooks_failed` | Webhook events that failed for good in the run: their first attempt was more than 3 days old, or their sixth attempt failed. |
+| `thresholds_capped` | Days of a domain that reached the limit of 100 click-threshold events in the run. |
 
 | Code | Meaning | Fix |
 |---|---|---|
 | `ok` | The step finished. | None. |
-| `budget` | The step stopped at the write budget. The rest waits for the next day. In the rollup, a domain with a day that does not fit waits, and the other domains go on. | None, if `lag_days` goes down in the next days. If it grows, see [A day that does not fit in the budget](#a-day-that-does-not-fit-in-the-budget). |
+| `budget` | The step stopped at the write budget. The rest waits for the next day. In the rollup, a domain with a day that does not fit waits, and the other domains go on. In `webhooks`, each send counts 5 rows. | None, if `lag_days` goes down in the next days. If it grows, see [A day that does not fit in the budget](#a-day-that-does-not-fit-in-the-budget). |
 | `calls` | The step stopped at the limit of 40 D1 calls for each run. The rest waits for the next day. | None. This happens after a long pause, or with many domains. |
+| `late` | Only in `webhooks`: more events were due than the job sends in one run (40, or 200 with `D1_WRITE_BUDGET=0`). `webhooks_due` has the number that waits. Events of a domain are also sent after the next change on that domain. | None, if `webhooks_due` goes down in the next days. If it stays high on the Free plan, see [Workers Paid plan](#workers-paid-plan). |
 | `d1_error` | D1 refused a query. The other steps still ran. Pruning and the storage guard never delete raw clicks that are not in the daily totals. | Wait for the next run. If the code stays for several days, check the [Cloudflare status page](https://www.cloudflarestatus.com/) and open an issue. |
 
 #### A day that does not fit in the budget

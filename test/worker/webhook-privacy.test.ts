@@ -1,10 +1,18 @@
-import { env } from "cloudflare:test";
+import {
+  createExecutionContext,
+  createScheduledController,
+  env,
+  waitOnExecutionContext,
+} from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { dayOf, dayStart } from "../../shared/day";
 import { findDomainById } from "../../src/db/domains";
 import type { DomainRow } from "../../src/db/types";
+import type { AppEnv } from "../../src/env";
+import worker from "../../src/index";
 import { WORKERS_CLIENT_IP, webhookRuntime } from "../../src/webhooks/deliver";
 import { FORBIDDEN_VALUES, PRIVATE_NOTE, VISITOR_COUNTRY, visitor } from "../fixtures/visitors";
-import { resetDb } from "./helpers/db";
+import { resetDb, setLinkTotals } from "./helpers/db";
 import { seedChannels } from "./helpers/groups";
 import { PRIMARY, setupOwner } from "./helpers/request";
 import { apiToken, callAndWait, makeWebhook, receiver } from "./helpers/webhooks";
@@ -13,8 +21,9 @@ import { apiToken, callAndWait, makeWebhook, receiver } from "./helpers/webhooks
  * Privacy of webhooks (docs/plan-phase-3.md, Task 9, AGENTS.md): the requests that change
  * links carry every header that can hold an address, user agents, referrers, cookies, a
  * country, and a private note, with known values (test/fixtures/visitors.ts). Clicks with
- * the same values are recorded too. Then every outbox row (every column) and every webhook
- * request (URL, every header, body) is read: none of these values is there.
+ * the same values are recorded too, and the daily job of the next day rolls them up, makes a
+ * click-threshold event, and sends it (Task 10). Then every outbox row (every column) and
+ * every webhook request (URL, every header, body) is read: none of these values is there.
  */
 
 let a: DomainRow;
@@ -190,9 +199,18 @@ describe("webhook privacy", () => {
     );
     expect(yourls.status).toBe(200);
 
-    // Clicks with the same values, and a test event.
-    for (let k = 0; k < 6; k++) {
-      const res = await send(`${PRIMARY}/privacy`, i++, { cf: { country: VISITOR_COUNTRY } });
+    // Clicks with the same values, and a test event. One more click on "bulkp" passes 100.
+    const bulkp = (await env.DB.prepare("SELECT id FROM links WHERE slug = 'bulkp'").first<number>(
+      "id",
+    )) as number;
+    await env.DB.prepare("UPDATE links SET imported_click_offset = 99 WHERE id = ?")
+      .bind(bulkp)
+      .run();
+    await env.DB.batch([setLinkTotals(a.id, bulkp, {})]);
+    for (let k = 0; k < 12; k++) {
+      const res = await send(`${PRIMARY}/${k % 2 ? "bulkp" : "privacy"}`, i++, {
+        cf: { country: VISITOR_COUNTRY },
+      });
       expect(res.status).toBe(301);
     }
     const hooks = (await (await send(`${adminBase}/webhooks`, i++, { admin: true })).json()) as {
@@ -210,10 +228,27 @@ describe("webhook privacy", () => {
         .status,
     ).toBe(204);
 
-    // Every event type of the requests above was sent.
+    // The daily job of the next day rolls up the clicks and sends the click threshold.
+    const ctx = createExecutionContext();
+    await worker.scheduled(
+      createScheduledController({
+        scheduledTime: dayStart(dayOf(Date.now()) + 1) + (6 * 60 + 17) * 60_000,
+      }),
+      env as AppEnv,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+
+    // Every event type of the requests above and of the job was sent.
     const types = new Set(fake.sent.map((s) => (JSON.parse(s.body) as { type: string }).type));
     expect([...types].sort()).toEqual(
-      ["links.created", "links.deleted", "links.updated", "webhook.test"].sort(),
+      [
+        "link.click_threshold",
+        "links.created",
+        "links.deleted",
+        "links.updated",
+        "webhook.test",
+      ].sort(),
     );
     expect(fake.sent.length).toBeGreaterThan(8);
 

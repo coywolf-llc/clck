@@ -710,6 +710,8 @@ const JOB_LATE_MS = 36 * 60 * 60 * 1000;
  * - the last good run is more than 36 hours ago,
  * - a domain is more than one day behind (`lag_days` > 1),
  * - a step of the last run has a code that is not `ok`,
+ * - webhook events were still due after the last run, failed for good in it, or a day of a
+ *   domain reached the limit of click-threshold events (Phase 3, Task 10),
  * - the job never ran, but there are clicks of a day before yesterday, which the job
  *   should have rolled up. (A new install with no clicks gets no warning.)
  */
@@ -746,6 +748,22 @@ export function jobProblems(
     const when = status.ended_at ? ` (${dateTime(status.ended_at)})` : "";
     const list = failed.map(([step, code]) => `${step}: ${code}`).join(", ");
     out.push(`In its last run${when}, these steps did not end with ok: ${list}.`);
+  }
+  const events = (n: number) => `${formatNumber(n)} webhook ${n === 1 ? "event" : "events"}`;
+  if (status.webhooks_due) {
+    out.push(`After its last run, ${events(status.webhooks_due)} still waited to be sent.`);
+  }
+  if (status.webhooks_failed) {
+    const n = status.webhooks_failed;
+    out.push(
+      `In its last run, ${events(n)} failed for good. ${n === 1 ? "It is" : "They are"} not sent again.`,
+    );
+  }
+  if (status.thresholds_capped) {
+    const n = status.thresholds_capped;
+    out.push(
+      `In its last run, ${formatNumber(n)} ${n === 1 ? "day" : "days"} of a domain reached the limit of 100 click-threshold events. No more events were made for ${n === 1 ? "that day" : "those days"}.`,
+    );
   }
   return out;
 }

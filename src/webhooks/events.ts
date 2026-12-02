@@ -1,5 +1,10 @@
 import { formatDay } from "../../shared/day";
-import { type DeliveryEvent, EVENT_LINKS_MAX, EVENT_TEXT_MAX } from "../../shared/webhook-events";
+import {
+  CLICK_THRESHOLDS,
+  type DeliveryEvent,
+  EVENT_LINKS_MAX,
+  EVENT_TEXT_MAX,
+} from "../../shared/webhook-events";
 import { stmt } from "../db/query";
 import type { LinkRow } from "../db/types";
 import { hasEventSql } from "../db/webhooks";
@@ -243,6 +248,80 @@ export function testEventStatement(
     webhookId,
     eventId,
     now,
+  );
+}
+
+/**
+ * The delivery ID of a click threshold: a negative number made from the link ID and the
+ * place of the threshold in `CLICK_THRESHOLDS`, so it is never equal to a random event ID, and
+ * the same link and threshold always get the same ID. In SQL, for the columns `link` and `n`.
+ */
+const thresholdIdSql = (link: string, n: string) => `-(${link} * 8 + ${n})`;
+
+/** The delivery ID of a click threshold, as `thresholdIdSql()` makes it. */
+export function thresholdDeliveryId(linkId: number, thresholdIndex: number): number {
+  return -(linkId * 8 + thresholdIndex);
+}
+
+/**
+ * The `link.click_threshold` events of one domain-day of the rollup (docs/plan-phase-3.md,
+ * section 3, "Delivery", step 10, Q81, R46). It runs in the rollup batch of the domain-day,
+ * after the `daily_link_stats` and `link_totals` statements and with their `guard` (SQL with
+ * `?1` the domain and `?2` the day), so it runs only when the day is rolled up now.
+ *
+ * - The links of the day come from one range of the day's raw clicks. The clicks of the day
+ *   come from the `daily_link_stats` row that the same batch wrote, so they are the number that
+ *   went into `link_totals.sort_clicks`: without bots, and never a raw click read again.
+ * - A link passed a threshold when `sort_clicks - clicks of the day < threshold <= sort_clicks`.
+ *   `sort_clicks` has the YOURLS offset and the imported clicks, as the links list does. An
+ *   import does not go through the rollup, so it makes no event. A deleted link gets none.
+ * - One row for each link, threshold, and webhook of the domain that is on and has the event,
+ *   at most `limit` rows (the highest thresholds first). The subject has numbers only:
+ *   `{ link_id, threshold, clicks, day }`.
+ * - The delivery ID comes from the link and the threshold, so a link that passes a threshold
+ *   again (after its imported clicks were removed) makes no second row while the first exists.
+ */
+export function clickThresholdStatement(
+  db: D1Database,
+  domainId: number,
+  day: number,
+  now: number,
+  guard: string,
+  limit: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `${INSERT}
+     SELECT w.domain_id, w.id, ${thresholdIdSql("x.link_id", "x.n")}, 'link.click_threshold',
+       json_object('link_id', x.link_id, 'threshold', x.threshold, 'clicks', x.clicks,
+                   'day', CAST(?2 AS INTEGER)),
+       'pending', 0, ?3, ?3
+     FROM (
+       SELECT d.link_id, t.key AS n, t.value AS threshold, lt.sort_clicks AS clicks
+       FROM (SELECT DISTINCT c.link_id FROM clicks c
+             WHERE c.domain_id = ?1 AND c.day = ?2 AND ${guard}) d
+       CROSS JOIN daily_link_stats s
+       CROSS JOIN link_totals lt
+       CROSS JOIN links l
+       CROSS JOIN json_each(?4) t
+       WHERE s.domain_id = ?1 AND s.link_id = d.link_id AND s.day = ?2
+         AND lt.domain_id = ?1 AND lt.link_id = d.link_id
+         AND l.domain_id = ?1 AND l.id = d.link_id AND l.deleted_at IS NULL
+         AND lt.sort_clicks - s.clicks < t.value AND t.value <= lt.sort_clicks
+     ) x
+     CROSS JOIN webhooks w
+     WHERE w.domain_id = ?1 AND w.active = 1 AND ${hasEventSql("w", "'link.click_threshold'")}
+       AND NOT EXISTS (SELECT 1 FROM webhook_deliveries e
+                       WHERE e.domain_id = ?1 AND e.webhook_id = w.id
+                         AND e.id = ${thresholdIdSql("x.link_id", "x.n")})
+     ORDER BY x.threshold DESC, x.link_id, w.id
+     LIMIT CAST(?5 AS INTEGER)
+     ON CONFLICT DO NOTHING`,
+    domainId,
+    day,
+    now,
+    JSON.stringify(CLICK_THRESHOLDS),
+    Math.max(0, Math.trunc(limit)),
   );
 }
 
