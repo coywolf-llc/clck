@@ -99,7 +99,8 @@ Setup does these steps. Each step is safe to run again. It skips what is done.
 5. Sets the secrets `SESSION_SECRET`, `ENCRYPTION_KEY`, and `SETUP_TOKEN` to random values. A secret that exists stays as it is. If setup cannot read the secret names, it stops and changes no secret. It shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time. Save `ENCRYPTION_KEY` in a password manager. If you lose it, every authenticator app and every password stop working.
 6. Asks for the admin token, for the Cloudflare screen. You can skip it. It never stores the setup token, or a token with a permission that is not in the [admin token table](#the-admin-token-stored-in-the-worker-as-cf_api_token).
 7. Offers the sign-in rate-limiting rule. See [Limit sign-in requests](#limit-sign-in-requests-optional).
-8. Runs `npm run deploy` and checks `https://<primary-domain>/_health`. The certificate can take a few minutes.
+8. Asks which Workers plan the account has, `free` or `paid`, and sets the daily limits in `wrangler.jsonc` (see [Plan limits](#plan-limits)). Press Enter to keep the limits as they are. A new install keeps the Free plan limits. Setup prints the commands that change them later.
+9. Runs `npm run deploy` and checks `https://<primary-domain>/_health`. The certificate can take a few minutes.
 
 If `wrangler.jsonc` already has your own `PRIMARY_DOMAIN` and you choose another domain, setup asks you to type `PRIMARY_DOMAIN` first (or to add `--confirm PRIMARY_DOMAIN`). Every passkey stops working after that change.
 
@@ -111,6 +112,7 @@ Options for a run without questions:
 |---|---|
 | `--domain <host>` | The primary domain |
 | `--account <id>` | The account, when the token sees several. `CLOUDFLARE_ACCOUNT_ID` also works. |
+| `--plan free` or `--plan paid` | The Workers plan of the account. It sets the daily limits without the question. Without it, `--yes` keeps the limits as they are. |
 | `--yes` | Answers yes to the yes-or-no questions, also to deleting DNS records. It never confirms a change that needs a typed name. |
 | `--rotate` | Sets new values for secrets that exist. A new `ENCRYPTION_KEY`, `SESSION_SECRET`, or `CF_API_TOKEN` also needs its name typed, or `--confirm <NAME>` for each one. |
 | `--confirm <NAME>` | Confirms one change that needs a typed name. You can give it more than once. |
@@ -166,7 +168,9 @@ These limits have defaults that fit the Workers Free plan. Change them only when
 | `vars.MAX_CLICKS_PER_DAY` | `7500` | Clicks recorded in one UTC day. After it, redirects still work, but clicks are not recorded until 00:00 UTC. `0` means no limit (Workers Paid plan). |
 | `vars.STORAGE_GUARD_MB` | `400` | Database size in MB. Above it, the daily job shows a warning in the admin and deletes the oldest raw clicks that are already in the daily totals, never the last 7 days. If that is not enough, it deletes the oldest breakdown rows (referrer, country, device, browser, OS). Link and domain totals are never deleted. `0` turns it off. The Free plan allows 500 MB. |
 
-Each value is a whole number. Any other value means the default.
+Each value is a whole number. Any other value means the default. `npm run deploy` warns about a value that is not valid. A var that is missing from `wrangler.jsonc` also has its default.
+
+On the Workers Paid plan, turn these limits off. See [Workers Paid plan](#workers-paid-plan).
 
 Do not change `observability.enabled`. It is `false` so that Cloudflare does not keep request logs. Request logs can contain IP addresses.
 
@@ -658,7 +662,7 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
 
 The admin and the command line use the same import runs. An import that you started in the admin goes on with the command line when you use the same file and the same choices, and the other way around.
 
-On the Workers Paid plan, with `D1_WRITE_BUDGET` set to `0`, the import has no daily limit.
+On the Workers Paid plan, with `D1_WRITE_BUDGET` set to `0`, the import has no daily limit (see [Workers Paid plan](#workers-paid-plan)).
 
 To try an import on your computer first, use the local database of `npm run dev` (see [Run it on your computer](#run-it-on-your-computer)). Add the domain there, or use `localhost`. Stop `npm run dev`. Then run the command with `--local`, and start `npm run dev` again when it is done:
 
@@ -678,6 +682,8 @@ npm run deploy
 ```
 
 `npm run deploy` applies new migrations before it deploys.
+
+An update keeps your settings. A var that your `wrangler.jsonc` does not have yet uses its default. The defaults of `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` fit the Workers Free plan. On the Workers Paid plan, set them as in [Workers Paid plan](#workers-paid-plan).
 
 If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically.
 
@@ -735,8 +741,8 @@ Do not commit backup files. They contain your link data.
 
 - The app never stores or logs IP addresses.
 - Country comes from Cloudflare's request data. The app does not read the IP address to get it.
-- For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt, with a key from `ENCRYPTION_KEY`. It does this in memory. It stores only the first 8 bytes of the hash. The salt changes each day and the old salt is deleted. To turn this off, set `vars.UNIQUE_VISITORS` to `off`. Then the app does not read the IP address at all.
-- The app keeps the referrer for reports, up to 1,024 characters.
+- For unique-visitor counts, the app makes a hash of the IP address, user agent, link, and a random salt, with a key from `ENCRYPTION_KEY`. It does this in memory. It stores only the first 8 bytes of the hash. The salt changes each day and the old salt is deleted. The daily job deletes the hashes of a day when it adds the day to the daily totals. To turn this off, set `vars.UNIQUE_VISITORS` to `off`. Then the app does not read the IP address at all.
+- The app keeps the referrer for reports, up to 1,024 characters, in the raw clicks. The daily totals keep the referrer host only: the 20 hosts with the most clicks for each link and day, and `(other)` for the rest. A YOURLS import keeps the referrer host only.
 - The app does not count your own clicks while you are signed in to the admin. This works on the primary domain only. The sign-in cookie belongs to the primary domain, so the browser does not send it to your other domains. Your clicks on short links of other domains are counted.
 - Keep `observability.enabled` set to `false`.
 
@@ -760,7 +766,11 @@ The D1 limits are for the whole Cloudflare account, not for one database. When t
 - If other D1 databases in the same account write rows, lower `D1_WRITE_BUDGET` by the rows that they write each day.
 - 7,500 clicks each day fit in every case. When most clicks go to a few links, the daily job writes fewer rows, and about 18,000 clicks each day fit. If you raise `MAX_CLICKS_PER_DAY`, check the daily job (see [Troubleshooting](#the-daily-job)). A domain that falls behind more each day needs a lower limit.
 
-For more traffic, use the Workers Paid plan. See [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/). On the Paid plan, set `D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY` to `0` (no limit) and `STORAGE_GUARD_MB` to `8000`:
+### Workers Paid plan
+
+For a domain with real traffic, we recommend the Workers Paid plan. On the Free plan, the app records about 7,500 clicks each day, a large import takes several days, and every D1 database in the account shares the daily limits. The Paid plan has no daily D1 limits. It includes 25 billion rows read and 50 million rows written each month, and bills more use. A database can have 10 GB. See [Cloudflare Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/).
+
+On the Paid plan, turn off the daily limits of the app: set `D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY` to `0` (no limit) and `STORAGE_GUARD_MB` to `8000`. Run these commands in the folder of your install. `npm run deploy` needs the setup token in your shell (see [Run setup](#run-setup)) or `npx wrangler login`:
 
 ```sh
 npm run cf -- vars set D1_WRITE_BUDGET 0 --no-deploy
@@ -768,6 +778,28 @@ npm run cf -- vars set MAX_CLICKS_PER_DAY 0 --no-deploy
 npm run cf -- vars set STORAGE_GUARD_MB 8000 --no-deploy
 npm run deploy
 ```
+
+`npm run setup -- --plan paid` does the same, and runs the other setup steps again (each step skips what is done). Commit `wrangler.jsonc` to keep the change.
+
+With these values:
+
+- Every click is recorded.
+- The daily job has no write budget. It still makes at most 40 D1 calls in a run, so one run rolls up at most 150 domain-days. A longer backlog takes more runs.
+- An import has no daily limit. **Rows to write each day** in the admin, or `--max-rows` on the command line, still sets one.
+- The storage guard acts at 8,000 MB, under the 10 GB of a database.
+- The app still counts its rows in the database, so a change back to the Free plan sees the rows of the day.
+- A click can cost up to 11 rows written (see the table above). 50 million rows each month are about 150,000 clicks each day in the worst case, and more when clicks go to a few links.
+
+Before the account moves back to the Free plan, set the Free plan values first:
+
+```sh
+npm run cf -- vars set D1_WRITE_BUDGET 90000 --no-deploy
+npm run cf -- vars set MAX_CLICKS_PER_DAY 7500 --no-deploy
+npm run cf -- vars set STORAGE_GUARD_MB 400 --no-deploy
+npm run deploy
+```
+
+The Free plan allows 500 MB for a database. If the database is larger, lower `RAW_CLICK_RETENTION_DAYS` first, and wait until the daily job has deleted enough raw clicks.
 
 ## Troubleshooting
 

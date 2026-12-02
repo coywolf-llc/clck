@@ -4,7 +4,8 @@
 // set). The token stays in your shell: setup never stores it, prints it, or writes it to
 // a file. Every step is safe to run again. Setup asks before each change to your account
 // that can break something (DNS records, secrets that exist). Flags for a run without
-// questions: --domain <host> --account <id> --yes. Others: --rotate, --skip-deploy.
+// questions: --domain <host> --account <id> --plan free|paid --yes. Others: --rotate,
+// --skip-deploy.
 // `--yes` never confirms a change of PRIMARY_DOMAIN or a new ENCRYPTION_KEY,
 // SESSION_SECRET, or CF_API_TOKEN. Those need the name typed, or --confirm <NAME>.
 //
@@ -338,7 +339,88 @@ export async function stepRateLimit(ctx) {
   }
 }
 
-/** Step 8: deploy, check /_health, and say what to do next. */
+/**
+ * The daily limits for each Workers plan (docs/setup.md, "Plan limits"). On the Free plan,
+ * the D1 limits are for the whole account, and at a limit every redirect fails, so the app
+ * stops its own writes before that. On the Paid plan, `0` means no limit.
+ */
+export const PLAN_VARS = {
+  free: { D1_WRITE_BUDGET: "90000", MAX_CLICKS_PER_DAY: "7500", STORAGE_GUARD_MB: "400" },
+  paid: { D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0", STORAGE_GUARD_MB: "8000" },
+};
+
+const PLAN_NAMES = { free: "Workers Free plan", paid: "Workers Paid plan" };
+
+/**
+ * `free` or `paid` when the three limit vars have the values of that plan, else `custom`.
+ * A missing var has its Free plan default, as in src/config.ts.
+ */
+export function planOf(vars = {}) {
+  for (const [plan, values] of Object.entries(PLAN_VARS)) {
+    const same = Object.entries(values).every(
+      ([name, value]) => String(vars?.[name] ?? PLAN_VARS.free[name]).trim() === value,
+    );
+    if (same) return plan;
+  }
+  return "custom";
+}
+
+/** The commands that set the limits of `plan`. */
+export function planCommands(plan) {
+  return [
+    ...Object.entries(PLAN_VARS[plan]).map(
+      ([name, value]) => `npm run cf -- vars set ${name} ${value} --no-deploy`,
+    ),
+    "npm run deploy",
+  ];
+}
+
+/**
+ * Step 8: the Workers plan of the account sets the three limit vars. `--plan free|paid`
+ * answers without the question. Without an answer (or with `--yes` alone), the vars stay
+ * as they are. So a new install keeps the Free plan limits: the safe choice, because
+ * without them a busy day on the Free plan stops every redirect.
+ */
+export async function stepPlan(ctx) {
+  const { io } = ctx;
+  const current = planOf(config(ctx).vars);
+  let plan = ctx.flags.plan ?? null;
+  io.print("");
+  io.print("CLCK keeps its D1 writes inside the daily limits of the Workers Free plan.");
+  io.print("On the Workers Paid plan, it needs no daily limit.");
+  if (!plan && io.interactive && !ctx.flags.yes) {
+    const keep = current === "custom" ? "keep the values" : current;
+    const answer = await io.ask(
+      `Which Workers plan does this account have? Type free or paid [${keep}]:`,
+    );
+    const a = (answer ?? "").trim().toLowerCase();
+    if (Object.hasOwn(PLAN_VARS, a)) plan = a;
+    else if (a) io.print("That is not free or paid. The limits do not change.");
+  }
+  if (plan && plan !== current) {
+    edit(ctx, (t) =>
+      Object.entries(PLAN_VARS[plan]).reduce((next, [name, value]) => setVar(next, name, value), t),
+    );
+  }
+  const now = plan ?? current;
+  const values = Object.keys(PLAN_VARS.free)
+    .map((name) => `${name}=${config(ctx).vars?.[name] ?? PLAN_VARS.free[name]}`)
+    .join(", ");
+  io.print(
+    now === "custom"
+      ? `The limits stay as they are: ${values}. See "Plan limits" in docs/setup.md.`
+      : `Limits for the ${PLAN_NAMES[now]}: ${values}.`,
+  );
+  if (now !== "paid") {
+    io.print("If the account is on the Workers Paid plan, turn the daily limits off with:");
+    for (const line of planCommands("paid")) io.print(`  ${line}`);
+  } else {
+    io.print("If the account moves to the Workers Free plan, set the limits first with:");
+    for (const line of planCommands("free")) io.print(`  ${line}`);
+  }
+}
+
+/** Step 9: deploy, check /_health, and say what to do next. */
 export async function stepDeploy(ctx) {
   const { io } = ctx;
   const notDeployed = (text) => {
@@ -393,12 +475,22 @@ export const STEPS = [
   stepSecrets,
   stepAdminToken,
   stepRateLimit,
+  stepPlan,
   stepDeploy,
 ];
 
 export async function setup(argv, deps) {
   const { flags } = parseArgs(argv);
   const { io } = deps;
+  if ("plan" in flags) {
+    flags.plan = String(flags.plan ?? "")
+      .trim()
+      .toLowerCase();
+    if (!Object.hasOwn(PLAN_VARS, flags.plan)) {
+      io.warn("--plan is free or paid. For example: npm run setup -- --plan paid");
+      return 1;
+    }
+  }
   const token = (deps.env.CLOUDFLARE_API_TOKEN ?? "").trim();
   if (!token) {
     io.warn("Set CLOUDFLARE_API_TOKEN to a setup token first. It needs these permissions:");

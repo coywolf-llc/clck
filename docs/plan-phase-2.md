@@ -4,6 +4,8 @@ This file is the output of "Task 1: Plan" in `docs/prompts/build.md`, done for P
 
 Status: approved on 2026-12-01. Every recommendation in section 6 was approved as written, except Q70: the owner chose B (the rollup clears the uniques hash). The plan below already uses B. After Task 8, the owner changed Q52: the sort by clicks uses an index (migration `0004`). The plan below uses it.
 
+Phase 2 is built. See "Phase 2 report" at the end of this file.
+
 How to read this file:
 
 - Sections 1 to 5 are the plan. Section 6 has the risks, the facts that were checked, and the open questions.
@@ -1054,3 +1056,80 @@ What can use up the limit: more than 300 `stats` or `db-stats` calls each day at
 - That the 20-hosts rule (a window function in `INSERT … SELECT`) is fast enough in D1 at 8,000 clicks for a day. Task 4 measures it locally.
 - That a module Web Worker built by Vite 8 is a same-origin file under `/admin/assets/` and not a `blob:` URL. Task 12 checks the build.
 - That `write_usage` is close to the real rows written of the account. It does not count the admin, the APIs, or other databases. The reserve of 5,000 and the 10,000 rows under the limit are for these.
+
+## Phase 2 report
+
+Written at the end of Task 14, on 2026-12-01. Branch `phase-2`, 14 task commits plus fix commits, on top of `8c1794d` (the approved plan).
+
+What was built:
+
+- Click recording on the redirect path (Tasks 2 and 3). The response still needs only the Phase 1 lookup. The click is written in `ctx.waitUntil()`, with the click limit and the write budget inside the insert. Bot filter (`isbot`, prefetch, no user agent), device, browser, and OS from fixed lists, the referrer cut to 1,024 characters, and the uniques hash (HMAC with a daily key from `ENCRYPTION_KEY`, 8 bytes). Only `src/clicks/input.ts` reads `CF-Connecting-IP`, and only when `UNIQUE_VISITORS` is `on`.
+- The daily job (Task 4): status, salts, the rollup into `daily_link_stats`, `daily_dim_stats`, `daily_domain_stats`, and `link_totals` (top 20 referrer hosts, hash clear in the same transaction), pruning, the storage guard, housekeeping, and `cron_status` with fixed codes. At most 40 D1 calls. Every part checks the write budget first.
+- Reports (Tasks 5, 7, 8): one service for the admin, the REST API (`/links/{id}/stats`, `/stats`), the CSV files, and the YOURLS actions. Totals cards, all-time clicks and a 14-day sparkline in the links list, the sort by "Clicks, all time" on an index (migration `0004`), link analytics with 24 hours by hour, ranges, the previous period, bots, five breakdowns, the destination history, and CSV with a formula guard.
+- The YOURLS actions `url-stats`, `stats`, and `db-stats` (Task 6).
+- Roles for each domain and invites (Tasks 9 and 10): `user_domains`, invite links with the token after `#`, accept with a passkey and 10 recovery codes, the Users screen, and the Members column.
+- The YOURLS importer (Tasks 11 to 13): a streaming `mysqldump` reader that skips the IP columns, the dry run with its report and CSV, links and daily click totals in the `imported` columns, resume, `clear`, and "Remove imported clicks". In the admin (parsed in a module Web Worker, the file is never uploaded) and on the command line (`npm run import:yourls`, D1 `query` API with the setup token, `--local` for a test).
+- Collapsible sidebar at phone width (Task 7).
+- Task 14: `npm run setup` asks for the Workers plan and sets the three limit vars. `npm run deploy` warns about a limit var that is not valid. The singular form for a count of one on the import screen. A fixed clock in the reports and budget tests. A test of the daily job with the Paid plan values. `AGENTS.md`, `docs/spec.md`, `docs/setup.md`, `README.md`, and the deploy skill match the built app.
+
+Not built in Phase 2:
+
+- The read-only MySQL connection of the YOURLS importer (Q43). The dump file is the one input.
+- The parts of the mockups that belong to later phases (see "Mockups and the spec"): Fathom, channel links, QR codes, the command palette, "Quick shorten", the broken-destinations filter, and "Restore" in the destination history (Q53).
+
+Test results:
+
+- 726 tests in 43 files (Phase 1 ended with 334). `npm run typecheck` and `npm run lint` pass.
+- The whole suite ran 3 times in a row at the end of Task 14: 726 passed each time. No test was flaky in these runs.
+- Three flaky tests were found and fixed during the build: a ciphertext test (`48b82ae`, about 1 run in 64), the rollup status test (`2ad112c`, the job read the clock twice), and the reports and budget tests, which computed "today" from the real clock when the file loaded and could fail at 00:00 UTC (`c0bc491`, now a fixed clock).
+- The Workers Paid plan values are tested end to end: clicks with `D1_WRITE_BUDGET=0` and `MAX_CLICKS_PER_DAY=0` (`test/worker/clicks.test.ts`), the daily job with 40,000 clicks on two days, today's usage already past the Free budget, and `STORAGE_GUARD_MB=8000` (`test/worker/cron.test.ts`), and the import with no budget in the admin (`test/worker/import-api.test.ts`) and on the command line (`test/node/import-cli.test.ts`).
+
+Manual check in `npm run dev` with `localhost` and `two.localhost` (Task 14). A test owner and a session were made in the local D1 only, with a cookie signed by the local `SESSION_SECRET`. The browser pane signed in with a test recovery code in the local D1. The local database was copied before the check and put back after it, and the dev server was stopped.
+
+| Checked | Result |
+|---|---|
+| Redirects on both domains, `301` with `Cache-Control: private, max-age=90`, no `Referrer-Policy`, `HEAD` | OK |
+| Clicks: 3 people (two referrers, a phone), 1 bot (`curl`), 1 own click on the primary domain, 1 `HEAD` | 3 clicks, 1 bot, 2 estimated uniques. The own click and `HEAD` were not recorded. No IP value in the click rows. |
+| Reports: link analytics, 24 hours, include bots, dashboard totals, links list with all-time clicks and 14 days, sort by clicks | OK on both domains |
+| CSV: the daily series, five breakdowns, and the domain series | OK: `text/csv; charset=utf-8`, `attachment`, `no-store`, `nosniff`, CRLF |
+| The daily job (`/__scheduled`) after the clicks were moved to yesterday | All steps `ok`, lag 0, hashes cleared, the same numbers in every report before and after the rollup. A second run changed nothing. |
+| YOURLS `shorturl`, `expand`, and `url-stats`, `stats`, `db-stats` in `json`, `xml`, and `simple` | OK. No `ip` key. `links:write` only gets `403` on `db-stats`, `stats:read` works, a `localhost` token gets `403` on `two.localhost`. |
+| Invite from start to end (over HTTP, the passkey from the software authenticator of the tests) | No-domain invite `400`, owner's address `409`, link one time, accept with 10 codes and a session, second use `404`, viewer sees one domain, `404` on the other, `403` on writes, editor after a role change in the same session, remove with the typed email ends the session, owner row `409`. The accept screen in the browser: token removed from the address bar, "This invite link does not work" for a bad token. |
+| Import of `test/fixtures/yourls/basic.sql` with `--local` into `two.localhost`, and in the admin (browser, module worker) into `localhost` | The same dry run, and the same rows in `links`, `daily_link_stats`, `daily_dim_stats`, `daily_domain_stats`, and `link_totals` on both domains. A second CLI run created no link. The reserved YOURLS keyword rule (Q54) refused slug `5`. |
+| Keyboard only: skip link, sidebar, Menu button (Enter opens, Escape closes and returns focus), link analytics, Users, invite form with its error summary, accept screen, Import | Every control reachable in order, with a visible 3 px focus ring. No positive `tabindex`, no unlabeled field, no unnamed button. |
+| Contrast (computed from the rendered colors): Links, link analytics (chart and table), Users, accept screen, Import with the dry-run report, Domains and API, and the owner warnings | No text under 4.5:1 (3:1 for large text). Chart bars and sparklines at least 3:1 (breakdown bars 3.5:1 on the track, 4.0:1 on the card). The admin has a light theme only. |
+| 375 px: the same screens and the sidebar | No page gets wider than the screen. Wide tables scroll inside their own box. |
+
+Not checked by hand: making a passkey in a browser (the pane cannot, so the accept step used the software authenticator over HTTP), Safari, a screen reader, the remote D1 (no remote command was run), and the YOURLS `stats` read cost on a large domain (covered by the budget tests).
+
+`npm run deploy` for an install with Phase 1 in production, read step by step: `check-config.mjs` (now also warns about limit vars that are not valid), `sync-routes.mjs` (no change for Phase 2), `npm run build`, `db:migrate:remote` (migrations `0003` to `0006` apply before `wrangler deploy`), `wrangler deploy`. A `wrangler.jsonc` without the three new vars gets the Free plan defaults from `src/config.ts`. `npm install` adds `isbot`. The Phase 1 file already has the cron trigger.
+
+Decisions made during the build (owner):
+
+1. Q70 = B: the rollup clears `visitor_hash`.
+2. A day stuck behind the write budget shows only the lag warning, with no stronger alert.
+3. Q52 changed after Task 8: the sort by clicks uses an index (migration `0004`), and the default `MAX_CLICKS_PER_DAY` is 7,500.
+4. An invite must give a role on at least one domain.
+5. CLCK works on the Workers Free plan and the Workers Paid plan. The docs recommend the Paid plan for real traffic. On Paid: `D1_WRITE_BUDGET=0`, `MAX_CLICKS_PER_DAY=0`, `STORAGE_GUARD_MB=8000`, with the exact commands in `README.md`, `docs/setup.md`, and the skill.
+6. `npm run setup` asks "Which Workers plan does this account have? Type free or paid" before the deploy, and `--plan free|paid` answers it. An empty answer, or `--yes` alone, keeps the limits as they are, so a new install keeps the Free plan limits. Setup prints the commands for the other plan.
+
+Deviations from the plan:
+
+- The rollup counts the rows that a day really writes when the worst-case estimate does not fit, before it stops at the budget (Task 4). Spec section 13 has it.
+- The CSV guard also covers full-width signs and leading spaces (Task 5).
+- The YOURLS XML root element is `<root>`, as YOURLS 1.9 writes it, not `<result>` (Task 6).
+- The user-agent and referrer rules moved to `shared/`, so live clicks and imports use one copy (Task 11).
+- A renamed slug of an earlier import is matched, so a second import makes no `-2` (Task 12).
+- The CLI checks that the D1 `query` API binds numbers as numbers and rolls back a failed batch before its first write, and removes the token from every text that comes back (Task 13).
+- Task 14 changed `docs/spec.md` in three places that the plan does not name, to match approved answers and owner decision 5: section 1 (the Paid plan), section 8 (at a D1 limit no query runs, Q38), and section 9 (the referrer exceptions, Q40, Q47, Q69).
+- The invite accept step of the manual check used the software authenticator over HTTP, not the browser.
+
+Open questions and findings for Phase 3:
+
+1. **Links made during the update deploy.** `npm run deploy` applies the migrations, then deploys. A link that the Phase 1 Worker makes in those seconds (for example by EmDash or the YOURLS API) gets no `link_totals` row, so it is missing from the sort by "Clicks, all time" until its first click is rolled up. Options: a one-time repair in the daily job, a documented SQL command, or accept it.
+2. **A second invite link in the same tab.** When the accept screen is open and a second invite link is opened in the same tab, only the part after `#` changes, the page does not load again, and the screen keeps the first invite. Low impact. Fix: read the token again on `hashchange`.
+3. **Scrolling tables and the keyboard.** The `.table-wrap` boxes (for example the domains table at phone width) have no `tabindex`. Chrome makes them focusable, Safari does not. The Members column is reached by moving to the Settings button of the row. Consider `tabindex="0"`, `role="region"`, and a label (a Phase 1 pattern).
+4. **Still not verified** (from "Not verified" above): R10 on a real account, production row counts and `size_after`, CPU on Cloudflare's servers, passkey creation in Safari, Node.js 22.12 with `--experimental-strip-types`, and the limits of the D1 `query` API.
+5. **Phase 3 and the write budget.** Webhooks with click thresholds and bulk create write many rows. `AGENTS.md` now says that every such path checks the write budget first.
+6. **Reads have no budget** (R14). If YOURLS `stats` or `db-stats` calls grow, add a read counter like `write_usage`, or keep the domain totals in one row.
+7. **Daily totals grow without a limit** (Q59). Look again when an install comes near the storage warning.

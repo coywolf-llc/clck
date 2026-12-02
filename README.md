@@ -21,7 +21,7 @@ You install it in your own Cloudflare account. Your links and click data stay in
 
 ## Status
 
-CLCK is built in phases. Phase 1 of 5 is done, and Phase 2 is in progress:
+CLCK is built in phases. Phases 1 and 2 of 5 are done. Built:
 
 - Short links on one or more domains, with each domain's root and not-found settings.
 - Passkey sign-in, authenticator-app codes, recovery codes, and a password as a fallback.
@@ -29,18 +29,29 @@ CLCK is built in phases. Phase 1 of 5 is done, and Phase 2 is in progress:
 - The REST API (`/api/v1`) and the YOURLS-compatible `shorturl` and `expand` actions.
 - Setup with one command and a Cloudflare API token (`npm run setup`), and `npm run cf` for secrets, variables, versions, rollback, and custom domains.
 - An optional Cloudflare screen in the admin: domain checks, edge security, WAF and cache rules, the sign-in rate limit, cache purge, and the Worker's status.
-- Click recording without IP addresses, and the daily job that rolls up clicks into daily totals.
+- Click recording without IP addresses, with a bot filter and estimated unique visitors, and the daily job that rolls up clicks into daily totals.
 - Invites and roles for each domain: the owner invites users by link and gives each a role (viewer or editor) on each domain.
 - Click reports: totals for each domain, all-time clicks and a 14-day sparkline for each link, and link analytics with clicks for each day or hour, the previous period, referrers, countries, devices, browsers, operating systems, the destination history, and CSV export. The REST API has `/links/{id}/stats` and `/stats`, and the YOURLS-compatible API has `url-stats`, `stats`, and `db-stats`.
 - YOURLS import in the admin and on the command line (`npm run import:yourls`): the dump is read on your computer (IP addresses never leave it), a dry run with a report, then links and daily click totals inside the daily write budget. It can be resumed, run again, and removed.
 
-Not built yet: UTM templates and channel links, QR codes, Fathom, Safe Browsing, link rules (expiry, password, preview), and link-in-bio pages. See [docs/spec.md](docs/spec.md#16-phases).
+Not built yet: UTM templates and channel links, QR codes, the command palette, webhooks, Fathom, Safe Browsing, link rules (expiry, click limits, password, preview), targeting, link-in-bio pages, the Bitly and CSV importers, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 
-The app runs on the Cloudflare Workers Free plan. It uses one Worker, one D1 database, and one Cron Trigger.
+The app runs on the Cloudflare Workers Free plan and on the Workers Paid plan. It uses one Worker, one D1 database, and one Cron Trigger.
 
-The Free plan has daily limits. When a limit is reached, the operations of that type fail until the limit resets at 00:00 UTC. Redirects continue to work when the click-write limit is reached, but those clicks are not recorded. For high traffic, use the Workers Paid plan. See [docs/setup.md](docs/setup.md#plan-limits).
+The Free plan has daily limits. The D1 limits are for the whole account: when the account reaches one, no D1 query runs until 00:00 UTC, so redirects stop too. The app stops recording clicks before the limit, so redirects go on. The limit is shared by every D1 database in the account. On the Free plan, the app records about 7,500 clicks each day, and a large YOURLS import takes several days.
+
+For a domain with real traffic, we recommend the Workers Paid plan. Then turn off the daily limits of the app:
+
+```sh
+npm run cf -- vars set D1_WRITE_BUDGET 0 --no-deploy
+npm run cf -- vars set MAX_CLICKS_PER_DAY 0 --no-deploy
+npm run cf -- vars set STORAGE_GUARD_MB 8000 --no-deploy
+npm run deploy
+```
+
+`npm run setup` asks for the plan and sets these values. See [Plan limits](docs/setup.md#plan-limits) and [Workers Paid plan](docs/setup.md#workers-paid-plan).
 
 ## Install
 

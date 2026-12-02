@@ -30,10 +30,20 @@ If the user has a Cloudflare API token, or wants to make one, use the tools in t
    read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN
    ```
 
-2. **Install:** ask for the primary domain. Then tell the user to run `npm run setup` in their terminal. It asks before each change that can break something (deleting DNS records, replacing secrets), shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time, and asks for an optional admin token. Do not run it with `--yes` unless the user approved each step in this conversation. Then continue at step 10 of "Install" below.
+2. **Install:** ask for the primary domain, and ask if the account is on the Workers Free plan or the Workers Paid plan. Then tell the user to run `npm run setup` in their terminal. It asks before each change that can break something (deleting DNS records, replacing secrets), shows `ENCRYPTION_KEY` and `SETUP_TOKEN` one time, asks for an optional admin token, and asks for the Workers plan (`free` or `paid`), which sets the daily limits. Do not run it with `--yes` unless the user approved each step in this conversation. Then continue at step 10 of "Install" below.
 3. **Add a domain:** `npm run cf -- domains add <domain>`. It asks before it deletes DNS records. Then step 5 of "Add a domain" below.
 4. **Secrets, variables, versions:** `npm run cf -- secrets set <NAME>`, `npm run cf -- vars set <NAME> <VALUE>`, `npm run cf -- rollback`. Ask the user before each one. Changing `ENCRYPTION_KEY`, `SESSION_SECRET`, `CF_API_TOKEN`, or `PRIMARY_DOMAIN`, and a rollback, need the user to type the name. `--yes` never confirms them. Explain the warning it shows. Never pass `--confirm` for the user.
 5. **Update:** `npm run deploy` with the token in the shell. It keeps attached custom domains in `routes` first.
+6. **Workers plan:** on the Workers Paid plan, the daily limits of the app must be off. Ask the user before you change them, then run:
+
+   ```sh
+   npm run cf -- vars set D1_WRITE_BUDGET 0 --no-deploy
+   npm run cf -- vars set MAX_CLICKS_PER_DAY 0 --no-deploy
+   npm run cf -- vars set STORAGE_GUARD_MB 8000 --no-deploy
+   npm run deploy
+   ```
+
+   Before an account moves back to the Free plan, set `90000`, `7500`, and `400` the same way. See "Workers Paid plan" in `docs/setup.md`.
 
 Without a token, use the steps below.
 
@@ -64,7 +74,9 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
    - `d1_databases[0].database_id`: the value from step 5.
    - `vars.PRIMARY_DOMAIN`: the primary domain.
    - `routes`: one entry `{ "pattern": "<primary domain>", "custom_domain": true }`.
-   - Keep the limits `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, and `STORAGE_GUARD_MB` at their defaults on the Free plan. The D1 limits are for the whole account. If other D1 databases in the account write, tell the user to lower `D1_WRITE_BUDGET` (see "Edit `wrangler.jsonc`" in `docs/setup.md`).
+   - Ask the user if the account is on the Workers Free plan or the Workers Paid plan.
+     - Free plan: keep the limits `D1_WRITE_BUDGET` (`90000`), `MAX_CLICKS_PER_DAY` (`7500`), and `STORAGE_GUARD_MB` (`400`) at their defaults. The D1 limits are for the whole account. If other D1 databases in the account write, tell the user to lower `D1_WRITE_BUDGET` (see "Edit `wrangler.jsonc`" in `docs/setup.md`).
+     - Paid plan: set `D1_WRITE_BUDGET` to `"0"`, `MAX_CLICKS_PER_DAY` to `"0"`, and `STORAGE_GUARD_MB` to `"8000"`. `0` means no limit. Tell the user that the Paid plan is recommended for real traffic.
 7. Set the required secrets. Do not show the values:
 
    ```sh
@@ -89,8 +101,9 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 
 1. Run `git status`. If there are uncommitted changes, ask the user what to do.
 2. Run `git pull`, then `npm install`.
-3. Run `npm run deploy`. It applies new D1 migrations before it deploys.
-4. Run `curl -sI https://<primary domain>/_health`. It must return `200`.
+3. If `wrangler.jsonc` has no `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, or `STORAGE_GUARD_MB`, the Worker uses the Free plan defaults. Ask the user which Workers plan the account has. On the Paid plan, set the values of "With a Cloudflare API token", step 6, after the user approves.
+4. Run `npm run deploy`. It applies new D1 migrations before it deploys.
+5. Run `curl -sI https://<primary domain>/_health`. It must return `200`.
 
 ## Add a domain
 

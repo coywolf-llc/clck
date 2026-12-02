@@ -124,7 +124,7 @@ export function parseArgs(argv) {
     if (a === "--") continue;
     if (a.startsWith("--")) {
       const key = a.slice(2);
-      if (key === "confirm" || key === "account" || key === "domain") {
+      if (key === "confirm" || key === "account" || key === "domain" || key === "plan") {
         flags[key] = argv[i + 1];
         // --confirm can be given more than once (setup can need several names).
         if (key === "confirm") flags.confirmed = [...(flags.confirmed ?? []), argv[i + 1]];

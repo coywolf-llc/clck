@@ -686,6 +686,53 @@ describe("daily job: budget and calls", () => {
     expect(cronRows).toBeGreaterThanOrEqual(written);
     expect(cronRows).toBeLessThanOrEqual(written + 3);
   });
+
+  it("runs with the Workers Paid plan settings: large days and no budget", async () => {
+    // The values of docs/setup.md, "Plan limits", for the Workers Paid plan.
+    const PAID = { D1_WRITE_BUDGET: "0", MAX_CLICKS_PER_DAY: "0", STORAGE_GUARD_MB: "8000" };
+    const domainId = await seedDomain({ hostname: "links.example.com", is_primary: 1 });
+    const links: number[] = [];
+    for (let i = 0; i < 20; i++) links.push(await seedLink(domainId, `l${i}`, "https://e.org/"));
+    // 20,000 clicks yesterday and 20,000 on a day past the retention of 90 days, each with
+    // its own hash. Today's usage already passes the budget of the Free plan.
+    for (const linkId of links) {
+      await addManyClicks(domainId, linkId, T - 91, 1_000);
+      await addManyClicks(domainId, linkId, T - 1, 1_000);
+    }
+    await env.DB.prepare(
+      "INSERT INTO write_usage (day, click_rows, import_rows, cron_rows) VALUES (?, 200000, 0, 0)",
+    )
+      .bind(T)
+      .run();
+
+    // With the defaults of the Free plan, nothing fits today.
+    await runJob(T);
+    expect(await setting(domainId, "rollup_day")).toBeNull();
+    expect((await cronStatus())?.steps.rollup).toBe("budget");
+
+    // With the Paid settings, one run rolls up both days, clears every hash, and prunes the
+    // old day.
+    await runJob(T, PAID);
+    const status = await cronStatus();
+    expect(status?.steps).toEqual(ALL_OK);
+    expect(status?.lag_days).toBe(0);
+    expect(await setting(domainId, "rollup_day")).toBe(String(T - 1));
+    expect(
+      await rows("SELECT day, clicks, uniques, bots FROM daily_domain_stats ORDER BY day"),
+    ).toEqual([
+      { day: T - 91, clicks: 20_000, uniques: 20_000, bots: 0 },
+      { day: T - 1, clicks: 20_000, uniques: 20_000, bots: 0 },
+    ]);
+    expect(await rows("SELECT COUNT(*) AS n FROM clicks WHERE visitor_hash IS NOT NULL")).toEqual([
+      { n: 0 },
+    ]);
+    expect(await rawDays(domainId)).toEqual([T - 1]);
+    // The rows are still counted, so a later change back to the Free plan sees them.
+    expect((await writeUsage(T))?.cron_rows).toBeGreaterThan(40_000);
+    expect(await setting(0, "storage_warning")).toBeNull();
+    expect(await sortClicksErrors()).toEqual([]);
+    expect(await orphanRows()).toEqual([]);
+  });
 });
 
 describe("daily job: pruning and the storage guard", () => {
