@@ -770,7 +770,8 @@ describe("what a Bitly file never gives", () => {
   });
 });
 
-describe("hostile files", () => {
+// 200,000 rows take more than a second here, and can take more than 5 on a slow CI runner.
+describe("hostile files", { timeout: 30_000 }, () => {
   it("stops at a broken quote, and takes a BOM and CRLF", async () => {
     const broken = `${HEAD}\nhttps://brand.example/a,,1/2/2026,"T "x"",https://example.com/a,1,Active\n`;
     expect(await errorOf(dryRun(fromText(broken), settings(), ctx()))).toMatchObject({

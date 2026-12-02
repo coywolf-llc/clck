@@ -141,6 +141,20 @@ export interface Running {
   exited: Promise<number | null>;
 }
 
+/**
+ * Node.js 22.12 to 22.17 write a warning about type stripping to stderr before the script
+ * runs (docs/setup.md, "Connect an AI tool (MCP)", says so). Only these two lines of Node.js
+ * itself are taken out, at the start, so the tests still see every byte that the script writes.
+ * The pattern names every character of the two lines but the process ID, so it never takes out
+ * text that the script wrote, such as the token.
+ */
+const NODE_TYPE_STRIPPING_WARNING =
+  /^\(node:\d+\) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time\n(?:\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\n)?/;
+
+export function withoutNodeWarning(text: string): string {
+  return text.replace(NODE_TYPE_STRIPPING_WARNING, "");
+}
+
 /** Starts the script with this environment only (no variable of the parent). */
 export function start(env: Record<string, string>): Running {
   const child = spawn(process.execPath, scriptArgs(), { env, stdio: "pipe" });
@@ -189,7 +203,7 @@ export function start(env: Record<string, string>): Running {
       });
     },
     stdout: () => Buffer.concat(out),
-    stderr: () => Buffer.concat(err).toString("utf8"),
+    stderr: () => withoutNodeWarning(Buffer.concat(err).toString("utf8")),
     end: () => {
       child.stdin.end();
       return exited;

@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { LEGACY_VERSIONS, MODERN_VERSIONS, SERVED_VERSIONS } from "../../shared/mcp/protocol";
 import { type FakeApi, fakeApi, scriptArgs, tempSetup } from "./mcp-helpers";
 
@@ -9,6 +9,10 @@ import { type FakeApi, fakeApi, scriptArgs, tempSetup } from "./mcp-helpers";
  * the script as a child process, in the modern form and in the legacy form. The script serves
  * only the versions that this file runs.
  */
+
+// Each test starts the script as a process. A slow CI runner can take more than the default
+// 5 seconds for a test (or 10 for a hook).
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 let api: FakeApi;
 let setup: ReturnType<typeof tempSetup>;

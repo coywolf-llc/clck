@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error plain JavaScript module without types
 import { createRestClient, createStateLimiter } from "../../scripts/mcp.mjs";
 import { DESTINATION_MAX } from "../../shared/link-rules";
@@ -40,6 +40,7 @@ import {
   TOKEN,
   tempSetup,
   textJson,
+  withoutNodeWarning,
 } from "./mcp-helpers";
 
 /**
@@ -47,6 +48,10 @@ import {
  * forms, notifications and cancel, the settings and the token file, the call limit and its
  * state file, and what the script writes.
  */
+
+// Most tests start the script as a process, some of them several times. A slow CI runner can
+// take more than the default 5 seconds for a test (or 10 for a hook).
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 let api: FakeApi;
 let setup: ReturnType<typeof tempSetup>;
@@ -365,6 +370,53 @@ describe("the tools and the switches", () => {
     for (const r of api.requests) {
       expect(r.method).toBe("GET");
       expect(r.headers.authorization).toBe(`Bearer ${TOKEN}`);
+    }
+  });
+});
+
+describe("the stderr of the tests", () => {
+  const warning =
+    "(node:25715) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time\n";
+  const trace = "(Use `node --trace-warnings ...` to show where the warning was created)\n";
+  const line = "clck-mcp: E_URL: CLCK_URL must be the origin of your CLCK domain.\n";
+
+  it("takes out the warning of Node.js 22.12 to 22.17 at the start, and keeps the script's line", () => {
+    expect(withoutNodeWarning(`${warning}${trace}${line}`)).toBe(line);
+    expect(withoutNodeWarning(`${warning}${line}`)).toBe(line);
+    expect(withoutNodeWarning(`${warning}${trace}`)).toBe("");
+    expect(withoutNodeWarning(line)).toBe(line);
+    expect(withoutNodeWarning("")).toBe("");
+  });
+
+  it("keeps the two lines anywhere else, and every other warning", () => {
+    for (const text of [
+      `${line}${warning}${trace}`,
+      `${line}${warning}`,
+      ` ${warning}${trace}${line}`,
+      `${trace}${line}`,
+      `${trace}${warning}${line}`,
+      "(node:25715) ExperimentalWarning: VM Modules is an experimental feature and might change at any time\n",
+      "(node:25715) Warning: Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable to '0' makes TLS connections and HTTPS requests insecure\n",
+      `(node:25715) ExperimentalWarning: Type Stripping is an experimental feature\n${line}`,
+      "(node:abc) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time\n",
+    ]) {
+      expect(withoutNodeWarning(text), text).toBe(text);
+    }
+    // Only the first warning goes: a second copy is text of the script.
+    expect(withoutNodeWarning(`${warning}${trace}${warning}${trace}`)).toBe(`${warning}${trace}`);
+  });
+
+  it("never takes out text that holds the token", () => {
+    for (const text of [
+      `(node:25715) ExperimentalWarning: Type Stripping is an experimental feature ${TOKEN}\n`,
+      `(node:25715) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time ${TOKEN}\n`,
+      `(node:${TOKEN}) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time\n`,
+      `${TOKEN}${warning}${trace}`,
+      `${warning}(Use \`node --trace-warnings ${TOKEN}\` to show where the warning was created)\n`,
+      `${warning}${trace}${TOKEN}\n`,
+      `${warning}${TOKEN}\n`,
+    ]) {
+      expect(withoutNodeWarning(text)).toContain(TOKEN);
     }
   });
 });
@@ -1403,9 +1455,11 @@ describe("the tools", () => {
 
   it("drops what is deeper than a result can be, and keeps a key named __proto__ as a field", () => {
     const schema = { type: "object", properties: { extra: { type: "object" } } };
-    let deep: unknown = "end";
-    for (let i = 0; i < 5_000; i++) deep = [deep];
-    const answer = JSON.parse(`{"extra":{"__proto__":{"x":1},"deep":${JSON.stringify(deep)}}}`);
+    // The text is built as text: the V8 of Node.js 22 runs out of stack in JSON.stringify of an
+    // array 5,000 deep, before the code under test runs.
+    const answer = JSON.parse(
+      `{"extra":{"__proto__":{"x":1},"deep":${"[".repeat(5_000)}"end"${"]".repeat(5_000)}}}`,
+    );
     const shaped = shapeResult(answer, schema, { clean });
     if (!shaped.ok) throw new Error("did not fit");
     expect(shaped.json).toContain('"__proto__":{"x":1}');
