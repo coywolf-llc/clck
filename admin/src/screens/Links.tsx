@@ -10,6 +10,7 @@ import { codeInputProps, ErrorSummary, Field, type Problem } from "../components
 import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
 import { TableWrap } from "../components/table";
+import { focusSoon } from "../focus";
 import { type LinkItem, type MadeLinks, makeLinksMessage, SOURCE_LABELS } from "../links";
 import {
   changeText,
@@ -166,6 +167,7 @@ export function Links() {
     try {
       await apiFetch(`/domains/${active}/links/${link.id}`, { method: "DELETE" });
       setItems((list) => list.filter((l) => l.id !== link.id && !inGroup(l)));
+      focusSoon("links-list", "page-title");
       toast(
         channelLinks > 0
           ? `Deleted /${link.slug} and its ${channelLinksText(channelLinks)}. Their slugs stay taken.`
@@ -315,7 +317,7 @@ export function Links() {
       ) : null}
 
       {items.length > 0 ? (
-        <TableWrap label="Links">
+        <TableWrap label="Links" id="links-list">
           <table class={all ? undefined : "links-table"}>
             <caption class="visually-hidden">Links</caption>
             <thead>

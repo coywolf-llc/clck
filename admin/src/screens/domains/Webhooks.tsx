@@ -13,6 +13,7 @@ import { CopyButton } from "../../components/copy";
 import { ConfirmDialog, FormDialog, TypedConfirmDialog } from "../../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../../components/forms";
 import { TableWrap } from "../../components/table";
+import { focusSoon } from "../../focus";
 import { dateTime } from "../../reports";
 import { type DomainInfo, useApp } from "../../state";
 
@@ -359,7 +360,9 @@ export function Webhooks(props: { domain: DomainInfo }) {
 
   return (
     <div class="card stack">
-      <h2>Webhooks for {d.hostname}</h2>
+      <h2 id={`webhooks-title-${d.id}`} tabIndex={-1}>
+        Webhooks for {d.hostname}
+      </h2>
       <p class="muted">
         A webhook sends a signed request to a URL of your choice when links change or pass a click
         threshold. Each domain can have {WEBHOOKS_MAX}. See "Webhooks" in docs/setup.md for the
@@ -413,7 +416,7 @@ export function Webhooks(props: { domain: DomainInfo }) {
       ) : hooks.length === 0 ? (
         <p class="muted">No webhooks yet.</p>
       ) : (
-        <TableWrap label={`Webhooks for ${d.hostname}`}>
+        <TableWrap label={`Webhooks for ${d.hostname}`} id={`webhook-list-${d.id}`}>
           <table class="webhooks-table">
             <thead>
               <tr>
@@ -479,7 +482,10 @@ export function Webhooks(props: { domain: DomainInfo }) {
           installHosts={installHosts}
           run={run}
           onSecret={(s) => setSecret({ name: selected.name, secret: s })}
-          onRemoved={() => setSelectedId(null)}
+          onRemoved={() => {
+            setSelectedId(null);
+            focusSoon(`webhook-list-${d.id}`, `webhooks-title-${d.id}`);
+          }}
         />
       ) : null}
 

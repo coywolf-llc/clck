@@ -20,6 +20,7 @@ import {
   useUtmSuggestions,
   utmInputId,
 } from "../components/utm-fields";
+import { focusSoon } from "../focus";
 import { type DomainInfo, useApp } from "../state";
 import {
   type ChannelItem,
@@ -122,11 +123,6 @@ function DomainTemplates(props: { domain: DomainInfo; canEdit: boolean }) {
   );
 }
 
-/** Moves focus to an element after the next render, when it is there. */
-function focusSoon(id: string): void {
-  requestAnimationFrame(() => document.getElementById(id)?.focus());
-}
-
 /* ------------------------------------------------------------------------------------------ */
 /* Channels                                                                                     */
 /* ------------------------------------------------------------------------------------------ */
@@ -205,6 +201,7 @@ function ChannelsCard(props: {
       if (editing?.key === c.key) setEditing(null);
       await props.reload();
       toast(`Deleted the channel ${c.name}.`);
+      focusSoon("channel-list", "channels-title");
     } catch (error) {
       toast(errorMessage(error));
     }
@@ -212,13 +209,15 @@ function ChannelsCard(props: {
 
   return (
     <section class="card stack" aria-labelledby="channels-title">
-      <h2 id="channels-title">Channels</h2>
+      <h2 id="channels-title" tabIndex={-1}>
+        Channels
+      </h2>
       <p class="muted">
         A channel link gets the channel's <code>utm_source</code> and <code>utm_medium</code>, and
         the slug of its main link with the slug ending, for example <code>spring-sale-bs</code>.
       </p>
       {channels.length > 0 ? (
-        <TableWrap label="Channel list">
+        <TableWrap label="Channel list" id="channel-list">
           <table class="settings-table">
             <thead>
               <tr>
@@ -589,6 +588,7 @@ function TemplatesCard(props: {
       if (editing?.id === t.id) setEditing(null);
       await props.reload();
       toast(`Deleted the template ${t.name}.`);
+      focusSoon("template-list", "templates-title");
     } catch (error) {
       toast(errorMessage(error));
     }
@@ -596,13 +596,15 @@ function TemplatesCard(props: {
 
   return (
     <section class="card stack" aria-labelledby="templates-title">
-      <h2 id="templates-title">Templates</h2>
+      <h2 id="templates-title" tabIndex={-1}>
+        Templates
+      </h2>
       <p class="muted">
         Choose a template in the new-link form. Its values are copied into the new link, and its
         channels are selected there.
       </p>
       {templates.length > 0 ? (
-        <TableWrap label="Template list">
+        <TableWrap label="Template list" id="template-list">
           <table class="settings-table">
             <thead>
               <tr>

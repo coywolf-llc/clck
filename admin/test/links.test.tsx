@@ -51,7 +51,9 @@ describe("links list", () => {
   it("asks before it deletes a link", async () => {
     const { calls } = mockApi({
       "GET /me": () => ({ body: ME }),
-      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+      "GET /domains/1/links": () => ({
+        body: { links: [LINK, { ...LINK, id: 8, slug: "summer" }], nextCursor: null },
+      }),
       "DELETE /domains/1/links/7": () => ({ status: 204 }),
     });
     render(<App />);
@@ -65,6 +67,11 @@ describe("links list", () => {
       ),
     );
     await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
+    // The row and its Delete button are gone: the focus goes to the links table, not to the
+    // page.
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("table").closest("section")),
+    );
   });
 
   it("shows no change controls and no totals in All domains", async () => {

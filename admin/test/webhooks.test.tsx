@@ -350,6 +350,12 @@ describe("Webhooks card", () => {
         body: { confirm: "hooks.zapier.com" },
       }),
     );
+    // The panel of the webhook is gone: the focus goes to the webhook table, not to the page.
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("region", { name: "Webhooks for links.example.com" }),
+      ),
+    );
   });
 
   it("lists the last events with status codes and fixed codes only", async () => {

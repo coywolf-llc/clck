@@ -225,6 +225,11 @@ describe("UTM templates and channels screen", () => {
         calls.some((c) => c.method === "DELETE" && c.path === "/domains/1/channels/bluesky"),
       ).toBe(true),
     );
+    // The row and its Delete button are gone: the focus goes to the channel table, not to the
+    // page.
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("region", { name: "Channel list" })),
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "Delete Launch" }));
     expect(
