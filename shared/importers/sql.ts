@@ -418,6 +418,19 @@ export function linkStateStatement(domainId: number, slugsJson: string): SqlStat
   };
 }
 
+/*
+ * Reads: a batch reads its own links, never every link of the domain. Every join of the
+ * batch JSON (?2) with the links is a CROSS JOIN with the JSON on the left (`BATCH_LINKS`).
+ * So the JSON is the outer loop, and each link is one lookup by `(domain_id, slug)`. With a
+ * plain `JOIN`, SQLite walks every link of the domain and reads the JSON for each one: one
+ * statement read about 500,000 rows at 5,000 links. The totals statements do the same with
+ * `TOTALS_LINK`. test/worker/import-reads.test.ts measures the rows read at 100 and at 5,000
+ * links.
+ */
+
+/** The batch links `j` with the link `l` of the same slug, if there is one. */
+const BATCH_LINKS = `json_each(?2) j
+          CROSS JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')`;
 /** A link of the batch (`j`) that is `matched` with the link `l`. */
 const MATCHED = `l.source = 'yourls-import' AND l.deleted_at IS NULL
       AND l.destination = json_extract(j.value, '$.destination')`;
@@ -432,8 +445,6 @@ export interface LinkPlan {
   changed_links: number;
   /** Matched links whose `created_at` changes. */
   created_links: number;
-  /** Matched links with both changes (their link row is written one time). */
-  both_links: number;
   /** Other open runs of the domain, which the batch stops. */
   other_runs: number;
 }
@@ -449,15 +460,10 @@ export function linkPlanStatement(
         (SELECT COUNT(*) FROM json_each(?2) j
           WHERE NOT EXISTS (SELECT 1 FROM links l
             WHERE l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug'))) AS new_links,
-        (SELECT COUNT(*) FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+        (SELECT COUNT(*) FROM ${BATCH_LINKS}
           WHERE ${MATCHED} AND ${OFFSET_CHANGES}) AS changed_links,
-        (SELECT COUNT(*) FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+        (SELECT COUNT(*) FROM ${BATCH_LINKS}
           WHERE ${MATCHED} AND ${CREATED_CHANGES}) AS created_links,
-        (SELECT COUNT(*) FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-          WHERE ${MATCHED} AND ${OFFSET_CHANGES} AND ${CREATED_CHANGES}) AS both_links,
         (SELECT COUNT(*) FROM import_runs r
           WHERE r.domain_id = ?1 AND r.id <> ?3 AND r.status IN ('running', 'paused'))
           AS other_runs`,
@@ -465,13 +471,16 @@ export function linkPlanStatement(
   };
 }
 
-/** The rows that a links batch writes, from `linkPlanStatement` and the domain's import. */
+/**
+ * The rows that a links batch writes, from `linkPlanStatement` and the domain's import. The
+ * offset and the date of a matched link change in two statements, so a link with both
+ * changes writes the rows of each (measured).
+ */
 export function linkBatchRows(plan: LinkPlan, holder: boolean) {
   return (
     ROWS.newLink * plan.new_links +
     ROWS.changedOffset * plan.changed_links +
-    ROWS.changedCreated * plan.created_links -
-    plan.both_links +
+    ROWS.changedCreated * plan.created_links +
     plan.other_runs +
     ROWS.call +
     (holder ? 0 : ROWS.setting)
@@ -492,48 +501,81 @@ export function stopOtherRunsStatement(domainId: number, runId: number, now: num
   };
 }
 
+/** A slug that is safe in a JSON path as `$."<slug>"`: the characters of every slug. */
+const PATH_SAFE_SLUG = /^[A-Za-z0-9._-]{1,100}$/;
+
+/**
+ * The offset and the date of each link of a batch, by slug, as a JSON object. The `UPDATE`
+ * statements read the value of a row with one `json_extract`, instead of reading every link of
+ * the batch for each row.
+ */
+function bySlugJson(links: readonly LinkRowJson[]): string {
+  const out: Record<string, { offset: number; created_at: number }> = {};
+  for (const l of links) {
+    if (!PATH_SAFE_SLUG.test(l.slug)) throw new RangeError("A slug of the batch is not valid.");
+    // A slug such as `__proto__` is a key like any other.
+    Object.defineProperty(out, l.slug, {
+      value: { offset: l.offset, created_at: l.created_at },
+      enumerable: true,
+    });
+  }
+  return JSON.stringify(out);
+}
+
+/** The value of the link `<table>.slug` in the object of ?3 (`bySlugJson`). */
+const byslug = (table: string, field: "offset" | "created_at") =>
+  `CAST(json_extract(?3, '$."' || ${table}.slug || '".${field}') AS INTEGER)`;
+
 /**
  * The data statements of a links batch, in order: `sort_clicks` of the matched links moves
- * by the change of the offset (before the offset changes), the offset and `created_at` of
- * the matched links, the new links, and the `link_totals` row of each new link
+ * by the change of the offset (before the offset changes), the offset of the matched links,
+ * their `created_at`, the new links, and the `link_totals` row of each new link
  * (`sort_clicks` = the offset). An existing link that is not matched does not change.
+ *
+ * The offset and the date are two statements, each with only its column in `SET`: SQLite
+ * writes the index entry of `links_domain_created` again for every row whose `created_at` is
+ * in `SET`, also when the value stays the same. So a change of the offset alone writes 3 rows
+ * (`ROWS.changedOffset`), not 4. The rows to change are found by ID (`+domain_id` keeps SQLite
+ * from walking the domain's links by an index on `domain_id`), and the value of each comes
+ * from the object of ?3.
  *
  * `created_at` of a matched link is the date of the link in YOURLS, as this dry run read it.
  * So a second import with the right MySQL time zone corrects the dates of the links.
+ *
+ * Parameters: ?1 the domain, ?2 the links of the batch (JSON); the updates: ?3 the batch by
+ * slug; the insert: ?3 the user, ?4 the time of the batch.
  */
 export function linkWriteStatements(
   domainId: number,
-  linksJson: string,
+  links: readonly LinkRowJson[],
   createdBy: number | null,
   now: number,
 ): SqlStatement[] {
+  const linksJson = JSON.stringify(links);
+  const update: SqlParam[] = [domainId, linksJson, bySlugJson(links)];
   return [
     {
       sql: `UPDATE link_totals SET sort_clicks = sort_clicks + (
-          SELECT CAST(json_extract(j.value, '$.offset') AS INTEGER) - l.imported_click_offset
-          FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-          WHERE l.id = link_totals.link_id)
+          SELECT ${byslug("l", "offset")} - l.imported_click_offset
+          FROM links l WHERE l.domain_id = ?1 AND l.id = link_totals.link_id)
         WHERE domain_id = ?1 AND link_id IN (
-          SELECT l.id FROM json_each(?2) j
-          JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
+          SELECT l.id FROM ${BATCH_LINKS}
           WHERE ${MATCHED} AND ${OFFSET_CHANGES})`,
-      params: [domainId, linksJson],
+      params: update,
     },
     {
-      sql: `UPDATE links SET imported_click_offset = (
-          SELECT CAST(json_extract(j.value, '$.offset') AS INTEGER) FROM json_each(?2) j
-          WHERE json_extract(j.value, '$.slug') = links.slug),
-          created_at = (
-          SELECT CAST(json_extract(j.value, '$.created_at') AS INTEGER) FROM json_each(?2) j
-          WHERE json_extract(j.value, '$.slug') = links.slug)
-        WHERE domain_id = ?1
-          AND slug IN (SELECT json_extract(j.value, '$.slug') FROM json_each(?2) j)
-          AND id IN (
-            SELECT l.id FROM json_each(?2) j
-            JOIN links l ON l.domain_id = ?1 AND l.slug = json_extract(j.value, '$.slug')
-            WHERE ${MATCHED} AND (${OFFSET_CHANGES} OR ${CREATED_CHANGES}))`,
-      params: [domainId, linksJson],
+      sql: `UPDATE links SET imported_click_offset = ${byslug("links", "offset")}
+        WHERE +domain_id = ?1 AND id IN (
+          SELECT l.id FROM ${BATCH_LINKS}
+          WHERE ${MATCHED} AND ${OFFSET_CHANGES})`,
+      params: update,
+    },
+    {
+      sql: `UPDATE links SET created_at = ${byslug("links", "created_at")}
+        WHERE +domain_id = ?1 AND id IN (
+          SELECT l.id FROM ${BATCH_LINKS}
+          WHERE ${MATCHED} AND ${CREATED_CHANGES})`,
+      params: update,
     },
     {
       sql: `INSERT INTO links (domain_id, slug, destination, title, note, status_code, query_mode,
@@ -586,8 +628,11 @@ export function linkStatus(
 // ---------------------------------------------------------------------------------------
 // Totals
 
-/** The link of a total row (`j`): a `yourls-import` link of this domain that is not deleted. */
-const TOTALS_LINK = `JOIN links l ON l.domain_id = ?1
+/**
+ * The link of a total row (`j`): a `yourls-import` link of this domain that is not deleted.
+ * A `CROSS JOIN` after the batch JSON, so each row is one lookup by ID (see `BATCH_LINKS`).
+ */
+const TOTALS_LINK = `CROSS JOIN links l ON l.domain_id = ?1
       AND l.id = CAST(json_extract(j.value, '$.link') AS INTEGER)
       AND l.source = 'yourls-import' AND l.deleted_at IS NULL`;
 
