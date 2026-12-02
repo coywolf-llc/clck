@@ -1357,6 +1357,8 @@ You need Node.js 22.12 or later, this repository with `npm install` done, and th
 
 The admin and the command line use the same import runs. An import that you started in the admin goes on with the command line when you use the same file and the same choices, and the other way around.
 
+When another import of the domain is not finished, the command writes nothing. It shows that import and the command that stops it (see [Stop an import](#stop-an-import)).
+
 On the Workers Paid plan, with `D1_WRITE_BUDGET` set to `0`, the import has no daily limit (see [Workers Paid plan](#workers-paid-plan)).
 
 To try an import on your computer first, use the local database of `npm run dev` (see [Run it on your computer](#run-it-on-your-computer)). Add the domain there, or use `localhost`. Stop `npm run dev`. Then run the command with `--local`, and start `npm run dev` again when it is done:
@@ -1430,6 +1432,15 @@ The report has the counts, and lists with the line of the file: the rows that ar
 
 **Case.** Bitly back-halves are case-sensitive, and a CLCK domain is not, by default. Two back-halves that are the same in lowercase (for example `Promo` and `promo`) are a case collision. The dry run lists each group, and you choose the one that keeps the slug (**Keep the first one of each group** chooses them all). The import cannot start until each group has a choice. The other back-half of a group is skipped or renamed, and its old address still works, because CLCK compares slugs without case: it then goes to the destination of the link that kept the slug. The dry run lists these addresses with both destinations. To keep every back-half, make the domain case-sensitive in **Domains and API** before it has links, then run the dry run again.
 
+### Import a Bitly export on the command line
+
+The same import as in the admin: see [Import a Bitly or CSV file on the command line](#import-a-bitly-or-csv-file-on-the-command-line). Use `--format bitly`. `--bitly-host` is the short domain of your links. Without it, the command imports the links on the domain of `--domain`:
+
+```sh
+npm run import:csv -- --file bitly.csv --domain go.example.com --format bitly \
+  --bitly-host go.example.com --dry-run
+```
+
 ### What is not imported from Bitly
 
 - Tags, the click history for each day, and the click log: the export does not have them. The link analytics of an imported link starts empty. Its click count is in **Clicks, all time**.
@@ -1477,6 +1488,82 @@ The file must be UTF-8 text with commas between the cells (in a spreadsheet prog
 5. Select **Run the dry run**. It writes nothing. Read the report (as for Bitly, above), and make the choices of **Needs a decision**.
 6. Select **Start import**.
 
+### Import a Bitly or CSV file on the command line
+
+The command line does the same as the admin import, with the same settings, and writes the same rows. Use it on a computer with no browser, or for a file over 64 MB (the limit of 200,000 rows stays). The file stays on your computer: only the links go to your D1 database, with your setup token. The cells of the columns that CLCK does not read (an `IP` column, for example) are never read.
+
+You need Node.js 22.12 or later, this repository with `npm install` done, and the `wrangler.jsonc` of your install (`npm run setup` writes the account ID and the database ID into it). On Node.js 22.12 to 22.17, Node.js prints a warning that type stripping is experimental. You can ignore it.
+
+1. Run the dry run. It writes nothing. Without a token, it makes no call to Cloudflare. Use your own file and domain:
+
+   ```sh
+   npm run import:csv -- --file links.csv --domain clck.io --format csv --dry-run
+   ```
+
+   For a Bitly export, use `--format bitly`, and the short domain of your links:
+
+   ```sh
+   npm run import:csv -- --file bitly.csv --domain go.example.com --format bitly \
+     --bitly-host go.example.com --dry-run
+   ```
+
+   Read the report as in the admin. Without a token, the dry run cannot see the links that the domain already has in CLCK. It assumes that the domain has no links and is not case-sensitive. The import reads the links that exist before it asks for the domain name, and the database checks each link again when it writes.
+
+   To save the report with one line for each link, add `--report links-dry-run.csv`. The command never overwrites a file, and only you can read the report (mode 600). It holds your link data. Do not commit it.
+
+   Every setting of the admin is an option. Without an option, the command uses the default of the admin:
+
+   | Option | Use |
+   |---|---|
+   | `--clicks import` | The click counts of the file. The default when the file has a click column. |
+   | `--clicks keep` | The click counts that CLCK has. The default when the file has no click column. |
+   | `--clicks reset` | Sets to 0 the click count of each link of the file that an earlier import of the same format made (see [Click counts of a Bitly or CSV import](#click-counts-of-a-bitly-or-csv-import)). |
+   | `--reserved rename` | Slugs that are reserved paths (for example `admin`) get a `-1` suffix. Without it, they are skipped. |
+   | `--invalid rename` | Slugs with characters that CLCK does not allow get a `-1` suffix. Without it, they are skipped. |
+   | `--collisions <file.json>` | In a case collision (for example `Promo` and `promo`), the one that keeps the slug, for each group: a JSON file such as `{"promo": "Promo"}`, with the slug in lowercase. |
+   | `--keep-first` | In each case collision without a choice in `--collisions`, the first one of the file keeps the slug. |
+   | `--others rename` | The others of each case collision get a `-1` suffix. Without it, they are skipped. |
+   | `--max-rows <n>` | Write at most `n` rows each day. Without it, the import writes what the write budget of the day allows. |
+   | `--time-zone <zone>` | CSV only. The time zone of a `created_at` value with no offset, for example `America/Chicago`. Default `UTC`. |
+   | `--add-tags` | CSV only. Also add the tags of the file to links that an earlier CSV import made, up to 20 tags. Default off. |
+   | `--bitly-host <host>` | Bitly only. The short domain of the links to import. Default: the domain of `--domain`. The dry run lists every short domain of the file. |
+   | `--bitly-dates dmy` | Bitly only. Dates such as `3/4/2026` are day first. Default `mdy` (month first). Used only when no date of the file decides it. |
+   | `--bitly-deleted skip` | Bitly only. Skip the links that are deleted at Bitly. Default `tombstone`: they are made as deleted links, so their slugs stay taken. |
+
+   After you change an option, run the dry run again. A setting of the other format (for example `--time-zone` with `--format bitly`) is an error.
+
+2. Put the setup token in your shell. `read -rs` keeps it out of your shell history. Paste the token and press Enter:
+
+   ```sh
+   read -rs CLOUDFLARE_API_TOKEN && export CLOUDFLARE_API_TOKEN
+   ```
+
+   The token needs **Account > D1 > Edit** (see [The setup token](#the-setup-token-stays-on-your-computer)). The command never stores or prints it. With the token in your shell, a dry run also reads the links that the domain already has. It only reads.
+
+   As for YOURLS, the command takes the limits of the day (`D1_WRITE_BUDGET` and `MAX_CLICKS_PER_DAY`) from the `wrangler.jsonc` on your computer, prints both numbers and where they come from, and compares them with the deployed Worker (see [Import on the command line](#import-on-the-command-line)).
+
+3. Run the same command without `--dry-run`:
+
+   ```sh
+   npm run import:csv -- --file links.csv --domain clck.io --format csv
+   ```
+
+   The command runs the dry run again and shows the links to create, the rows to write and the days that they take, the limits that it uses, and the rows that the write budget allows today. Type the domain name to go on. There is no `--yes`. With `--clicks reset`, it then lists the links whose click count goes to 0, and you type the domain name a second time. The audit log gets an entry for it before anything changes.
+
+4. When the write budget of the day is reached, the command stops. It prints the time of the next 00:00 UTC and the exact command to run then. Run that command after that time. The import goes on where it stopped. You can also stop the command with Ctrl+C and run it again later. It never adds a link twice.
+
+5. When the command says `Done.`, check a few links in the admin, then point the domain to CLCK.
+
+The admin and the command line use the same import runs. An import that you started in the admin goes on with the command line when you use the same file and the same settings, and the other way around. When another import of the domain is not finished, the command writes nothing, and shows that import and the command that stops it.
+
+To try an import on your computer first, use the local database of `npm run dev` (see [Run it on your computer](#run-it-on-your-computer)). Stop `npm run dev`. Then run the command with `--local`, and start `npm run dev` again when it is done:
+
+```sh
+npm run import:csv -- --file links.csv --domain localhost --format csv --local
+```
+
+`--local` writes only to the local database on your computer. It needs no token.
+
 ### What is not imported from a CSV file
 
 - Columns other than the seven above.
@@ -1500,11 +1587,19 @@ The click count of a link goes into **Clicks, all time**, as clicks from before 
 | **Keep the click counts that CLCK has** (default when the file has none) | 0 | Its number does not change. |
 | **Set the click counts to 0** | 0 | 0 |
 
-**Set the click counts to 0** undoes the click counts of an earlier import of the same kind: import the file again with it. It changes only the links of that kind that are in the file. Before the import starts, the admin lists the links that go to 0 and asks you to type the domain name, and the server checks it. **Remove imported clicks** is for a YOURLS import only.
+**Set the click counts to 0** undoes the click counts of an earlier import of the same kind: import the file again with it. It changes only the links of that kind that are in the file. Before the import starts, the admin lists the links that go to 0 and asks you to type the domain name, and the server checks it. The command line does the same with `--clicks reset`: it lists the links and asks for the domain name a second time. **Remove imported clicks** is for a YOURLS import only.
 
 ### Stop an import
 
 **Import** names an import that is not finished, of any kind, with **Go on with it** and **Stop this import**. **Stop this import** needs a sign-in younger than 15 minutes, and asks you to confirm. The import takes no more batches. Its links (and the click totals of a YOURLS import) stay. To import the rest later, start the import again with the same file and settings: the links that it made are matched, and nothing is written twice.
+
+On the command line, with the setup token in your shell (see step 2 of [Import a Bitly or CSV file on the command line](#import-a-bitly-or-csv-file-on-the-command-line)):
+
+```sh
+npm run import:stop -- --domain clck.io
+```
+
+The command shows the open import and asks you to type the domain name. There is no `--yes`. The audit log gets an entry before the import stops. When no import of the domain is open, it changes nothing. When the domain has more than one open import (an older install can have them), it lists them, and you add `--run <number>`. With `--local`, it stops an import of the local database of `npm run dev`.
 
 ## Update
 

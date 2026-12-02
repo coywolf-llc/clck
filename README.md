@@ -36,7 +36,7 @@ CLCK is built in phases. Phases 1, 2, 3, and 4 of 5 are done. Built:
 - Invites and roles for each domain: the owner invites users by link and gives each a role (viewer or editor) on each domain.
 - Click reports: totals for each domain, all-time clicks and a 14-day sparkline for each link, and link analytics with clicks for each day or hour, the previous period, referrers, countries, devices, browsers, operating systems, the destination history, and CSV export. The REST API has `/links/{id}/stats` and `/stats`, and the YOURLS-compatible API has `url-stats`, `stats`, and `db-stats`.
 - YOURLS import in the admin and on the command line (`npm run import:yourls`): the dump is read on your computer (IP addresses never leave it), a dry run with a report, then links and daily click totals inside the daily write budget. It can be resumed, run again, and removed.
-- Bitly and CSV import in the admin: the file of Bitly's "Export all links", or any CSV file with the columns `slug` and `destination` (and `title`, `tags`, `created_at`, `clicks`, and `note`). The file is read on your computer with a strict CSV reader, and only the known columns are read. A dry run lists every row that is skipped or changed, then the links go in batches inside the daily write budget. Links that are deleted at Bitly keep their slugs taken. See [docs/setup.md](docs/setup.md#import-from-bitly).
+- Bitly and CSV import in the admin and on the command line (`npm run import:csv`): the file of Bitly's "Export all links", or any CSV file with the columns `slug` and `destination` (and `title`, `tags`, `created_at`, `clicks`, and `note`). The file is read on your computer with a strict CSV reader, and only the known columns are read. A dry run lists every row that is skipped or changed, then the links go in batches inside the daily write budget. Links that are deleted at Bitly keep their slugs taken. See [docs/setup.md](docs/setup.md#import-from-bitly).
 - UTM templates and channels for each domain, with their own admin screen. The new-link form has three UTM modes (none, template, manual), "Save as template", and one more link for each chosen channel, with a list of every link it makes before the save. Channel links share one destination, fold under their main link in the links list, and have a "Channel links" card with their clicks in the link analytics.
 - "Quick shorten" on the links list: it makes one link and copies it.
 - The EmDash contract in the REST API (`POST /links` with `template`, `channels`, and `external_key`), and bulk create (`POST /links/bulk`, up to 100 links in one request, all or nothing). See [docs/setup.md](docs/setup.md#connect-emdash-coywolf-pack).
@@ -51,7 +51,7 @@ CLCK is built in phases. Phases 1, 2, 3, and 4 of 5 are done. Built:
 
 - A link-in-bio page for each domain, with its own admin screen (**Link-in-bio page**): a title, a short text, and up to 50 short links of the domain or URLs, in the order you set, with a preview. The owner makes it the root of the domain. The public page is made by the Worker: no script, no cookie, no view counter, and every value escaped. A short link on it counts its clicks like every click. See [docs/setup.md](docs/setup.md#link-in-bio-page).
 
-Not built yet: the command line for the Bitly and CSV import, a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
+Not built yet: a read-only MySQL connection for the YOURLS import, and PDF reports. See [docs/spec.md](docs/spec.md#16-phases).
 
 ## Cost
 

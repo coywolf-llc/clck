@@ -123,6 +123,10 @@ To find out if the app is installed, run `npx wrangler deployments list`. If the
 
 Follow "Import from YOURLS" in `docs/setup.md`. The owner imports in the admin (**Import**), or on the command line with `npm run import:yourls`. Ask the user for the dump file, the domain, `YOURLS_URL_CONVERT`, and the time zone of the YOURLS database. You can run the dry run (`--dry-run`) and explain the report. It writes nothing. The import itself asks the user to type the domain name, so tell the user to run it in their own terminal, with the setup token in their shell. Never commit the dump or the CSV report. They hold the user's link data.
 
+## Import from Bitly or a CSV file
+
+Follow "Import from Bitly" or "Import a CSV file" in `docs/setup.md`. The owner imports in the admin (**Import**), or on the command line with `npm run import:csv -- --file <file> --domain <host> --format bitly` (or `--format csv`). Every setting of the admin is an option (see "Import a Bitly or CSV file on the command line"). You can run the dry run (`--dry-run`) and explain the report. It writes nothing. The import asks the user to type the domain name (and a second time for `--clicks reset`), so tell the user to run it in their own terminal, with the setup token in their shell. A domain has one open import at a time: `npm run import:stop -- --domain <host>` stops it after the user types the domain name. Never commit the file or the CSV report.
+
 ## Back up before risky changes
 
 Before a migration that the user is unsure about, export the database:

@@ -195,10 +195,15 @@ describe("domain scope of SQL statements", () => {
         piece,
       ).toBe(true);
     }
-    // The command-line importer and its D1 client have a few statements of their own.
-    const cli = [join("scripts", "import-yourls.mjs"), join("scripts", "lib", "d1-rest.mjs")];
-    for (const file of cli)
+    // The parts that the import commands share, and their D1 client, have a few statements of
+    // their own (Phase 5, Task 7). The commands are read too.
+    const own = [join("scripts", "lib", "import-run.mjs"), join("scripts", "lib", "d1-rest.mjs")];
+    for (const file of own)
       expect(sqlStrings(readFileSync(file, "utf8")).length).toBeGreaterThan(0);
+    const cli = [
+      ...own,
+      ...["import-yourls.mjs", "import-csv.mjs", "import-stop.mjs"].map((f) => join("scripts", f)),
+    ];
     for (const file of [...files("src"), importSql, ...cli]) {
       for (const sql of sqlStrings(readFileSync(file, "utf8"))) {
         const p = scopeProblems(sql);
