@@ -61,13 +61,41 @@ export function resetFirstRoute(value = true): void {
   firstRoute = value;
 }
 
+/**
+ * The CLCK wordmark, as on the project's site (drawn by tools/brand/make.mjs in
+ * coywolf-llc/clck-site). It is drawn in `currentColor`, so it takes the text color of the
+ * page, also in forced colors. The K is drawn with plain shapes and no clip path: an `id` in
+ * an inline SVG is global to the page.
+ */
 export function Brand() {
   return (
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">
-        /
-      </span>
-      <span>CLCK</span>
+      <svg
+        class="brand-logo"
+        viewBox="0 0 166.29 48"
+        width="83"
+        height="24"
+        role="img"
+        aria-label="CLCK"
+        fill="currentColor"
+      >
+        <path
+          d="M36.17 10.69A18.1 18.5 0 1 0 36.17 37.31"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="11"
+        />
+        <path d="M47.29 0H58.29V37H75.69V48H47.29Z" />
+        <path
+          d="M118.37 10.69A18.1 18.5 0 1 0 118.37 37.31"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="11"
+        />
+        <path d="M129.49 0L140.49 0L140.49 48L129.49 48Z" />
+        <path d="M139.2 37.13L166.29 4.77L166.29 0L155.93 0L130.77 30.07Z" />
+        <path d="M141.47 25.69L156.93 48L166.29 48L166.29 42.18L150.51 19.43Z" />
+      </svg>
     </div>
   );
 }

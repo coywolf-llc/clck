@@ -3,20 +3,13 @@
   .brand {
     display: flex;
     align-items: center;
-    gap: var(--space-3);
     padding-inline: var(--space-2);
-    font-family: var(--font-heading);
-    font-weight: 600;
-    font-size: 1rem;
+    color: var(--text);
   }
-  .brand-mark {
-    inline-size: 1.75rem;
-    block-size: 1.75rem;
-    border-radius: 7px;
-    background: var(--text);
-    color: var(--surface);
-    display: grid;
-    place-items: center;
+  .brand-logo {
+    display: block;
+    block-size: 1.5rem;
+    inline-size: auto;
   }
 
   /* Cards and sections */
