@@ -15,6 +15,13 @@ import {
   peekList,
   rememberList,
 } from "../api/client";
+import {
+  type BulkTagAnswer,
+  type BulkTagChange,
+  BulkTagDialog,
+  bulkTagToast,
+  retagged,
+} from "../components/bulk-tags";
 import { Sparkline, type Stat, StatCards, sparklineLabel } from "../components/charts";
 import { CopyButton, copyWhenReady, downloadText } from "../components/copy";
 import { GoogleAdvisory } from "../components/destination-check";
@@ -59,6 +66,9 @@ const SEARCH_MIN = 2;
 
 /** The most links of one bulk delete, channel links counted (the server's limit too). */
 const BULK_DELETE_MAX = 100;
+
+/** The most links of one bulk tag change (the server's limit too). */
+const BULK_TAGS_LINKS_MAX = 100;
 
 /** How long the list waits after a key in the search box or the tag field. */
 const TYPING_DELAY_MS = 150;
@@ -211,6 +221,7 @@ export function Links() {
   const anchor = useRef<number | null>(null);
   const headerCheck = useRef<HTMLInputElement>(null);
   const [bulkDelete, setBulkDelete] = useState(false);
+  const [bulkTags, setBulkTags] = useState(false);
   const all = active === "all";
   const query = q.trim().length >= SEARCH_MIN ? q.trim() : "";
   // How many of the filters (and the sort) are not at their default.
@@ -418,6 +429,7 @@ export function Links() {
   );
   const deleteTotal = deleteRoots.length + deleteChannels;
   const canBulkDelete = canEditLinks && !all;
+  const tagsOver = chosen.length > BULK_TAGS_LINKS_MAX;
 
   const toggleRow = (index: number, checked: boolean, range: boolean) => {
     const at = anchor.current === null ? -1 : items.findIndex((l) => l.id === anchor.current);
@@ -510,6 +522,23 @@ export function Links() {
       if (error instanceof ApiError && error.code === "confirm_mismatch") setVersion((v) => v + 1);
     }
   };
+
+  // "Edit tags": the rows show the new tags at once, then the list reads again (a tag filter
+  // may now leave a row out). The selection stays.
+  const doneBulkTags = (answer: BulkTagAnswer, change: BulkTagChange) => {
+    setBulkTags(false);
+    const changed = new Set(answer.changed);
+    const gone = new Set(answer.missing);
+    setItems((list) =>
+      list
+        .filter((l) => !gone.has(l.id))
+        .map((l) => (changed.has(l.id) ? { ...l, tags: retagged(l.tags, change) } : l)),
+    );
+    setVersion((v) => v + 1);
+    toast(bulkTagToast(answer, change));
+  };
+  // The tags on screen, for the suggestions of "Add tags".
+  const knownTags = [...new Set(items.flatMap((l) => l.tags))].sort();
 
   // The bulk bar floats at the bottom of the window, so the table does not move when the
   // first row is chosen. The page and the toasts make room for it (components.css).
@@ -788,6 +817,19 @@ export function Links() {
           {canBulkDelete ? (
             <button
               type="button"
+              class="button small"
+              aria-disabled={tagsOver ? "true" : undefined}
+              aria-describedby={tagsOver ? "bulk-tags-hint" : undefined}
+              onClick={() => {
+                if (!tagsOver) setBulkTags(true);
+              }}
+            >
+              Edit tags
+            </button>
+          ) : null}
+          {canBulkDelete ? (
+            <button
+              type="button"
               class="button small danger"
               aria-disabled={deleteTotal > BULK_DELETE_MAX ? "true" : undefined}
               aria-describedby={deleteTotal > BULK_DELETE_MAX ? "bulk-delete-hint" : undefined}
@@ -809,6 +851,12 @@ export function Links() {
           >
             Clear selection
           </button>
+          {canBulkDelete && tagsOver ? (
+            <span id="bulk-tags-hint" class="small muted">
+              Tags change on at most {BULK_TAGS_LINKS_MAX} links at a time. These are{" "}
+              {formatNumber(chosen.length)}.
+            </span>
+          ) : null}
           {canBulkDelete && deleteTotal > BULK_DELETE_MAX ? (
             <span id="bulk-delete-hint" class="small muted">
               Delete works on at most {BULK_DELETE_MAX} links at a time, channel links counted.
@@ -998,6 +1046,17 @@ export function Links() {
       ) : null}
 
       <QrDialog link={qrFor} onClose={() => setQrFor(null)} />
+
+      {typeof active === "number" ? (
+        <BulkTagDialog
+          open={canBulkDelete && bulkTags}
+          domainId={active}
+          links={chosen}
+          known={knownTags}
+          onDone={doneBulkTags}
+          onClose={() => setBulkTags(false)}
+        />
+      ) : null}
 
       <TypedConfirmDialog
         open={bulkDelete}

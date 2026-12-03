@@ -1724,6 +1724,116 @@ describe("links list: bulk select", () => {
     expect(within(bar).getByRole("button", { name: "Copy short links" })).toBeTruthy();
     expect(within(bar).getByRole("button", { name: "Export CSV" })).toBeTruthy();
     expect(within(bar).queryByRole("button", { name: "Delete" })).toBeNull();
+    expect(within(bar).queryByRole("button", { name: "Edit tags" })).toBeNull();
+  });
+
+  it("adds tags to the chosen links, shows them at once, and keeps the selection", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+      "POST /domains/1/links/tags": () => ({
+        body: { changed: [1], unchanged: [3], missing: [] },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/one" });
+    fireEvent.click(check("Select /one"));
+    fireEvent.click(check("Select /three"));
+    fireEvent.click(screen.getByRole("button", { name: "Edit tags" }));
+    expect(await screen.findByRole("heading", { name: "Edit tags of 2 links" })).toBeTruthy();
+    const field = screen.getByLabelText("Add tags");
+    // Nothing to do, or a tag that breaks the rule of a link's tags: no request.
+    fireEvent.click(screen.getByRole("button", { name: "Save tags" }));
+    expect(await screen.findByText("Type a tag to add, or choose one to remove.")).toBeTruthy();
+    fireEvent.input(field, { target: { value: "no/slash" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save tags" }));
+    expect(await screen.findByText(/is not a valid tag/)).toBeTruthy();
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    fireEvent.input(field, { target: { value: "Spring, spring , new" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save tags" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")?.body).toEqual({
+        ids: [1, 3],
+        add: ["spring", "new"],
+      }),
+    );
+    expect(
+      await screen.findByText('Added "spring", "new" to 1 link. 1 did not change.'),
+    ).toBeTruthy();
+    // The changed row shows its new tags; the selection stays for the next change.
+    expect(screen.getByRole("button", { name: "Show links tagged new" })).toBeTruthy();
+    expect(check("Select /one").checked).toBe(true);
+    expect(check("Select /three").checked).toBe(true);
+  });
+
+  it("removes the tags chosen from those of the chosen links, and adds in the same change", async () => {
+    const tagged = [
+      ROW(1, "one", { tags: ["promo", "spring"] }),
+      ROW(2, "two", { tags: ["promo"] }),
+      ROW(3, "three", { tags: [] }),
+    ];
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: tagged, nextCursor: null } }),
+      "POST /domains/1/links/tags": () => ({
+        body: { changed: [1, 2], unchanged: [], missing: [] },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/one" });
+    fireEvent.click(check("Select /one"));
+    fireEvent.click(check("Select /two"));
+    fireEvent.click(screen.getByRole("button", { name: "Edit tags" }));
+    const group = await screen.findByRole("group", { name: "Remove tags" });
+    // Each tag of the chosen links, with how many of them have it.
+    expect(within(group).getByRole("checkbox", { name: "spring (1)" })).toBeTruthy();
+    fireEvent.click(within(group).getByRole("checkbox", { name: "promo (all)" }));
+    // A tag cannot be added and removed in one change.
+    fireEvent.input(screen.getByLabelText("Add tags"), { target: { value: "promo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save tags" }));
+    expect(
+      await screen.findByText('"promo" cannot be added and removed in one change.'),
+    ).toBeTruthy();
+    fireEvent.input(screen.getByLabelText("Add tags"), { target: { value: "sale" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save tags" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")?.body).toEqual({
+        ids: [1, 2],
+        add: ["sale"],
+        remove: ["promo"],
+      }),
+    );
+    expect(await screen.findByText('Added "sale" and removed "promo" on 2 links.')).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show links tagged promo" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Show links tagged sale" })).toHaveLength(2);
+  });
+
+  it("shows the server's answer in the tag dialog and keeps what was typed", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+      "POST /domains/1/links/tags": () => ({
+        status: 400,
+        body: {
+          error: {
+            code: "too_many_tags",
+            message: "A link can have at most 20 tags. This change gives more to /one.",
+            field: "add",
+          },
+        },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/one" });
+    fireEvent.click(check("Select /one"));
+    fireEvent.click(screen.getByRole("button", { name: "Edit tags" }));
+    const field = await screen.findByLabelText("Add tags");
+    fireEvent.input(field, { target: { value: "promo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save tags" }));
+    expect(
+      await screen.findByText("A link can have at most 20 tags. This change gives more to /one."),
+    ).toBeTruthy();
+    expect((screen.getByLabelText("Add tags") as HTMLInputElement).value).toBe("promo");
   });
 
   it("copies the short links and exports a CSV with formula cells guarded", async () => {

@@ -1,6 +1,6 @@
 import { dayOf } from "../../shared/day";
 import type { HealthFilter, HealthStatus } from "../../shared/health";
-import { LINK_PASSWORD_DAY_MAX } from "../../shared/link-rules";
+import { LINK_PASSWORD_DAY_MAX, TAGS_MAX } from "../../shared/link-rules";
 import type { AuthEventType } from "../auth/events";
 import type { ClickLimits } from "../budget";
 import {
@@ -791,6 +791,106 @@ export function softDeleteLinksStatements(
       now,
     ),
   ];
+}
+
+/** A link of a bulk tag change, with its tags. */
+export interface BulkTagRow {
+  id: number;
+  slug: string;
+  tags: string[];
+}
+
+/**
+ * The bulk tag change of the admin, read (one statement): the links among `ids` that exist on
+ * the domain and are not deleted, with their tags. Each ID is a search of the primary key of
+ * `links` (`+l.domain_id`), and the tags of each link a search of the primary key of
+ * `link_tags` (`link_id`, `tag`).
+ */
+export async function bulkTagRows(
+  db: D1Database,
+  domainId: number,
+  ids: number[],
+): Promise<BulkTagRow[]> {
+  const rows = await all<{ id: number; slug: string; tags: string }>(
+    db,
+    `SELECT l.id, l.slug,
+       (SELECT json_group_array(t.tag) FROM link_tags t
+        WHERE t.link_id = l.id AND +t.domain_id = ?1) AS tags
+     FROM json_each(?2) j CROSS JOIN links l
+     WHERE l.id = j.value AND +l.domain_id = ?1 AND l.deleted_at IS NULL`,
+    domainId,
+    JSON.stringify(ids),
+  );
+  return rows.map((r) => ({ id: r.id, slug: r.slug, tags: JSON.parse(r.tags) as string[] }));
+}
+
+/**
+ * The bulk tag change of the admin, write: the statements for the caller's batch, each for
+ * the links of its list that are still live on the domain. First the removed tags of
+ * `removeIds` (the links that had one at the read), then the added tags that a link of
+ * `addIds` does not have, only while the link then has at most 20 tags (a tag that another
+ * request added after the read counts too), then `updated_at` of `changed`. No statement
+ * touches `app_hold` or another column of the link.
+ */
+export function bulkTagStatements(
+  db: D1Database,
+  domainId: number,
+  ids: { changed: number[]; addIds: number[]; removeIds: number[] },
+  tags: { add: string[]; remove: string[] },
+  now: number,
+): D1PreparedStatement[] {
+  // The live links of the request, each by the primary key of `links`.
+  const liveLinks = `SELECT l.id FROM json_each(?2) j CROSS JOIN links l
+                     WHERE l.id = j.value AND +l.domain_id = ?1 AND l.deleted_at IS NULL`;
+  const out: D1PreparedStatement[] = [];
+  if (tags.remove.length > 0 && ids.removeIds.length > 0) {
+    out.push(
+      stmt(
+        db,
+        // `+domain_id` keeps SQLite on the primary key (`link_id`, `tag`).
+        `DELETE FROM link_tags
+         WHERE link_id IN (${liveLinks}) AND +domain_id = ?1
+           AND tag IN (SELECT value FROM json_each(?3))`,
+        domainId,
+        JSON.stringify(ids.removeIds),
+        JSON.stringify(tags.remove),
+      ),
+    );
+  }
+  if (tags.add.length > 0 && ids.addIds.length > 0) {
+    out.push(
+      stmt(
+        db,
+        // SQLite reads the whole SELECT before it inserts (it reads `link_tags`), so the count
+        // of each link is the count before this statement.
+        `INSERT INTO link_tags (domain_id, link_id, tag)
+         SELECT ?1, l.id, u.value
+         FROM json_each(?2) j CROSS JOIN links l CROSS JOIN json_each(?3) u
+         WHERE l.id = j.value AND +l.domain_id = ?1 AND l.deleted_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM link_tags z
+                           WHERE z.link_id = l.id AND z.tag = u.value AND +z.domain_id = ?1)
+           AND (SELECT COUNT(*) FROM link_tags x WHERE x.link_id = l.id AND +x.domain_id = ?1)
+               + (SELECT COUNT(*) FROM json_each(?3) v
+                  WHERE NOT EXISTS (SELECT 1 FROM link_tags y
+                                    WHERE y.link_id = l.id AND y.tag = v.value
+                                      AND +y.domain_id = ?1)) <= ${TAGS_MAX}`,
+        domainId,
+        JSON.stringify(ids.addIds),
+        JSON.stringify(tags.add),
+      ),
+    );
+  }
+  out.push(
+    stmt(
+      db,
+      `UPDATE links SET updated_at = ?3
+       WHERE id IN (SELECT value FROM json_each(?2)) AND +domain_id = ?1 AND deleted_at IS NULL`,
+      domainId,
+      JSON.stringify(ids.changed),
+      now,
+    ),
+  );
+  return out;
 }
 
 /**

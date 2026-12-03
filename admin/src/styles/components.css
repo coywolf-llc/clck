@@ -882,7 +882,7 @@
   .bulk-bar {
     position: fixed;
     inset-block-end: var(--space-4);
-    inset-inline: max(var(--space-4), 50% - 22rem);
+    inset-inline: max(var(--space-4), 50% - 24rem);
     z-index: 5;
     box-shadow: 0 6px 24px rgb(23 24 28 / 0.18);
     display: flex;

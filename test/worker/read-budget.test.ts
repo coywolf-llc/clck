@@ -250,6 +250,22 @@ describe("rows read on a domain with many links", () => {
     expect(await groupErrors()).toEqual([]);
   });
 
+  it("a bulk tag change of the admin reads a few rows for each link, with webhooks", async () => {
+    const group = await makeGroup("tagged");
+    const plain = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
+      destination: "https://example.com/tagged-plain",
+      slug: "tagged-plain",
+      tags: ["old"],
+    });
+    const ids = [...group.map((l) => l.id), (plain.links[0] as Made).id];
+    const done = await within<{ changed: number[] }>(200, "POST", `${adminLinks()}/tags`, {
+      ids,
+      add: ["promo", "spring"],
+      remove: ["old"],
+    });
+    expect(done.changed).toHaveLength(4);
+  });
+
   it("an app call for one link reads a few rows more than an API token call (Phase 6, Task 8)", async () => {
     const made = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
       destination: "https://example.com/app",
