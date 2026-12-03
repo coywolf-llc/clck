@@ -504,6 +504,21 @@ describe("npm run cf", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("says that nothing changed when the typed text does not match, and never prints the text", async () => {
+    const refused = "The text did not match app.example.com, so this change was not made.";
+    for (const answers of [["app.example"], ["App.Example.com"], [""], []]) {
+      const { io, out } = fakeIo(answers, true);
+      expect(await typedConfirm(io, {}, "app.example.com", "warning")).toBe(false);
+      expect(out).toContain(refused);
+      for (const answer of answers) {
+        if (answer) expect(out.join("\n")).not.toContain(`: ${answer}`);
+      }
+    }
+    const { io, out } = fakeIo(["app.example.com"], true);
+    expect(await typedConfirm(io, {}, "app.example.com", "warning")).toBe(true);
+    expect(out).not.toContain(refused);
+  });
+
   it("never confirms an empty name", async () => {
     const { io, out } = fakeIo([""], true);
     expect(await typedConfirm(io, {}, "", "warning")).toBe(false);
@@ -659,7 +674,11 @@ describe("npm run cf", () => {
     expect(
       await runCf(["domains", "remove", "go.example.com"], deps({ fetch, io: wrong.io })),
     ).toBe(1);
+    expect(wrong.out).toContain(
+      "The text did not match go.example.com, so this change was not made.",
+    );
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(wc.routePatterns(parseJsonc(read()))).toContain("go.example.com");
     const { io } = fakeIo(["go.example.com"], true);
     expect(await runCf(["domains", "remove", "go.example.com"], deps({ fetch, io }))).toBe(0);
     expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);

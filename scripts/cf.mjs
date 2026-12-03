@@ -205,6 +205,8 @@ export function varProblem(name, value, config) {
 /**
  * Typed confirmation: the owner types the name, or passes --confirm <name>. `--yes`
  * never counts. An empty name can never be confirmed. Setup uses the same helper.
+ * Every refusal says so, also a typed text that does not match and an empty answer, so
+ * the owner never wonders whether the command ran. The typed text is never printed.
  */
 export async function typedConfirm(io, flags, expected, warning) {
   io.print("");
@@ -223,7 +225,9 @@ export async function typedConfirm(io, flags, expected, warning) {
     io.warn(`To confirm without a terminal, add --confirm ${expected}.`);
     return false;
   }
-  return io.typed(expected);
+  if (await io.typed(expected)) return true;
+  io.warn(`The text did not match ${expected}, so this change was not made.`);
+  return false;
 }
 
 export function randomSecret(bytes = randomBytes) {
