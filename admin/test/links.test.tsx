@@ -2,8 +2,9 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
+import type { LinkItem } from "../src/links";
 import type { DomainStats, SeriesDay, UsageNotes } from "../src/reports";
-import { checksProblems, jobProblems } from "../src/screens/Links";
+import { checksProblems, jobProblems, previewFilter } from "../src/screens/Links";
 import { goTo, liveRegionText, ME, memberMe, mockApi } from "./helpers";
 
 const LINK = {
@@ -408,6 +409,7 @@ describe("links list: Show more links", () => {
 
   beforeEach(() => {
     localStorage.clear();
+    clearReportCache();
     goTo("/admin/links");
   });
   afterEach(() => {
@@ -768,7 +770,7 @@ describe("links list: link rules (Task 6)", () => {
     ]);
     fireEvent.change(select, { target: { value: "expired" } });
     await waitFor(() => expect(screen.queryByRole("link", { name: "/nl-dec" })).toBeNull());
-    expect(screen.getByRole("link", { name: "/old" })).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "/old" })).toBeTruthy();
     fireEvent.change(select, { target: { value: "limit_reached" } });
     expect(await screen.findByText("No links match.")).toBeTruthy();
     expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&state=limit_reached");
@@ -1112,13 +1114,15 @@ describe("links list: link health and Safe Browsing (Task 10)", () => {
     expect(broken.getAttribute("aria-pressed")).toBe("false");
     expect(screen.getByRole("group", { name: "Destination filters" })).toBeTruthy();
     fireEvent.click(broken);
+    await waitFor(() =>
+      expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&health=broken"),
+    );
     await waitFor(() => expect(screen.queryByRole("link", { name: "/bad" })).toBeNull());
     expect(broken.getAttribute("aria-pressed")).toBe("true");
-    expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&health=broken");
     // The other button turns the first one off: one destination filter at a time.
     fireEvent.click(flagged);
     await waitFor(() => expect(screen.queryByRole("link", { name: "/wp-plugin" })).toBeNull());
-    expect(screen.getByRole("link", { name: "/bad" })).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "/bad" })).toBeTruthy();
     expect(flagged.getAttribute("aria-pressed")).toBe("true");
     expect(broken.getAttribute("aria-pressed")).toBe("false");
     // Pressed again: every link.
@@ -1476,5 +1480,125 @@ describe("links list: compact layout", () => {
     fireEvent.click(clear);
     expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
     expect(document.activeElement).toBe(toggle);
+  });
+});
+
+describe("links list: instant filters", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the rows that match a search the way the server does", () => {
+    const link = {
+      ...LINK,
+      utm: { ...LINK.utm, campaign: "Black-Friday", source: "news" },
+      note: "Ask Ana",
+      expires_at: null,
+      max_clicks: 10,
+      counted_clicks: 3,
+    } as unknown as LinkItem;
+    const keeps = (f: Parameters<typeof previewFilter>[0]) => previewFilter(f)(link);
+    // Every searched field, without the case of ASCII letters (SQLite's LIKE).
+    for (const query of ["SPRING", "sale", "example.com/spring", "friday", "NEWS", "ana"]) {
+      expect(keeps({ query })).toBe(true);
+    }
+    expect(keeps({ query: "winter" })).toBe(false);
+    expect(keeps({ query: "", tag: " PROMO " })).toBe(true);
+    expect(keeps({ query: "", tag: "other" })).toBe(false);
+    expect(keeps({ query: "", source: "admin" })).toBe(true);
+    expect(keeps({ query: "", source: "api" })).toBe(false);
+    expect(keeps({ query: "", state: "active" })).toBe(true);
+    expect(keeps({ query: "", state: "limit_reached" })).toBe(false);
+    expect(keeps({ query: "", state: "expired" })).toBe(false);
+    const used = { ...link, counted_clicks: 10 } as LinkItem;
+    expect(previewFilter({ query: "", state: "limit_reached" })(used)).toBe(true);
+    expect(previewFilter({ query: "", state: "active" })(used)).toBe(false);
+  });
+
+  it("previews the channel, destination, and All domains rules too", () => {
+    const main = { ...LINK, channel: null, health: { status: "broken" } } as unknown as LinkItem;
+    const channel = { ...LINK, id: 9, channel: "bluesky", note: "qq" } as unknown as LinkItem;
+    const fold = previewFilter({ query: "", channels: "fold" });
+    expect([fold(main), fold(channel)]).toEqual([true, false]);
+    const only = previewFilter({ query: "", channels: "only" });
+    expect([only(main), only(channel)]).toEqual([false, true]);
+    // A search always shows channel links.
+    expect(previewFilter({ query: "spring", channels: "fold" })(channel)).toBe(true);
+    expect(previewFilter({ query: "", dest: "broken" })(main)).toBe(true);
+    expect(previewFilter({ query: "", dest: "flagged" })(main)).toBe(false);
+    // All domains searches the slug, the destination, and the title only.
+    expect(previewFilter({ query: "qq" })(channel)).toBe(true);
+    expect(previewFilter({ query: "qq", allDomains: true })(channel)).toBe(false);
+  });
+
+  it("offers no Show more links while a list from memory reads again", async () => {
+    let release: (() => void) | null = null;
+    let reads = 0;
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": async () => {
+        reads++;
+        if (reads === 2) await new Promise<void>((r) => (release = r));
+        return { body: { links: [LINK], nextCursor: "c2" } };
+      },
+      "GET /domains/1/links?stats=1&q=spr": () => ({ body: { links: [LINK], nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("button", { name: "Show more links" });
+    const search = screen.getByLabelText("Search links");
+    fireEvent.input(search, { target: { value: "spr" } });
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Show more links" })).toBeNull(),
+    );
+    fireEvent.input(search, { target: { value: "" } });
+    const more = await screen.findByRole("button", { name: "Show more links" });
+    expect(more.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(more);
+    expect(calls.some((c) => c.path.includes("cursor="))).toBe(false);
+    await waitFor(() => expect(release).not.toBeNull());
+    (release as unknown as () => void)();
+    const table = document.getElementById("links-list") as HTMLElement;
+    await waitFor(() => expect(table.getAttribute("aria-busy")).toBeNull());
+    expect(more.getAttribute("aria-disabled")).toBeNull();
+  });
+
+  it("shows the last answer of a list at once while it reads it again", async () => {
+    const SUMMER = { ...LINK, id: 8, slug: "summer", title: "Summer sale", tags: [] };
+    let release: (() => void) | null = null;
+    let reads = 0;
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": async () => {
+        reads++;
+        // The second read of the whole list waits until the test lets it go.
+        if (reads === 2) await new Promise<void>((r) => (release = r));
+        return { body: { links: [LINK, SUMMER], nextCursor: null } };
+      },
+      "GET /domains/1/links?stats=1&q=sum": () => ({
+        body: { links: [SUMMER], nextCursor: null },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    const search = screen.getByLabelText("Search links");
+    fireEvent.input(search, { target: { value: "sum" } });
+    // At once: the rows on screen that match. The answer comes after it.
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
+    expect(screen.getByRole("link", { name: "/summer" })).toBeTruthy();
+    fireEvent.input(search, { target: { value: "" } });
+    // The whole list again, from memory, while its read waits.
+    expect(await screen.findByRole("link", { name: "/spring" })).toBeTruthy();
+    const table = document.getElementById("links-list") as HTMLElement;
+    expect(table.getAttribute("aria-busy")).toBe("true");
+    await waitFor(() => expect(release).not.toBeNull());
+    (release as unknown as () => void)();
+    await waitFor(() => expect(table.getAttribute("aria-busy")).toBeNull());
+    expect(reads).toBe(2);
   });
 });

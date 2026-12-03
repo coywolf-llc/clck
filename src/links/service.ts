@@ -1372,6 +1372,28 @@ export async function searchLinks(
   domainId: number,
   query: ListQuery,
 ): Promise<{ links: { link: LinkRow; tags: string[] }[]; nextCursor: string | null }> {
+  const page = await searchLinkRows(db, domainId, query);
+  const tags = await tagsForLinks(
+    db,
+    domainId,
+    page.rows.map((r) => r.id),
+  );
+  return {
+    links: page.rows.map((link) => ({ link, tags: tags.get(link.id) ?? [] })),
+    nextCursor: page.nextCursor,
+  };
+}
+
+/**
+ * The links of one page of `searchLinks()`, without their tags, so that a caller can read
+ * the tags together with its other reads of the page (the links list of the admin reads
+ * them with the click numbers: one wait for the database instead of two).
+ */
+export async function searchLinkRows(
+  db: D1Database,
+  domainId: number,
+  query: ListQuery,
+): Promise<{ rows: LinkRow[]; nextCursor: string | null }> {
   const max = query.maxLimit ?? 100;
   const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50) || 50, 1), max);
   const byClicks = query.sort === "clicks";
@@ -1403,14 +1425,6 @@ export async function searchLinks(
     next = encodeCursor;
   }
   const page = rows.slice(0, limit);
-  const tags = await tagsForLinks(
-    db,
-    domainId,
-    page.map((r) => r.id),
-  );
   const last = page[page.length - 1];
-  return {
-    links: page.map((link) => ({ link, tags: tags.get(link.id) ?? [] })),
-    nextCursor: rows.length > limit && last ? next(last) : null,
-  };
+  return { rows: page, nextCursor: rows.length > limit && last ? next(last) : null };
 }

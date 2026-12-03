@@ -10,6 +10,8 @@ export function TableWrap(props: {
   label: string;
   id?: string;
   hidden?: boolean;
+  /** The table reads again: its rows may still change (`aria-busy`). */
+  busy?: boolean;
   children: ComponentChildren;
 }) {
   return (
@@ -20,6 +22,7 @@ export function TableWrap(props: {
       tabIndex={0}
       id={props.id}
       hidden={props.hidden}
+      aria-busy={props.busy ? "true" : undefined}
     >
       {props.children}
     </section>

@@ -131,6 +131,51 @@ let cacheGeneration = 0;
 export function clearReportCache(): void {
   cacheGeneration++;
   reportCache.clear();
+  listCache.clear();
+}
+
+/**
+ * The last answer of each links list (its path: the domain and the filters), kept in memory
+ * so that a list that was shown before shows again at once while it reads again. Every
+ * change through the API (any request that is not a GET, sign-out included) clears it.
+ */
+const LIST_CACHE_MS = 5 * 60_000;
+const LIST_CACHE_MAX = 30;
+const listCache = new Map<string, { at: number; value: unknown }>();
+
+/** The last answer of a list, when it is younger than five minutes. */
+export function peekList<T>(path: string): T | null {
+  const hit = listCache.get(path);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= LIST_CACHE_MS) {
+    listCache.delete(path);
+    return null;
+  }
+  return hit.value as T;
+}
+
+/** Forgets the answer of a list, for example after its read failed. */
+export function forgetList(path: string): void {
+  listCache.delete(path);
+}
+
+/** The number that a change through the API increases; see `rememberList()`. */
+export function cacheGenerationNow(): number {
+  return cacheGeneration;
+}
+
+/**
+ * Keeps the answer of a list. `generation` is `cacheGenerationNow()` from before the request:
+ * an answer that a change may have made stale is not kept.
+ */
+export function rememberList(path: string, value: unknown, generation: number): void {
+  if (generation !== cacheGeneration) return;
+  listCache.delete(path);
+  if (listCache.size >= LIST_CACHE_MAX) {
+    const oldest = listCache.keys().next().value;
+    if (oldest !== undefined) listCache.delete(oldest);
+  }
+  listCache.set(path, { at: Date.now(), value });
 }
 
 /** A GET of a report, from the 60-second memory when it is there. Errors are not kept. */

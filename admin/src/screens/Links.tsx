@@ -3,7 +3,16 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { dayOf, formatDay, parseDay } from "../../../shared/day";
 import { checkDestination } from "../../../shared/link-rules";
 import { SLUG_PROBLEM_TEXT, slugProblem } from "../../../shared/slug";
-import { ApiError, apiFetch, apiReport, errorMessage } from "../api/client";
+import {
+  ApiError,
+  apiFetch,
+  apiReport,
+  cacheGenerationNow,
+  errorMessage,
+  forgetList,
+  peekList,
+  rememberList,
+} from "../api/client";
 import { Sparkline, type Stat, StatCards, sparklineLabel } from "../components/charts";
 import { CopyButton, copyWhenReady } from "../components/copy";
 import { GoogleAdvisory } from "../components/destination-check";
@@ -44,6 +53,67 @@ import { type DomainInfo, useApp } from "../state";
 import { loadTemplates, type TemplateItem } from "../templates";
 
 const SEARCH_MIN = 2;
+
+/** How long the list waits after a key in the search box or the tag field. */
+const TYPING_DELAY_MS = 150;
+
+/** The answer of the links list. */
+interface ListAnswer {
+  links: LinkItem[];
+  nextCursor: string | null;
+  broken?: number;
+  flagged?: number;
+  flagged_valid?: number;
+}
+
+/** ASCII letters in lowercase: SQLite's `LIKE` ignores the case of ASCII letters only. */
+function asciiLower(text: string): string {
+  return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/**
+ * Which rows on screen can stay while the list reads again: the same tests as the server's
+ * search and filters (`filterWhere()` in src/db/links.ts) on the values that a row has. A
+ * row that the server would not return goes at once; the rows that the page did not have
+ * come with the answer.
+ */
+export function previewFilter(f: {
+  query: string;
+  /** "All domains": the server searches the slug, the destination, and the title only. */
+  allDomains?: boolean;
+  tag?: string;
+  source?: string;
+  state?: string;
+  /** How the list shows channel links. A search always shows them. */
+  channels?: "fold" | "only" | "all";
+  dest?: "" | "broken" | "flagged";
+}): (link: LinkItem) => boolean {
+  const q = asciiLower(f.query);
+  const tag = f.tag?.trim().toLowerCase() ?? "";
+  const channels = q ? "all" : (f.channels ?? "all");
+  const now = Date.now();
+  return (link) => {
+    if (q) {
+      const values = f.allDomains
+        ? [link.slug, link.destination, link.title]
+        : [link.slug, link.destination, link.title, link.utm.campaign, link.utm.source, link.note];
+      if (!values.some((v) => v !== null && asciiLower(v).includes(q))) return false;
+    }
+    const isChannel = (link.channel ?? null) !== null;
+    if (channels === "fold" && isChannel) return false;
+    if (channels === "only" && !isChannel) return false;
+    if (f.dest === "broken" && link.health?.status !== "broken") return false;
+    if (f.dest === "flagged" && link.safety?.status !== "flagged") return false;
+    if (tag && !link.tags.includes(tag)) return false;
+    if (f.source && link.source !== f.source) return false;
+    const expired = link.expires_at !== null && Date.parse(link.expires_at) <= now;
+    const used = link.max_clicks !== null && link.counted_clicks >= link.max_clicks;
+    if (f.state === "expired" && !expired) return false;
+    if (f.state === "limit_reached" && !used) return false;
+    if (f.state === "active" && (expired || used)) return false;
+    return true;
+  };
+}
 
 function isTyping(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -153,42 +223,69 @@ export function Links() {
     return `/domains/${active}/links${params.size ? `?${params}` : ""}`;
   };
 
+  // What changed since the last read: typing in the search box or the tag field waits a
+  // moment, so that each key does not send a request. Every other change reads at once.
+  const lastTyped = useRef({ query, tag });
+
   useEffect(() => {
     // A change of domain or filters makes every request before it stale, also a
-    // "Show more links" request that is still on its way.
+    // "Show more links" request that is still on its way (its answer is not used). The
+    // request of the effect before is cancelled.
     const id = ++requestId.current;
     const current = () => requestId.current === id;
-    setNext(null);
+    const path = pathFor();
+    const typed = lastTyped.current.query !== query || lastTyped.current.tag !== tag;
+    lastTyped.current = { query, tag };
     setLoadingMore(false);
+    const show = (res: ListAnswer) => {
+      setItems(res.links);
+      setNext(res.nextCursor);
+      setCounts({
+        broken: res.broken ?? 0,
+        flagged: res.flagged ?? 0,
+        flaggedValid: res.flagged_valid ?? 0,
+      });
+    };
+    // At once: the last answer of the same list, or else the rows on screen that match the
+    // new search and filters. The answer of the server takes their place when it comes.
+    const cached = peekList<ListAnswer>(path);
+    if (cached) {
+      show(cached);
+    } else {
+      const local = previewFilter(
+        all
+          ? { query, allDomains: true }
+          : { query, tag, source, state, channels: channelsMode, dest },
+      );
+      setItems((list) => list.filter(local));
+      setNext(null);
+    }
+    setLoading(true);
+    const controller = new AbortController();
     const timer = setTimeout(
       async () => {
-        setLoading(true);
+        const generation = cacheGenerationNow();
         try {
-          const res = await apiFetch<{
-            links: LinkItem[];
-            nextCursor: string | null;
-            broken?: number;
-            flagged?: number;
-            flagged_valid?: number;
-          }>(pathFor());
+          const res = await apiFetch<ListAnswer>(path, { signal: controller.signal });
           if (!current()) return;
-          setItems(res.links);
-          setNext(res.nextCursor);
-          setCounts({
-            broken: res.broken ?? 0,
-            flagged: res.flagged ?? 0,
-            flaggedValid: res.flagged_valid ?? 0,
-          });
+          rememberList(path, res, generation);
+          show(res);
           setFailed(null);
         } catch (error) {
+          if (controller.signal.aborted) return;
+          // A failed read (for example a role that was removed) is not shown from memory again.
+          forgetList(path);
           if (current()) setFailed(errorMessage(error));
         } finally {
           if (current()) setLoading(false);
         }
       },
-      query ? 250 : 0,
+      typed ? TYPING_DELAY_MS : 0,
     );
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [active, query, tag, source, sort, channelsMode, state, dest, version]);
 
   // "Search links for …" in the command palette: the search comes in memory, and the focus
@@ -213,7 +310,9 @@ export function Links() {
   }, []);
 
   const loadMore = async () => {
-    if (!next || loadingMore) return;
+    // While the first page reads again (a list from memory), its cursor may be stale, and a
+    // second request would make the answer of the first one unused.
+    if (!next || loadingMore || loading) return;
     const id = ++requestId.current;
     const current = () => requestId.current === id;
     setLoadingMore(true);
@@ -476,6 +575,15 @@ export function Links() {
         </p>
       ) : null}
 
+      {/* Always on the page, so that a screen reader hears the text when it comes. */}
+      <p class="muted list-status" role="status">
+        {loading && items.length === 0 && !failed
+          ? query || tag.trim() || source || state || dest
+            ? "Searching…"
+            : "Loading links…"
+          : null}
+      </p>
+
       {!loading && items.length === 0 && !failed ? (
         <div class="card stack">
           <p>{query || tag || source || state || dest ? "No links match." : "No links yet."}</p>
@@ -488,7 +596,7 @@ export function Links() {
       ) : null}
 
       {items.length > 0 ? (
-        <TableWrap label="Links" id="links-list">
+        <TableWrap label="Links" id="links-list" busy={loading}>
           <table class={all ? "links-table-all" : "links-table"}>
             <caption class="visually-hidden">Links</caption>
             <thead>
@@ -605,7 +713,7 @@ export function Links() {
           type="button"
           class="button"
           onClick={loadMore}
-          aria-disabled={loadingMore ? "true" : undefined}
+          aria-disabled={loadingMore || loading ? "true" : undefined}
         >
           {loadingMore ? "Loading more links…" : "Show more links"}
         </button>
