@@ -144,6 +144,17 @@
     background: var(--surface);
     font-size: 1rem;
   }
+  /* The arrow of a select is drawn here, 0.75rem in from the edge, so it sits in the same
+     place in every browser (the native one sat on the border once the padding was smaller).
+     Forced colors drop background images, so the native arrow comes back there. */
+  .select:not([multiple], [size]) {
+    appearance: none;
+    padding-inline-end: 2rem;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%235a5f6b' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.75rem center;
+    background-size: 0.75rem auto;
+  }
   .textarea {
     padding-block: 0.5rem;
     min-block-size: 5rem;
@@ -534,6 +545,15 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-card);
     background: var(--surface);
+  }
+  /* The status line of the links list ("Searching…") stays on the page for a screen reader,
+     but takes no room while it is empty. */
+  .list-status:empty {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
   /* While a table reads again, its rows fade a little. The fade waits a moment, so a quick
      answer does not flicker. */
@@ -1397,6 +1417,12 @@
     /* A ghost button keeps a border, so it still looks like a button. */
     .button.ghost {
       border-color: ButtonBorder;
+    }
+    /* The drawn arrow of a select is a background image, which forced colors drop. */
+    .select:not([multiple], [size]) {
+      appearance: auto;
+      background-image: none;
+      padding-inline-end: 0.625rem;
     }
     .spark-bar,
     .spark-bar.today,

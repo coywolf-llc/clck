@@ -154,6 +154,11 @@ export function peekList<T>(path: string): T | null {
   return hit.value as T;
 }
 
+/** Forgets the answer of a list, for example after its read failed. */
+export function forgetList(path: string): void {
+  listCache.delete(path);
+}
+
 /** The number that a change through the API increases; see `rememberList()`. */
 export function cacheGenerationNow(): number {
   return cacheGeneration;

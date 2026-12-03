@@ -9,6 +9,7 @@ import {
   apiReport,
   cacheGenerationNow,
   errorMessage,
+  forgetList,
   peekList,
   rememberList,
 } from "../api/client";
@@ -78,25 +79,31 @@ function asciiLower(text: string): string {
  */
 export function previewFilter(f: {
   query: string;
+  /** "All domains": the server searches the slug, the destination, and the title only. */
+  allDomains?: boolean;
   tag?: string;
   source?: string;
   state?: string;
+  /** How the list shows channel links. A search always shows them. */
+  channels?: "fold" | "only" | "all";
+  dest?: "" | "broken" | "flagged";
 }): (link: LinkItem) => boolean {
   const q = asciiLower(f.query);
   const tag = f.tag?.trim().toLowerCase() ?? "";
+  const channels = q ? "all" : (f.channels ?? "all");
   const now = Date.now();
   return (link) => {
     if (q) {
-      const values = [
-        link.slug,
-        link.destination,
-        link.title,
-        link.utm.campaign,
-        link.utm.source,
-        link.note,
-      ];
+      const values = f.allDomains
+        ? [link.slug, link.destination, link.title]
+        : [link.slug, link.destination, link.title, link.utm.campaign, link.utm.source, link.note];
       if (!values.some((v) => v !== null && asciiLower(v).includes(q))) return false;
     }
+    const isChannel = (link.channel ?? null) !== null;
+    if (channels === "fold" && isChannel) return false;
+    if (channels === "only" && !isChannel) return false;
+    if (f.dest === "broken" && link.health?.status !== "broken") return false;
+    if (f.dest === "flagged" && link.safety?.status !== "flagged") return false;
     if (tag && !link.tags.includes(tag)) return false;
     if (f.source && link.source !== f.source) return false;
     const expired = link.expires_at !== null && Date.parse(link.expires_at) <= now;
@@ -222,7 +229,8 @@ export function Links() {
 
   useEffect(() => {
     // A change of domain or filters makes every request before it stale, also a
-    // "Show more links" request that is still on its way, which is cancelled.
+    // "Show more links" request that is still on its way (its answer is not used). The
+    // request of the effect before is cancelled.
     const id = ++requestId.current;
     const current = () => requestId.current === id;
     const path = pathFor();
@@ -244,7 +252,11 @@ export function Links() {
     if (cached) {
       show(cached);
     } else {
-      const local = previewFilter(all ? { query } : { query, tag, source, state });
+      const local = previewFilter(
+        all
+          ? { query, allDomains: true }
+          : { query, tag, source, state, channels: channelsMode, dest },
+      );
       setItems((list) => list.filter(local));
       setNext(null);
     }
@@ -260,7 +272,10 @@ export function Links() {
           show(res);
           setFailed(null);
         } catch (error) {
-          if (current() && !controller.signal.aborted) setFailed(errorMessage(error));
+          if (controller.signal.aborted) return;
+          // A failed read (for example a role that was removed) is not shown from memory again.
+          forgetList(path);
+          if (current()) setFailed(errorMessage(error));
         } finally {
           if (current()) setLoading(false);
         }
@@ -295,7 +310,9 @@ export function Links() {
   }, []);
 
   const loadMore = async () => {
-    if (!next || loadingMore) return;
+    // While the first page reads again (a list from memory), its cursor may be stale, and a
+    // second request would make the answer of the first one unused.
+    if (!next || loadingMore || loading) return;
     const id = ++requestId.current;
     const current = () => requestId.current === id;
     setLoadingMore(true);
@@ -558,11 +575,14 @@ export function Links() {
         </p>
       ) : null}
 
-      {loading && items.length === 0 && !failed ? (
-        <p class="muted">
-          {query || tag.trim() || source || state || dest ? "Searching…" : "Loading links…"}
-        </p>
-      ) : null}
+      {/* Always on the page, so that a screen reader hears the text when it comes. */}
+      <p class="muted list-status" role="status">
+        {loading && items.length === 0 && !failed
+          ? query || tag.trim() || source || state || dest
+            ? "Searching…"
+            : "Loading links…"
+          : null}
+      </p>
 
       {!loading && items.length === 0 && !failed ? (
         <div class="card stack">
@@ -693,7 +713,7 @@ export function Links() {
           type="button"
           class="button"
           onClick={loadMore}
-          aria-disabled={loadingMore ? "true" : undefined}
+          aria-disabled={loadingMore || loading ? "true" : undefined}
         >
           {loadingMore ? "Loading more links…" : "Show more links"}
         </button>
