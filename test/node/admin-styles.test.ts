@@ -108,6 +108,51 @@ describe("admin styles", () => {
       expect(marks, `${selector} ${property}`).toContain(value);
     }
   });
+  it("gives the border of a field 3:1 on the surface and on the page (WCAG 1.4.11)", () => {
+    const t = tokens();
+    for (const bg of ["--surface", "--bg"]) {
+      const ratio = contrast(t.get("--border-control") ?? "", t.get(bg) ?? "");
+      expect(ratio, `--border-control on ${bg}`).toBeGreaterThanOrEqual(3);
+    }
+    // The border is the only edge of these controls, so each takes the token.
+    const css = readFileSync("admin/src/styles/components.css", "utf8");
+    for (const selector of [".input,\n  .select,\n  .textarea", ".input-group"]) {
+      const start = css.indexOf(`\n  ${selector} {`);
+      expect(start, selector).toBeGreaterThan(-1);
+      const body = css.slice(start, css.indexOf("}", start));
+      expect(body, selector).toContain("border: 1px solid var(--border-control);");
+    }
+    // An invalid field keeps a border of its own color, with 3:1 too.
+    expect(css).toMatch(/\.input\[aria-invalid="true"\],[^{]*\{\s*border-color: var\(--danger\);/);
+    expect(contrast(t.get("--danger") ?? "", t.get("--surface") ?? "")).toBeGreaterThanOrEqual(3);
+  });
+
+  it("makes room at the end of the page for the bulk bar and for an error message (WCAG 2.4.11)", () => {
+    const css = readFileSync("admin/src/styles/components.css", "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\s+/g, " ");
+    const room =
+      "calc( var(--bulk-bar-room, 0px) + var(--error-toast-room, 0px) + var(--space-4) )";
+    // Each box gives its room only while it is on the page, so both at once add up.
+    expect(css).toContain(
+      ":root[data-bulk-bar] { --bulk-bar-room: calc(var(--bulk-bar-size, 5rem) + var(--space-4)); }",
+    );
+    expect(css).toContain(
+      ":root[data-error-toast] { --error-toast-room: calc(var(--error-toast-size, 5rem) + var(--space-2)); }",
+    );
+    // The page ends above the boxes, and a focused control scrolls to above them.
+    expect(css).toContain(
+      `:where(:root:is([data-bulk-bar], [data-error-toast])) .main { padding-block-end: ${room}; }`,
+    );
+    expect(css).toContain(
+      `:root:is([data-bulk-bar], [data-error-toast]) { scroll-padding-block-end: ${room}; }`,
+    );
+    // The app sets both attributes and both sizes.
+    expect(readFileSync("admin/src/app.tsx", "utf8")).toContain("root.dataset.errorToast");
+    expect(readFileSync("admin/src/app.tsx", "utf8")).toContain('"--error-toast-size"');
+    expect(readFileSync("admin/src/screens/Links.tsx", "utf8")).toContain("root.dataset.bulkBar");
+  });
+
   it("prints only the document part of a report view, on the owner's paper (Q142)", () => {
     expect(readFileSync("admin/src/main.tsx", "utf8")).toContain('import "./styles/print.css";');
     const css = readFileSync("admin/src/styles/print.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");

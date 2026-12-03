@@ -212,6 +212,35 @@ describe("Cloudflare screen", () => {
     expect(screen.queryByRole("button", { name: "Delete Block a bad bot" })).toBeNull();
   });
 
+  it("moves the focus to the heading of the card after the last CLCK rule is deleted", async () => {
+    const id = "3".repeat(32);
+    let rules = [
+      { ...RULES.rules[0], id, name: "Limit bots", description: "Limit bots", clck: true },
+    ];
+    const { calls } = mockApi(
+      connectedRoutes({
+        [`GET /cloudflare/zones/${ZONE}/rules/waf`]: () => ({ body: { rules } }),
+        [`DELETE /cloudflare/zones/${ZONE}/rules/waf/${id}`]: () => {
+          rules = [];
+          return { status: 204 };
+        },
+      }),
+    );
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Delete Limit bots" }));
+    const dialog = document.querySelector("dialog[open]") as HTMLElement;
+    const input = within(dialog).getByLabelText(/To confirm, type/);
+    const expected = input.closest(".field")?.querySelector("strong")?.textContent ?? "";
+    fireEvent.input(input, { target: { value: expected } });
+    fireEvent.submit(input.closest("form") as HTMLFormElement);
+    await waitFor(() => expect(calls.some((c) => c.method === "DELETE")).toBe(true));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Delete Limit bots" })).toBeNull(),
+    );
+    // The Delete button is gone with its row: the focus is not left on the page body.
+    await waitFor(() => expect(document.activeElement?.id).toBe("cf-rules-waf-title"));
+  });
+
   it("purges only after the hostname is typed", async () => {
     const { calls } = mockApi(
       connectedRoutes({
@@ -228,6 +257,11 @@ describe("Cloudflare screen", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Purge cache" }));
     expect(await within(dialog).findByText("Type links.example.com exactly.")).toBeTruthy();
     expect(calls.some((c) => c.path === "/cloudflare/purge")).toBe(false);
+    // The focus goes from the button to the field, which names its error.
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    const described = document.getElementById(input.getAttribute("aria-describedby") ?? "");
+    expect(described?.textContent).toBe("Error: Type links.example.com exactly.");
     fireEvent.input(input, { target: { value: "links.example.com" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Purge cache" }));
     await waitFor(() => expect(calls.some((c) => c.path === "/cloudflare/purge")).toBe(true));
@@ -536,6 +570,31 @@ describe("Domains screen with Cloudflare", () => {
         confirm: "two.example.net",
       }),
     );
+  });
+
+  it("moves the focus to the list of domains after a domain is removed", async () => {
+    let me = ME;
+    mockApi({
+      "GET /me": () => ({ body: me }),
+      "GET /domains/1/tokens": () => ({ body: { tokens: [] } }),
+      "GET /domains/2/tokens": () => ({ body: { tokens: [] } }),
+      "DELETE /domains/2": () => {
+        me = { ...ME, domains: ME.domains.filter((d) => d.id !== 2) };
+        return { status: 204 };
+      },
+    });
+    localStorage.setItem("clck.activeDomain", "2");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Remove domain two.example.net" }));
+    const dialog = document.querySelector("dialog[open]") as HTMLElement;
+    const input = within(dialog).getByLabelText(/To confirm, type/);
+    fireEvent.input(input, { target: { value: "two.example.net" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove domain" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Remove domain two.example.net" })).toBeNull(),
+    );
+    // The card of the domain is gone with its button.
+    await waitFor(() => expect(document.activeElement?.id).toBe("domains-list"));
   });
 
   it("repeats the removal of a domain while its app approvals are left to end (Phase 6, 202)", async () => {

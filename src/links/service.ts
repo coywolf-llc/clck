@@ -40,7 +40,7 @@ import { checkTargeting, parseTargeting, type Targeting } from "../../shared/tar
 import { applyTemplate } from "../../shared/templates";
 import { UTM_FIELDS, type Utm, UtmError, type UtmInput } from "../../shared/utm";
 import { hashPassword } from "../auth/password";
-import { groupLinks } from "../db/groups";
+import { groupLinks, groupOfLinkStatement, groupTagsOfLinkStatement } from "../db/groups";
 import { yourlsReservation } from "../db/import-runs";
 import {
   type ChannelListMode,
@@ -48,6 +48,7 @@ import {
   type DeletedLink,
   findLinkByExternalKey,
   findLinkById,
+  findLinkByIdStatement,
   findLinkBySlug,
   insertLink,
   LINK_STATES,
@@ -61,11 +62,15 @@ import {
   type PasswordAudit,
   type PasswordLockRow,
   passwordLockOf,
+  passwordLockStatement,
   SAFETY_FILTERS,
   type SafetyFilter,
   type SafetyWrite,
   softDeleteLink,
+  type TagRow,
   tagsForLinks,
+  tagsForLinksStatement,
+  tagsOfRows,
   updateLinkWithEvent,
 } from "../db/links";
 import { isUniqueViolation } from "../db/query";
@@ -987,10 +992,73 @@ export async function getLink(
   domainId: number,
   id: number,
 ): Promise<{ link: LinkRow; tags: string[] } | null> {
-  const link = await findLinkById(db, domainId, id);
+  const found = await readLink(db, domainId, id, {});
+  return found ? { link: found.link, tags: found.tags } : null;
+}
+
+/** One link for the admin: the link, its tags, the lock of its password, and its group. */
+export interface AdminLink {
+  link: LinkRow;
+  tags: string[];
+  /** The lock of the link password (`passwordLockView()`), or null without a password. */
+  lock: PasswordLockView | null;
+  /**
+   * With `group`: the links of the link's group that are not deleted, the main link first,
+   * and the tags of each. Null for a link without a group, and without `group`.
+   */
+  group: { links: LinkRow[]; tags: Map<number, string[]> } | null;
+}
+
+/**
+ * One link for the admin, in one D1 call: the link, its tags, and the lock row of its password
+ * need only the ID of the link, so they go in one `db.batch()`. With `group`, the links of its
+ * group and their tags go in the same batch too. Null when the link is deleted, gone, or of
+ * another domain: then nothing of the other reads is used.
+ */
+export async function getAdminLink(
+  db: D1Database,
+  domainId: number,
+  id: number,
+  options: { group?: boolean; now?: number } = {},
+): Promise<AdminLink | null> {
+  return readLink(db, domainId, id, { lock: true, group: options.group }, options.now);
+}
+
+async function readLink(
+  db: D1Database,
+  domainId: number,
+  id: number,
+  parts: { lock?: boolean; group?: boolean },
+  now: number = Date.now(),
+): Promise<AdminLink | null> {
+  // An ID that is not a number is the ID of no link: nothing is read.
+  if (!Number.isSafeInteger(id)) return null;
+  const statements = [
+    findLinkByIdStatement(db, domainId, id),
+    tagsForLinksStatement(db, domainId, [id]),
+  ];
+  const lockAt = parts.lock ? statements.push(passwordLockStatement(db, domainId, id)) - 1 : -1;
+  const groupAt = parts.group
+    ? statements.push(
+        groupOfLinkStatement(db, domainId, id),
+        groupTagsOfLinkStatement(db, domainId, id),
+      ) - 2
+    : -1;
+  const results = await db.batch(statements);
+  const rows = <T>(at: number): T[] => (at < 0 ? [] : ((results[at]?.results ?? []) as T[]));
+  const link = rows<LinkRow>(0)[0];
   if (!link) return null;
-  const tags = (await tagsForLinks(db, domainId, [id])).get(id) ?? [];
-  return { link, tags };
+  const lockRow = link.password_hash === null ? undefined : rows<PasswordLockRow>(lockAt)[0];
+  const groupRows = link.group_id === null ? [] : rows<LinkRow>(groupAt);
+  return {
+    link,
+    tags: tagsOfRows(rows<TagRow>(1)).get(id) ?? [],
+    lock: lockRow ? passwordLockView(lockRow, now) : null,
+    group:
+      parts.group && link.group_id !== null
+        ? { links: groupRows, tags: tagsOfRows(rows<TagRow>(groupAt + 1)) }
+        : null,
+  };
 }
 
 /**

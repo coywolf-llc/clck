@@ -56,21 +56,27 @@ export interface BioPublicRow {
 }
 
 /**
- * The one read of the public page (Q123): a published page, its items in order, and the slug of
- * each short link that still redirects at `now`. No row when the domain has no published page.
- * A page with no items is one row with a null label.
+ * The one read of the public page (Q123), at the root of a domain (`GET /`): a published page,
+ * its items in order, and the slug of each short link that still redirects at `now`. A page
+ * with no items is one row with a null label.
+ *
+ * The domain is named by the hostname of the request, so the statement goes in one
+ * `db.batch()` with the read of the domain (`rootOfHost()` in src/routes/root.ts). The domain
+ * of the page is the domain with this hostname and the root mode `bio`: for every other root
+ * mode, for an unknown host, and for a domain without a published page, the statement reads no
+ * page and returns no row.
  *
  * The join on `links` is on the domain of the page, so a `bio_items` row that names a link of
  * another domain gets no slug and is left out. A link that is deleted, expired, at its click
  * limit, or flagged by Safe Browsing gets no slug either. `+l.domain_id` keeps SQLite on the
  * row ID of the link (one row read for each short link), never on the index of the domain.
  */
-export function bioPublicRead(
+export function bioRootStatement(
   db: D1Database,
-  domainId: number,
+  hostname: string,
   now: number,
-): Promise<BioPublicRow[]> {
-  return all<BioPublicRow>(
+): D1PreparedStatement {
+  return stmt(
     db,
     `SELECT p.title, p.intro, i.label, i.url, l.slug
      FROM bio_pages p
@@ -80,9 +86,10 @@ export function bioPublicRead(
        AND (l.expires_at IS NULL OR l.expires_at > ?2)
        AND (l.max_clicks IS NULL OR l.counted_clicks < l.max_clicks)
        AND (l.safety_status IS NULL OR l.safety_status <> 'flagged')
-     WHERE p.domain_id = ?1 AND p.published = 1
+     WHERE p.domain_id = (SELECT d.id FROM domains d WHERE d.hostname = ?1 AND d.root_mode = 'bio')
+       AND p.published = 1
      ORDER BY i.position`,
-    domainId,
+    hostname,
     now,
   );
 }

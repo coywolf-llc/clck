@@ -440,8 +440,25 @@ describe("rows read on a domain with many links", () => {
     const main = group[0] as Made;
     const d = `/admin/api/domains/${domainId}`;
 
-    // Links and groups.
-    await within(200, "GET", `${d}/links/${main.id}`);
+    // Links and groups. One link is one batch: the link, its tags, the lock row of its
+    // password, and the links of its group with their tags (test/worker/round-trips.test.ts).
+    // A few rows for each statement, also for a channel link of a group with a password.
+    const few = { statement: 20, request: 60 };
+    await within(200, "GET", `${d}/links/${main.id}`, undefined, few);
+    await env.DB.prepare(
+      "UPDATE links SET password_hash = 'not-a-real-hash' WHERE domain_id = ? AND group_id = ?",
+    )
+      .bind(domainId, main.group_id)
+      .run();
+    const channelLink = await within<{ group: { links: Made[] }; password_lock: unknown }>(
+      200,
+      "GET",
+      `${d}/links/${(group[1] as Made).id}`,
+      undefined,
+      few,
+    );
+    expect(channelLink.group.links.map((l) => l.id)).toEqual(group.map((l) => l.id));
+    expect(channelLink.password_lock).not.toBeNull();
     await within(200, "GET", `${d}/links/jump?q=po`);
     await within(200, "GET", `${d}/links/jump?q=old1`);
     await within(200, "GET", `${d}/slug-check?slug=post`);

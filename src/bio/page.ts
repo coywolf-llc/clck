@@ -26,7 +26,7 @@ export interface PublicBio {
   links: BioLinkView[];
 }
 
-/** The page of the rows of `bioPublicRead()`, or null when there is no published page. */
+/** The page of the rows of `bioRootStatement()`, or null when there is no published page. */
 export function publicBioOf(rows: readonly BioPublicRow[]): PublicBio | null {
   const first = rows[0];
   if (!first) return null;

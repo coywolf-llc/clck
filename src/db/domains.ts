@@ -2,7 +2,15 @@ import { all, first, stmt } from "./query";
 import type { DomainRow } from "./types";
 
 export function findDomainByHostname(db: D1Database, hostname: string): Promise<DomainRow | null> {
-  return first<DomainRow>(db, "SELECT * FROM domains WHERE hostname = ?", hostname);
+  return findDomainByHostnameStatement(db, hostname).first<DomainRow>();
+}
+
+/** The read of `findDomainByHostname()` as a statement, for a batch (the root of a domain). */
+export function findDomainByHostnameStatement(
+  db: D1Database,
+  hostname: string,
+): D1PreparedStatement {
+  return stmt(db, "SELECT * FROM domains WHERE hostname = ?", hostname);
 }
 
 export function findDomainById(db: D1Database, id: number): Promise<DomainRow | null> {
@@ -73,15 +81,23 @@ export function ensurePrimaryStatements(
   ];
 }
 
+/**
+ * Makes `hostname` the primary domain when it is not. `known` is the row of the hostname that
+ * the caller read already (null when there is none); without it, the row is read here. The
+ * write batch runs only when the row is missing or not primary. Returns true when it ran, so
+ * a caller that read the domains before reads them again.
+ */
 export async function ensurePrimaryDomain(
   db: D1Database,
   hostname: string,
   now = Date.now(),
-): Promise<void> {
-  if (!hostname) return;
-  const row = await findDomainByHostname(db, hostname);
-  if (row?.is_primary === 1) return;
+  known?: Pick<DomainRow, "is_primary"> | null,
+): Promise<boolean> {
+  if (!hostname) return false;
+  const row = known === undefined ? await findDomainByHostname(db, hostname) : known;
+  if (row?.is_primary === 1) return false;
   await db.batch(ensurePrimaryStatements(db, hostname, now));
+  return true;
 }
 
 export async function insertDomain(

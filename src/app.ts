@@ -33,7 +33,7 @@ import { notFound } from "./routes/not-found";
 import { oauthEndpoints } from "./routes/oauth";
 import { lookupRedirect, redirectResponse } from "./routes/redirect";
 import { favicon, robotsTxt } from "./routes/reserved-files";
-import { root } from "./routes/root";
+import { rootOfHost } from "./routes/root";
 import { wellKnown } from "./routes/well-known";
 import { yourlsApi } from "./routes/yourls";
 import { safetyKey } from "./safety/service";
@@ -99,8 +99,10 @@ export async function handleRequest(
     return isRead(method) ? health(request) : methodNotAllowed("GET, HEAD");
   }
 
-  // 2. Admin files are served before the Worker runs (run_worker_first). A request
-  //    that reaches the Worker here is for a file that does not exist.
+  // 2. Admin files are served without the Worker (the `!/admin/assets/*` pattern of
+  //    run_worker_first): on Cloudflare a request for them, also for a missing file, never
+  //    gets here. This guard answers one that does (a changed config, tests) with a plain
+  //    404 that a browser does not keep.
   if (url.pathname.startsWith("/admin/assets/")) return plainNotFound();
 
   const hostname = requestHostname(url);
@@ -143,6 +145,13 @@ export async function handleRequest(
   //    switches (src/mcp/http.ts), so it runs before the plain read of the domain.
   if (reserved === "api" && rest === "mcp") return mcpEndpoint(request, env, ctx, url, hostname);
 
+  // 7. Root of the domain, for a read: one D1 call reads the domain and, for the root mode
+  //    `bio`, its link-in-bio page (src/routes/root.ts). Another method gets `405` below, for
+  //    a known domain.
+  if (segment === "" && isRead(method)) {
+    return (await rootOfHost(env, hostname, url)) ?? plainNotFound();
+  }
+
   // Everything below needs a known domain.
   const domain = await findDomainByHostname(env.DB, hostname);
   if (!domain) return plainNotFound();
@@ -165,9 +174,6 @@ export async function handleRequest(
   }
 
   if (!isRead(method)) return methodNotAllowed("GET, HEAD");
-
-  // 7. Root of the domain.
-  if (segment === "") return root(env, domain, url);
 
   // Reserved files.
   if (reserved === "robots.txt" && rest === "") return robotsTxt();

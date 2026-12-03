@@ -145,6 +145,22 @@ describe("routing", () => {
       expect((await get(`${OTHER}${path}`)).status).toBe(302);
     });
 
+    it("answers a missing file of /admin/assets/ that reaches the Worker with 404 and no-store", async () => {
+      // On Cloudflare a request for this folder never reaches the Worker (the
+      // `!/admin/assets/*` pattern): Cloudflare answers a missing file itself. This is the
+      // guard for a request that does reach the Worker (a changed run_worker_first, tests):
+      // a browser must not keep it.
+      for (const origin of [PRIMARY, OTHER, "https://unknown.example.org"]) {
+        for (const method of ["GET", "HEAD"]) {
+          const res = await get(`${origin}/admin/assets/index-Missing0.js`, { method });
+          expect(res.status, `${method} ${origin}`).toBe(404);
+          expect(res.headers.get("Cache-Control")).toBe("no-store");
+          expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+          expect(res.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+        }
+      }
+    });
+
     it("serves the shell before a primary domain row exists (first run)", async () => {
       await resetDb();
       expect((await get(`${PRIMARY}/admin/setup`)).status).toBe(200);

@@ -7,6 +7,7 @@ import { codeInputProps, ErrorSummary, Field, type Problem } from "../components
 import { PageHeading } from "../components/page";
 import { SecretNote } from "../components/secret";
 import { TableWrap } from "../components/table";
+import { focusSoon } from "../focus";
 import { shortBase } from "../links";
 import { type DomainInfo, useApp } from "../state";
 import { type CfZone, Command, type DomainCheckResult, DomainChecks } from "./Cloudflare";
@@ -95,7 +96,7 @@ export function Domains() {
       <PageHeading title="Domains and API" />
       <div class="card stack">
         <h2>Your domains</h2>
-        <TableWrap label="Your domains">
+        <TableWrap label="Your domains" id="domains-list">
           <table>
             <thead>
               <tr>
@@ -177,6 +178,8 @@ export function Domains() {
           domain={selected}
           onRemoved={async () => {
             await refresh();
+            // The card of the domain goes away with its button: the focus goes to the list.
+            focusSoon("domains-list", "page-title");
             toast(`Removed ${selected.hostname}.`);
           }}
         />
@@ -570,15 +573,20 @@ function Tokens(props: { domain: DomainInfo }) {
     try {
       await apiFetch(`/domains/${d.id}/tokens/${t.id}`, { method: "DELETE" });
       await load();
+      // The row goes away with its button: the focus goes to the table, or to the heading
+      // of the card after the last token.
+      focusSoon("token-list", "tokens-title");
       toast(`Revoked the token ${t.name}.`);
     } catch (err) {
-      toast(errorMessage(err));
+      toast(errorMessage(err), "error");
     }
   };
 
   return (
     <div class="card stack">
-      <h2>API tokens for {d.hostname}</h2>
+      <h2 id="tokens-title" tabIndex={-1}>
+        API tokens for {d.hostname}
+      </h2>
       <p class="muted">
         Each token works on one domain only. Base URL: <code>{base}/api/v1</code> ·
         YOURLS-compatible: <code>{base}/yourls-api.php</code>
@@ -609,7 +617,7 @@ function Tokens(props: { domain: DomainInfo }) {
         </SecretNote>
       ) : null}
       {tokens.length > 0 ? (
-        <TableWrap label="API tokens">
+        <TableWrap label="API tokens" id="token-list">
           <table>
             <thead>
               <tr>

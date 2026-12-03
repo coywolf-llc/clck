@@ -13,7 +13,7 @@ import type { AppEnv } from "../../env";
 import { json, jsonError } from "../../http/errors";
 import { primaryHostname } from "../../http/host";
 import type { AdminApp } from "./index";
-import { jsonBody } from "./index";
+import { AUTH_BODY_MAX, jsonBody, PASSKEY_BODY_MAX } from "./index";
 import { passkeyName } from "./passkey-name";
 
 /** Setup is open while no user exists and SETUP_TOKEN is set. */
@@ -54,7 +54,7 @@ export function setupRoutes(app: AdminApp): void {
 
   app.post("/setup/options", async (c) => {
     if (!(await setupOpen(c.env))) return CLOSED();
-    const body = await jsonBody(c.req.raw);
+    const body = await jsonBody(c.req.raw, AUTH_BODY_MAX);
     if (!(await tokenOk(c.env, body.token))) {
       return jsonError(403, "bad_token", "The setup token is not correct.");
     }
@@ -71,7 +71,7 @@ export function setupRoutes(app: AdminApp): void {
 
   app.post("/setup/verify", async (c) => {
     if (!(await setupOpen(c.env))) return CLOSED();
-    const body = await jsonBody(c.req.raw);
+    const body = await jsonBody(c.req.raw, PASSKEY_BODY_MAX);
     if (!(await tokenOk(c.env, body.token))) {
       return jsonError(403, "bad_token", "The setup token is not correct.");
     }

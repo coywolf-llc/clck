@@ -65,6 +65,27 @@ describe("admin API", () => {
       cookie: owner.cookie,
     });
     expect(badUrl.status).toBe(400);
+    // A user name or a password before the host: refused, as for the destination of a link.
+    // The browser would show `bank.example` and go to `evil.example`.
+    for (const rootUrl of [
+      "https://bank.example@evil.example/",
+      "https://user:pass@evil.example/path",
+      "http://:secret@evil.example/",
+    ]) {
+      const userInfo = await api(`/domains/${otherId}`, {
+        method: "PATCH",
+        body: { rootMode: "redirect", rootUrl },
+        cookie: owner.cookie,
+      });
+      expect(userInfo.status, rootUrl).toBe(400);
+      expect(await userInfo.json()).toMatchObject({
+        error: { code: "invalid_root_url", field: "rootUrl" },
+      });
+    }
+    const stored = await env.DB.prepare("SELECT root_mode, root_url FROM domains WHERE id = ?")
+      .bind(otherId)
+      .first();
+    expect(stored).toEqual({ root_mode: "not_found", root_url: null });
     const badStatus = await api(`/domains/${otherId}`, {
       method: "PATCH",
       body: { rootStatus: 307 },
@@ -87,6 +108,58 @@ describe("admin API", () => {
     const root = await exports.default.fetch("https://two.example.net/", { redirect: "manual" });
     expect(root.status).toBe(301);
     expect(root.headers.get("Location")).toBe("https://example.com/");
+  });
+
+  it("keeps a stored root URL with user info, and refuses a changed one", async () => {
+    // A URL from before the rule (a row written past the app), on a domain whose root is not
+    // a redirect. The admin form sends the stored URL back with each save.
+    const legacy = "https://user@legacy.example/";
+    await env.DB.prepare("UPDATE domains SET root_url = ? WHERE id = ?")
+      .bind(legacy, otherId)
+      .run();
+    const read = () =>
+      env.DB.prepare(
+        "SELECT root_mode, root_url, root_status, default_status FROM domains WHERE id = ?",
+      )
+        .bind(otherId)
+        .first();
+    const saved = await api(`/domains/${otherId}`, {
+      method: "PATCH",
+      body: { rootMode: "not_found", rootUrl: legacy, rootStatus: 301, defaultStatus: 301 },
+      cookie: owner.cookie,
+    });
+    expect(saved.status).toBe(200);
+    expect(await read()).toEqual({
+      root_mode: "not_found",
+      root_url: legacy,
+      root_status: 301,
+      default_status: 301,
+    });
+    // A different URL with user info, and the stored URL with any change: refused, and
+    // nothing is stored.
+    for (const rootUrl of [
+      "https://other@legacy.example/",
+      "https://user@legacy.example/path",
+      ` ${legacy}`,
+    ]) {
+      const changed = await api(`/domains/${otherId}`, {
+        method: "PATCH",
+        body: { rootMode: "not_found", rootUrl, defaultStatus: 302 },
+        cookie: owner.cookie,
+      });
+      expect(changed.status, rootUrl).toBe(400);
+      expect(await changed.json()).toMatchObject({
+        error: { code: "invalid_root_url", field: "rootUrl" },
+      });
+    }
+    expect(await read()).toMatchObject({ root_url: legacy, default_status: 301 });
+    // A domain without a stored URL gets no pass for the same text.
+    const fresh = await api(`/domains/${primaryId}`, {
+      method: "PATCH",
+      body: { rootUrl: legacy },
+      cookie: owner.cookie,
+    });
+    expect(fresh.status).toBe(400);
   });
 
   it("changes slug case only while the domain has no links", async () => {

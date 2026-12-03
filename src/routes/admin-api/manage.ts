@@ -26,7 +26,7 @@ import {
   fathomSiteAuditStatement,
   resetFathomStateStatement,
 } from "../../db/fathom";
-import { channelLinkCounts, groupLinks } from "../../db/groups";
+import { channelLinkCounts } from "../../db/groups";
 import {
   type ChannelListMode,
   clearPasswordLock,
@@ -58,7 +58,7 @@ import {
   checkSlug,
   decodeCursor,
   encodeCursor,
-  getLink,
+  getAdminLink,
   LINK_SORTS,
   type LinkSort,
   linkPasswordHasher,
@@ -78,8 +78,8 @@ import {
   isOwner,
   jsonBody,
   noFields,
-  requireDomainAccess,
   requireDomainRole,
+  requireDomainSession,
   requireFresh,
   requireOwner,
   requireSession,
@@ -153,14 +153,30 @@ export function normalizeHostname(env: AppEnv, value: unknown): string | null {
   return host;
 }
 
-function checkUrl(value: unknown): string | null {
-  if (typeof value !== "string") return null;
+/**
+ * The URL of a root redirect: an absolute `http` or `https` URL with no user name and no
+ * password before the host, as the destination of a link (`checkDestination()`). With them,
+ * `https://bank.example@other.example/` would show one host and go to another. Throws
+ * ServiceError (`invalid_root_url`).
+ */
+function checkRootUrl(value: unknown): string {
+  const invalid = (message: string) =>
+    new ServiceError(400, "invalid_root_url", message, "rootUrl");
+  const protocol = () => invalid("Type a URL that starts with http:// or https://.");
+  if (typeof value !== "string") throw protocol();
+  let url: URL;
   try {
-    const url = new URL(value.trim());
-    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+    url = new URL(value.trim());
   } catch {
-    return null;
+    throw protocol();
   }
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw protocol();
+  if (url.username !== "" || url.password !== "") {
+    throw invalid(
+      "The URL cannot have a user name or a password before the host (the part that ends with @).",
+    );
+  }
+  return url.href;
 }
 
 function parseSettings(body: Record<string, unknown>, domain: DomainRow): DomainSettings {
@@ -178,18 +194,12 @@ function parseSettings(body: Record<string, unknown>, domain: DomainRow): Domain
   }
   if (body.rootUrl !== undefined) {
     if (body.rootUrl === null || body.rootUrl === "") s.root_url = null;
-    else {
-      const url = checkUrl(body.rootUrl);
-      if (!url) {
-        throw new ServiceError(
-          400,
-          "invalid_root_url",
-          "Type a URL that starts with http:// or https://.",
-          "rootUrl",
-        );
-      }
-      s.root_url = url;
-    }
+    // The stored URL, sent back as it is (the admin form sends it with each save, also when
+    // the root is not a redirect): it stays without the check, so a URL from before a rule of
+    // `checkRootUrl()` does not block the other settings. A new or changed URL is checked.
+    else if (domain.root_url !== null && body.rootUrl === domain.root_url) {
+      s.root_url = domain.root_url;
+    } else s.root_url = checkRootUrl(body.rootUrl);
   }
   if (body.rootStatus !== undefined) {
     if (body.rootStatus !== 301 && body.rootStatus !== 302) {
@@ -318,11 +328,16 @@ function bioNotPublished(): ServiceError {
 
 /** Domains, links, and API tokens (spec section 12). */
 export function manageRoutes(app: AdminApp): void {
+  // A route of one domain reads the session and the access to the domain in one D1 call. It
+  // is registered first, so the session middlewares after it use the session that it read.
+  // One registration is enough: in Hono a path that ends with `/*` also matches the path
+  // without it, so this covers `/domains/5` (`PATCH`, `DELETE`) and each path under it. A
+  // second registration for `/domains/:domainId` ran the same D1 call two times for
+  // `/domains/5` (test/worker/round-trips.test.ts proves the cover and the one call).
+  app.use("/domains/:domainId/*", requireDomainSession);
   app.use("/domains", requireSession());
   app.use("/domains/*", requireSession());
   app.use("/links", requireSession());
-  app.use("/domains/:domainId/*", requireDomainAccess);
-  app.use("/domains/:domainId", requireDomainAccess);
 
   const base = (c: { env: AppEnv; req: { url: string } }, d: Pick<DomainRow, "hostname">) =>
     domainBaseUrl(c.env, new URL(c.req.url), d);
@@ -626,24 +641,24 @@ export function manageRoutes(app: AdminApp): void {
   // deleted, the main link first.
   app.get("/domains/:domainId/links/:id", async (c) => {
     const domain = c.get("domain");
-    const found = await getLink(c.env.DB, domain.id, Number(c.req.param("id")));
+    // One D1 call: the link, its tags, the lock of its password, and the links of its group
+    // with their tags.
+    const found = await getAdminLink(c.env.DB, domain.id, Number(c.req.param("id")), {
+      group: true,
+    });
     if (!found) return jsonError(404, "not_found", "There is no such link on this domain.");
     const b = base(c, domain);
     // `app_hold` (Q182): the form shows "Made by an app. Not checked until you save it."
     const link = { ...toView(found.link, found.tags, b), app_hold: found.link.app_hold === 1 };
-    const lock = await passwordLockFor(c.env.DB, domain.id, found.link);
-    if (found.link.group_id === null) return json({ link, group: null, password_lock: lock });
-    const rows = await groupLinks(c.env.DB, domain.id, found.link.group_id);
-    const tags = await tagsForLinks(
-      c.env.DB,
-      domain.id,
-      rows.map((r) => r.id),
-    );
+    const { group, lock } = found;
+    if (found.link.group_id === null || group === null) {
+      return json({ link, group: null, password_lock: lock });
+    }
     return json({
       link,
       group: {
         id: found.link.group_id,
-        links: rows.map((r) => toView(r, tags.get(r.id) ?? [], b)),
+        links: group.links.map((r) => toView(r, group.tags.get(r.id) ?? [], b)),
       },
       password_lock: lock,
     });

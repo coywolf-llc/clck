@@ -65,17 +65,27 @@ export async function prepareSession(
   };
 }
 
+/**
+ * The hash of the session ID in the cookie of a request, or null without a cookie with a valid
+ * signature. No database read: the hash only names the `sessions` row to read.
+ */
+export async function sessionHash(env: AppEnv, request: Request): Promise<string | null> {
+  const value = readCookie(request, SESSION_COOKIE);
+  if (!value) return null;
+  const id = await verifySignedValue(env, value);
+  if (!id) return null;
+  return sha256Hex(id);
+}
+
 /** The session and user of a request, or null. */
 export async function readSession(
   env: AppEnv,
   request: Request,
   now = Date.now(),
 ): Promise<SessionWithUser | null> {
-  const value = readCookie(request, SESSION_COOKIE);
-  if (!value) return null;
-  const id = await verifySignedValue(env, value);
-  if (!id) return null;
-  return findSession(env.DB, await sha256Hex(id), now);
+  const idHash = await sessionHash(env, request);
+  if (!idHash) return null;
+  return findSession(env.DB, idHash, now);
 }
 
 export async function endSession(env: AppEnv, idHash: string): Promise<string> {

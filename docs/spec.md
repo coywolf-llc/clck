@@ -100,6 +100,7 @@ Order of checks for each request:
 
 1. `/_health` → `200` with body `ok`, on every host, before the host check. No database read.
 2. `/admin/assets/*` → static assets.
+   - Every file of this folder has a hash of its content in its name. The build writes `dist/_headers` with one rule, `/admin/assets/*`: `X-Content-Type-Options: nosniff`. It sets no long `Cache-Control`: Cloudflare answers a missing file of this folder itself, without the Worker, and adds the rule's headers to that `404` too. While a deploy goes live, a browser could keep such a `404` for a new file and show a blank admin. Cloudflare's default (`max-age=0, must-revalidate` with an ETag) costs one small `304` per file. Cloudflare reads the file at deploy time and never serves it as a file. `scripts/check-build.mjs` allows `dist/` to hold only `admin/` and this file, with exactly this text. The admin shell (`index.html`) is not in the rule: the Worker serves it with `Cache-Control: no-cache`.
    - Only this folder is served without the Worker. The build puts a Web Worker file in `/admin/workers/` instead, and the Worker serves it on `PRIMARY_DOMAIN` (step 4) with `Content-Security-Policy: default-src 'none'` and `X-Content-Type-Options: nosniff`. A worker takes its CSP from the response of its own file, not from the page. The import worker reads the raw dump, so it may load nothing and send nothing.
 3. `/.well-known/*` → the OAuth metadata of section 11. Every other path under it is `404`, never the not-found behavior of the domain.
 4. `/login`, `/admin`, `/admin/*`:
@@ -196,8 +197,8 @@ UTM templates and channels:
 
 ## 7. Domain root and not found
 
-Root (`/`) follows `root_mode`:
-- `redirect`: send `root_status` (301 or 302) to `root_url`.
+Root (`/`) follows `root_mode`. A `GET` or `HEAD` of the root is one D1 call: one batch reads the domain of the hostname and, only for the root mode `bio`, its published page.
+- `redirect`: send `root_status` (301 or 302) to `root_url`. The owner sets `root_url` to an absolute `http` or `https` URL with no user name and no password before the host (`400`, `invalid_root_url`), as for the destination of a link (section 6). A URL that was stored before this rule stays: a settings save that sends the stored `root_url` back with no change keeps it without this check, and any new or changed URL is checked.
 - `bio`: show the domain's published link-in-bio page (section 12). One read, no write, `Cache-Control: public, max-age=60`, and search engines may index it. A short link on the page goes to `/<slug>`, so its clicks count. A link that is deleted, expired, at its click limit, or flagged is left out. Without a published page, the 404 page (never `redirect_root`, which would loop). The owner can choose `bio` only for a domain with a published page, and a page that is the root cannot be unpublished or deleted.
 - `not_found`: the not-found behavior. This is the default.
 
@@ -286,7 +287,8 @@ If the click write fails, the redirect still works. At a D1 daily limit no query
 - Adding or removing a passkey, setting a password, removing TOTP, and making new recovery codes need a session that is less than 15 minutes old.
 - Making an API token needs a session that is less than 15 minutes old, because a token can read or change every link of its domain. Revoking a token does not. Each new token and each revoked token writes an `auth_events` row with the name of the token and the hostname of its domain, never the token, its hash, or its prefix.
 - Session cookie: `HttpOnly`, `Secure`, `SameSite=Lax`, host-only on `PRIMARY_DOMAIN`, 30 days. "Trust this browser" skips the second factor for 30 days. It sets a separate `__Host-clck_trust` cookie, stored as a hash in `trusted_browsers`, so it stays after sign-out.
-- Admin API (`/admin/api/*`) uses the session cookie. Check the `Origin` header on every request that changes data.
+- Admin API (`/admin/api/*`) uses the session cookie. Check the `Origin` header on every request that changes data. A route under `/admin/api/domains/{id}` reads the session and the user's role on the domain in one D1 call (one batch): `401` without a session, then `404` for a domain that does not exist or that the user has no role on.
+- The admin routes that need no session read a JSON body of at most 16 KB (`413`, `too_large`): passkey sign-in, password sign-in, the second factor, recovery, and the first step of an invite and of the setup. The last step of an invite and of the setup takes a new passkey and reads at most 64 KB. A `Content-Length` over the limit is refused before a byte is read, and a body without one is read only up to the limit.
 - WebAuthn RP ID is `PRIMARY_DOMAIN`.
 - Approving an app (`/admin/oauth/authorize`, section 11) needs a session younger than 15 minutes, and the approval screen is shown every time: an approval is never remembered. A user approves only scopes that the user's role has on the domain, and the server checks them against the role that it reads from D1.
 - Only the owner approves and uses an app that is not open to members. When the owner opens it ("Members may approve it", off for every new app), every member can approve it for a domain with no more than the member's role. Turning it off stops the members' grants of that app at once; the owner's go on.
@@ -440,6 +442,11 @@ Screens (see `docs/design/`):
 Rules:
 - The domain switcher in the sidebar sets the active domain. All screens show data for the active domain. "All domains" is read-only.
 - The search box is directly above the links table. It searches the active domain only.
+- On the links list, the `/` key moves the focus to the search box, except while the focus is in a field. It is the only shortcut of one key. "Single-key shortcuts" on the Account screen turns it off (WCAG 2.1.4). The choice is kept in the browser (`localStorage`), on by default, and never sent to the server.
+- The links list says the outcome of each read in a status line for screen readers: "No links match." or the number of links shown, and that more links are available. It says it one time for each read, after the wait for typing, never for each key.
+- A message at the bottom of the window (a toast) goes away after 6 seconds. An error message stays until the person selects "Close", presses Escape, or another message takes its place, and it is announced at once. Escape closes it only when no dialog is open and nothing else used that key press: with links selected and the focus in the list or the bulk bar, the first Escape clears the selection; in the search box with text, Escape clears the box. While an error message shows, the page has room at its end for it (and for the bulk bar, when both show), and a control that gets the focus scrolls to above it, so the message never covers a focused control. No message shows while a dialog is open: it waits until the dialog closes.
+- When a change takes the focused control off the page (a deleted row, a removed passkey, the last "Show more links"), the focus goes to the list of that control or to the heading of its card, never to the top of the page.
+- The first load of the admin has the code of the links list, the link form, the report of a link, and the sign-in page. Every other screen is a file of `/admin/assets/` that loads the first time the screen opens.
 - The search and the filters of the links list are kept in the fragment of the address (`/admin/links#q=…&tag=…`), so Back from a link and a reload show the same list. A fragment is never sent to the server. A tag of a row is a button that shows the links with that tag.
 - Bulk select (`Main.dc.html`): a check box on each row of the links list, and one in the header that selects every row shown (never rows that are not loaded). Shift-click selects a range. The chosen rows are always rows on screen: a search or a filter drops the ones it hides, and another domain drops them all. Escape clears the selection. With at least one row chosen, a bar at the bottom of the window offers:
   - "Copy short links" and "Export CSV" (the short URL, slug, destination, title, tags, all-time clicks or the domain, and the creation time; never the note), for every role and in "All domains". Both work in the browser only.
@@ -461,7 +468,7 @@ Rules:
 - Domains and API has "Fathom site" (the site and the conversion event, from lists that the admin reads from Fathom, or typed; owner only) and "Link-in-bio page" as a root option, off until the domain has a published page.
 - The link-in-bio editor: title, text, up to 50 items ("Add a short link" by the start of its slug, "Add a URL"), "Move up", "Move down", "Remove", "Published", and a preview with the markup of the public page. A save replaces every item in one batch behind the write budget. With a Safe Browsing key, each new or changed URL is checked, and so is each URL that was stored without a check (`bio_items.safety_checked_at` is NULL: it was saved while no key was set). A URL that Google lists is refused; a check that fails refuses a save with a new or changed URL, because a URL item has no stored result. With the Free plan values, one save checks at most 20 URLs: more new or changed URLs are refused with `400` (`too_many_urls`), and stored URLs without a check wait for the next save.
 - All screens work at phone width.
-- Accessible: real buttons, links, and labels; keyboard use; 4.5:1 text contrast.
+- Accessible: real buttons, links, and labels; keyboard use; 4.5:1 text contrast; 3:1 for the border of a field.
 
 Domains and API with `CF_API_TOKEN`: "Add a custom domain" picks a zone from the Cloudflare account (the hostname is the zone apex or a subdomain the owner types) and shows four checks: zone found, no CNAME, A, or AAAA record on the hostname, attached to the CLCK Worker as a custom domain, and TLS certificate issued. The admin does not attach domains or change DNS records. It shows the command that does (`npm run cf -- domains add <host>`). Without the token, the manual "Add a domain" form stays. The owner can remove a domain that never had links (deleted links count) and that is not the primary domain, after typing its hostname.
 
@@ -723,3 +730,6 @@ After Phase 2, `clck.io` can move from YOURLS to CLCK.
 - The MCP endpoint has no delete tool, and its update tool changes only the title, the note, and the tags.
 - A call that a check refuses writes no row.
 - The checks run sends no request to a link that an app made.
+- The admin requests for a domain, for one link, and for `/me`, and the root of a domain, send no more D1 calls one after the other than `test/worker/round-trips.test.ts` counts.
+- An admin route without a session answers `413` to a body over its limit.
+- A root redirect URL with a user name or a password is refused.

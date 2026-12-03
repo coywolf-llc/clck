@@ -85,7 +85,16 @@ export function findLinkById(
   domainId: number,
   id: number,
 ): Promise<LinkRow | null> {
-  return first<LinkRow>(
+  return findLinkByIdStatement(db, domainId, id).first<LinkRow>();
+}
+
+/** The read of `findLinkById()` as a statement, for a batch with the other reads of a link. */
+export function findLinkByIdStatement(
+  db: D1Database,
+  domainId: number,
+  id: number,
+): D1PreparedStatement {
+  return stmt(
     db,
     "SELECT * FROM links WHERE domain_id = ? AND id = ? AND deleted_at IS NULL",
     domainId,
@@ -1169,7 +1178,19 @@ export function passwordLockOf(
   domainId: number,
   linkId: number,
 ): Promise<PasswordLockRow | null> {
-  return first<PasswordLockRow>(
+  return passwordLockStatement(db, domainId, linkId).first<PasswordLockRow>();
+}
+
+/**
+ * The read of `passwordLockOf()` as a statement, for a batch with the read of the link. It
+ * needs only the ID of the link: for a link without a password it finds no lock row.
+ */
+export function passwordLockStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+): D1PreparedStatement {
+  return stmt(
     db,
     `SELECT password_hash, password_fails, password_locked_until, password_day,
        password_day_tries
@@ -1235,9 +1256,24 @@ export async function tagsForLinks(
   domainId: number,
   linkIds: number[],
 ): Promise<Map<number, string[]>> {
-  const map = new Map<number, string[]>();
-  if (linkIds.length === 0) return map;
-  const rows = await all<{ link_id: number; tag: string }>(
+  if (linkIds.length === 0) return new Map<number, string[]>();
+  const result = await tagsForLinksStatement(db, domainId, linkIds).all<TagRow>();
+  return tagsOfRows(result.results);
+}
+
+/** A row of a tags read: one tag of one link. */
+export interface TagRow {
+  link_id: number;
+  tag: string;
+}
+
+/** The read of `tagsForLinks()` as a statement, for a batch. The rows are in tag order. */
+export function tagsForLinksStatement(
+  db: D1Database,
+  domainId: number,
+  linkIds: number[],
+): D1PreparedStatement {
+  return stmt(
     db,
     `SELECT t.link_id, t.tag FROM json_each(?2) j
      CROSS JOIN link_tags t
@@ -1246,6 +1282,11 @@ export async function tagsForLinks(
     domainId,
     JSON.stringify(linkIds),
   );
+}
+
+/** The tags of each link from the rows of a tags read, in the order of the rows. */
+export function tagsOfRows(rows: readonly TagRow[]): Map<number, string[]> {
+  const map = new Map<number, string[]>();
   for (const r of rows) {
     const list = map.get(r.link_id) ?? [];
     list.push(r.tag);

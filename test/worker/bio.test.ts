@@ -377,18 +377,20 @@ describe("the public page", () => {
     expect(meter.rowsWritten).toBe(0);
     const bio = meter.log.filter((l) => l.sql.includes("bio_pages"));
     expect(bio).toHaveLength(1);
-    // The page, 20 items, and 10 short links (measured: 31), never the 500 other links.
-    expect(bio[0]?.rowsRead).toBeLessThanOrEqual(31);
-    // The domain and the page: two statements in all.
+    // The domain of the hostname, the page, 20 items, and 10 short links (measured: 32), never
+    // the 500 other links.
+    expect(bio[0]?.rowsRead).toBeLessThanOrEqual(32);
+    // The domain and the page: two statements in all, in one batch (one D1 call,
+    // test/worker/round-trips.test.ts).
     expect(meter.log).toHaveLength(2);
 
-    // A domain without a page: one row at most.
+    // A domain without a page: the domain of the hostname, and one row at most for the page.
     meter.reset();
     await env.DB.prepare("DELETE FROM bio_items WHERE domain_id = ?").bind(twoId).run();
     await env.DB.prepare("DELETE FROM bio_pages WHERE domain_id = ?").bind(twoId).run();
     expect((await visit(`${TWO_URL}/`, {}, meter.db)).status).toBe(404);
     const none = meter.log.find((l) => l.sql.includes("bio_pages"));
-    expect(none?.rowsRead).toBeLessThanOrEqual(1);
+    expect(none?.rowsRead).toBeLessThanOrEqual(2);
   });
 });
 

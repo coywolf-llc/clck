@@ -7,6 +7,8 @@ import { codeInputProps, Field } from "../components/forms";
 import { PageHeading } from "../components/page";
 import { QrCode } from "../components/qr";
 import { RecoveryCodesView } from "../components/recovery-codes";
+import { focusSoon } from "../focus";
+import { setSingleKeyShortcuts, singleKeyShortcutsOn } from "../shortcuts";
 import { useApp } from "../state";
 
 interface Passkey {
@@ -52,6 +54,8 @@ export function Account() {
   const [passkeyNameValue, setPasskeyNameValue] = useState("");
   const [renaming, setRenaming] = useState<number | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  // Single-key shortcuts ("/" on the links list), for this browser only (WCAG 2.1.4).
+  const [shortcuts, setShortcuts] = useState(singleKeyShortcutsOn);
 
   const load = async () => {
     const [p, s] = await Promise.all([
@@ -66,12 +70,17 @@ export function Account() {
     load().catch((e) => setMessage(errorMessage(e)));
   }, []);
 
-  /** Runs an account change. A stale session gets the "sign in again" note. */
-  const run = async (action: () => Promise<void>, done?: string) => {
+  /**
+   * Runs an account change. A stale session gets the "sign in again" note. `focus`: where
+   * the focus goes after a change that takes its own button off the page (the first of these
+   * IDs that is on the page), so it does not fall to the top of the page (WCAG 2.4.3).
+   */
+  const run = async (action: () => Promise<void>, done?: string, focus?: string[]) => {
     setMessage(null);
     try {
       await action();
       await Promise.all([refresh(), load()]);
+      if (focus) focusSoon(...focus);
       if (done) toast(done);
     } catch (e) {
       if (e instanceof ApiError && e.code === "reauth_required") setReauth(true);
@@ -130,12 +139,14 @@ export function Account() {
       ) : null}
 
       <div class="card stack">
-        <h2>Passkeys</h2>
+        <h2 id="passkeys-title" tabIndex={-1}>
+          Passkeys
+        </h2>
         <p class="muted small">
           A passkey is enough to sign in by itself. Add one on each device you use. You always keep
           at least one passkey.
         </p>
-        <ul class="stack-sm" aria-label="Your passkeys">
+        <ul class="stack-sm" aria-label="Your passkeys" id="passkey-list" tabIndex={-1}>
           {passkeys.map((p) => (
             <li key={p.id} class="cluster">
               {renaming === p.id ? (
@@ -143,13 +154,17 @@ export function Account() {
                   class="cluster"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    void run(async () => {
-                      await apiFetch(`/account/passkeys/${p.id}`, {
-                        method: "PATCH",
-                        body: { name: renameValue },
-                      });
-                      setRenaming(null);
-                    }, "Renamed the passkey.");
+                    void run(
+                      async () => {
+                        await apiFetch(`/account/passkeys/${p.id}`, {
+                          method: "PATCH",
+                          body: { name: renameValue },
+                        });
+                        setRenaming(null);
+                      },
+                      "Renamed the passkey.",
+                      [`passkey-rename-${p.id}`, "passkeys-title"],
+                    );
                   }}
                 >
                   <label class="visually-hidden" for={`rename-${p.id}`}>
@@ -166,7 +181,14 @@ export function Account() {
                   <button type="submit" class="button small">
                     Save name
                   </button>
-                  <button type="button" class="button small" onClick={() => setRenaming(null)}>
+                  <button
+                    type="button"
+                    class="button small"
+                    onClick={() => {
+                      setRenaming(null);
+                      focusSoon(`passkey-rename-${p.id}`);
+                    }}
+                  >
                     Cancel
                   </button>
                 </form>
@@ -182,9 +204,12 @@ export function Account() {
                   <button
                     type="button"
                     class="button small"
+                    id={`passkey-rename-${p.id}`}
                     onClick={() => {
                       setRenaming(p.id);
                       setRenameValue(p.name);
+                      // The button gives its place to the field.
+                      focusSoon(`rename-${p.id}`);
                     }}
                   >
                     Rename<span class="visually-hidden"> {p.name}</span>
@@ -201,6 +226,7 @@ export function Account() {
                           run(
                             () => apiFetch(`/account/passkeys/${p.id}`, { method: "DELETE" }),
                             "Removed the passkey.",
+                            ["passkey-list", "passkeys-title"],
                           ),
                       })
                     }
@@ -231,7 +257,9 @@ export function Account() {
       </div>
 
       <div class="card stack">
-        <h2>Authenticator app</h2>
+        <h2 id="totp-title" tabIndex={-1}>
+          Authenticator app
+        </h2>
         {me.methods.totp ? (
           <>
             <p>
@@ -251,6 +279,7 @@ export function Account() {
                       run(
                         () => apiFetch("/account/totp", { method: "DELETE" }),
                         "Removed the authenticator app.",
+                        ["totp-title"],
                       ),
                   })
                 }
@@ -264,11 +293,15 @@ export function Account() {
             class="stack"
             onSubmit={(e) => {
               e.preventDefault();
-              void run(async () => {
-                await apiFetch("/account/totp/confirm", { body: { code: totpCode } });
-                setTotpSetup(null);
-                setTotpCode("");
-              }, "The authenticator app is set up.");
+              void run(
+                async () => {
+                  await apiFetch("/account/totp/confirm", { body: { code: totpCode } });
+                  setTotpSetup(null);
+                  setTotpCode("");
+                },
+                "The authenticator app is set up.",
+                ["totp-title"],
+              );
             }}
           >
             <p>
@@ -300,7 +333,14 @@ export function Account() {
               <button type="submit" class="button primary">
                 Turn on
               </button>
-              <button type="button" class="button" onClick={() => setTotpSetup(null)}>
+              <button
+                type="button"
+                class="button"
+                onClick={() => {
+                  setTotpSetup(null);
+                  focusSoon("totp-title");
+                }}
+              >
                 Cancel
               </button>
             </div>
@@ -313,13 +353,17 @@ export function Account() {
                 type="button"
                 class="button"
                 onClick={() =>
-                  run(async () => {
-                    setTotpSetup(
-                      await apiFetch<{ secret: string; uri: string }>("/account/totp/start", {
-                        body: {},
-                      }),
-                    );
-                  })
+                  run(
+                    async () => {
+                      setTotpSetup(
+                        await apiFetch<{ secret: string; uri: string }>("/account/totp/start", {
+                          body: {},
+                        }),
+                      );
+                    },
+                    undefined,
+                    ["totp-title"],
+                  )
                 }
               >
                 Set up an authenticator app
@@ -330,7 +374,9 @@ export function Account() {
       </div>
 
       <div class="card stack">
-        <h2>Password</h2>
+        <h2 id="password-title" tabIndex={-1}>
+          Password
+        </h2>
         {!me.methods.totp ? (
           <p class="muted" id="password-unavailable">
             Set up an authenticator app first. A password always needs a second factor.
@@ -392,6 +438,7 @@ export function Account() {
                           run(
                             () => apiFetch("/account/password", { method: "DELETE" }),
                             "Removed the password.",
+                            ["password-title"],
                           ),
                       })
                     }
@@ -439,8 +486,10 @@ export function Account() {
       </div>
 
       <div class="card stack">
-        <h2>Sessions</h2>
-        <ul class="stack-sm" aria-label="Signed-in browsers">
+        <h2 id="sessions-title" tabIndex={-1}>
+          Sessions
+        </h2>
+        <ul class="stack-sm" aria-label="Signed-in browsers" id="session-list" tabIndex={-1}>
           {sessions.map((s) => (
             <li key={s.id} class="cluster">
               <span class="grow-3">
@@ -459,6 +508,7 @@ export function Account() {
                     run(
                       () => apiFetch(`/account/sessions/${s.id}`, { method: "DELETE" }),
                       "Signed out the session.",
+                      ["session-list", "sessions-title"],
                     )
                   }
                 >
@@ -468,11 +518,13 @@ export function Account() {
             </li>
           ))}
         </ul>
-        <h3>Trusted browsers</h3>
+        <h3 id="trusted-title" tabIndex={-1}>
+          Trusted browsers
+        </h3>
         {trusted.length === 0 ? (
           <p class="muted small">None. "Trust this browser" skips the code step for 30 days.</p>
         ) : (
-          <ul class="stack-sm" aria-label="Trusted browsers">
+          <ul class="stack-sm" aria-label="Trusted browsers" id="trusted-list" tabIndex={-1}>
             {trusted.map((t) => (
               <li key={t.id} class="cluster">
                 <span class="grow-3">
@@ -486,6 +538,7 @@ export function Account() {
                     run(
                       () => apiFetch(`/account/trusted-browsers/${t.id}`, { method: "DELETE" }),
                       "Removed the trusted browser.",
+                      ["trusted-list", "trusted-title"],
                     )
                   }
                 >
@@ -497,6 +550,28 @@ export function Account() {
         )}
       </div>
 
+      <div class="card stack">
+        <h2>Keyboard shortcuts</h2>
+        <label class="choice">
+          <input
+            type="checkbox"
+            id="single-key-shortcuts"
+            checked={shortcuts}
+            aria-describedby="single-key-shortcuts-hint"
+            onChange={(e) => {
+              const on = (e.currentTarget as HTMLInputElement).checked;
+              setSingleKeyShortcuts(on);
+              setShortcuts(on);
+            }}
+          />
+          Single-key shortcuts
+        </label>
+        <p id="single-key-shortcuts-hint" class="hint">
+          On the links list, the / key moves to the search box. Turn this off if a single key gets
+          in your way, for example with speech input. ⌘K or Ctrl+K for "Jump to" always works. This
+          setting is kept in this browser only.
+        </p>
+      </div>
       <ConfirmDialog
         open={confirm !== null}
         title={confirm?.title ?? ""}

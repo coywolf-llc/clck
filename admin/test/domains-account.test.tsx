@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RESERVED_PATHS } from "../../shared/reserved";
 import { App } from "../src/app";
+import { resetSingleKeyShortcuts, singleKeyShortcutsOn } from "../src/shortcuts";
 import { goTo, liveRegionText, ME, memberMe, mockApi } from "./helpers";
 
 const TOKENS = {
@@ -226,6 +227,43 @@ describe("Domains and API", () => {
         true,
       ),
     );
+  });
+
+  it("moves the focus to the heading of the card after the last token is revoked", async () => {
+    let tokens = TOKENS.tokens;
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/tokens": () => ({ body: { tokens } }),
+      "DELETE /domains/1/tokens/5": () => {
+        tokens = [];
+        return { status: 204 };
+      },
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke EmDash" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke token" }));
+    expect(await screen.findByText("No tokens yet.")).toBeTruthy();
+    // The Revoke button is gone with its row: the focus is not left on the page body.
+    await waitFor(() => expect(document.activeElement?.id).toBe("tokens-title"));
+    expect(document.activeElement?.textContent).toBe("API tokens for links.example.com");
+  });
+
+  it("moves the focus to the table of tokens while another token is left", async () => {
+    const other = { ...TOKENS.tokens[0], id: 6, name: "Zapier" };
+    let tokens = [...TOKENS.tokens, other];
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/tokens": () => ({ body: { tokens } }),
+      "DELETE /domains/1/tokens/5": () => {
+        tokens = [other];
+        return { status: 204 };
+      },
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke EmDash" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke token" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Revoke EmDash" })).toBeNull());
+    await waitFor(() => expect(document.activeElement?.id).toBe("token-list"));
   });
 });
 
@@ -492,6 +530,92 @@ describe("Account", () => {
     expect(note.textContent).toBe(
       "You signed in with a recovery code. Add a new passkey now. You have 1 unused recovery code left.",
     );
+  });
+
+  it("moves the focus when a removal takes its own button off the page", async () => {
+    const base = routes({ ...ME, methods: { ...ME.methods, totp: true, password: true } });
+    let passkeys = [
+      { id: 1, name: "MacBook", createdAt: "2026-12-01T00:00:00.000Z", lastUsedAt: null },
+      { id: 2, name: "Phone", createdAt: "2026-12-01T00:00:00.000Z", lastUsedAt: null },
+    ].map((p) => ({ ...p, backedUp: true }));
+    let trusted = [
+      { id: "t1", browser: "Firefox on Linux", createdAt: "", expiresAt: "2026-12-31T00:00:00Z" },
+    ];
+    let me = { ...ME, methods: { ...ME.methods, totp: true, password: true } };
+    mockApi({
+      ...base,
+      "GET /me": () => ({ body: me }),
+      "GET /account/passkeys": () => ({ body: { passkeys } }),
+      "GET /account/sessions": () => ({
+        body: { sessions: [], trustedBrowsers: trusted },
+      }),
+      "DELETE /account/passkeys/2": () => {
+        passkeys = passkeys.filter((p) => p.id !== 2);
+        return { status: 204 };
+      },
+      "DELETE /account/trusted-browsers/t1": () => {
+        trusted = [];
+        return { status: 204 };
+      },
+      "DELETE /account/password": () => {
+        me = { ...me, methods: { ...me.methods, password: false } };
+        return { status: 204 };
+      },
+      "DELETE /account/totp": () => {
+        me = { ...me, methods: { ...me.methods, totp: false, password: false } };
+        return { status: 204 };
+      },
+    });
+    render(<App />);
+    // A passkey: the list of passkeys.
+    fireEvent.click(await screen.findByRole("button", { name: "Remove Phone" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove passkey" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Remove Phone" })).toBeNull());
+    await waitFor(() => expect(document.activeElement?.id).toBe("passkey-list"));
+    // The last trusted browser: its list is gone, so the heading.
+    fireEvent.click(screen.getByRole("button", { name: "Remove Firefox on Linux" }));
+    await waitFor(() => expect(document.activeElement?.id).toBe("trusted-title"));
+    expect(screen.queryByRole("list", { name: "Trusted browsers" })).toBeNull();
+    // The password, then the authenticator app: the heading of each card.
+    fireEvent.click(screen.getByRole("button", { name: "Remove password" }));
+    fireEvent.click(
+      within(document.querySelector("dialog[open]") as HTMLElement).getByRole("button", {
+        name: "Remove password",
+      }),
+    );
+    await waitFor(() => expect(document.activeElement?.id).toBe("password-title"));
+    fireEvent.click(screen.getByRole("button", { name: "Remove the authenticator app" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove app" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Remove the authenticator app" })).toBeNull(),
+    );
+    await waitFor(() => expect(document.activeElement?.id).toBe("totp-title"));
+  });
+
+  it("turns single-key shortcuts off and on for this browser", async () => {
+    resetSingleKeyShortcuts();
+    mockApi(routes(ME));
+    render(<App />);
+    const box = (await screen.findByRole("checkbox", {
+      name: "Single-key shortcuts",
+    })) as HTMLInputElement;
+    expect(box.checked).toBe(true);
+    expect(singleKeyShortcutsOn()).toBe(true);
+    fireEvent.click(box);
+    expect(box.checked).toBe(false);
+    expect(singleKeyShortcutsOn()).toBe(false);
+    expect(localStorage.getItem("clck.singleKeyShortcuts")).toBe("off");
+    fireEvent.click(box);
+    expect(singleKeyShortcutsOn()).toBe(true);
+    expect(localStorage.getItem("clck.singleKeyShortcuts")).toBeNull();
+    // A browser without storage keeps the choice for the page load.
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("no storage");
+    });
+    fireEvent.click(box);
+    expect(singleKeyShortcutsOn()).toBe(false);
+    vi.restoreAllMocks();
+    resetSingleKeyShortcuts();
   });
 
   it("asks to sign in again when the session is too old", async () => {

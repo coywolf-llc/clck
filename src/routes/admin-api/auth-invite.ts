@@ -6,7 +6,7 @@ import { acceptInviteStatements, findOpenInvite, setInviteChallenge } from "../.
 import { findUserByEmail, findUserByWebAuthnId } from "../../db/users";
 import { json, jsonError } from "../../http/errors";
 import type { AdminApp } from "./index";
-import { jsonBody } from "./index";
+import { AUTH_BODY_MAX, jsonBody, PASSKEY_BODY_MAX } from "./index";
 import { passkeyName } from "./passkey-name";
 
 /**
@@ -28,7 +28,7 @@ export function inviteRoutes(app: AdminApp): void {
   // Checks the token and stores a new challenge on the invite (5 minutes). Returns the email
   // address and the passkey creation options.
   app.post("/auth/invite/options", async (c) => {
-    const body = await jsonBody(c.req.raw);
+    const body = await jsonBody(c.req.raw, AUTH_BODY_MAX);
     const hash = await inviteTokenHash(body.token);
     const now = Date.now();
     const invite = hash ? await findOpenInvite(c.env.DB, hash, now) : null;
@@ -52,7 +52,7 @@ export function inviteRoutes(app: AdminApp): void {
   // Verifies the passkey. Then one batch makes the user, the passkey, the roles, 10 recovery
   // codes, and a session (acceptInviteStatements). The cookie is sent only after the batch.
   app.post("/auth/invite/verify", async (c) => {
-    const body = await jsonBody(c.req.raw);
+    const body = await jsonBody(c.req.raw, PASSKEY_BODY_MAX);
     const hash = await inviteTokenHash(body.token);
     const now = Date.now();
     const invite = hash ? await findOpenInvite(c.env.DB, hash, now) : null;
