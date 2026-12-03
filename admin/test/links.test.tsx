@@ -2,8 +2,9 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
+import type { LinkItem } from "../src/links";
 import type { DomainStats, SeriesDay, UsageNotes } from "../src/reports";
-import { checksProblems, jobProblems } from "../src/screens/Links";
+import { checksProblems, jobProblems, previewFilter } from "../src/screens/Links";
 import { goTo, liveRegionText, ME, memberMe, mockApi } from "./helpers";
 
 const LINK = {
@@ -1476,5 +1477,78 @@ describe("links list: compact layout", () => {
     fireEvent.click(clear);
     expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
     expect(document.activeElement).toBe(toggle);
+  });
+});
+
+describe("links list: instant filters", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the rows that match a search the way the server does", () => {
+    const link = {
+      ...LINK,
+      utm: { ...LINK.utm, campaign: "Black-Friday", source: "news" },
+      note: "Ask Ana",
+      expires_at: null,
+      max_clicks: 10,
+      counted_clicks: 3,
+    } as unknown as LinkItem;
+    const keeps = (f: Parameters<typeof previewFilter>[0]) => previewFilter(f)(link);
+    // Every searched field, without the case of ASCII letters (SQLite's LIKE).
+    for (const query of ["SPRING", "sale", "example.com/spring", "friday", "NEWS", "ana"]) {
+      expect(keeps({ query })).toBe(true);
+    }
+    expect(keeps({ query: "winter" })).toBe(false);
+    expect(keeps({ query: "", tag: " PROMO " })).toBe(true);
+    expect(keeps({ query: "", tag: "other" })).toBe(false);
+    expect(keeps({ query: "", source: "admin" })).toBe(true);
+    expect(keeps({ query: "", source: "api" })).toBe(false);
+    expect(keeps({ query: "", state: "active" })).toBe(true);
+    expect(keeps({ query: "", state: "limit_reached" })).toBe(false);
+    expect(keeps({ query: "", state: "expired" })).toBe(false);
+    const used = { ...link, counted_clicks: 10 } as LinkItem;
+    expect(previewFilter({ query: "", state: "limit_reached" })(used)).toBe(true);
+    expect(previewFilter({ query: "", state: "active" })(used)).toBe(false);
+  });
+
+  it("shows the last answer of a list at once while it reads it again", async () => {
+    const SUMMER = { ...LINK, id: 8, slug: "summer", title: "Summer sale", tags: [] };
+    let release: (() => void) | null = null;
+    let reads = 0;
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": async () => {
+        reads++;
+        // The second read of the whole list waits until the test lets it go.
+        if (reads === 2) await new Promise<void>((r) => (release = r));
+        return { body: { links: [LINK, SUMMER], nextCursor: null } };
+      },
+      "GET /domains/1/links?stats=1&q=sum": () => ({
+        body: { links: [SUMMER], nextCursor: null },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    const search = screen.getByLabelText("Search links");
+    fireEvent.input(search, { target: { value: "sum" } });
+    // At once: the rows on screen that match. The answer comes after it.
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
+    expect(screen.getByRole("link", { name: "/summer" })).toBeTruthy();
+    fireEvent.input(search, { target: { value: "" } });
+    // The whole list again, from memory, while its read waits.
+    expect(await screen.findByRole("link", { name: "/spring" })).toBeTruthy();
+    const table = document.getElementById("links-list") as HTMLElement;
+    expect(table.getAttribute("aria-busy")).toBe("true");
+    await waitFor(() => expect(release).not.toBeNull());
+    (release as unknown as () => void)();
+    await waitFor(() => expect(table.getAttribute("aria-busy")).toBeNull());
+    expect(reads).toBe(2);
   });
 });

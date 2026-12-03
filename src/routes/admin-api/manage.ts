@@ -64,7 +64,7 @@ import {
   passwordLockFor,
   removeLink,
   ServiceError,
-  searchLinks,
+  searchLinkRows,
   toView,
 } from "../../links/service";
 import { runGated, StepRace } from "../../oauth/grants";
@@ -492,7 +492,12 @@ export function manageRoutes(app: AdminApp): void {
     }
     const channels = q.q?.trim() ? "all" : (mode as ChannelListMode);
     const withStats = q.stats === "1";
-    const page = await searchLinks(c.env.DB, domain.id, {
+    // Each wait for D1 is a round trip from the Worker to the database (about 35 ms on a
+    // live install), so the reads of this list wait two times, not four: first the page with
+    // the counts of the "broken destinations" and "Flagged" filter buttons (index reads of
+    // those links only), then the tags, the number of channel links of each main link, and
+    // the click numbers of the links of the page.
+    const pageRead = searchLinkRows(c.env.DB, domain.id, {
       q: q.q,
       tag: q.tag,
       source: q.source,
@@ -506,27 +511,31 @@ export function manageRoutes(app: AdminApp): void {
       sort: sort as LinkSort,
       maxLimit: withStats ? LIST_STATS_MAX : undefined,
     });
-    const b = base(c, domain);
-    // The number of channel links of each main link of the page: one query. The counts of the
-    // "broken destinations" and "Flagged" filter buttons: index reads of those links only.
-    const mains = page.links.filter((l) => l.link.group_id !== null && l.link.channel === null);
-    const [counts, broken, flaggedCount] = await Promise.all([
-      channelLinkCounts(
-        c.env.DB,
-        domain.id,
-        mains.map((l) => l.link.group_id as number),
-      ),
+    const [page, broken, flaggedCount] = await Promise.all([
+      pageRead,
       countBrokenLinks(c.env.DB, domain.id),
       countFlaggedLinks(c.env.DB, domain.id),
     ]);
-    const links = page.links.map((l) => ({
-      ...toView(l.link, l.tags, b),
+    const ids = page.rows.map((r) => r.id);
+    const mains = page.rows.filter((r) => r.group_id !== null && r.channel === null);
+    const [tags, counts, statsParts] = await Promise.all([
+      tagsForLinks(c.env.DB, domain.id, ids),
+      channelLinkCounts(
+        c.env.DB,
+        domain.id,
+        mains.map((r) => r.group_id as number),
+      ),
+      withStats
+        ? runParts(c.env.DB, [listStatsPart(c.env.DB, domain.id, ids, dayOf(Date.now()))] as const)
+        : null,
+    ]);
+    const b = base(c, domain);
+    const links = page.rows.map((row) => ({
+      ...toView(row, tags.get(row.id) ?? [], b),
       // Q182: an app made the link or changed its destination, and no person saved it since.
-      app_hold: l.link.app_hold === 1,
+      app_hold: row.app_hold === 1,
       channel_links:
-        l.link.group_id !== null && l.link.channel === null
-          ? (counts.get(l.link.group_id) ?? 0)
-          : 0,
+        row.group_id !== null && row.channel === null ? (counts.get(row.group_id) ?? 0) : 0,
     }));
     // `flagged_valid`: the flagged links whose flag Google's answer still covers. The admin
     // shows Google's advisory only for those (follow-up 1 of the Phase 4 review).
@@ -535,14 +544,8 @@ export function manageRoutes(app: AdminApp): void {
     if (!withStats) {
       return json({ links, nextCursor: page.nextCursor, broken, flagged, flagged_valid });
     }
-    const [stats] = await runParts(c.env.DB, [
-      listStatsPart(
-        c.env.DB,
-        domain.id,
-        links.map((l) => l.id),
-        dayOf(Date.now()),
-      ),
-    ] as const);
+    if (!statsParts) throw new Error("The click numbers of the list were not read.");
+    const [stats] = statsParts;
     return json({
       links: links.map((l) => ({ ...l, stats: stats.links.get(l.id) ?? null })),
       nextCursor: page.nextCursor,
