@@ -555,15 +555,6 @@
     overflow: hidden;
     clip-path: inset(50%);
   }
-  /* While a table reads again, its rows fade a little. The fade waits a moment, so a quick
-     answer does not flicker. */
-  .table-wrap tbody {
-    transition: opacity 0.15s;
-  }
-  .table-wrap[aria-busy="true"] tbody {
-    opacity: 0.55;
-    transition-delay: 0.12s;
-  }
   /* The box takes keyboard focus (TableWrap), so the arrow keys scroll it. The ring is the
      global outline, drawn outside the border, where the scroller does not clip it. */
   .table-wrap:focus-visible {
