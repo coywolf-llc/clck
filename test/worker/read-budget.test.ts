@@ -36,6 +36,7 @@ import {
   seedTokenGrant,
   setSwitch,
 } from "./helpers/oauth";
+import { replicaDb } from "./helpers/replica";
 import { type ReadMeter, readMeter } from "./helpers/reports";
 import { type Owner, PRIMARY, setupOwner } from "./helpers/request";
 import { apiToken, fakeRouteFetch, makeWebhook, receiver } from "./helpers/webhooks";
@@ -295,6 +296,28 @@ describe("rows read on a domain with many links", () => {
     const page = await within<{ links: Made[] }>(200, "GET", `/api/v1/links?group=${g}`);
     expect(page.links.map((l) => l.slug).sort()).toEqual(["post", "post-bs", "post-ma"]);
     await within(200, "GET", `/api/v1/links?group=${g}&channel=bluesky`);
+  });
+
+  it("a visitor's GET of a link reads a few rows, also when a read replica sends it to the primary", async () => {
+    await env.DB.prepare("UPDATE links SET expires_at = ?1 WHERE domain_id = ?2 AND slug = 'old42'")
+      .bind(Date.now() + 3_600_000, domainId)
+      .run();
+    // A fake read replica (src/db/replica.ts) that is up to date. A link with a rule and a miss
+    // read the lookup again on the primary.
+    meter = readMeter(replicaDb().db);
+    const lookups = () => meter.log.filter((l) => l.sql.startsWith("SELECT d.id AS d_id")).length;
+    for (const [path, status, reads] of [
+      ["/old7", 301, 1],
+      ["/old42", 301, 2],
+      // A miss, and the suggestions of the 404 page: at most 50 slugs with the prefix `old`.
+      ["/old99999", 404, 2],
+    ] as const) {
+      const r = await call("GET", path);
+      expect(r.res.status, r.log).toBe(status);
+      expect(lookups(), r.log).toBe(reads);
+      expect(r.worst, r.log).toBeLessThan(STATEMENT_ROWS);
+      expect(r.rows, r.log).toBeLessThan(REQUEST_ROWS);
+    }
   });
 
   it("the channel filters read the channel links only, from links_channel (Phase 4, 0011)", async () => {

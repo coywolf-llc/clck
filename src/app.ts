@@ -9,6 +9,7 @@ import { type ClickRecorder, clickRecorder } from "./clicks/record";
 import { splitBucket } from "./clicks/split";
 import { readConfig } from "./config";
 import { findDomainByHostname } from "./db/domains";
+import { replicaReader } from "./db/replica";
 import { markClicksStopped } from "./db/write-usage";
 import type { AppEnv } from "./env";
 import { requestDomain } from "./http/context";
@@ -31,7 +32,12 @@ import {
 } from "./routes/link-pages";
 import { notFound } from "./routes/not-found";
 import { oauthEndpoints } from "./routes/oauth";
-import { lookupRedirect, redirectResponse } from "./routes/redirect";
+import {
+  domainForVisitor,
+  lookupForVisitor,
+  lookupRedirect,
+  redirectResponse,
+} from "./routes/redirect";
 import { favicon, robotsTxt } from "./routes/reserved-files";
 import { rootOfHost } from "./routes/root";
 import { wellKnown } from "./routes/well-known";
@@ -129,8 +135,9 @@ export async function handleRequest(
     return redirect(primaryUrl(env, url), 302);
   }
 
-  // 8. Link redirect: the hot path. One query finds the domain and the link. A `POST` is the
-  //    password form of a link (Phase 4).
+  // 8. Link redirect: the hot path. One query finds the domain and the link, on a read
+  //    replica when one is near (a second one on the primary for a miss or a link with a
+  //    rule). A `POST` is the password form of a link (Phase 4), on the primary only.
   if (segment !== "" && !reserved) {
     if (method === "POST") return linkPost(info, segment, rest);
     if (!isRead(method)) {
@@ -146,8 +153,9 @@ export async function handleRequest(
   if (reserved === "api" && rest === "mcp") return mcpEndpoint(request, env, ctx, url, hostname);
 
   // 7. Root of the domain, for a read: one D1 call reads the domain and, for the root mode
-  //    `bio`, its link-in-bio page (src/routes/root.ts). Another method gets `405` below, for
-  //    a known domain.
+  //    `bio`, its link-in-bio page (src/routes/root.ts), on a read replica when one is near (a
+  //    second one on the primary when the replica does not know the domain). Another method
+  //    gets `405` below, for a known domain.
   if (segment === "" && isRead(method)) {
     return (await rootOfHost(env, hostname, url)) ?? plainNotFound();
   }
@@ -196,22 +204,31 @@ async function admin(info: RequestInfo, reserved: string, rest: string): Promise
   return adminShell(env, url, request.method);
 }
 
+/**
+ * A visitor's `GET` or `HEAD` of a link. Its reads go through one session (src/db/replica.ts),
+ * so a read replica near the visitor can answer: the lookup, the domain of a path that is never
+ * a link, and the slugs that the 404 page suggests (these may lag behind a change). A miss and
+ * a link with a rule are read again on the primary (`lookupForVisitor()`). Every write stays on
+ * `env.DB`: the click, and the mark of a day when clicks are stopped.
+ */
 async function linkOrNotFound(info: RequestInfo, segment: string, rest: string): Promise<Response> {
   const { request, env, ctx, hostname, url, clicks } = info;
   const { slug, tilde } = tildeSlug(segment);
+  const reader = replicaReader(env.DB);
   // A segment that breaks the slug rules is never a link: skip the link lookup. With the `~`
   // removed, a reserved name stays refused, so `/login~` and `/admin~` are never links.
   if (slugProblem(slug) !== null) {
-    const domain = await findDomainByHostname(env.DB, hostname);
-    return domain ? notFound(env.DB, domain, null) : plainNotFound();
+    const domain = await domainForVisitor(env.DB, reader, hostname);
+    return domain ? notFound(reader, domain, null) : plainNotFound();
   }
   // One clock for the lookup and the click: the expiry and the day of the usage row.
   const now = clicks.now();
   const day = dayOf(now);
   const config = readConfig(env);
   const limits = clickLimits(config);
-  const found = await lookupRedirect(
+  const found = await lookupForVisitor(
     env.DB,
+    reader,
     hostname,
     slug,
     day,
@@ -220,7 +237,7 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
   );
   if (found.kind === "unknown_host") return plainNotFound();
   // 9. No link: the not-found behavior of the domain.
-  if (found.kind === "not_found") return notFound(env.DB, found.domain, slug, now);
+  if (found.kind === "not_found") return notFound(reader, found.domain, slug, now);
 
   // A link with a password: the grant in the cookie is one HMAC in memory, no query (Q104).
   const { link } = found;
@@ -272,7 +289,7 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
           .catch(() => {}),
       );
     }
-    return notFound(env.DB, found.domain, slug, now);
+    return notFound(reader, found.domain, slug, now);
   }
   // Step 3: the password form, status 401. No click is recorded for it.
   if (result.kind === "password") return passwordFormPage(401);
@@ -306,7 +323,9 @@ async function linkOrNotFound(info: RequestInfo, segment: string, rest: string):
  * A `POST` on a link: the password form (docs/plan-phase-4.md, "Link password"). The lookup is
  * the query of the redirect. No link, and a link that would not redirect, get the not-found
  * behavior of the domain. A link without a password gets `405`, as before Phase 4. Else the
- * check of src/routes/link-pages.ts. An unknown host gets the plain 404 (spec section 5).
+ * check of src/routes/link-pages.ts. An unknown host gets the plain 404 (spec section 5). It
+ * reads the primary only (`env.DB`), never a read replica: the check writes, and it must see
+ * the password of now.
  */
 async function linkPost(info: RequestInfo, segment: string, rest: string): Promise<Response> {
   const { request, env, hostname, url, clicks } = info;

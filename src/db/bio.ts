@@ -1,6 +1,7 @@
 import type { BioPage } from "../../shared/bio";
 import { BIO_ITEMS_MAX } from "../../shared/bio";
 import { all, stmt } from "./query";
+import type { Reader } from "./replica";
 
 /*
  * The link-in-bio page of a domain (docs/plan-phase-4.md, section 3, "Link-in-bio page", Q122).
@@ -71,11 +72,7 @@ export interface BioPublicRow {
  * limit, or flagged by Safe Browsing gets no slug either. `+l.domain_id` keeps SQLite on the
  * row ID of the link (one row read for each short link), never on the index of the domain.
  */
-export function bioRootStatement(
-  db: D1Database,
-  hostname: string,
-  now: number,
-): D1PreparedStatement {
+export function bioRootStatement(db: Reader, hostname: string, now: number): D1PreparedStatement {
   return stmt(
     db,
     `SELECT p.title, p.intro, i.label, i.url, l.slug

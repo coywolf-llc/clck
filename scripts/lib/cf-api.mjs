@@ -237,6 +237,35 @@ export async function createD1(cf, accountId, name) {
   return result;
 }
 
+/** The modes of D1 read replication: `auto` is on, `disabled` is off. */
+export const D1_REPLICATION_MODES = ["auto", "disabled"];
+
+/** The read replication mode of a D1 database, from a read. Null when the answer has none. */
+export async function getD1Replication(cf, accountId, databaseId) {
+  const { result } = await cf.get(
+    `/accounts/${accountId}/d1/database/${encodeURIComponent(databaseId)}`,
+  );
+  const mode = result?.read_replication?.mode;
+  return typeof mode === "string" ? mode : null;
+}
+
+/**
+ * Turns read replication of a D1 database on (`auto`) or off (`disabled`), with one `PATCH`
+ * that names only `read_replication`. Needs Account > D1 > Edit. Returns the mode of the answer,
+ * or null when it has none.
+ */
+export async function setD1Replication(cf, accountId, databaseId, mode) {
+  if (!D1_REPLICATION_MODES.includes(mode)) {
+    throw new Error(`The read replication mode is auto or disabled, not ${String(mode)}.`);
+  }
+  const { result } = await cf.patch(
+    `/accounts/${accountId}/d1/database/${encodeURIComponent(databaseId)}`,
+    { body: { read_replication: { mode } } },
+  );
+  const now = result?.read_replication?.mode;
+  return typeof now === "string" ? now : null;
+}
+
 /**
  * The secret names of a Worker, from the API. Null when the Worker does not exist yet:
  * only Cloudflare's own "script not found" answer (404 with code 10007) means that. Any

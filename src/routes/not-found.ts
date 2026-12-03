@@ -1,5 +1,6 @@
 import { normalizeSlug, slugProblem } from "../../shared/slug";
 import { slugsWithPrefix } from "../db/domains";
+import type { Reader } from "../db/replica";
 import type { DomainRow } from "../db/types";
 import { redirect } from "../http/errors";
 import { escapeHtml, htmlPage } from "../http/html";
@@ -59,10 +60,11 @@ export function nearSlugs(requested: string, candidates: string[]): string[] {
  * link that does not redirect (Phase 4: expired, at its click limit, and the other cases of
  * src/links/resolve.ts, Q125). `requested` is the first path segment, or null when the path
  * has none to suggest from. `now` is the time of the request: links that are expired or at
- * their limit then are not suggested.
+ * their limit then are not suggested. A visitor's request passes its session reader
+ * (src/db/replica.ts): the suggestions can then come from a replica and lag behind a change.
  */
 export async function notFound(
-  db: D1Database,
+  db: Reader,
   domain: DomainRow,
   requested: string | null,
   now: number = Date.now(),
@@ -78,7 +80,7 @@ export async function notFound(
  * link on a day when clicks are stopped) would point to itself.
  */
 export async function notFoundPage(
-  db: D1Database,
+  db: Reader,
   domain: DomainRow,
   requested: string | null,
   now: number = Date.now(),

@@ -4,6 +4,7 @@ import { handleRequest } from "../../src/app";
 import type { AppEnv } from "../../src/env";
 import { resetDb, seedDomain, seedLink } from "./helpers/db";
 import { seedChannels } from "./helpers/groups";
+import { countedVisit, replicaDb } from "./helpers/replica";
 import {
   api,
   type Member,
@@ -20,7 +21,8 @@ import { type TripMeter, tripMeter } from "./helpers/trips";
  * that it sends after another. So the session and the access to a domain are one batch, the
  * reads of one link are one batch, `/me` reads the primary domain with its other reads, and
  * the root of a domain is one batch. A request here runs through the router with a D1 binding
- * that counts the calls (`tripMeter()`).
+ * that counts the calls (`tripMeter()`). The public reads run on a session of read replicas
+ * (src/db/replica.ts): their calls start with `session:`.
  */
 
 const TWO = "two.example.net";
@@ -434,7 +436,7 @@ describe("round trips of the root of a domain", () => {
     for (const method of ["GET", "HEAD"]) {
       const page = await visit(`https://${TWO}/`, method);
       expect(page.res.status).toBe(200);
-      expect(page.calls, method).toEqual(["batch(2)"]);
+      expect(page.calls, method).toEqual(["session:batch(2)"]);
       expect(page.res.headers.get("Cache-Control")).toBe("public, max-age=60");
       expect(page.res.headers.get("Content-Type")).toContain("text/html");
     }
@@ -449,7 +451,7 @@ describe("round trips of the root of a domain", () => {
     // The default: not found, though the domain has a published page.
     const notFound = await visit(`https://${TWO}/`);
     expect(notFound.res.status).toBe(404);
-    expect(notFound.calls[0]).toBe("batch(2)");
+    expect(notFound.calls[0]).toBe("session:batch(2)");
     expect(await notFound.res.text()).not.toContain("Our news");
 
     expect(
@@ -460,7 +462,7 @@ describe("round trips of the root of a domain", () => {
     expect(redirected.res.status).toBe(301);
     expect(redirected.res.headers.get("Location")).toBe("https://example.com/");
     expect(redirected.res.headers.get("Cache-Control")).toBeNull();
-    expect(redirected.calls).toEqual(["batch(2)"]);
+    expect(redirected.calls).toEqual(["session:batch(2)"]);
 
     // The root mode bio with a page that is not published (a row written past the app): 404.
     expect((await setRoot({ rootMode: "bio" })).status).toBe(200);
@@ -475,7 +477,7 @@ describe("round trips of the root of a domain", () => {
     // domain, and the plain 404 for an unknown host.
     const unknown = await visit("https://unknown.example.org/");
     expect(unknown.res.status).toBe(404);
-    expect(unknown.calls).toEqual(["batch(2)"]);
+    expect(unknown.calls).toEqual(["session:batch(2)"]);
     const post = await visit(`https://${TWO}/`, "POST");
     expect(post.res.status).toBe(405);
     expect(post.res.headers.get("Allow")).toBe("GET, HEAD");
@@ -490,5 +492,93 @@ describe("round trips of the root of a domain", () => {
     const primary = await visit(`${PRIMARY}/`);
     expect(primary.res.status).toBe(404);
     expect(await primary.res.text()).not.toContain("Our news");
+  });
+});
+
+describe("round trips of the public reads (read replicas)", () => {
+  const LOOKUP = "SELECT d.id AS d_id";
+  const at = (calls: string[]) =>
+    calls.map((c) =>
+      c.startsWith(`session:${LOOKUP}`)
+        ? "session:lookup"
+        : c.startsWith(LOOKUP)
+          ? "lookup"
+          : c.startsWith("session:SELECT slug FROM")
+            ? "session:suggestions"
+            : c,
+    );
+
+  async function seedPublic(): Promise<void> {
+    await seedLink(twoId, "plain", "https://example.com/plain");
+    await seedLink(twoId, "ruled", "https://example.com/ruled", {
+      expires_at: Date.now() + 3_600_000,
+    });
+  }
+
+  it("with a replica: a plain link 1, a link with a rule 2, a miss 2 and its suggestions 1, a root 1, and an unknown host 2", async () => {
+    await seedPublic();
+    const replica = replicaDb();
+    const counted = tripMeter(replica.db);
+    const go = async (url: string) => {
+      const v = await countedVisit(counted, url, { now: Date.now() });
+      return { status: v.res.status, trips: v.trips, calls: at(v.calls) };
+    };
+    expect(await go(`https://${TWO}/plain`)).toEqual({
+      status: 301,
+      trips: 1,
+      calls: ["session:lookup"],
+    });
+    expect(await go(`https://${TWO}/ruled`)).toEqual({
+      status: 301,
+      trips: 2,
+      calls: ["session:lookup", "lookup"],
+    });
+    // A miss: the lookup on the replica and again on the primary, then the suggestions of the
+    // 404 page on the session. A slug of fewer than 3 characters has no suggestions.
+    expect(await go(`https://${TWO}/plaim`)).toEqual({
+      status: 404,
+      trips: 3,
+      calls: ["session:lookup", "lookup", "session:suggestions"],
+    });
+    expect(await go(`https://${TWO}/pl`)).toEqual({
+      status: 404,
+      trips: 2,
+      calls: ["session:lookup", "lookup"],
+    });
+    expect(await go(`https://${TWO}/`)).toEqual({
+      status: 404,
+      trips: 1,
+      calls: ["session:batch(2)"],
+    });
+    expect(await go("https://unknown.example.org/")).toEqual({
+      status: 404,
+      trips: 2,
+      calls: ["session:batch(2)", "batch(2)"],
+    });
+  });
+
+  it("without replicas (the primary answers the session): 1 for each, and the suggestions", async () => {
+    await seedPublic();
+    const go = async (url: string) => {
+      const v = await countedVisit(meter, url, { now: Date.now() });
+      return { status: v.res.status, trips: v.trips, calls: at(v.calls) };
+    };
+    for (const slug of ["plain", "ruled"]) {
+      expect(await go(`https://${TWO}/${slug}`), slug).toEqual({
+        status: 301,
+        trips: 1,
+        calls: ["session:lookup"],
+      });
+    }
+    expect(await go(`https://${TWO}/plaim`)).toEqual({
+      status: 404,
+      trips: 2,
+      calls: ["session:lookup", "session:suggestions"],
+    });
+    expect(await go("https://unknown.example.org/")).toEqual({
+      status: 404,
+      trips: 1,
+      calls: ["session:batch(2)"],
+    });
   });
 });

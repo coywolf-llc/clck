@@ -28,7 +28,7 @@ This file is the source of truth for what to build. `AGENTS.md` has the rules fo
 | Language | TypeScript (strict) |
 | Runtime | One Cloudflare Worker |
 | Router | Hono |
-| Database | D1. SQL migrations in `migrations/`. Typed queries (Drizzle or hand-written). |
+| Database | D1. SQL migrations in `migrations/`. Typed queries (Drizzle or hand-written). Read replicas are optional and off by default (`npm run cf -- replicas on`). Only the public reads reach them, through the Sessions API (section 8). |
 | Scheduled jobs | Two Cron Triggers, daily: the main run at 06:17 UTC and the checks run at 06:47 UTC (section 13) |
 | Passkeys | `@simplewebauthn/server` on the server. Native WebAuthn JSON methods in the browser, no client package. |
 | TOTP | `otpauth` |
@@ -197,7 +197,7 @@ UTM templates and channels:
 
 ## 7. Domain root and not found
 
-Root (`/`) follows `root_mode`. A `GET` or `HEAD` of the root is one D1 call: one batch reads the domain of the hostname and, only for the root mode `bio`, its published page.
+Root (`/`) follows `root_mode`. A `GET` or `HEAD` of the root is one D1 call: one batch reads the domain of the hostname and, only for the root mode `bio`, its published page. The batch runs on the session of the request (section 8, step 1), so with read replicas on, the copy near the visitor answers, and the root setting and the page can lag behind a change for a moment. When the session finds no domain and the primary did not answer, the batch runs again on the primary: a second call, so a domain added a moment ago works at once. Both statements of a batch are prepared on the reader that runs it.
 - `redirect`: send `root_status` (301 or 302) to `root_url`. The owner sets `root_url` to an absolute `http` or `https` URL with no user name and no password before the host (`400`, `invalid_root_url`), as for the destination of a link (section 6). A URL that was stored before this rule stays: a settings save that sends the stored `root_url` back with no change keeps it without this check, and any new or changed URL is checked.
 - `bio`: show the domain's published link-in-bio page (section 12). One read, no write, `Cache-Control: public, max-age=60`, and search engines may index it. A short link on the page goes to `/<slug>`, so its clicks count. A link that is deleted, expired, at its click limit, or flagged is left out. Without a published page, the 404 page (never `redirect_root`, which would loop). The owner can choose `bio` only for a domain with a published page, and a page that is the root cannot be unpublished or deleted.
 - `not_found`: the not-found behavior. This is the default.
@@ -208,9 +208,12 @@ Not found:
 
 ## 8. Redirect path
 
-This is the hot path. Keep it small. The response needs one D1 query, the lookup, and never waits for a write. The rules of steps 2 to 6 are pure code (`src/links/resolve.ts`), so each one is tested in Node.js.
+This is the hot path. Keep it small. The response needs one D1 query for a plain link, the lookup, and never waits for a write. With read replicas on, a miss or a link with a rule that a replica answered needs a second query, on the primary (step 1). The rules of steps 2 to 6 are pure code (`src/links/resolve.ts`), so each one is tested in Node.js.
 
 1. Look up the link by `domain_id` and `slug`. On a case-insensitive domain, lowercase the slug first. A first path segment that ends with `~` is looked up without the `~`: the `~` belongs to the slug segment, so `/slug~` and `/slug~/rest` both ask for the preview page. The same query reads the link's rule, health, and Safe Browsing columns, and, for a link with `max_clicks` only, today's `write_usage` row (2 rows read, 3 for a limited link).
+   - Read replicas. A `GET` or `HEAD` of a link reads through one session of the D1 Sessions API (`withSession("first-unconstrained")`, called only in `src/db/replica.ts`), so with read replicas on, the copy near the visitor can answer. Its answer counts when D1 says that the primary gave it (`served_by_primary`), or when it is a link without a rule: no expiry, no click limit, no password, no targeting, and a Safe Browsing state of `ok` or none (`uncacheable()` is false). Else the same query runs again on the primary: a miss (an unknown host, or no link), so a new link or domain works at once, and a link with a rule, so the rule, the counter, today's usage row, and the salt are those of now. A missing `served_by_primary` counts as a replica. The suggestions of the 404 page read the same session. For a path that is never a link (a slug that breaks the rules), the domain is read on the session, and again on the primary only when the session found no domain and the primary did not answer.
+   - The password `POST` of a link, the click, the mark of a day when clicks are stopped, every other write, and every read of the admin, the APIs, sign-in, and the daily jobs never use a session: they read and write the primary. With replicas off, a session reads the primary too, and nothing is stale.
+   - The accepted staleness, with replicas on. Until the copy near a visitor catches up, a link without a rule can redirect to its old destination after a change, a deleted link can still redirect, and a first rule on a link that had none (a password, an expiry, a click limit, targeting, or a Safe Browsing flag) is skipped. This is the same kind of window as `Cache-Control: private, max-age=90` on a 301 or 308 (step 6), but it applies to every status. Cloudflare documents no upper bound on the lag of a replica.
 2. The not-found behavior of the domain (section 7) for:
    - no link, a deleted link, `expires_at` at or before now, or `counted_clicks` at `max_clicks`;
    - a link with `max_clicks` on a day when clicks are stopped (the click limit of the day or the write budget, section 4): the link fails closed until 00:00 UTC, because its counter cannot count. A link without a limit is not affected;
@@ -260,6 +263,7 @@ If the click write fails, the redirect still works. At a D1 daily limit no query
 - The password form of a link (section 8, step 3) stores no value of a visitor: only the counters, the day, and two times of its lock on the lock row of the password. A grant lives in the visitor's cookie, never in D1.
 - Keep the referrer for reports. A raw click keeps it cut to 1,024 characters (section 8). The daily totals keep referrer hosts only (section 13), and an imported YOURLS click log too (section 15).
 - `sessions` and `auth_events` do not store IP addresses.
+- Read replicas (section 8) are off until the owner turns them on. With them on, D1 keeps a copy of the whole database in every replica region (ENAM, WNAM, WEUR, EEUR, APAC, and OC). `docs/setup.md` says so.
 - Login protection does not use IP addresses. Lock an account for 15 minutes after 5 failed password or second-factor attempts. `docs/setup.md` tells the owner how to add a Cloudflare rate-limiting rule for `POST` requests to `/admin/api/auth/*` and `/admin/api/setup/*` on the primary domain, if they want one.
 - The YOURLS importer does not read IP columns.
 - Fathom integration only reads reports. It never sends click data to Fathom.
@@ -730,6 +734,7 @@ After Phase 2, `clck.io` can move from YOURLS to CLCK.
 - The MCP endpoint has no delete tool, and its update tool changes only the title, the note, and the tags.
 - A call that a check refuses writes no row.
 - The checks run sends no request to a link that an app made.
-- The admin requests for a domain, for one link, and for `/me`, and the root of a domain, send no more D1 calls one after the other than `test/worker/round-trips.test.ts` counts.
+- The admin requests for a domain, for one link, and for `/me`, the root of a domain, and the public reads of a visitor (a plain link, a link with a rule, a miss, and an unknown host, with a read replica and without one) send no more D1 calls one after the other than `test/worker/round-trips.test.ts` counts.
+- Only `src/db/replica.ts` calls `withSession`, and only the files of the public reads use it (`test/node/replica-source.test.ts`). A link with a rule, a missing link, and an unknown host that a stale replica answered are decided from the primary, and no write goes through a session (`test/worker/replicas.test.ts`).
 - An admin route without a session answers `413` to a body over its limit.
 - A root redirect URL with a user name or a password is refused.

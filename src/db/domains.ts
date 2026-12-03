@@ -1,15 +1,16 @@
 import { all, first, stmt } from "./query";
+import type { Reader } from "./replica";
 import type { DomainRow } from "./types";
 
-export function findDomainByHostname(db: D1Database, hostname: string): Promise<DomainRow | null> {
+export function findDomainByHostname(db: Reader, hostname: string): Promise<DomainRow | null> {
   return findDomainByHostnameStatement(db, hostname).first<DomainRow>();
 }
 
-/** The read of `findDomainByHostname()` as a statement, for a batch (the root of a domain). */
-export function findDomainByHostnameStatement(
-  db: D1Database,
-  hostname: string,
-): D1PreparedStatement {
+/**
+ * The read of `findDomainByHostname()` as a statement, for a batch (the root of a domain) or
+ * for a read that needs `meta` (a link with a slug that breaks the rules, src/app.ts).
+ */
+export function findDomainByHostnameStatement(db: Reader, hostname: string): D1PreparedStatement {
   return stmt(db, "SELECT * FROM domains WHERE hostname = ?", hostname);
 }
 
@@ -32,7 +33,7 @@ export function listDomains(db: D1Database): Promise<DomainRow[]> {
  * deleted or expired.
  */
 export async function slugsWithPrefix(
-  db: D1Database,
+  db: Reader,
   domainId: number,
   prefix: string,
   limit: number,
