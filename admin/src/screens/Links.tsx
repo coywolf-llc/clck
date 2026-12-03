@@ -523,31 +523,48 @@ export function Links() {
     }
   };
 
-  // "Edit tags": the rows show the new tags at once, then the list reads again (a tag filter
-  // may now leave a row out). The selection stays.
+  // "Edit tags": the rows show their new tags at once, with no new read, so the rows of "Show
+  // more links" and the selection stay. Only the tags change, and the tag filter is the only
+  // one that reads them: a changed row without the filtered tag leaves the list, and a deleted
+  // link goes. If no chosen row is left, the focus goes to the list.
   const doneBulkTags = (answer: BulkTagAnswer, change: BulkTagChange) => {
     setBulkTags(false);
     const changed = new Set(answer.changed);
     const gone = new Set(answer.missing);
-    setItems((list) =>
-      list
-        .filter((l) => !gone.has(l.id))
-        .map((l) => (changed.has(l.id) ? { ...l, tags: retagged(l.tags, change) } : l)),
-    );
-    setVersion((v) => v + 1);
+    const matches = previewFilter({ query: "", tag });
+    const after = (l: LinkItem): LinkItem | null => {
+      if (gone.has(l.id)) return null;
+      if (!changed.has(l.id)) return l;
+      const next = { ...l, tags: retagged(l.tags, change) };
+      return matches(next) ? next : null;
+    };
+    setItems((list) => list.flatMap((l) => after(l) ?? []));
+    if (!chosen.some((l) => after(l) !== null)) focusSoon("links-list", "page-title");
     toast(bulkTagToast(answer, change));
   };
   // The tags on screen, for the suggestions of "Add tags".
   const knownTags = [...new Set(items.flatMap((l) => l.tags))].sort();
 
   // The bulk bar floats at the bottom of the window, so the table does not move when the
-  // first row is chosen. The page and the toasts make room for it (components.css).
+  // first row is chosen. The page and the toasts make room for it (components.css): for its
+  // real height, since it wraps to more lines on a narrow window.
   const bulkOn = chosen.length > 0;
   useEffect(() => {
     const root = globalThis.document?.documentElement;
     if (!root || !bulkOn) return;
     root.dataset.bulkBar = "";
+    const bar = root.ownerDocument.getElementById("bulk-bar");
+    const observer =
+      bar && typeof ResizeObserver === "function"
+        ? new ResizeObserver(([entry]) => {
+            const size = entry?.borderBoxSize?.[0]?.blockSize ?? bar.offsetHeight;
+            root.style.setProperty("--bulk-bar-size", `${Math.ceil(size)}px`);
+          })
+        : null;
+    if (bar) observer?.observe(bar);
     return () => {
+      observer?.disconnect();
+      root.style.removeProperty("--bulk-bar-size");
       delete root.dataset.bulkBar;
     };
   }, [bulkOn]);

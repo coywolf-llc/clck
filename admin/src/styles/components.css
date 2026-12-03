@@ -1636,12 +1636,13 @@
     display: none;
   }
   /* While the bulk bar of the links list floats at the bottom (Links.tsx), the page ends above
-     it and a toast shows above it. */
+     it and a toast shows above it. `--bulk-bar-size` is the bar's measured height; before it
+     is measured, two lines of a phone are assumed. */
   :where(:root[data-bulk-bar]) .main {
-    padding-block-end: 7rem;
+    padding-block-end: calc(var(--bulk-bar-size, 5rem) + 2 * var(--space-4));
   }
   :root[data-bulk-bar] .toast {
-    inset-block-end: 6.5rem;
+    inset-block-end: calc(var(--bulk-bar-size, 5rem) + var(--space-4) + var(--space-2));
   }
 
   /* Codes and secrets */

@@ -3,7 +3,7 @@ import { BULK_TAGS_MAX, LinkRuleError, normalizeTagList } from "../../../shared/
 import { apiFetch, errorMessage } from "../api/client";
 import { formatNumber } from "../reports";
 import { FormDialog } from "./dialog";
-import { Field } from "./forms";
+import { ErrorSummary, Field, type Problem } from "./forms";
 
 /** The answer of `POST /domains/{id}/links/tags`. */
 export interface BulkTagAnswer {
@@ -23,6 +23,10 @@ export interface TaggedLink {
   id: number;
   tags: string[];
 }
+
+const ADD_ID = "bulk-tags-add";
+/** The first check box of "Remove tags", where a problem with them links to. */
+const REMOVE_ID = "bulk-tags-remove-0";
 
 const linksText = (n: number) => `${formatNumber(n)} ${n === 1 ? "link" : "links"}`;
 
@@ -53,7 +57,8 @@ export function BulkTagDialog(props: {
 }) {
   const [text, setText] = useState("");
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
-  const [error, setError] = useState<string | null>(null);
+  // One problem at a time: about "Add tags", "Remove tags", or (from the server) the change.
+  const [error, setError] = useState<Problem | null>(null);
   const [busy, setBusy] = useState(false);
   // A new open starts empty.
   useEffect(() => {
@@ -76,23 +81,27 @@ export function BulkTagDialog(props: {
     try {
       add = normalizeTagList(text.split(","));
     } catch (e) {
-      setError(e instanceof LinkRuleError ? e.message : "Check the tags.");
+      setError({
+        field: ADD_ID,
+        message: e instanceof LinkRuleError ? e.message : "Check the tags.",
+      });
       return null;
     }
     const remove = present.map(([t]) => t).filter((t) => picked.has(t));
     if (add.length + remove.length === 0) {
-      setError("Type a tag to add, or choose one to remove.");
+      setError({ field: ADD_ID, message: "Type a tag to add, or choose one to remove." });
       return null;
     }
     if (add.length > BULK_TAGS_MAX || remove.length > BULK_TAGS_MAX) {
-      setError(
-        `Add at most ${BULK_TAGS_MAX} tags, and remove at most ${BULK_TAGS_MAX}, at a time.`,
-      );
+      setError({
+        field: add.length > BULK_TAGS_MAX ? ADD_ID : REMOVE_ID,
+        message: `Add at most ${BULK_TAGS_MAX} tags, and remove at most ${BULK_TAGS_MAX}, at a time.`,
+      });
       return null;
     }
     const both = add.find((t) => remove.includes(t));
     if (both !== undefined) {
-      setError(`"${both}" cannot be added and removed in one change.`);
+      setError({ field: ADD_ID, message: `"${both}" cannot be added and removed in one change.` });
       return null;
     }
     return { add, remove };
@@ -113,7 +122,7 @@ export function BulkTagDialog(props: {
       props.onDone(answer, change);
     } catch (e) {
       // The problem shows in the dialog, so nothing that was typed or chosen is lost.
-      setError(errorMessage(e));
+      setError({ field: null, message: errorMessage(e) });
     } finally {
       setBusy(false);
     }
@@ -128,11 +137,13 @@ export function BulkTagDialog(props: {
       onSubmit={submit}
       onClose={props.onClose}
     >
+      {/* "There is a problem" takes the focus, so a screen reader hears it (forms.tsx). */}
+      <ErrorSummary problems={error ? [error] : []} />
       <Field
-        id="bulk-tags-add"
+        id={ADD_ID}
         label="Add tags"
         hint="Separate tags with commas."
-        error={error ?? undefined}
+        error={error?.field === ADD_ID ? error.message : undefined}
       >
         {(aria) => (
           <input
@@ -156,12 +167,21 @@ export function BulkTagDialog(props: {
         ))}
       </datalist>
       {present.length > 0 ? (
-        <fieldset>
+        <fieldset
+          aria-describedby={error?.field === REMOVE_ID ? "bulk-tags-remove-error" : undefined}
+        >
           <legend>Remove tags</legend>
+          {error?.field === REMOVE_ID ? (
+            <p id="bulk-tags-remove-error" class="error-text">
+              <span class="visually-hidden">Error: </span>
+              {error.message}
+            </p>
+          ) : null}
           <div class="choices">
-            {present.map(([tag, count]) => (
+            {present.map(([tag, count], i) => (
               <label class="choice" key={tag}>
                 <input
+                  id={`bulk-tags-remove-${i}`}
                   type="checkbox"
                   checked={picked.has(tag)}
                   onChange={(e) => {
