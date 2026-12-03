@@ -9,7 +9,7 @@ import {
   verifyAuthentication,
 } from "../../auth/webauthn";
 import { readConfig } from "../../config";
-import { ensurePrimaryDomain } from "../../db/domains";
+import { ensurePrimaryDomain, findDomainByHostname } from "../../db/domains";
 import { countUserPasskeys, findPasskeyByCredentialId, markPasskeyUsed } from "../../db/passkeys";
 import { first } from "../../db/query";
 import { countUnusedRecoveryCodes } from "../../db/recovery-codes";
@@ -19,7 +19,7 @@ import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
 import { safetyKey } from "../../safety/service";
 import type { AdminApp } from "./index";
-import { isOwner, jsonBody, requireSession } from "./index";
+import { AUTH_BODY_MAX, isOwner, jsonBody, requireSession } from "./index";
 
 /** Passkey sign-in, sign-out, and /me (spec section 10). */
 export function authRoutes(app: AdminApp): void {
@@ -31,7 +31,7 @@ export function authRoutes(app: AdminApp): void {
   });
 
   app.post("/auth/passkey/verify", async (c) => {
-    const body = await jsonBody(c.req.raw);
+    const body = await jsonBody(c.req.raw, AUTH_BODY_MAX);
     const challenge = await readSignedChallenge(c.env, body.challengeId, "passkey_auth");
     if (!challenge) {
       return jsonError(400, "challenge_expired", "The sign-in step expired. Try again.");
@@ -86,9 +86,10 @@ export function authRoutes(app: AdminApp): void {
   app.get("/me", requireSession(), async (c) => {
     const session = c.get("session");
     const db = c.env.DB;
-    // Makes the primary domain row again if PRIMARY_DOMAIN changed (plan Q6).
-    await ensurePrimaryDomain(db, primaryHostname(c.env));
-    const [domains, passkeys, recoveryCodes, totp] = await Promise.all([
+    const primary = primaryHostname(c.env);
+    // The row of the primary domain is read with the other reads, at the same time.
+    const [primaryRow, listed, passkeys, recoveryCodes, totp] = await Promise.all([
+      primary ? findDomainByHostname(db, primary) : null,
       visibleDomains(db, session.user),
       countUserPasskeys(db, session.user_id),
       countUnusedRecoveryCodes(db, session.user_id),
@@ -98,9 +99,14 @@ export function authRoutes(app: AdminApp): void {
         session.user_id,
       ),
     ]);
+    // Makes the primary domain row again if PRIMARY_DOMAIN changed (plan Q6): a write only
+    // when the row is missing or not primary. Then the domains are read again, after it.
+    const domains = (await ensurePrimaryDomain(db, primary, Date.now(), primaryRow))
+      ? await visibleDomains(db, session.user)
+      : listed;
     return json({
       user: { id: session.user.id, email: session.user.email, role: session.user.role },
-      primaryDomain: primaryHostname(c.env),
+      primaryDomain: primary,
       localMode: isLocalMode(c.env),
       // Only the user's domains, each with the user's role on it (Q44). The owner has all.
       domains: domains.map(({ domain: d, role }) => ({

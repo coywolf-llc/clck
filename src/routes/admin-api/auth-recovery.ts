@@ -7,7 +7,7 @@ import { countUnusedRecoveryCodes, useRecoveryCode } from "../../db/recovery-cod
 import { findUserByEmail } from "../../db/users";
 import { json, jsonError } from "../../http/errors";
 import type { AdminApp } from "./index";
-import { jsonBody } from "./index";
+import { AUTH_BODY_MAX, jsonBody } from "./index";
 
 const WRONG_RECOVERY =
   "The email or recovery code is not correct. After 5 failed attempts, sign-in is locked for 15 minutes.";
@@ -25,7 +25,7 @@ const WRONG_RECOVERY =
  */
 export function recoveryRoutes(app: AdminApp): void {
   app.post("/auth/recovery", async (c) => {
-    const body = await jsonBody(c.req.raw);
+    const body = await jsonBody(c.req.raw, AUTH_BODY_MAX);
     const code = typeof body.code === "string" ? body.code.trim() : "";
     const email = normalizeEmail(body.email);
     const found = email ? await findUserByEmail(c.env.DB, email) : null;

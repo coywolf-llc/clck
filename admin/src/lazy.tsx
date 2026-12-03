@@ -1,6 +1,6 @@
-import { type ComponentType, h } from "preact";
+import { type ComponentChildren, type ComponentType, h } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { isFirstRoute, PageHeading, resetFirstRoute } from "./components/page";
+import { Brand, isFirstRoute, PageHeading, resetFirstRoute } from "./components/page";
 
 /**
  * A screen whose code is loaded the first time it opens (docs/plan-phase-5.md, Task 12). Vite
@@ -12,10 +12,25 @@ import { isFirstRoute, PageHeading, resetFirstRoute } from "./components/page";
  * own. So a route change to it sets the document title and moves the focus to the heading, as
  * for every screen: the link that was clicked is gone from the page. The loaded screen then
  * shows its own heading, which takes the focus and sets the title.
+ *
+ * `card`: a page outside the sidebar frame (setup, an invite, the approval of an app). Its
+ * "Loading…" and its error are then one card in the middle of the page, as the page itself.
  */
 export function lazyScreen<P extends object>(
   load: () => Promise<ComponentType<P>>,
+  options: { card?: boolean } = {},
 ): ComponentType<P> {
+  const frame = (children: ComponentChildren) =>
+    options.card ? (
+      <div class="center-page">
+        <Brand />
+        <section class="card card-lg stack" aria-labelledby="page-title">
+          {children}
+        </section>
+      </div>
+    ) : (
+      <div class="stack">{children}</div>
+    );
   let loaded: ComponentType<P> | null = null;
   let pending: Promise<ComponentType<P>> | null = null;
   const get = () => {
@@ -60,8 +75,8 @@ export function lazyScreen<P extends object>(
     }, []);
     if (component) return h(component, props);
     if (failed) {
-      return (
-        <div class="stack">
+      return frame(
+        <>
           <PageHeading title="This screen could not be loaded" />
           <p class="error-text" role="alert">
             This screen could not be loaded. Check the connection, then reload the page.
@@ -71,16 +86,16 @@ export function lazyScreen<P extends object>(
               Reload the page
             </button>
           </p>
-        </div>
+        </>,
       );
     }
-    return (
-      <div class="stack">
+    return frame(
+      <>
         <PageHeading title="Loading…" />
         <p class="muted" role="status">
           The screen is loading.
         </p>
-      </div>
+      </>,
     );
   };
 }

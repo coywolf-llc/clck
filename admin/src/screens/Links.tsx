@@ -59,6 +59,7 @@ import {
   type UsageNotes,
   UTC_NOTE,
 } from "../reports";
+import { singleKeyShortcutsOn } from "../shortcuts";
 import { type DomainInfo, useApp } from "../state";
 import { loadTemplates, type TemplateItem } from "../templates";
 
@@ -161,6 +162,17 @@ interface FilterCounts {
   flaggedValid: number;
 }
 
+/** A moment after a focus move, so the status text is not lost under the new focus. */
+const ANNOUNCE_AFTER_FOCUS_MS = 300;
+
+/** What a read of the list gave, for the status line: "No links match." or "12 links shown." */
+function listOutcome(shown: number, more: boolean, filtered: boolean): string {
+  if (shown === 0) return filtered ? "No links match." : "No links yet.";
+  return `${formatNumber(shown)} ${shown === 1 ? "link" : "links"} shown.${
+    more ? " More links are available." : ""
+  }`;
+}
+
 /** "4 channel links". */
 function channelLinksText(n: number): string {
   return `${n} channel ${n === 1 ? "link" : "links"}`;
@@ -202,10 +214,17 @@ export function Links() {
   // another search is never added to the list.
   const requestId = useRef(0);
   const [failed, setFailed] = useState<string | null>(null);
+  // What the last read gave, for the status line ("12 links shown"). Empty while a read is
+  // on its way, so the same text is heard again after the next read.
+  const [outcome, setOutcome] = useState<string | null>(null);
+  const outcomeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(outcomeTimer.current), []);
   const [toDelete, setToDelete] = useState<LinkItem | null>(null);
   // The link whose QR code the dialog shows (Main.dc.html).
   const [qrFor, setQrFor] = useState<QrTarget | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  // Single-key shortcuts ("/") can be turned off on the Account screen, for this browser.
+  const [shortcutsOn] = useState(singleKeyShortcutsOn);
   // The filters and the sort are behind "Filters", so the list starts with the search box.
   const [filtersOpen, setFiltersOpen] = useState(
     initial.tag !== LIST_HASH_DEFAULTS.tag ||
@@ -296,6 +315,8 @@ export function Links() {
       setNext(null);
     }
     setLoading(true);
+    clearTimeout(outcomeTimer.current);
+    setOutcome(null);
     const controller = new AbortController();
     const timer = setTimeout(
       async () => {
@@ -306,6 +327,14 @@ export function Links() {
           rememberList(path, res, generation);
           show(res);
           setFailed(null);
+          // One time for each read, after the wait for typing: never for each key.
+          setOutcome(
+            listOutcome(
+              res.links.length,
+              res.nextCursor !== null,
+              Boolean(query || tag.trim() || source || state || dest),
+            ),
+          );
         } catch (error) {
           if (controller.signal.aborted) return;
           // A failed read (for example a role that was removed) is not shown from memory again.
@@ -357,10 +386,12 @@ export function Links() {
     searchRef.current?.focus();
   }, [handoff]);
 
-  // "/" moves focus to the search box.
+  // "/" moves focus to the search box. The Account screen turns single-key shortcuts off.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !isTyping(e.target)) {
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey || isTyping(e.target)) return;
+      // Read for each key, so a change on the Account screen needs no reload.
+      if (singleKeyShortcutsOn()) {
         e.preventDefault();
         searchRef.current?.focus();
       }
@@ -376,11 +407,34 @@ export function Links() {
     const id = ++requestId.current;
     const current = () => requestId.current === id;
     setLoadingMore(true);
+    // As for the first page: the status text goes away before the request. Two pages in a
+    // row can have the same text ("50 more links shown. More links are available."), and a
+    // screen reader says a live region only when its text changes.
+    clearTimeout(outcomeTimer.current);
+    setOutcome(null);
     try {
       const res = await apiFetch<{ links: LinkItem[]; nextCursor: string | null }>(pathFor(next));
       if (!current()) return;
       setItems((list) => [...list, ...res.links]);
       setNext(res.nextCursor);
+      const n = res.links.length;
+      const text = `${formatNumber(n)} more ${n === 1 ? "link" : "links"} shown.${
+        res.nextCursor ? " More links are available." : ""
+      }`;
+      clearTimeout(outcomeTimer.current);
+      if (res.nextCursor) {
+        setOutcome(text);
+      } else {
+        // The last page: the button goes away, so the focus goes to the first new row (its
+        // slug link), or to the list. The status text comes a moment later, so the new
+        // focus is not read over it.
+        const first = res.links[0];
+        focusSoon(...(first ? [`link-slug-${first.id}`] : []), "links-list", "page-title");
+        setOutcome(null);
+        outcomeTimer.current = setTimeout(() => {
+          if (current()) setOutcome(text);
+        }, ANNOUNCE_AFTER_FOCUS_MS);
+      }
     } catch (error) {
       if (current()) setFailed(errorMessage(error));
     } finally {
@@ -406,7 +460,7 @@ export function Links() {
           : `Deleted /${link.slug}. Its slug stays taken.`,
       );
     } catch (error) {
-      toast(errorMessage(error));
+      toast(errorMessage(error), "error");
     }
   };
 
@@ -458,8 +512,13 @@ export function Links() {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       const at = document.activeElement;
       if (at?.closest("#links-list, #bulk-bar")) {
+        // This key press is used: it does not also close an error message (app.tsx).
+        e.preventDefault();
         setSelected(new Set());
         anchor.current = null;
+        // The bar goes away with the control that had the focus: the focus goes to the list,
+        // as with "Clear selection".
+        if (at.closest("#bulk-bar")) focusSoon("links-list", "page-title");
       }
     };
     document.addEventListener("keydown", onKey);
@@ -472,7 +531,7 @@ export function Links() {
       await navigator.clipboard.writeText(chosen.map((l) => l.short_url).join("\n"));
       toast(`Copied ${formatNumber(n)} short ${n === 1 ? "link" : "links"}.`);
     } catch {
-      toast("Copying did not work.");
+      toast("Copying did not work.", "error");
     }
   };
 
@@ -517,7 +576,7 @@ export function Links() {
         }`,
       );
     } catch (error) {
-      toast(errorMessage(error));
+      toast(errorMessage(error), "error");
       // The list on screen was old: read it again, with the channel links of each main link.
       if (error instanceof ApiError && error.code === "confirm_mismatch") setVersion((v) => v + 1);
     }
@@ -549,6 +608,8 @@ export function Links() {
   // first row is chosen. The page and the toasts make room for it (components.css): for its
   // real height, since it wraps to more lines on a narrow window.
   const bulkOn = chosen.length > 0;
+  // The status line shows "Searching…" only while the list is empty.
+  const statusBusy = loading && items.length === 0 && !failed;
   useEffect(() => {
     const root = globalThis.document?.documentElement;
     if (!root || !bulkOn) return;
@@ -641,7 +702,7 @@ export function Links() {
             />
             <span id="search-hint" class="visually-hidden">
               Slug, destination, title, campaign, or note. Type at least {SEARCH_MIN} characters.
-              Press / to search.
+              {shortcutsOn ? " Press / to search." : null}
             </span>
             {q.trim().length > 0 && q.trim().length < SEARCH_MIN ? (
               <span class="hint" aria-hidden="true">
@@ -795,12 +856,16 @@ export function Links() {
       ) : null}
 
       {/* Always on the page, so that a screen reader hears the text when it comes. */}
-      <p class="muted list-status" role="status">
-        {loading && items.length === 0 && !failed
+      {/* The outcome of a read ("12 links shown.") is for a screen reader: the table or the
+          "No links match." card shows it. */}
+      <p class={statusBusy ? "muted list-status" : "visually-hidden"} role="status">
+        {statusBusy
           ? query || tag.trim() || source || state || dest
             ? "Searching…"
             : "Loading links…"
-          : null}
+          : !loading && !failed
+            ? outcome
+            : null}
       </p>
 
       {!loading && items.length === 0 && !failed ? (
@@ -947,6 +1012,7 @@ export function Links() {
                         {all ? (
                           <a
                             class="slug"
+                            id={`link-slug-${link.id}`}
                             href={link.short_url}
                             target="_blank"
                             rel="noopener noreferrer"
@@ -955,7 +1021,11 @@ export function Links() {
                           </a>
                         ) : (
                           // The report of the link (LinkDetail.dc.html), as in Main.dc.html.
-                          <a class="slug" href={`/admin/links/${link.id}/stats`}>
+                          <a
+                            class="slug"
+                            id={`link-slug-${link.id}`}
+                            href={`/admin/links/${link.id}/stats`}
+                          >
                             /{link.slug}
                           </a>
                         )}
@@ -1193,6 +1263,7 @@ function QuickShorten(props: { domain: DomainInfo; onMade: (link: LinkItem) => v
         ok
           ? `Copied ${res.link.short_url}`
           : `Made ${res.link.short_url}. Copying did not work: copy it from the list.`,
+        ok ? undefined : "error",
       );
       props.onMade(res.link);
     } catch (error) {

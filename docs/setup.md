@@ -337,7 +337,7 @@ The root is the domain without a path, for example `https://example.com/`. Each 
 
 | Option | Result |
 |---|---|
-| Redirect to a URL | Sends visitors to the URL that you type. You select 301 (permanent) or 302 (temporary). |
+| Redirect to a URL | Sends visitors to the URL that you type. You select 301 (permanent) or 302 (temporary). The URL starts with `http://` or `https://` and has no user name and no password before the host. |
 | Link-in-bio page | Shows the link-in-bio page of the domain. You can select it only when the domain has a published page. |
 | Not found (404) | Shows the 404 page. This is the default. |
 
@@ -999,6 +999,17 @@ Checked with Google Chrome 158 on macOS: the PDF has accessibility tags. It has 
 ## Jump to (command palette)
 
 To open the command palette, select **Jump to** at the top of the sidebar, or press ⌘K on a Mac, iPhone, or iPad and Ctrl+K on Windows, Linux, ChromeOS, and Android. (On a Mac, Ctrl+K keeps its own meaning in text fields.) Type the start of a slug to jump to a link of the active domain: from 2 characters, the palette lists up to 8 links whose slug starts with the text, and Enter opens the analytics of the link. **Search links for …** opens **Links** with a full search (slug, destination, title, campaign, and note). Paste a URL that starts with `http://` or `https://` and choose **Shorten** to open **New link** with that destination (editors and the owner only). The palette also switches the domain and opens each screen that you can use. Use the Up and Down arrows (or Home and End) to choose, Enter to run, and Escape or **Close** to close it. The key does nothing while another dialog is open. In **All domains**, the palette lists no links, so choose a domain first. Each pause in typing reads a few rows from D1 (the session, the domain, and at most 8 links), not every link of the domain.
+
+### The / key
+
+On **Links**, press `/` to move to the search box. The key does nothing while you type in a field.
+
+To turn the key off, for example when you use speech input:
+
+1. In the admin, go to **Account**.
+2. In **Keyboard shortcuts**, clear **Single-key shortcuts**.
+
+The setting is kept in this browser only. Set it again in each browser that you use. ⌘K and Ctrl+K still open **Jump to**.
 
 ## Connect EmDash (Coywolf Pack)
 

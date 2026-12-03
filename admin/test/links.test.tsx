@@ -5,6 +5,7 @@ import { App } from "../src/app";
 import type { LinkItem } from "../src/links";
 import type { DomainStats, SeriesDay, UsageNotes } from "../src/reports";
 import { checksProblems, jobProblems, previewFilter } from "../src/screens/Links";
+import { resetSingleKeyShortcuts, setSingleKeyShortcuts } from "../src/shortcuts";
 import { goTo, liveRegionText, ME, memberMe, mockApi } from "./helpers";
 
 const LINK = {
@@ -27,6 +28,7 @@ const LINK = {
 describe("links list", () => {
   beforeEach(() => {
     localStorage.clear();
+    resetSingleKeyShortcuts();
     clearReportCache();
     goTo("/admin/links");
   });
@@ -47,6 +49,62 @@ describe("links list", () => {
     await waitFor(() =>
       expect(calls.some((c) => c.path === "/domains/1/links?stats=1&q=spr")).toBe(true),
     );
+  });
+
+  it("says the outcome of a read in the status line, one time for each read", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: "c1" } }),
+      "GET /domains/1/links?stats=1&q=spr": () => ({ body: { links: [LINK], nextCursor: null } }),
+      "GET /domains/1/links?stats=1&q=zzz": () => ({ body: { links: [], nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    await waitFor(() =>
+      expect(liveRegionText()).toContain("1 link shown. More links are available."),
+    );
+    const search = screen.getByLabelText("Search links");
+    // Each key waits: no request and no status text for "sp" and "spr" typed fast.
+    fireEvent.input(search, { target: { value: "spx" } });
+    fireEvent.input(search, { target: { value: "spr" } });
+    expect(liveRegionText()).not.toContain("shown");
+    await waitFor(() => expect(liveRegionText()).toContain("1 link shown."));
+    expect(liveRegionText()).not.toContain("More links are available.");
+    expect(calls.some((c) => c.path.endsWith("q=spx"))).toBe(false);
+    fireEvent.input(search, { target: { value: "zzz" } });
+    await waitFor(() => expect(liveRegionText()).toContain("No links match."));
+    // The text is in a live region that was on the page before, not only in the card.
+    const status = [...document.querySelectorAll('[role="status"]')].find((r) =>
+      r.textContent?.includes("No links match."),
+    );
+    expect(status).toBeTruthy();
+  });
+
+  it("moves the focus to the search box with /, unless single-key shortcuts are off", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+    });
+    const view = render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    const search = screen.getByLabelText("Search links");
+    expect(document.getElementById("search-hint")?.textContent).toContain("Press / to search.");
+    const first = new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true });
+    document.body.dispatchEvent(first);
+    expect(first.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(search);
+    view.unmount();
+
+    setSingleKeyShortcuts(false);
+    expect(localStorage.getItem("clck.singleKeyShortcuts")).toBe("off");
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.getElementById("search-hint")?.textContent).not.toContain("Press /");
+    const second = new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true });
+    document.body.dispatchEvent(second);
+    expect(second.defaultPrevented).toBe(false);
+    expect(document.activeElement).not.toBe(screen.getByLabelText("Search links"));
   });
 
   it("asks before it deletes a link", async () => {
@@ -73,6 +131,76 @@ describe("links list", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(screen.getByRole("table").closest("section")),
     );
+  });
+
+  it("keeps an error message until it is closed, and a plain message for a few seconds", async () => {
+    let fail = true;
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+      "DELETE /domains/1/links/7": () =>
+        fail
+          ? {
+              status: 500,
+              body: { error: { code: "server", message: "The link was not deleted." } },
+            }
+          : { status: 204 },
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    try {
+      render(<App />);
+      const remove = async () => {
+        fireEvent.click(await screen.findByRole("button", { name: "Delete /spring" }));
+        fireEvent.click(await screen.findByRole("button", { name: "Delete link" }));
+      };
+      await remove();
+      const region = document.querySelector(".toast-error [aria-live]") as HTMLElement;
+      expect(region.getAttribute("aria-live")).toBe("assertive");
+      await waitFor(() => expect(region.textContent).toBe("The link was not deleted."));
+      const box = region.closest(".toast-error") as HTMLElement;
+      expect(box.classList.contains("visually-hidden")).toBe(false);
+      // Not in the status region too, and "Close" is not a part of what is announced.
+      expect(document.querySelector('[role="status"].toast')?.textContent).toBe("");
+      expect(region.querySelector("button")).toBeNull();
+      vi.advanceTimersByTime(10_000);
+      await new Promise((resolve) => queueMicrotask(() => resolve(null)));
+      expect(region.textContent).toBe("The link was not deleted.");
+      expect(screen.getByRole("button", { name: "Close the error message" })).toBeTruthy();
+
+      // While a modal dialog is open the page is inert: the message is hidden, and comes back.
+      fireEvent.click(screen.getByRole("button", { name: "Delete /spring" }));
+      await waitFor(() => expect(box.classList.contains("visually-hidden")).toBe(true));
+      expect(screen.queryByRole("button", { name: "Close the error message" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      const again = await screen.findByRole("button", { name: "Close the error message" });
+      // The same message is back in its region, in view, with one "Close" on the page.
+      expect(region.textContent).toBe("The link was not deleted.");
+      expect(box.classList.contains("visually-hidden")).toBe(false);
+      expect(again.isConnected).toBe(true);
+      expect(box.contains(again)).toBe(true);
+      expect(screen.getAllByRole("button", { name: "Close the error message" })).toEqual([again]);
+
+      // "Close" takes it away, and the focus goes back to where it was.
+      const search = screen.getByLabelText("Search links");
+      search.focus();
+      again.focus();
+      fireEvent.click(again);
+      await waitFor(() => expect(region.textContent).toBe(""));
+      expect(screen.queryByRole("button", { name: "Close the error message" })).toBeNull();
+      expect(document.activeElement).toBe(search);
+
+      // A plain message goes away by itself.
+      fail = false;
+      await remove();
+      const status = document.querySelector('[role="status"].toast') as HTMLElement;
+      await waitFor(() =>
+        expect(status.textContent).toBe("Deleted /spring. Its slug stays taken."),
+      );
+      vi.advanceTimersByTime(10_000);
+      await waitFor(() => expect(status.textContent).toBe(""));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows no change controls and no totals in All domains", async () => {
@@ -433,6 +561,67 @@ describe("links list: Show more links", () => {
     expect(await screen.findByRole("link", { name: "/summer" })).toBeTruthy();
     expect(screen.getAllByRole("link", { name: "/summer" })).toHaveLength(1);
     expect(screen.queryByRole("button", { name: /more links/ })).toBeNull();
+    // The button is gone: the focus is on the first new row, and the status line says so.
+    await waitFor(() => expect(document.activeElement?.id).toBe("link-slug-8"));
+    expect(document.activeElement?.textContent).toBe("/summer");
+    await waitFor(() => expect(liveRegionText()).toContain("1 more link shown."));
+  });
+
+  it("says each page of Show more links, also when two pages have the same text", async () => {
+    const row = (id: number, slug: string) => ({
+      ...LINK,
+      id,
+      slug,
+      short_url: `https://links.example.com/${slug}`,
+    });
+    // Three pages with more links after each: the second and the third give the same text.
+    const api = deferredApi({
+      "/me": ME,
+      "/domains/1/links?stats=1": { links: [row(1, "a1"), row(2, "a2")], nextCursor: "c1" },
+      "/domains/1/links?stats=1&cursor=c1": {
+        links: [row(3, "b1"), row(4, "b2")],
+        nextCursor: "c2",
+      },
+      "/domains/1/links?stats=1&cursor=c2": {
+        links: [row(5, "c1"), row(6, "c2")],
+        nextCursor: "c3",
+      },
+    });
+    const TEXT = "2 more links shown. More links are available.";
+    render(<App />);
+    await waitFor(() => expect(api.count("/domains/1/links?stats=1")).toBe(1));
+    api.release("/domains/1/links?stats=1");
+    // Every text that the status region of the list gets, in order.
+    const region = await waitFor(() => {
+      const found = [...document.querySelectorAll('[role="status"]')].find((r) =>
+        r.textContent?.includes("2 links shown."),
+      );
+      if (!found) throw new Error("no status region yet");
+      return found;
+    });
+    const texts: string[] = [];
+    const observer = new MutationObserver(() => texts.push(region.textContent ?? ""));
+    observer.observe(region, { childList: true, characterData: true, subtree: true });
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: "Show more links" }));
+      await waitFor(() => expect(api.count("/domains/1/links?stats=1&cursor=c1")).toBe(1));
+      api.release("/domains/1/links?stats=1&cursor=c1");
+      await screen.findByRole("link", { name: "/b1" });
+      await waitFor(() => expect(region.textContent).toBe(TEXT));
+
+      // The second page: the region is empty while the request runs, so the same text is a
+      // change when it comes, and a screen reader says it again.
+      fireEvent.click(await screen.findByRole("button", { name: "Show more links" }));
+      await waitFor(() => expect(api.count("/domains/1/links?stats=1&cursor=c2")).toBe(1));
+      await waitFor(() => expect(region.textContent).toBe(""));
+      expect(liveRegionText()).not.toContain("more links shown");
+      api.release("/domains/1/links?stats=1&cursor=c2");
+      await screen.findByRole("link", { name: "/c1" });
+      await waitFor(() => expect(region.textContent).toBe(TEXT));
+      expect(texts.filter((t) => t === TEXT || t === "").slice(-3)).toEqual([TEXT, "", TEXT]);
+    } finally {
+      observer.disconnect();
+    }
   });
 
   it("does not add a late page of the old domain after the domain changed", async () => {
@@ -775,7 +964,8 @@ describe("links list: link rules (Task 6)", () => {
     await waitFor(() => expect(screen.queryByRole("link", { name: "/nl-dec" })).toBeNull());
     expect(await screen.findByRole("link", { name: "/old" })).toBeTruthy();
     fireEvent.change(select, { target: { value: "limit_reached" } });
-    expect(await screen.findByText("No links match.")).toBeTruthy();
+    // In the card, and in the status line for a screen reader.
+    expect(await screen.findByText("No links match.", { selector: ".card p" })).toBeTruthy();
     expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&state=limit_reached");
   });
 
@@ -1661,6 +1851,201 @@ describe("links list: bulk select", () => {
     fireEvent.click(header);
     expect(check("Select /one").checked).toBe(false);
     expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull();
+  });
+
+  it("clears the selection with Escape, and moves the focus from the bar to the list", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/one" });
+    fireEvent.click(check("Select /one"));
+    const copy = screen.getByRole("button", { name: "Copy short links" });
+    copy.focus();
+    fireEvent.keyDown(copy, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull());
+    await waitFor(() => expect(document.activeElement?.id).toBe("links-list"));
+    // From a row of the table, the focus stays where it is.
+    const box = check("Select /two");
+    fireEvent.click(box);
+    box.focus();
+    fireEvent.keyDown(box, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull());
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(document.activeElement).toBe(box);
+  });
+
+  /** The two regions of the messages at the bottom of the window (app.tsx). */
+  const toasts = () => ({
+    status: document.querySelector('[role="status"].toast') as HTMLElement,
+    error: document.querySelector(".toast-error [aria-live]") as HTMLElement,
+    box: document.querySelector(".toast-error") as HTMLElement,
+  });
+  const stubClipboard = (works: () => boolean) =>
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: vi.fn(async () => {
+          if (!works()) throw new Error("no clipboard");
+        }),
+      },
+      configurable: true,
+    });
+  const root = () => document.documentElement;
+  const pressEscape = (target: Element) => {
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    target.dispatchEvent(event);
+    return event;
+  };
+
+  it("holds a message that comes while a dialog is open, and shows it when the dialog closes", async () => {
+    let works = true;
+    stubClipboard(() => works);
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+    });
+    // Any open dialog of the page counts (the `open` attribute, as `showModal()` sets it).
+    const dialog = document.createElement("dialog");
+    document.body.append(dialog);
+    try {
+      for (const [ok, text] of [
+        [true, "Copied 1 short link."],
+        [false, "Copying did not work."],
+      ] as const) {
+        works = ok;
+        stubClipboard(() => works);
+        const view = render(<App />);
+        await screen.findByRole("link", { name: "/one" });
+        fireEvent.click(check("Select /one"));
+        const { status, error, box } = toasts();
+        dialog.setAttribute("open", "");
+        // Wait until the app has seen the dialog.
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        fireEvent.click(screen.getByRole("button", { name: "Copy short links" }));
+        await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledTimes(1));
+        // The message waits: longer than the frame after which a message shows.
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        expect(status.textContent).toBe("");
+        expect(error.textContent).toBe("");
+        expect(box.classList.contains("visually-hidden")).toBe(true);
+        expect(screen.queryByRole("button", { name: "Close the error message" })).toBeNull();
+        expect(liveRegionText()).not.toContain(text);
+
+        dialog.removeAttribute("open");
+        const [filled, empty] = ok ? [status, error] : [error, status];
+        await waitFor(() => expect(filled.textContent).toBe(text));
+        expect(empty.textContent).toBe("");
+        expect(box.classList.contains("visually-hidden")).toBe(ok);
+        view.unmount();
+      }
+    } finally {
+      dialog.remove();
+    }
+  });
+
+  it("closes an error message with Escape, not while a dialog is open, and makes room for it", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+      "DELETE /domains/1/links/1": () => ({
+        status: 500,
+        body: { error: { code: "server", message: "The link was not deleted." } },
+      }),
+    });
+    render(<App />);
+    const fail = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Delete /one" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Delete link" }));
+      await waitFor(() => expect(toasts().error.textContent).toBe("The link was not deleted."));
+      // The page and the scroller make room while the message shows (components.css).
+      await waitFor(() => expect(root().dataset.errorToast).toBe(""));
+      return screen.findByRole("button", { name: "Close the error message" });
+    };
+    expect("errorToast" in root().dataset).toBe(false);
+    await fail();
+    const { error, box } = toasts();
+    expect("bulkBar" in root().dataset).toBe(false);
+
+    // A dialog is open: the message is hidden, its room is gone, and Escape is the dialog's.
+    fireEvent.click(screen.getByRole("button", { name: "Delete /one" }));
+    const cancel = await screen.findByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(box.classList.contains("visually-hidden")).toBe(true));
+    await waitFor(() => expect("errorToast" in root().dataset).toBe(false));
+    expect(pressEscape(cancel).defaultPrevented).toBe(false);
+    fireEvent.click(cancel);
+    await screen.findByRole("button", { name: "Close the error message" });
+    expect(error.textContent).toBe("The link was not deleted.");
+    await waitFor(() => expect(root().dataset.errorToast).toBe(""));
+
+    // Another key, or Escape with a modifier key, does nothing.
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", shiftKey: true, bubbles: true }),
+    );
+    // A key press that another handler used (`preventDefault()`) does nothing too.
+    const used = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    document.addEventListener("keydown", (e) => e.preventDefault(), { once: true });
+    document.body.dispatchEvent(used);
+    // Escape in the search box with text clears the box (the browser does that).
+    const search = screen.getByLabelText("Search links") as HTMLInputElement;
+    fireEvent.input(search, { target: { value: "on" } });
+    search.focus();
+    expect(pressEscape(search).defaultPrevented).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(error.textContent).toBe("The link was not deleted.");
+    fireEvent.input(search, { target: { value: "" } });
+
+    // Escape closes it, from an empty search box too. The focus stays where it is.
+    const press = pressEscape(search);
+    expect(press.defaultPrevented).toBe(true);
+    await waitFor(() => expect(error.textContent).toBe(""));
+    expect(screen.queryByRole("button", { name: "Close the error message" })).toBeNull();
+    expect(box.classList.contains("visually-hidden")).toBe(true);
+    expect(document.activeElement).toBe(search);
+    await waitFor(() => expect("errorToast" in root().dataset).toBe(false));
+    expect(root().style.getPropertyValue("--error-toast-size")).toBe("");
+
+    // With the focus on "Close", it goes back to where it was, as after a click on "Close".
+    const close = await fail();
+    search.focus();
+    close.focus();
+    pressEscape(close);
+    await waitFor(() => expect(error.textContent).toBe(""));
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("gives Escape to the bulk bar first, then to the error message, with room for both", async () => {
+    stubClipboard(() => false);
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/one" });
+    fireEvent.click(check("Select /one"));
+    const copy = screen.getByRole("button", { name: "Copy short links" });
+    fireEvent.click(copy);
+    const { error } = toasts();
+    await waitFor(() => expect(error.textContent).toBe("Copying did not work."));
+    // Both boxes are at the bottom of the window: the page makes room for both.
+    await waitFor(() => expect(root().dataset.errorToast).toBe(""));
+    expect(root().dataset.bulkBar).toBe("");
+
+    // The first Escape is the bulk bar's: the selection goes, the message stays.
+    copy.focus();
+    expect(pressEscape(copy).defaultPrevented).toBe(true);
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull());
+    await waitFor(() => expect(document.activeElement?.id).toBe("links-list"));
+    expect(error.textContent).toBe("Copying did not work.");
+    expect(screen.getByRole("button", { name: "Close the error message" })).toBeTruthy();
+    await waitFor(() => expect("bulkBar" in root().dataset).toBe(false));
+    expect(root().dataset.errorToast).toBe("");
+
+    // The next one closes the message.
+    pressEscape(document.activeElement as Element);
+    await waitFor(() => expect(error.textContent).toBe(""));
+    await waitFor(() => expect("errorToast" in root().dataset).toBe(false));
   });
 
   it("drops chosen rows that a search hides, and every row on another domain", async () => {

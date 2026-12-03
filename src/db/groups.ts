@@ -543,6 +543,47 @@ export function groupLinks(db: D1Database, domainId: number, groupId: number): P
 }
 
 /**
+ * The read of `groupLinks()` for the group of one link, named by the ID of the link, so it
+ * can go in one batch with the read of that link. No row for a link that is deleted, gone, of
+ * another domain, or without a group. `k` is the link, read by its row ID, and `l` are the
+ * links of its group from the index `links_group_channel`: `CROSS JOIN` keeps that order, so
+ * the statement never walks the links of the domain.
+ */
+export function groupOfLinkStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT l.* FROM links k CROSS JOIN links l
+     WHERE +k.domain_id = ?1 AND k.id = ?2 AND k.deleted_at IS NULL AND k.group_id IS NOT NULL
+       AND l.domain_id = ?1 AND l.group_id = k.group_id AND l.deleted_at IS NULL
+     ORDER BY ifnull(l.channel, ''), l.id`,
+    domainId,
+    linkId,
+  );
+}
+
+/** The tags of every link that `groupOfLinkStatement()` returns, in tag order. */
+export function groupTagsOfLinkStatement(
+  db: D1Database,
+  domainId: number,
+  linkId: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `SELECT t.link_id, t.tag FROM links k CROSS JOIN links l CROSS JOIN link_tags t
+     WHERE +k.domain_id = ?1 AND k.id = ?2 AND k.deleted_at IS NULL AND k.group_id IS NOT NULL
+       AND l.domain_id = ?1 AND l.group_id = k.group_id AND l.deleted_at IS NULL
+       AND +t.domain_id = ?1 AND t.link_id = l.id
+     ORDER BY t.tag`,
+    domainId,
+    linkId,
+  );
+}
+
+/**
  * The number of channel links that are not deleted, for each group of a list page. One
  * query on `links_group_channel`.
  */

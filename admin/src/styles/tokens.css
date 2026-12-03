@@ -7,6 +7,11 @@
     --surface-sunk: #f1f1ec;
     --border: #e4e4df;
     --border-strong: #d6d6d0;
+    /* The border of a text field, a select, and a field group: the only edge of the control,
+       so it has at least 3:1 on the surface and on the page (WCAG 1.4.11): 4.2 and 3.9.
+       The server-made pages use the same color (src/http/html.ts).
+       test/node/admin-styles.test.ts checks it. */
+    --border-control: #767b87;
     --text: #17181c;
     --text-muted: #5a5f6b;
     --text-nav: #3a3e47;

@@ -1,4 +1,4 @@
-import { all, first, stmt } from "./query";
+import { all, stmt } from "./query";
 import type { DomainRow, MemberRole } from "./types";
 
 /**
@@ -7,19 +7,28 @@ import type { DomainRow, MemberRole } from "./types";
  * table filter by `user_id` or `domain_id`.
  */
 
-/** The domain and the user's role on it, or null when the domain does not exist. */
-export function findDomainWithRole(
+/**
+ * A domain and the role on it of the user of a session, named by the hash of the session ID:
+ * the session must not have expired at `now`. No row when the domain does not exist. It goes in one
+ * `db.batch()` with the read of the session (`sessionDomainAccess()` in src/auth/access.ts),
+ * so a request for a domain needs one D1 call for both. Without such a session the user is
+ * NULL, so no role is found; the caller refuses the request from the session read first.
+ */
+export function domainWithSessionRoleStatement(
   db: D1Database,
   domainId: number,
-  userId: number,
-): Promise<(DomainRow & { member_role: MemberRole | null }) | null> {
-  return first<DomainRow & { member_role: MemberRole | null }>(
+  idHash: string,
+  now: number,
+): D1PreparedStatement {
+  return stmt(
     db,
     `SELECT d.*, ud.role AS member_role FROM domains d
-     LEFT JOIN user_domains ud ON ud.domain_id = d.id AND ud.user_id = ?
-     WHERE d.id = ?`,
-    userId,
+     LEFT JOIN user_domains ud ON ud.domain_id = d.id
+       AND ud.user_id = (SELECT s.user_id FROM sessions s WHERE s.id_hash = ?2 AND s.expires_at > ?3)
+     WHERE d.id = ?1`,
     domainId,
+    idHash,
+    now,
   );
 }
 

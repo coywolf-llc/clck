@@ -20,7 +20,7 @@ import { findUserByEmail, findUserById } from "../../db/users";
 import type { AppEnv } from "../../env";
 import { json, jsonError } from "../../http/errors";
 import type { AdminApp } from "./index";
-import { jsonBody } from "./index";
+import { AUTH_BODY_MAX, jsonBody } from "./index";
 
 const WRONG_PASSWORD =
   "The email or password is not correct. After 5 failed attempts, sign-in is locked for 15 minutes.";
@@ -55,7 +55,7 @@ export async function useTotpCode(env: AppEnv, user: UserRow, code: string): Pro
  */
 export function passwordRoutes(app: AdminApp): void {
   app.post("/auth/password", async (c) => {
-    const body = await jsonBody(c.req.raw);
+    const body = await jsonBody(c.req.raw, AUTH_BODY_MAX);
     const password = typeof body.password === "string" ? body.password : "";
     const email = normalizeEmail(body.email);
     const found = email ? await findUserByEmail(c.env.DB, email) : null;
@@ -101,7 +101,7 @@ export function passwordRoutes(app: AdminApp): void {
   });
 
   app.post("/auth/second-factor", async (c) => {
-    const body = await jsonBody(c.req.raw);
+    const body = await jsonBody(c.req.raw, AUTH_BODY_MAX);
     const pending = await readChallenge(c.env.DB, body.pendingId, "second_factor");
     if (!pending?.user_id) {
       return jsonError(400, "challenge_expired", "The sign-in step expired. Start again.");

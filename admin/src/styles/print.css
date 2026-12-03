@@ -73,6 +73,7 @@
       --text-nav: #000000;
       --border: #8a8a8a;
       --border-strong: #555555;
+      --border-control: #555555;
     }
     body {
       background: #ffffff;

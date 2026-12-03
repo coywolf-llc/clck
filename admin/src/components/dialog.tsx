@@ -70,14 +70,21 @@ export interface TypedConfirmProps {
  * A confirm dialog for destructive changes: the owner types a name before the change.
  * The server checks the typed text too. Cancel has focus first; no light dismiss. The
  * confirm button is off (`aria-disabled`, so it stays in the Tab order) until the typed text
- * is the name; selected before that, it says what to type.
+ * is the name; selected before that, it says what to type, and the focus goes to the field,
+ * so a screen reader reads the field with its error (the button alone would say nothing).
  */
 export function TypedConfirmDialog(props: TypedConfirmProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const inputId = useId();
+  const input = useRef<HTMLInputElement>(null);
   const [typed, setTyped] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // Goes up with each refused try, so the focus moves after the error is on the page.
+  const [refused, setRefused] = useState(0);
+  useEffect(() => {
+    if (refused > 0) input.current?.focus();
+  }, [refused]);
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
@@ -94,6 +101,7 @@ export function TypedConfirmDialog(props: TypedConfirmProps) {
     e.preventDefault();
     if (typed.trim() !== props.expected) {
       setError(`Type ${props.expected} exactly.`);
+      setRefused((n) => n + 1);
       return;
     }
     props.onConfirm(typed.trim());
@@ -115,6 +123,7 @@ export function TypedConfirmDialog(props: TypedConfirmProps) {
           </label>
           <input
             id={inputId}
+            ref={input}
             class="input"
             type="text"
             autocomplete="off"

@@ -3,7 +3,7 @@ import { checksOn } from "../../cron/checks-on";
 import { findLinkById } from "../../db/links";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
-import { getLink, passwordLockFor, toView } from "../../links/service";
+import { getAdminLink, toView } from "../../links/service";
 import { last24Hours, parseBots, parseRange } from "../../reports/range";
 import {
   type BreakdownDim,
@@ -31,7 +31,7 @@ import { isOwner } from "./index";
 /**
  * Reports in the admin (docs/plan-phase-2.md, section 3 and Task 5). Every route is under
  * `/domains/:domainId`, so `manageRoutes()` has already checked the session and the access
- * to the domain (`requireDomainAccess`). A link of another domain gets 404.
+ * to the domain (`requireDomainSession`). A link of another domain gets 404.
  *
  * The responses have `Cache-Control: no-store`, like every admin API response.
  */
@@ -106,17 +106,18 @@ export function reportRoutes(app: AdminApp): void {
   // group with its own clicks, and the total (Q93).
   app.get("/domains/:domainId/links/:id/stats", async (c) => {
     const domain = c.get("domain");
-    const found = await getLink(c.env.DB, domain.id, linkId(c.req.param("id")));
-    if (!found) return notFoundLink();
     const now = Date.now();
+    // One D1 call: the link, its tags, and the lock of its password (Q103), as in the answer
+    // of one link: the screen shows the lock with "Unlock now" for editors. Never the password
+    // or its hash.
+    const found = await getAdminLink(c.env.DB, domain.id, linkId(c.req.param("id")), { now });
+    if (!found) return notFoundLink();
     const bots = parseBots(c.req.query("bots"));
     const rangeParam = c.req.query("range");
     const history = historyPart(c.env.DB, domain.id, found.link.id);
     const base = domainBaseUrl(c.env, new URL(c.req.url), domain);
     const link = toView(found.link, found.tags, base, now);
-    // The lock of a link password (Q103), as in the answer of one link: the screen shows it
-    // with "Unlock now" for editors. Never the password or its hash.
-    const lock = await passwordLockFor(c.env.DB, domain.id, found.link, now);
+    const lock = found.lock;
     const group = (range: Parameters<typeof groupPart>[3]) =>
       groupPart(c.env.DB, domain.id, found.link, range, bots, base);
     if (rangeParam === "24h") {

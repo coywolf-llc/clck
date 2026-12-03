@@ -9,7 +9,6 @@ import {
   bioAdminRead,
   bioDeleteStatements,
   bioLinkIds,
-  bioPublicRead,
   bioPublished,
   bioSaveRows,
   bioSaveStatements,
@@ -22,22 +21,12 @@ import type { AppEnv } from "../env";
 import { budgetReached } from "../links/create-many";
 import { parseInput, ServiceError, UnsafeDestinationError } from "../links/service";
 import { checkTargetLists, requestSafety, type SafetyTarget } from "../safety/service";
-import { type PublicBio, publicBioOf } from "./page";
 
 /**
  * Read and save the link-in-bio page of a domain (docs/plan-phase-4.md, section 3,
  * "Link-in-bio page", Q122, Q124). The routes check the role: every member reads, an editor
  * saves and deletes, and the owner sets the root of the domain (src/routes/admin-api/manage.ts).
  */
-
-/** The public page of a domain at `now`, or null when the domain has no published page. */
-export async function publicBio(
-  db: D1Database,
-  domainId: number,
-  now: number,
-): Promise<PublicBio | null> {
-  return publicBioOf(await bioPublicRead(db, domainId, now));
-}
 
 /** Why a short-link item is not on the public page now, or null when it is. */
 export type BioItemReason = "missing" | "deleted" | "expired" | "limit_reached" | "flagged";

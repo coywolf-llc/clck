@@ -203,7 +203,7 @@ function ChannelsCard(props: {
       toast(`Deleted the channel ${c.name}.`);
       focusSoon("channel-list", "channels-title");
     } catch (error) {
-      toast(errorMessage(error));
+      toast(errorMessage(error), "error");
     }
   };
 
@@ -590,7 +590,7 @@ function TemplatesCard(props: {
       toast(`Deleted the template ${t.name}.`);
       focusSoon("template-list", "templates-title");
     } catch (error) {
-      toast(errorMessage(error));
+      toast(errorMessage(error), "error");
     }
   };
 

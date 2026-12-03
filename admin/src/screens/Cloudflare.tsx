@@ -21,6 +21,7 @@ import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
 import { TableWrap } from "../components/table";
+import { focusSoon } from "../focus";
 import { useApp } from "../state";
 
 export interface CfStatus {
@@ -779,6 +780,9 @@ function Rules(props: { zone: CfZone; kind: RuleKind; writable: boolean; appsOn:
     try {
       await apiFetch(`${base}/${rule.id}`, { method: "DELETE", body: { confirm: typed } });
       await load();
+      // The row goes away with its button: the focus goes to the table, or to the heading
+      // of the card after the last rule.
+      focusSoon(`cf-rules-${props.kind}`, `cf-rules-${props.kind}-title`);
       toast(`Deleted the rule ${rule.name}.`);
     } catch (err) {
       setProblems([{ field: null, message: errorMessage(err) }]);
@@ -787,14 +791,14 @@ function Rules(props: { zone: CfZone; kind: RuleKind; writable: boolean; appsOn:
 
   return (
     <div class="card stack">
-      <h2>
+      <h2 id={`cf-rules-${props.kind}-title`} tabIndex={-1}>
         {text.title} for {props.zone.name}
       </h2>
       <p class="muted">{text.help}</p>
       <ErrorSummary problems={problems} />
       <WriteNote writable={props.writable} />
       {rules && rules.length > 0 ? (
-        <TableWrap label={text.title}>
+        <TableWrap label={text.title} id={`cf-rules-${props.kind}`}>
           <table>
             <caption class="visually-hidden">{text.title}</caption>
             <thead>

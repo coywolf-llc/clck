@@ -1,6 +1,6 @@
 import { type Context, Hono } from "hono";
 import { createMiddleware } from "hono/factory";
-import { domainAccess, isOwnerUser, roleAllows } from "../../auth/access";
+import { isOwnerUser, roleAllows, sessionDomainAccess } from "../../auth/access";
 import { ConfigError } from "../../auth/crypto";
 import { isFresh, readSession, type SessionWithUser } from "../../auth/sessions";
 import { uaSummary } from "../../auth/ua-summary";
@@ -74,12 +74,14 @@ export function errorResponse(err: unknown): Response {
 
 /**
  * Middleware: needs a valid session. `requireSession("owner")` also needs the owner. Roles
- * on a domain come from `user_domains` (requireDomainAccess and requireDomainRole), never
+ * on a domain come from `user_domains` (requireDomainSession and requireDomainRole), never
  * from `users.role`: for a user who is not the owner it is `viewer` and gives nothing (Q44).
+ * A session that an earlier middleware of the same request read from D1 and put in the
+ * context is used as it is, so a path with two session middlewares reads the session one time.
  */
 export function requireSession(only?: "owner") {
   return createMiddleware<AdminEnv>(async (c, next) => {
-    const session = await readSession(c.env, c.req.raw);
+    const session = sessionOf(c) ?? (await readSession(c.env, c.req.raw));
     if (!session) return jsonError(401, "signed_out", "Sign in to continue.");
     if (only === "owner" && !isOwner(session)) return forbidden();
     c.set("session", session);
@@ -111,24 +113,31 @@ export const requireOwner = createMiddleware<AdminEnv>(async (c, next) => {
 });
 
 /**
- * Middleware for every route under `/domains/:domainId`: loads the domain and the user's
- * role on it into the context, or answers 404. Use it after requireSession(). This is the
- * one place where the access to a domain is checked (Q44). The owner has every domain. Any
- * other user needs a `user_domains` row: without one, the answer is the same 404 as for a
- * domain that does not exist. The role is read from D1 for each request.
+ * Middleware for every route under `/domains/:domainId`: needs a valid session, and loads the
+ * session, the domain, and the user's role on it into the context, in one D1 call
+ * (`sessionDomainAccess()`). `401` without a session, before anything about the domain is
+ * told. This is the one place where the access to a domain is checked (Q44). The owner has
+ * every domain. Any other user needs a `user_domains` row: without one, the answer is the same
+ * `404` as for a domain that does not exist. The role is read from D1 for each request. The
+ * middlewares after it (`requireSession()`, `requireFresh`, `requireOwner`,
+ * `requireDomainRole()`) read nothing again.
  */
-export const requireDomainAccess = createMiddleware<AdminEnv>(async (c, next) => {
-  const session = sessionOf(c);
+export const requireDomainSession = createMiddleware<AdminEnv>(async (c, next) => {
+  const { session, access } = await sessionDomainAccess(
+    c.env,
+    c.req.raw,
+    Number(c.req.param("domainId")),
+  );
   if (!session) return jsonError(401, "signed_out", "Sign in to continue.");
-  const access = await domainAccess(c.env.DB, session.user, Number(c.req.param("domainId")));
   if (!access) return jsonError(404, "not_found", "There is no such domain.");
+  c.set("session", session);
   c.set("domain", access.domain);
   c.set("domainRole", access.role);
   await next();
 });
 
 /**
- * Middleware: at least `needed` on the domain of the path. Use it after requireDomainAccess.
+ * Middleware: at least `needed` on the domain of the path. Use it after requireDomainSession.
  * Without a role in the context it refuses.
  */
 export function requireDomainRole(needed: MemberRole) {
@@ -158,6 +167,21 @@ export const requireFresh = createMiddleware<AdminEnv>(async (c, next) => {
   }
   await next();
 });
+
+/**
+ * The largest JSON body of a route that needs no session (sign-in, recovery, the first step of
+ * an invite or of the setup): a token, an email address, a password or a code, and the answer
+ * of a passkey for a sign-in. Anyone can send these requests, so a larger body gets `413`
+ * before it is held in memory.
+ */
+export const AUTH_BODY_MAX = 16 * 1024;
+
+/**
+ * The largest JSON body of a route without a session that takes a new passkey (the last step
+ * of an invite and of the setup): the attestation of an authenticator can hold a chain of
+ * certificates, so it gets more room than a sign-in.
+ */
+export const PASSKEY_BODY_MAX = 64 * 1024;
 
 /**
  * The text of a body of at most `max` bytes. A `Content-Length` over the limit is refused

@@ -60,7 +60,12 @@ interface AppState {
   domain: DomainInfo | null;
   canEditLinks: boolean;
   isOwner: boolean;
-  toast: (message: string) => void;
+  /**
+   * Shows a message at the bottom of the window. A plain message goes away after a few
+   * seconds. With `"error"` it stays until the person closes it or another message takes
+   * its place, and it is announced as an alert: a failure must not be missed (WCAG 2.2.1).
+   */
+  toast: (message: string, kind?: "error") => void;
   /** Opens the command palette ("Jump to"). */
   openPalette: () => void;
   handoff: Handoff | null;
@@ -87,7 +92,7 @@ function readStored(): ActiveDomain | null {
 export function AppProvider(props: {
   me: Me;
   reload: () => Promise<void>;
-  toast: (message: string) => void;
+  toast: (message: string, kind?: "error") => void;
   openPalette?: () => void;
   children: ComponentChildren;
 }) {

@@ -56,6 +56,8 @@ export function Sidebar() {
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key !== "Escape" || !open) return;
+    // This key press is used: it does not also close an error message (app.tsx).
+    e.preventDefault();
     setOpen(false);
     button.current?.focus();
   };

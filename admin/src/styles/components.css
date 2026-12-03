@@ -139,7 +139,7 @@
     min-block-size: var(--control-height);
     inline-size: 100%;
     padding: 0 0.625rem;
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border-control);
     border-radius: var(--radius-control);
     background: var(--surface);
     font-size: 1rem;
@@ -173,7 +173,7 @@
   .input-group {
     display: flex;
     align-items: stretch;
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border-control);
     border-radius: var(--radius-control);
     overflow: clip;
     background: var(--surface);
@@ -188,7 +188,7 @@
     padding-inline: 0.625rem;
     background: var(--surface-sunk);
     color: var(--text-muted);
-    border-inline-end: 1px solid var(--border-strong);
+    border-inline-end: 1px solid var(--border-control);
     white-space: nowrap;
   }
   .input-group .input {
@@ -1631,15 +1631,60 @@
     background: var(--text);
     color: var(--surface);
     border: 0;
+    /* Above the bar of the chosen links (5) and the sticky check boxes of the list (1), and
+       under the skip link (10). */
+    z-index: 8;
   }
   .toast:empty {
     display: none;
   }
-  /* While the bulk bar of the links list floats at the bottom (Links.tsx), the page ends above
-     it and a toast shows above it. `--bulk-bar-size` is the bar's measured height; before it
-     is measured, two lines of a phone are assumed. */
-  :where(:root[data-bulk-bar]) .main {
-    padding-block-end: calc(var(--bulk-bar-size, 5rem) + 2 * var(--space-4));
+  /* An error message stays until "Close" (app.tsx): white on the danger color, 7:1. Without a
+     message its alert region stays on the page for a screen reader (`visually-hidden`). */
+  .toast-error:not(.visually-hidden) {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    background: var(--danger);
+    /* Forced colors drop the background: the border then shows the box. */
+    border: 1px solid transparent;
+  }
+  .toast-error.visually-hidden {
+    padding: 0;
+  }
+  .toast-error > p {
+    margin: 0;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+  .toast-close {
+    flex: none;
+  }
+  /* Two fixed boxes can be at the bottom of the window: the bulk bar of the links list
+     (Links.tsx, `data-bulk-bar` on the root) and an error message, which stays until it is
+     closed (app.tsx, `data-error-toast`). The page ends above them, and a control that gets
+     the focus scrolls to above them (`scroll-padding`; the root is the scroller), so no
+     control is under a box (WCAG 2.4.11). A toast shows above the bar.
+     `--bulk-bar-size` and `--error-toast-size` are the measured heights; before they are
+     measured, two lines of a phone are assumed. Each room is 0 without its box. */
+  :root[data-bulk-bar] {
+    --bulk-bar-room: calc(var(--bulk-bar-size, 5rem) + var(--space-4));
+  }
+  :root[data-error-toast] {
+    --error-toast-room: calc(var(--error-toast-size, 5rem) + var(--space-2));
+  }
+  :root:is([data-bulk-bar], [data-error-toast]) {
+    scroll-padding-block-end: calc(
+      var(--bulk-bar-room, 0px) +
+      var(--error-toast-room, 0px) +
+      var(--space-4)
+    );
+  }
+  :where(:root:is([data-bulk-bar], [data-error-toast])) .main {
+    padding-block-end: calc(
+      var(--bulk-bar-room, 0px) +
+      var(--error-toast-room, 0px) +
+      var(--space-4)
+    );
   }
   :root[data-bulk-bar] .toast {
     inset-block-end: calc(var(--bulk-bar-size, 5rem) + var(--space-4) + var(--space-2));

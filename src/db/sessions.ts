@@ -1,4 +1,4 @@
-import { all, first, run, stmt } from "./query";
+import { all, run, stmt } from "./query";
 import type { SessionRow, UserRow } from "./types";
 
 export async function insertSession(
@@ -22,22 +22,24 @@ export async function insertSession(
 
 export type SessionWithUser = SessionRow & { user: UserRow };
 
-export async function findSession(
-  db: D1Database,
-  idHash: string,
-  now: number,
-): Promise<SessionWithUser | null> {
-  const row = await first<
-    SessionRow & {
-      u_email: string;
-      u_webauthn_user_id: string;
-      u_password_hash: string | null;
-      u_role: UserRow["role"];
-      u_failed_attempts: number;
-      u_locked_until: number | null;
-      u_created_at: number;
-    }
-  >(
+/** A row of `sessionStatement()`: the session with the columns of its user. */
+export type SessionUserRow = SessionRow & {
+  u_email: string;
+  u_webauthn_user_id: string;
+  u_password_hash: string | null;
+  u_role: UserRow["role"];
+  u_failed_attempts: number;
+  u_locked_until: number | null;
+  u_created_at: number;
+};
+
+/**
+ * The read of a session that has not expired at `now`, with its user. A statement, so a
+ * request can send it in one `db.batch()` with its next read (`sessionDomainAccess()` in
+ * src/auth/access.ts).
+ */
+export function sessionStatement(db: D1Database, idHash: string, now: number): D1PreparedStatement {
+  return stmt(
     db,
     `SELECT s.*, u.email AS u_email, u.webauthn_user_id AS u_webauthn_user_id,
        u.password_hash AS u_password_hash, u.role AS u_role,
@@ -48,6 +50,10 @@ export async function findSession(
     idHash,
     now,
   );
+}
+
+/** The session of a row of `sessionStatement()`, or null without a row. */
+export function sessionOfRow(row: SessionUserRow | null | undefined): SessionWithUser | null {
   if (!row) return null;
   return {
     id_hash: row.id_hash,
@@ -66,6 +72,14 @@ export async function findSession(
       created_at: row.u_created_at,
     },
   };
+}
+
+export async function findSession(
+  db: D1Database,
+  idHash: string,
+  now: number,
+): Promise<SessionWithUser | null> {
+  return sessionOfRow(await sessionStatement(db, idHash, now).first<SessionUserRow>());
 }
 
 export async function deleteSession(db: D1Database, idHash: string): Promise<void> {

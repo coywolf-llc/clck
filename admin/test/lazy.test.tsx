@@ -31,6 +31,21 @@ describe("lazyScreen", () => {
     expect(loads).toBe(1);
   });
 
+  it("shows Loading… in a card in the middle of the page for a page outside the frame", async () => {
+    const Screen = lazyScreen<object>(async () => () => <PageHeading title="Accept the invite" />, {
+      card: true,
+    });
+    render(<Screen />);
+    const loading = screen.getByRole("heading", { level: 1, name: "Loading…" });
+    const card = loading.closest("section.card") as HTMLElement;
+    expect(card.getAttribute("aria-labelledby")).toBe("page-title");
+    expect(card.parentElement?.className).toBe("center-page");
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Accept the invite" }),
+    ).toBeTruthy();
+    expect(document.querySelectorAll("h1")).toHaveLength(1);
+  });
+
   it("has a heading with the focus and a title while it loads, and the heading of the screen takes both (F3)", async () => {
     let release: ((c: () => preact.JSX.Element) => void) | undefined;
     const Screen = lazyScreen<object>(

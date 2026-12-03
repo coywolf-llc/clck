@@ -373,3 +373,89 @@ describe("setup token", () => {
     expect((await passkeySignIn(owner.authenticator)).status).toBe(200);
   });
 });
+
+describe("body limits of the routes without a session", () => {
+  beforeEach(resetDb);
+
+  const KB = 1024;
+  /** A JSON body of `bytes` bytes. */
+  const padded = (bytes: number) => ({ pad: "x".repeat(bytes - '{"pad":""}'.length) });
+
+  const SIGN_IN: [path: string, max: number][] = [
+    ["/auth/passkey/verify", 16 * KB],
+    ["/auth/password", 16 * KB],
+    ["/auth/second-factor", 16 * KB],
+    ["/auth/recovery", 16 * KB],
+    ["/auth/invite/options", 16 * KB],
+    // A new passkey: the attestation of an authenticator gets more room.
+    ["/auth/invite/verify", 64 * KB],
+  ];
+  const SETUP: [path: string, max: number][] = [
+    ["/setup/options", 16 * KB],
+    ["/setup/verify", 64 * KB],
+  ];
+
+  async function expectLimit(path: string, max: number): Promise<void> {
+    const over = await api(path, { body: padded(max + 1) });
+    expect(over.status, path).toBe(413);
+    expect(await over.json(), path).toMatchObject({ error: { code: "too_large" } });
+    // A body of exactly the limit is read: the route answers for its content.
+    const fits = await api(path, { body: padded(max) });
+    expect(fits.status, path).not.toBe(413);
+    expect(fits.status, path).toBeGreaterThanOrEqual(400);
+    expect(fits.status, path).toBeLessThan(500);
+  }
+
+  it("answer 413 to a body over the limit, with an account", async () => {
+    await setupOwner();
+    const before = await count("SELECT COUNT(*) AS n FROM auth_events");
+    const challenges = await count("SELECT COUNT(*) AS n FROM auth_challenges");
+    for (const [path, max] of SIGN_IN) await expectLimit(path, max);
+    // Nothing was written or counted for the refused bodies.
+    expect(await count("SELECT COUNT(*) AS n FROM auth_events")).toBe(before);
+    expect(await count("SELECT COUNT(*) AS n FROM auth_challenges")).toBe(challenges);
+    expect(await count("SELECT COALESCE(SUM(failed_attempts), 0) AS n FROM users")).toBe(0);
+  });
+
+  it("answer 413 to a body over the limit, at the first run", async () => {
+    for (const [path, max] of SETUP) await expectLimit(path, max);
+    expect(await count("SELECT COUNT(*) AS n FROM users")).toBe(0);
+    expect(await count("SELECT COUNT(*) AS n FROM auth_challenges")).toBe(0);
+    // A real setup and a real sign-in fit.
+    const owner = await setupOwner();
+    expect((await passkeySignIn(owner.authenticator)).status).toBe(200);
+  });
+
+  it("stop the read at the limit when the body has no Content-Length", async () => {
+    await setupOwner();
+    for (const [path, max] of [...SIGN_IN, ...SETUP]) {
+      let pulled = 0;
+      const piece = new TextEncoder().encode(" ".repeat(8 * KB));
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += piece.byteLength;
+          if (pulled > 16 * KB * KB) controller.close();
+          else controller.enqueue(piece);
+        },
+      });
+      const res = await handleRequest(
+        new Request(`${PRIMARY}/admin/api${path}`, {
+          method: "POST",
+          headers: { Origin: PRIMARY, "Content-Type": "application/json" },
+          body: stream,
+          duplex: "half",
+        } as RequestInit),
+        appEnv,
+        createExecutionContext(),
+      );
+      // The setup routes are closed after the first run, before a body is read.
+      if (path.startsWith("/setup/")) {
+        expect(res.status, path).not.toBe(413);
+        expect(pulled, path).toBeLessThan(max + 64 * KB);
+        continue;
+      }
+      expect(res.status, path).toBe(413);
+      expect(pulled, path).toBeLessThan(max + 64 * KB);
+    }
+  });
+});
