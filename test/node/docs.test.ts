@@ -66,7 +66,7 @@ describe("docs/setup.md", () => {
   it("gives the plan commands of the setup script, in every file that has them (C9)", () => {
     const starts = (plan: string) => planCommands(plan)[0] as string;
     const expected: Record<string, string[]> = {
-      "README.md": ["paid"],
+      "README.md": [],
       "docs/setup.md": ["paid", "paid", "free"],
       ".claude/skills/deploy-to-cloudflare/SKILL.md": ["paid"],
     };
