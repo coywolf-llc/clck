@@ -62,38 +62,39 @@ export function resetFirstRoute(value = true): void {
 }
 
 /**
- * The CLCK wordmark, as on the project's site. It is drawn in `currentColor`, so it takes the
- * text color of the page, also in forced colors. The K is drawn with plain shapes and no
- * clip path: an `id` in an inline SVG is global to the page.
+ * The CLCK wordmark, as on the project's site (drawn by tools/brand/make.mjs in
+ * coywolf-llc/clck-site). It is drawn in `currentColor`, so it takes the text color of the
+ * page, also in forced colors. The K is drawn with plain shapes and no clip path: an `id` in
+ * an inline SVG is global to the page.
  */
 export function Brand() {
   return (
     <div class="brand">
       <svg
         class="brand-logo"
-        viewBox="0 0 155.68 48"
-        width="78"
+        viewBox="0 0 166.29 48"
+        width="83"
         height="24"
         role="img"
         aria-label="CLCK"
         fill="currentColor"
       >
         <path
-          d="M33.31 9.97A17 19.5 0 1 0 33.31 38.03"
+          d="M36.17 10.69A18.1 18.5 0 1 0 36.17 37.31"
           fill="none"
           stroke="currentColor"
-          stroke-width="9"
+          stroke-width="11"
         />
-        <path d="M43.59 0H52.59V39H70.59V48H43.59Z" />
+        <path d="M47.29 0H58.29V37H75.69V48H47.29Z" />
         <path
-          d="M110.4 9.97A17 19.5 0 1 0 110.4 38.03"
+          d="M118.37 10.69A18.1 18.5 0 1 0 118.37 37.31"
           fill="none"
           stroke="currentColor"
-          stroke-width="9"
+          stroke-width="11"
         />
-        <path d="M120.68 0h9v48h-9Z" />
-        <path d="M128.67 36.45 155.68 3.35V0h-8.89L121.69 30.75Z" />
-        <path d="M138.87 19.98 155.68 44V48h-8.19L131.49 25.14Z" />
+        <path d="M129.49 0L140.49 0L140.49 48L129.49 48Z" />
+        <path d="M139.2 37.13L166.29 4.77L166.29 0L155.93 0L130.77 30.07Z" />
+        <path d="M141.47 25.69L156.93 48L166.29 48L166.29 42.18L150.51 19.43Z" />
       </svg>
     </div>
   );
