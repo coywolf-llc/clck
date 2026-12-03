@@ -34,7 +34,7 @@ import {
   // @ts-expect-error plain JavaScript module without types
 } from "../../scripts/lib/schema-level.mjs";
 // @ts-expect-error plain JavaScript module without types
-import { isScriptNotFound, secretNames } from "../../scripts/lib/wrangler.mjs";
+import { isScriptNotFound, putSecret, run, secretNames } from "../../scripts/lib/wrangler.mjs";
 // @ts-expect-error plain JavaScript module without types
 import * as wc from "../../scripts/lib/wrangler-config.mjs";
 // @ts-expect-error plain JavaScript module without types
@@ -1528,7 +1528,7 @@ describe("script libraries", () => {
     const c = new EventEmitter() as EventEmitter & Record<string, unknown>;
     c.stdout = new EventEmitter();
     c.stderr = new EventEmitter();
-    c.stdin = { end() {} };
+    c.stdin = new Writable({ write: (_c, _e, cb) => cb() });
     setImmediate(() => {
       (c.stdout as EventEmitter).emit("data", stdout);
       (c.stderr as EventEmitter).emit("data", stderr);
@@ -1565,6 +1565,43 @@ describe("script libraries", () => {
         worker: "clck",
       }),
     ).toEqual(["A"]);
+  });
+
+  // A child that exits before it reads stdin: the write fails with EPIPE, then it closes.
+  const earlyExit = (code: number, stderr: string) => () => {
+    const c = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    const epipe = () => Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    c.stdout = new EventEmitter();
+    c.stderr = new EventEmitter();
+    c.stdin = new Writable({
+      write: (_c, _e, cb) => cb(epipe()),
+      final: (cb) => cb(epipe()),
+    });
+    setImmediate(() => {
+      (c.stderr as EventEmitter).emit("data", stderr);
+      c.emit("close", code);
+    });
+    return c;
+  };
+
+  it("gives the exit code and message of a child that closed stdin early, not an EPIPE crash", async () => {
+    expect(
+      await run("npx", ["wrangler", "whoami"], { spawn: earlyExit(1, "Authentication error") }),
+    ).toEqual({ code: 1, stdout: "", stderr: "Authentication error" });
+    // No input to lose: the child's own code counts.
+    expect((await run("npx", ["wrangler", "whoami"], { spawn: earlyExit(0, "") })).code).toBe(0);
+    // A secret value that never reached wrangler is a failure, even with exit code 0.
+    await expect(
+      putSecret("SESSION_SECRET", "value-0123456789", { spawn: earlyExit(0, "") }),
+    ).rejects.toThrow("wrangler secret put SESSION_SECRET failed");
+  });
+
+  it("survives a real child that exits before it reads a large input", async () => {
+    const big = "x".repeat(4 * 1024 * 1024);
+    const exits = (code: number) =>
+      run(process.execPath, ["-e", `process.exit(${code})`], { input: big });
+    expect((await exits(3)).code).toBe(3);
+    expect((await exits(0)).code).toBe(1);
   });
 
   it("refuses hidden input on a terminal when the echo cannot be turned off", async () => {
