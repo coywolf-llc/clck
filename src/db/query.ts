@@ -9,19 +9,25 @@
  *   `-- no-domain-filter: <reason>` inside the SQL string.
  */
 
+import type { Reader } from "./replica";
+
 export type Param = string | number | null | ArrayBuffer | Uint8Array;
 
 export { DOMAIN_TABLES } from "../../shared/domain-tables";
 
-export function stmt(db: D1Database, sql: string, ...params: Param[]): D1PreparedStatement {
+/**
+ * `stmt`, `first`, and `all` take a `Reader`: the D1 binding, or a session of the public reads
+ * (src/db/replica.ts). `run` takes the binding only, so no write goes through a session.
+ */
+export function stmt(db: Reader, sql: string, ...params: Param[]): D1PreparedStatement {
   return db.prepare(sql).bind(...params);
 }
 
-export async function first<T>(db: D1Database, sql: string, ...params: Param[]): Promise<T | null> {
+export async function first<T>(db: Reader, sql: string, ...params: Param[]): Promise<T | null> {
   return stmt(db, sql, ...params).first<T>();
 }
 
-export async function all<T>(db: D1Database, sql: string, ...params: Param[]): Promise<T[]> {
+export async function all<T>(db: Reader, sql: string, ...params: Param[]): Promise<T[]> {
   const result = await stmt(db, sql, ...params).all<T>();
   return result.results;
 }

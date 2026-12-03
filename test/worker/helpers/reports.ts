@@ -1,5 +1,6 @@
 import { env } from "cloudflare:test";
 import { DAY_MS, dayStart } from "../../../shared/day";
+import { stampPrimary } from "./trips";
 
 /** A raw click row for a report test, with defaults like the click path stores them. */
 export interface ClickSeed {
@@ -90,6 +91,10 @@ export interface ReadMeter {
 /**
  * A D1 binding that adds up `meta.rows_read` and `meta.rows_written` of every statement and
  * batch. `first()` runs as `all()`, so its rows are counted too.
+ *
+ * A session of the public reads (`withSession()`, src/db/replica.ts) is counted the same way.
+ * Its results get `meta.served_by_primary = true` where D1 left the value out
+ * (`stampPrimary()` of ./trips.ts), so the local D1 answers as a database without replicas.
  */
 export function readMeter(db: D1Database = env.DB): ReadMeter {
   const real = new WeakMap<object, D1PreparedStatement>();
@@ -117,10 +122,12 @@ export function readMeter(db: D1Database = env.DB): ReadMeter {
     });
   };
 
-  const wrap = (s: D1PreparedStatement, sql: string): D1PreparedStatement => {
+  const wrap = (s: D1PreparedStatement, sql: string, session: boolean): D1PreparedStatement => {
     const proxy = new Proxy(s, {
       get(target, prop) {
-        if (prop === "bind") return (...args: unknown[]) => wrap(target.bind(...args), sql);
+        if (prop === "bind") {
+          return (...args: unknown[]) => wrap(target.bind(...args), sql, session);
+        }
         if (prop === "first") {
           return async (column?: string) => {
             const result = await target.all<Record<string, unknown>>();
@@ -134,7 +141,7 @@ export function readMeter(db: D1Database = env.DB): ReadMeter {
           return async () => {
             const result = await (target[prop] as () => Promise<D1Result>).call(target);
             count(sql, result);
-            return result;
+            return session ? stampPrimary(result) : result;
           };
         }
         if (prop === "raw") throw new Error("raw() is not metered");
@@ -147,16 +154,25 @@ export function readMeter(db: D1Database = env.DB): ReadMeter {
     return proxy;
   };
 
+  /** `prepare` and `batch` of a binding or a session, through the meter. */
+  const reader = (target: Pick<D1Database, "prepare" | "batch">, session: boolean) => ({
+    prepare: (sql: string) => wrap(target.prepare(sql), sql, session),
+    batch: async (statements: D1PreparedStatement[]) => {
+      const results = await target.batch(statements.map((s) => real.get(s) ?? s));
+      results.forEach((r, i) => {
+        count(sqlOf.get(statements[i] as object) ?? "", r);
+      });
+      return session ? results.map((r) => stampPrimary(r)) : results;
+    },
+  });
+
   meter.db = new Proxy(db, {
     get(target, prop) {
-      if (prop === "prepare") return (sql: string) => wrap(target.prepare(sql), sql);
-      if (prop === "batch") {
-        return async (statements: D1PreparedStatement[]) => {
-          const results = await target.batch(statements.map((s) => real.get(s) ?? s));
-          results.forEach((r, i) => {
-            count(sqlOf.get(statements[i] as object) ?? "", r);
-          });
-          return results;
+      if (prop === "prepare" || prop === "batch") return reader(target, false)[prop];
+      if (prop === "withSession") {
+        return (constraint?: string) => {
+          const session = target.withSession(constraint);
+          return { ...reader(session, true), getBookmark: () => session.getBookmark() };
         };
       }
       const value = Reflect.get(target, prop, target);

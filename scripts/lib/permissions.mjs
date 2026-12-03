@@ -8,7 +8,7 @@ export const SETUP_TOKEN_PERMISSIONS = [
   },
   {
     label: "Account > D1 > Edit",
-    use: "Make the database, apply migrations, and import from YOURLS on the command line",
+    use: "Make the database, apply migrations, import from YOURLS on the command line, and turn read replicas on or off",
   },
   { label: "Account > Account Settings > Read", use: "Find the account" },
   { label: "Zone > Zone > Read", use: "Find the zone of a domain" },

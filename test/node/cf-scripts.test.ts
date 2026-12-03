@@ -11,8 +11,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-// @ts-expect-error plain JavaScript module without types
-import { defaultRollbackTarget, runCf, typedConfirm, varProblem } from "../../scripts/cf.mjs";
+import {
+  databaseIdOf,
+  defaultRollbackTarget,
+  REPLICAS_ON_NOTES,
+  runCf,
+  typedConfirm,
+  varProblem,
+  // @ts-expect-error plain JavaScript module without types
+} from "../../scripts/cf.mjs";
 // @ts-expect-error plain JavaScript module without types
 import { configWarnings } from "../../scripts/check-config.mjs";
 // @ts-expect-error plain JavaScript module without types
@@ -1117,6 +1124,200 @@ describe("npm run cf", () => {
     const { io, out } = fakeIo();
     expect(await runCf(["secrets", "list"], { env: {}, configPath, io })).toBe(1);
     expect(out.join("\n")).toContain("CLOUDFLARE_API_TOKEN");
+  });
+});
+
+describe("npm run cf -- replicas", () => {
+  const DB_ID = "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+  const DATABASE = `/accounts/${ACCOUNT}/d1/database/${DB_ID}`;
+  const deps = (o: { fetch: unknown; io: unknown }) => ({
+    env: { PATH: "/usr/bin", CLOUDFLARE_API_TOKEN: SETUP },
+    configPath,
+    ...o,
+  });
+  /** A fake API with the database in one mode. `PATCH` sets the mode that it gets. */
+  const api = (start: string | null, patch?: () => Reply) => {
+    let mode = start;
+    return fakeFetch({
+      "GET /accounts": () => ok([{ id: ACCOUNT, name: "Owner" }]),
+      [`GET ${DATABASE}`]: () =>
+        ok({ uuid: DB_ID, name: "clck", ...(mode ? { read_replication: { mode } } : {}) }),
+      [`PATCH ${DATABASE}`]:
+        patch ??
+        ((c) => {
+          mode = (c.body as { read_replication: { mode: string } }).read_replication.mode;
+          return ok({ uuid: DB_ID, name: "clck", read_replication: { mode } });
+        }),
+    });
+  };
+
+  beforeEach(() => {
+    writeFileSync(configPath, wc.setDatabaseId(read(), DB_ID));
+  });
+
+  it("reads the database ID from wrangler.jsonc, never the placeholder", () => {
+    expect(databaseIdOf(parseJsonc(read()))).toBe(DB_ID);
+    expect(
+      databaseIdOf({
+        d1_databases: [{ binding: "DB", database_id: "00000000-0000-0000-0000-000000000000" }],
+      }),
+    ).toBeNull();
+    expect(databaseIdOf({ d1_databases: [{ binding: "OTHER", database_id: DB_ID }] })).toBeNull();
+    expect(databaseIdOf({ d1_databases: [{ binding: "DB", database_id: "../x" }] })).toBeNull();
+    expect(databaseIdOf({})).toBeNull();
+  });
+
+  it("status reads the mode with GET only, for no argument too", async () => {
+    for (const [mode, text] of [
+      ["auto", "Read replicas: on (mode auto)."],
+      ["disabled", "Read replicas: off (mode disabled)."],
+    ] as const) {
+      for (const args of [["replicas", "status"], ["replicas"]]) {
+        const { fetch, calls } = api(mode);
+        const { io, out } = fakeIo();
+        expect(await runCf(args, deps({ fetch, io }))).toBe(0);
+        expect(out).toContain(text);
+        expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
+        expect(calls.find((c) => c.path === DATABASE)?.auth).toBe(`Bearer ${SETUP}`);
+        expect(out.join("\n")).not.toContain(SETUP);
+      }
+    }
+    // An answer without a mode is not a status.
+    const { fetch } = api(null);
+    const { io, out } = fakeIo();
+    expect(await runCf(["replicas", "status"], deps({ fetch, io }))).toBe(1);
+    expect(out.join("\n")).toContain("unknown (mode not given)");
+  });
+
+  it("on says what it does, asks, and sends one PATCH of read_replication only", async () => {
+    // Declined: nothing changes.
+    const declined = api("disabled");
+    const no = fakeIo(["n"], true);
+    expect(await runCf(["replicas", "on"], deps({ fetch: declined.fetch, io: no.io }))).toBe(1);
+    expect(declined.calls.filter((c) => c.method !== "GET")).toEqual([]);
+    const said = no.out.join("\n");
+    for (const note of REPLICAS_ON_NOTES) expect(said).toContain(note);
+    expect(said).toContain("every replica region");
+    expect(said).toContain("up to 24 hours");
+    expect(said).toContain("can redirect the old way for a moment");
+    expect(said).toContain("Nothing changed.");
+
+    // Without a terminal and without --yes: nothing changes either.
+    const quiet = api("disabled");
+    const piped = fakeIo([], false);
+    expect(await runCf(["replicas", "on"], deps({ fetch: quiet.fetch, io: piped.io }))).toBe(1);
+    expect(quiet.calls.filter((c) => c.method !== "GET")).toEqual([]);
+
+    // Yes, typed or with --yes: one PATCH.
+    for (const [args, answers] of [
+      [["replicas", "on"], ["y"]],
+      [["replicas", "on", "--yes"], []],
+    ] as const) {
+      const { fetch, calls } = api("disabled");
+      const { io, out } = fakeIo([...answers], true);
+      expect(await runCf([...args], deps({ fetch, io }))).toBe(0);
+      const writes = calls.filter((c) => c.method !== "GET");
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).toMatchObject({
+        method: "PATCH",
+        path: DATABASE,
+        body: { read_replication: { mode: "auto" } },
+        auth: `Bearer ${SETUP}`,
+      });
+      expect(out).toContain("Read replicas: on (mode auto).");
+      expect(out.join("\n")).not.toContain(SETUP);
+    }
+  });
+
+  it("off asks too, says that it takes up to 24 hours, and does nothing when the mode is already set", async () => {
+    const { fetch, calls } = api("auto");
+    const { io, out } = fakeIo([], false);
+    expect(await runCf(["replicas", "off", "--yes"], deps({ fetch, io }))).toBe(0);
+    expect(calls.filter((c) => c.method === "PATCH").map((c) => c.body)).toEqual([
+      { read_replication: { mode: "disabled" } },
+    ]);
+    expect(out.join("\n")).toContain("up to 24 hours");
+    expect(out).toContain("Read replicas: off (mode disabled).");
+
+    for (const [mode, sub] of [
+      ["auto", "on"],
+      ["disabled", "off"],
+    ] as const) {
+      const same = api(mode);
+      const quiet = fakeIo([], false);
+      expect(await runCf(["replicas", sub], deps({ fetch: same.fetch, io: quiet.io }))).toBe(0);
+      expect(same.calls.filter((c) => c.method !== "GET")).toEqual([]);
+      expect(quiet.out).toContain(`Read replicas are already ${sub}. Nothing changed.`);
+    }
+  });
+
+  it("stops without a database ID, and on a refusal of Cloudflare", async () => {
+    copyFileSync("wrangler.jsonc", configPath);
+    const placeholder = api("disabled");
+    const first = fakeIo([], false);
+    expect(
+      await runCf(["replicas", "on", "--yes"], deps({ fetch: placeholder.fetch, io: first.io })),
+    ).toBe(1);
+    expect(first.out.join("\n")).toContain("Run npm run setup first");
+    expect(placeholder.calls.filter((c) => c.path.includes("/d1/"))).toEqual([]);
+
+    writeFileSync(configPath, wc.setDatabaseId(read(), DB_ID));
+    const refused = api("disabled", () => denied());
+    const second = fakeIo([], false);
+    expect(
+      await runCf(["replicas", "on", "--yes"], deps({ fetch: refused.fetch, io: second.io })),
+    ).toBe(1);
+    const text = second.out.join("\n");
+    expect(text).toContain("Cloudflare refused");
+    expect(text).toContain("permissions");
+    expect(text).not.toContain(SETUP);
+  });
+
+  it("lists the commands in the help", async () => {
+    const { io, out } = fakeIo();
+    expect(await runCf(["help"], deps({ fetch: api(null).fetch, io }))).toBe(0);
+    const help = out.join("\n");
+    for (const line of ["replicas status", "replicas on [--yes]", "replicas off [--yes]"]) {
+      expect(help).toContain(line);
+    }
+    expect(await runCf(["replicas", "maybe"], deps({ fetch: api(null).fetch, io }))).toBe(1);
+  });
+});
+
+describe("cf-api read replication", () => {
+  const DB_ID = "4b8a3f2e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+  const DATABASE = `/accounts/${ACCOUNT}/d1/database/${DB_ID}`;
+
+  it("reads with GET and writes with one PATCH, and refuses an unknown mode", async () => {
+    const { fetch, calls } = fakeFetch({
+      [`GET ${DATABASE}`]: () => ok({ read_replication: { mode: "disabled" } }),
+      [`PATCH ${DATABASE}`]: (c) => ok(c.body),
+    });
+    const cf = cfApi.createCf(SETUP, { fetch });
+    expect(await cfApi.getD1Replication(cf, ACCOUNT, DB_ID)).toBe("disabled");
+    expect(await cfApi.setD1Replication(cf, ACCOUNT, DB_ID, "auto")).toBe("auto");
+    expect(await cfApi.setD1Replication(cf, ACCOUNT, DB_ID, "disabled")).toBe("disabled");
+    await expect(cfApi.setD1Replication(cf, ACCOUNT, DB_ID, "on")).rejects.toThrow(
+      "auto or disabled",
+    );
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      `GET ${DATABASE}`,
+      `PATCH ${DATABASE}`,
+      `PATCH ${DATABASE}`,
+    ]);
+    expect(calls[1]?.body).toEqual({ read_replication: { mode: "auto" } });
+  });
+
+  it("returns null for an answer without a mode, and throws a permission error as it is", async () => {
+    const { fetch } = fakeFetch({
+      [`GET ${DATABASE}`]: () => ok({ uuid: DB_ID }),
+      [`PATCH ${DATABASE}`]: () => denied(),
+    });
+    const cf = cfApi.createCf(SETUP, { fetch });
+    expect(await cfApi.getD1Replication(cf, ACCOUNT, DB_ID)).toBeNull();
+    await expect(cfApi.setD1Replication(cf, ACCOUNT, DB_ID, "auto")).rejects.toMatchObject({
+      kind: "permission",
+    });
   });
 });
 

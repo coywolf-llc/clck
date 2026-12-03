@@ -17,8 +17,10 @@ import {
   createCf,
   detachWorkerDomain,
   dnsConflicts,
+  getD1Replication,
   listAccounts,
   listZones,
+  setD1Replication,
   workerDomains,
   zoneForHost,
 } from "./lib/cf-api.mjs";
@@ -69,6 +71,11 @@ Custom domains:
   domains list
   domains add <hostname> [--yes]
   domains remove <hostname> [--confirm <hostname>]
+
+Read replicas of the D1 database (optional, off by default):
+  replicas status
+  replicas on [--yes]
+  replicas off [--yes]
 
 Set CLOUDFLARE_API_TOKEN to your setup token first. See docs/setup.md.`;
 
@@ -124,6 +131,28 @@ export const APP_HOLDS_PHRASE = "turn off app holds";
 
 export const APP_HOLDS_WARNING =
   "This version is from before apps, or it has no mark that says what it knows. A version from before apps ignores the hold on the links that apps made (app_hold): its daily link health check sends requests to the destinations of those links, also to a destination that an AI model chose. It also ignores OAuth and /api/mcp: there is no approval screen, and every app gets 401 until the next npm run deploy. The approvals stay. On such a version, a user or a domain with app approvals cannot be removed until the next npm run deploy. It also lets a link take the slug .well-known, which stops working after the next update. Before you go on, list the links that apps made (docs/setup.md, Roll back), and delete or check each one that you do not trust. Nothing is deleted by the rollback: apps and the holds work again after the next npm run deploy.";
+
+/** What `replicas on` says before it asks (docs/setup.md, "Read replicas (optional)"). */
+export const REPLICAS_ON_NOTES = [
+  "Read replicas keep a read-only copy of the whole D1 database (links, clicks, and accounts) in every replica region of Cloudflare: ENAM, WNAM, WEUR, EEUR, APAC, and OC. Redirects then read the copy near the visitor. Cloudflare does not bill extra for replicas.",
+  "A link that you changed a moment ago can redirect the old way for a moment, until the copy near the visitor catches up: an old destination, a redirect after a delete, or a first rule (a password, an expiry, a click limit, targeting, or a Safe Browsing flag) that is not checked yet. A link with a rule, and a link that is not found, are always read from the primary database.",
+  "Turning read replicas off again takes up to 24 hours.",
+];
+
+/** What `replicas off` says before it asks. */
+export const REPLICAS_OFF_NOTES = [
+  "Turning read replicas off takes up to 24 hours. Until then, some redirects can still read a copy.",
+];
+
+const PLACEHOLDER_DATABASE = "00000000-0000-0000-0000-000000000000";
+const DATABASE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The ID of the D1 database in wrangler.jsonc (binding DB), or null for none or the placeholder. */
+export function databaseIdOf(config) {
+  const entry = (config.d1_databases ?? []).find((d) => d.binding === "DB");
+  const id = typeof entry?.database_id === "string" ? entry.database_id.trim() : "";
+  return DATABASE_ID.test(id) && id !== PLACEHOLDER_DATABASE ? id : null;
+}
 
 /** Compares two hostnames without case. */
 export function sameHost(a, b) {
@@ -537,6 +566,55 @@ async function domainsCommand(sub, args, flags, deps) {
   return 0;
 }
 
+/** The words for a read replication mode. */
+function replicationText(mode) {
+  if (mode === "auto") return "on (mode auto)";
+  if (mode === "disabled") return "off (mode disabled)";
+  return `unknown (mode ${mode === null ? "not given" : JSON.stringify(mode)})`;
+}
+
+/**
+ * Read replicas of the database in wrangler.jsonc (binding DB), with the setup token: `status`
+ * reads the mode, `on` and `off` change it after the owner says yes (or `--yes`). The change is
+ * one `PATCH` of `read_replication` only. Nothing is deleted, so it is not a typed confirm.
+ */
+async function replicasCommand(sub, flags, deps) {
+  const { io } = deps;
+  const ctx = await context(deps);
+  const databaseId = databaseIdOf(ctx.config);
+  if (!databaseId) {
+    io.warn(
+      "wrangler.jsonc has no database ID (d1_databases, binding DB). Run npm run setup first.",
+    );
+    return 1;
+  }
+  const mode = await getD1Replication(ctx.cf, ctx.accountId, databaseId);
+  if (sub === "status") {
+    io.print(`Read replicas: ${replicationText(mode)}.`);
+    return mode === "auto" || mode === "disabled" ? 0 : 1;
+  }
+  const want = sub === "on" ? "auto" : "disabled";
+  if (mode === want) {
+    io.print(`Read replicas are already ${sub}. Nothing changed.`);
+    return 0;
+  }
+  io.print("");
+  for (const note of sub === "on" ? REPLICAS_ON_NOTES : REPLICAS_OFF_NOTES) io.print(note);
+  const yes = flags.yes || (await io.confirm(`Turn read replicas ${sub}?`, false));
+  if (!yes) {
+    io.warn("Nothing changed.");
+    return 1;
+  }
+  const now = await setD1Replication(ctx.cf, ctx.accountId, databaseId, want);
+  if (now === null) {
+    io.print("Cloudflare accepted the change. Check it with: npm run cf -- replicas status");
+  } else {
+    io.print(`Read replicas: ${replicationText(now)}.`);
+  }
+  if (sub === "off") io.print("Cloudflare can take up to 24 hours to stop every replica.");
+  return now === null || now === want ? 0 : 1;
+}
+
 /** The text of a JSON value in the output of wrangler, or null. */
 function jsonOf(text, open, close) {
   const start = text.indexOf(open);
@@ -681,6 +759,9 @@ export async function runCf(argv, deps) {
     }
     if (group === "rollback") {
       return await versionsCommand("rollback", sub ? [sub] : [], flags, deps);
+    }
+    if (group === "replicas" && [undefined, "status", "on", "off"].includes(sub)) {
+      return await replicasCommand(sub ?? "status", flags, deps);
     }
     io.print(USAGE);
     return group === undefined || group === "help" ? 0 : 1;

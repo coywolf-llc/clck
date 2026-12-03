@@ -1,7 +1,9 @@
 import type { DayUsage } from "../budget";
-import { first } from "../db/query";
+import { findDomainByHostname, findDomainByHostnameStatement } from "../db/domains";
+import { stmt } from "../db/query";
+import { fromPrimary, type Reader } from "../db/replica";
 import type { DomainRow, QueryMode, StatusCode } from "../db/types";
-import type { ResolveLink } from "../links/resolve";
+import { type ResolveLink, uncacheable } from "../links/resolve";
 import { utmOf } from "../links/service";
 
 /** Domain columns, prefixed with d_, and the link columns that a redirect needs. */
@@ -54,9 +56,13 @@ interface RedirectRow {
   split_salt: string | null;
 }
 
+/**
+ * What the lookup found. `primary` is true when the primary database answered (`fromPrimary()`
+ * of src/db/replica.ts), and false when a read replica did, or when D1 did not say.
+ */
 export type RedirectLookup =
-  | { kind: "unknown_host" }
-  | { kind: "not_found"; domain: DomainRow }
+  | { kind: "unknown_host"; primary: boolean }
+  | { kind: "not_found"; domain: DomainRow; primary: boolean }
   | {
       kind: "link";
       domain: DomainRow;
@@ -64,6 +70,7 @@ export type RedirectLookup =
       usage: DayUsage | null;
       /** Today's salt as hex, for the A/B bucket, or null (`RedirectRow.split_salt`). */
       salt: string | null;
+      primary: boolean;
     };
 
 /** The usage JSON of the lookup, or null. A value that cannot be read counts as no row. */
@@ -97,16 +104,20 @@ function parseUsage(json: string | null): DayUsage | null {
  * local D1: 3 rows read for a link with targeting (D1 counts the search for a salt as 1 row also
  * when the day has no salt yet), 2 with `UNIQUE_VISITORS=off`, and 4
  * for a limited link with targeting. Other links read no more rows than before.
+ *
+ * `db` is the D1 binding (the primary) or the session reader of a visitor's request
+ * (src/db/replica.ts). The query runs with `all()`, not `first()`, so that the result has D1's
+ * `meta`: the lookup says whether the primary answered (`primary`).
  */
 export async function lookupRedirect(
-  db: D1Database,
+  db: Reader,
   hostname: string,
   slug: string,
   day: number,
   readUsageRow: boolean,
   readSalt = false,
 ): Promise<RedirectLookup> {
-  const row = await first<RedirectRow>(
+  const { results, meta } = await stmt(
     db,
     `SELECT d.id AS d_id, d.hostname AS d_hostname, d.is_primary AS d_is_primary,
        d.case_sensitive AS d_case_sensitive, d.root_mode AS d_root_mode, d.root_url AS d_root_url,
@@ -137,8 +148,10 @@ export async function lookupRedirect(
     day,
     readUsageRow ? 1 : 0,
     readSalt ? 1 : 0,
-  );
-  if (!row) return { kind: "unknown_host" };
+  ).all<RedirectRow>();
+  const primary = fromPrimary(meta);
+  const row = results[0];
+  if (!row) return { kind: "unknown_host", primary };
   const domain: DomainRow = {
     id: row.d_id,
     hostname: row.d_hostname,
@@ -153,7 +166,7 @@ export async function lookupRedirect(
     fathom_event: row.d_fathom_event,
     created_at: row.d_created_at,
   };
-  if (row.id === null || row.destination === null) return { kind: "not_found", domain };
+  if (row.id === null || row.destination === null) return { kind: "not_found", domain, primary };
   const link: ResolveLink = {
     id: row.id,
     destination: row.destination,
@@ -181,7 +194,56 @@ export async function lookupRedirect(
     }),
   };
   const salt = typeof row.split_salt === "string" && row.split_salt !== "" ? row.split_salt : null;
-  return { kind: "link", domain, link, usage: parseUsage(row.usage), salt };
+  return { kind: "link", domain, link, usage: parseUsage(row.usage), salt, primary };
+}
+
+/**
+ * The lookup of a visitor's `GET` or `HEAD` (spec section 8, step 1), with read replicas.
+ * `reader` is the session of the request (`replicaReader()` of src/db/replica.ts), and `db` is
+ * the D1 binding, which always reads the primary.
+ *
+ * The lookup runs on the session first, so a replica near the visitor can answer. Its answer
+ * is used when the primary gave it, or when it is a link without a rule (`uncacheable()` of
+ * src/links/resolve.ts is false: no expiry, no click limit, no password, no targeting, and a
+ * Safe Browsing state of `ok` or none). Such a link may redirect the old way for a moment
+ * after a change: the same kind of window as `Cache-Control: private, max-age=90` on a 301.
+ *
+ * Every other answer of a replica is read again on the primary, with the same query:
+ * - a miss (`unknown_host` or `not_found`), so a link or a domain made a moment ago works at
+ *   once, and a replica that is behind never answers with a 404;
+ * - a link with a rule, so the rule is checked on the rows of now: a new password ends the old
+ *   grants, a click limit counts on the counter of now, and an expiry, targeting, and a Safe
+ *   Browsing state are the ones of now. Today's usage row and salt come from the primary too.
+ */
+export async function lookupForVisitor(
+  db: D1Database,
+  reader: Reader,
+  hostname: string,
+  slug: string,
+  day: number,
+  readUsageRow: boolean,
+  readSalt = false,
+): Promise<RedirectLookup> {
+  const near = await lookupRedirect(reader, hostname, slug, day, readUsageRow, readSalt);
+  if (near.primary || (near.kind === "link" && !uncacheable(near.link))) return near;
+  return lookupRedirect(db, hostname, slug, day, readUsageRow, readSalt);
+}
+
+/**
+ * The domain of a hostname for a visitor's request whose path is never a link (a slug that
+ * breaks the rules), for the not-found behavior of the domain. It reads the session first, and
+ * reads the primary again only when the session found no domain and the primary did not
+ * answer: a domain added a moment ago works at once.
+ */
+export async function domainForVisitor(
+  db: D1Database,
+  reader: Reader,
+  hostname: string,
+): Promise<DomainRow | null> {
+  const { results, meta } = await findDomainByHostnameStatement(reader, hostname).all<DomainRow>();
+  const domain = results[0] ?? null;
+  if (domain || fromPrimary(meta)) return domain;
+  return findDomainByHostname(db, hostname);
 }
 
 /**

@@ -2,6 +2,7 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { handleRequest } from "../../../src/app";
 import { type ClickSource, createClickRecorder } from "../../../src/clicks/record";
 import type { AppEnv } from "../../../src/env";
+import { stampPrimary } from "./trips";
 
 /** A clock and random values that a test sets. No test depends on chance. */
 export interface FixedSource extends ClickSource {
@@ -184,23 +185,29 @@ export interface DbHooks {
 /**
  * A D1 binding that calls the hooks for each statement and each batch. `exec` throws.
  * Statements stay real D1 statements for `batch()`.
+ *
+ * A session of the public reads (`withSession()`, src/db/replica.ts) goes through the same
+ * hooks, with the same count of statements. Its results get `meta.served_by_primary = true`
+ * where D1 left the value out (`stampPrimary()` of ./trips.ts), so the local D1 answers as a
+ * database without replicas.
  */
 export function wrapDb(db: D1Database, hooks: DbHooks): D1Database {
   const real = new WeakMap<object, D1PreparedStatement>();
   const sqlOf = new WeakMap<object, string>();
   let count = 0;
 
-  const wrapStatement = (s: D1PreparedStatement, sql: string, index: number) => {
+  const wrapStatement = (s: D1PreparedStatement, sql: string, index: number, session: boolean) => {
     const proxy = new Proxy(s, {
       get(target, prop) {
         if (prop === "bind") {
-          return (...args: unknown[]) => wrapStatement(target.bind(...args), sql, index);
+          return (...args: unknown[]) => wrapStatement(target.bind(...args), sql, index, session);
         }
         if (prop === "first" || prop === "run" || prop === "all" || prop === "raw") {
           return async (...args: unknown[]) => {
             await hooks.beforeRun?.(sql, index);
             const method = target[prop] as (...a: unknown[]) => Promise<unknown>;
-            return method.apply(target, args);
+            const result = await method.apply(target, args);
+            return session ? stampPrimary(result) : result;
           };
         }
         const value = Reflect.get(target, prop, target);
@@ -212,21 +219,29 @@ export function wrapDb(db: D1Database, hooks: DbHooks): D1Database {
     return proxy;
   };
 
+  /** `prepare` and `batch` of a binding or a session, through the hooks. */
+  const reader = (target: Pick<D1Database, "prepare" | "batch">, session: boolean) => ({
+    prepare: (sql: string) => {
+      const index = count++;
+      hooks.onPrepare?.(sql, index);
+      return wrapStatement(target.prepare(sql), sql, index, session);
+    },
+    batch: async (statements: D1PreparedStatement[]) => {
+      await hooks.beforeBatch?.(statements.map((s) => sqlOf.get(s) ?? ""));
+      const results = await target.batch(
+        statements.map((s) => hooks.replaceInBatch?.(sqlOf.get(s) ?? "") ?? real.get(s) ?? s),
+      );
+      return session ? results.map((r) => stampPrimary(r)) : results;
+    },
+  });
+
   return new Proxy(db, {
     get(target, prop) {
-      if (prop === "prepare") {
-        return (sql: string) => {
-          const index = count++;
-          hooks.onPrepare?.(sql, index);
-          return wrapStatement(target.prepare(sql), sql, index);
-        };
-      }
-      if (prop === "batch") {
-        return async (statements: D1PreparedStatement[]) => {
-          await hooks.beforeBatch?.(statements.map((s) => sqlOf.get(s) ?? ""));
-          return target.batch(
-            statements.map((s) => hooks.replaceInBatch?.(sqlOf.get(s) ?? "") ?? real.get(s) ?? s),
-          );
+      if (prop === "prepare" || prop === "batch") return reader(target, false)[prop];
+      if (prop === "withSession") {
+        return (constraint?: string) => {
+          const session = target.withSession(constraint);
+          return { ...reader(session, true), getBookmark: () => session.getBookmark() };
         };
       }
       if (prop === "exec") {

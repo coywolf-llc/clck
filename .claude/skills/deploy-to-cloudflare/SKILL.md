@@ -44,6 +44,7 @@ If the user has a Cloudflare API token, or wants to make one, use the tools in t
    ```
 
    Before an account moves back to the Free plan, set `90000`, `7500`, and `400` the same way. See "Workers Paid plan" in `docs/setup.md`.
+7. **Read replicas (optional, off by default):** do not turn them on during an install or an update. Only when the user asks for faster redirects for visitors far from the database, explain what `docs/setup.md` says in "Read replicas (optional)": a copy of the whole database is kept in every replica region, a link that changed a moment ago can redirect the old way for a moment, and turning them off takes up to 24 hours. Then tell the user to run `npm run cf -- replicas on`, which says the same and asks first. Never pass `--yes` for the user. `npm run cf -- replicas status` shows the mode, and `npm run cf -- replicas off` turns them off.
 
 Without a token, use the steps below.
 
