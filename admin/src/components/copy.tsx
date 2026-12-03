@@ -63,9 +63,9 @@ export async function copyWhenReady(text: Promise<string>): Promise<boolean> {
   }
 }
 
-/** Starts a download of a text file. */
-export function downloadText(filename: string, text: string): void {
-  const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+/** Starts a download of a text file. `type` is its media type, plain text by default. */
+export function downloadText(filename: string, text: string, type = "text/plain"): void {
+  const url = URL.createObjectURL(new Blob([text], { type }));
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;

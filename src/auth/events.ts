@@ -44,6 +44,9 @@ export type AuthEventType =
   | "cf_rule_deleted"
   | "cf_rate_limit_set"
   | "cf_change_failed"
+  // "Delete" of the bulk bar of the links list: the target is the number of links and the
+  // hostname ("12 links on clck.io"), never a slug.
+  | "links_bulk_deleted"
   // API tokens: the target is the name of the token and the hostname of its domain, never
   // the token, its hash, or its prefix.
   | "api_token_created"

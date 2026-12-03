@@ -128,6 +128,8 @@ const BODIES: Record<string, unknown> = {
   "POST /domains/:domainId/links": { destination: "https://example.com/new", ...RULES },
   // "Add channel" (Phase 3, Task 3): editors add channel links.
   "POST /domains/:domainId/links/:id/channels": { channels: ["seeded"] },
+  // The bulk delete of the links list: an ID that is no link, so the other routes keep theirs.
+  "POST /domains/:domainId/links/delete": { ids: [999_999_999], confirm: 1 },
   "PATCH /domains/:domainId/links/:id": { title: "Changed", ...RULES },
   // "Check on the next run" names the destination that the page showed (review R2).
   "POST /domains/:domainId/links/:id/check": { destination: "https://example.com/a" },

@@ -725,9 +725,12 @@ describe("links list: link rules (Task 6)", () => {
   /** The notes of the row of a slug, in order, with "!" for a note that says a link stopped. */
   function notesOf(slug: string): string[] {
     const row = screen.getByRole("link", { name: `/${slug}` }).closest("tr") as HTMLElement;
-    return [...row.querySelectorAll(".tags .badge")]
-      .filter((b) => !(b.closest("td") as HTMLElement).previousElementSibling)
-      .map((b) => `${b.classList.contains("warn") ? "!" : ""}${b.textContent}`);
+    return (
+      [...row.querySelectorAll(".tags .badge")]
+        // The notes are in the cell of the short link (the check box cell comes first).
+        .filter((b) => (b.closest("td") as HTMLElement).querySelector("a.slug") !== null)
+        .map((b) => `${b.classList.contains("warn") ? "!" : ""}${b.textContent}`)
+    );
   }
 
   it("shows the notes of the rules in each row, in words", async () => {
@@ -1600,5 +1603,193 @@ describe("links list: instant filters", () => {
     (release as unknown as () => void)();
     await waitFor(() => expect(table.getAttribute("aria-busy")).toBeNull());
     expect(reads).toBe(2);
+  });
+});
+
+describe("links list: bulk select", () => {
+  const ROW = (id: number, slug: string, extra: Record<string, unknown> = {}) => ({
+    ...LINK,
+    id,
+    slug,
+    short_url: `https://links.example.com/${slug}`,
+    group_id: null,
+    channel: null,
+    ...extra,
+  });
+  const THREE = [ROW(1, "one"), ROW(2, "two", { title: "=SUM(A1)" }), ROW(3, "three")];
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  const check = (name: string) => screen.getByRole("checkbox", { name }) as HTMLInputElement;
+
+  it("selects rows, all on the page with the header box, and a range with Shift", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/one" });
+    expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull();
+    fireEvent.click(check("Select /one"));
+    expect(screen.getByRole("group", { name: "Selected links" })).toBeTruthy();
+    expect(liveRegionText()).toContain("1 link selected");
+    const header = check("Select all 3 links shown");
+    expect(header.indeterminate).toBe(true);
+    // Shift-click from /one to /three takes /two too.
+    fireEvent.click(check("Select /three"), { shiftKey: true });
+    expect([check("Select /two").checked, header.checked, header.indeterminate]).toEqual([
+      true,
+      true,
+      false,
+    ]);
+    fireEvent.click(header);
+    expect(check("Select /one").checked).toBe(false);
+    expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull();
+  });
+
+  it("drops chosen rows that a search hides, and every row on another domain", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+      "GET /domains/1/links?stats=1&q=one": () => ({
+        body: { links: [THREE[0]], nextCursor: null },
+      }),
+      "GET /domains/2/links": () => ({ body: { links: [ROW(9, "nine")], nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/one" });
+    fireEvent.click(check("Select /one"));
+    fireEvent.click(check("Select /two"));
+    fireEvent.input(screen.getByLabelText("Search links"), { target: { value: "one" } });
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/two" })).toBeNull());
+    expect(screen.getByText("1 selected")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Domain"), { target: { value: "2" } });
+    await screen.findByRole("link", { name: "/nine" });
+    expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull();
+  });
+
+  it("deletes the chosen links after the count is typed, and counts their channel links", async () => {
+    const main = ROW(5, "spring", { group_id: 40, channel_links: 2 });
+    const channel = ROW(6, "spring-bs", { group_id: 40, channel: "bluesky" });
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({
+        body: { links: [main, channel, ...THREE], nextCursor: null },
+      }),
+      "POST /domains/1/links/delete": () => ({
+        body: { deleted: [{ id: 5 }, { id: 6 }, { id: 7 }, { id: 1 }], missing: [] },
+      }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    fireEvent.click(check("Select /spring"));
+    fireEvent.click(check("Select /spring-bs"));
+    fireEvent.click(check("Select /one"));
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    // The main link, its 2 channel links (one of them chosen too), and /one.
+    expect(await screen.findByRole("heading", { name: "Delete 4 links?" })).toBeTruthy();
+    expect(
+      screen.getByText(/This includes 2 channel links of the selected main links/),
+    ).toBeTruthy();
+    const typed = screen.getByLabelText(/To confirm, type/);
+    fireEvent.input(typed, { target: { value: "3" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete 4 links" }));
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    fireEvent.input(typed, { target: { value: "4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete 4 links" }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")?.body).toEqual({ ids: [5, 1], confirm: 4 }),
+    );
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
+    expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull();
+  });
+
+  it("offers Copy and Export but no Delete to a viewer", async () => {
+    mockApi({
+      "GET /me": () => ({ body: memberMe({ 1: "viewer", 2: "viewer" }) }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/one" });
+    fireEvent.click(check("Select /one"));
+    const bar = screen.getByRole("group", { name: "Selected links" });
+    expect(within(bar).getByRole("button", { name: "Copy short links" })).toBeTruthy();
+    expect(within(bar).getByRole("button", { name: "Export CSV" })).toBeTruthy();
+    expect(within(bar).queryByRole("button", { name: "Delete" })).toBeNull();
+  });
+
+  it("copies the short links and exports a CSV with formula cells guarded", async () => {
+    const clipboard = { writeText: vi.fn(async () => {}) };
+    Object.defineProperty(navigator, "clipboard", { value: clipboard, configurable: true });
+    let blob: Blob | null = null;
+    const create = vi.spyOn(URL, "createObjectURL").mockImplementation((b) => {
+      blob = b as Blob;
+      return "blob:test";
+    });
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    // The download link is clicked; the test page must not go to the blob address.
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: THREE, nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/one" });
+    fireEvent.click(check("Select all 3 links shown"));
+    fireEvent.click(screen.getByRole("button", { name: "Copy short links" }));
+    await waitFor(() =>
+      expect(clipboard.writeText).toHaveBeenCalledWith(
+        "https://links.example.com/one\nhttps://links.example.com/two\nhttps://links.example.com/three",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Export CSV" }));
+    const text = await (blob as unknown as Blob).text();
+    expect(text.split("\r\n")[0]).toBe(
+      '"short_url","slug","destination","title","tags","clicks_all_time","created_at"',
+    );
+    expect(text).toContain(`"'=SUM(A1)"`);
+    create.mockRestore();
+    revoke.mockRestore();
+    click.mockRestore();
+  });
+
+  it("keeps the search and the filters in the fragment, and a tag shows its links", async () => {
+    goTo("/admin/links#q=spr&sort=clicks");
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+      "GET /domains/1/links?stats=1&q=spr&sort=clicks": () => ({
+        body: { links: [LINK], nextCursor: null },
+      }),
+      "GET /domains/1/links?stats=1&tag=promo": () => ({
+        body: { links: [LINK], nextCursor: null },
+      }),
+    });
+    render(<App />);
+    expect(await screen.findByRole("link", { name: "/spring" })).toBeTruthy();
+    expect((screen.getByLabelText("Search links") as HTMLInputElement).value).toBe("spr");
+    expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&q=spr&sort=clicks");
+    fireEvent.input(screen.getByLabelText("Search links"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Sort"), { target: { value: "newest" } });
+    fireEvent.click(screen.getByRole("button", { name: "Show links tagged promo" }));
+    await waitFor(() => expect(window.location.hash).toBe("#tag=promo"));
+    expect((screen.getByLabelText("Tag") as HTMLInputElement).value).toBe("promo");
+    await waitFor(() =>
+      expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&tag=promo"),
+    );
+    // Pressed again: the tag filter is off.
+    const pressed = await screen.findByRole("button", { name: "Show links tagged promo" });
+    expect(pressed.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(pressed);
+    await waitFor(() => expect(window.location.hash).toBe(""));
+    expect((screen.getByLabelText("Tag") as HTMLInputElement).value).toBe("");
   });
 });

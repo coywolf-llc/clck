@@ -847,6 +847,77 @@
     justify-content: flex-end;
     gap: 2px;
   }
+  /* Bulk select (Main.dc.html): a check box column first. At phone width the table scrolls in
+     its box, and the check boxes stay in view at its start edge. */
+  .check-cell {
+    inline-size: 2.5rem;
+    position: sticky;
+    inset-inline-start: 0;
+    z-index: 1;
+    background: var(--surface);
+  }
+  th.check-cell {
+    background: var(--surface-sunk);
+  }
+  .row-check {
+    display: block;
+    inline-size: 1.125rem;
+    block-size: 1.125rem;
+    margin: 0;
+  }
+  @media (pointer: coarse) {
+    .row-check {
+      inline-size: 1.375rem;
+      block-size: 1.375rem;
+    }
+  }
+  /* A chosen row has a tint, and its check box says so in words too. */
+  :where(.links-table, .links-table-all) :where(tr.is-selected) > td,
+  :where(tr.is-selected) > .check-cell {
+    background: var(--accent-soft);
+  }
+  /* The bar of the chosen rows floats at the bottom of the window: in view while the page
+     scrolls, and the table does not move when the first row is chosen. The main column gets
+     room at its end, and a toast goes above the bar (`data-bulk-bar` on the root, Links.tsx). */
+  .bulk-bar {
+    position: fixed;
+    inset-block-end: var(--space-4);
+    inset-inline: max(var(--space-4), 50% - 22rem);
+    z-index: 5;
+    box-shadow: 0 6px 24px rgb(23 24 28 / 0.18);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    min-inline-size: 0;
+    background: var(--surface);
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-control);
+  }
+  .bulk-count {
+    font-weight: 600;
+    margin-inline-end: var(--space-2);
+  }
+  /* A tag of a row is a button: it shows the links with the tag. */
+  button.badge.tag-filter {
+    font: inherit;
+    font-size: var(--step--1);
+    cursor: pointer;
+  }
+  @media (hover: hover) {
+    button.badge.tag-filter:hover {
+      border-color: var(--accent);
+      color: var(--accent-strong);
+    }
+  }
+  button.badge.tag-filter[aria-pressed="true"] {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent-strong);
+    font-weight: 600;
+  }
   /* The destination takes the room that is left, and a long one ends with "…". */
   .dest-cell {
     inline-size: 100%;
@@ -1563,6 +1634,14 @@
   }
   .toast:empty {
     display: none;
+  }
+  /* While the bulk bar of the links list floats at the bottom (Links.tsx), the page ends above
+     it and a toast shows above it. */
+  :where(:root[data-bulk-bar]) .main {
+    padding-block-end: 7rem;
+  }
+  :root[data-bulk-bar] .toast {
+    inset-block-end: 6.5rem;
   }
 
   /* Codes and secrets */
