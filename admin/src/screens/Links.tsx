@@ -15,6 +15,13 @@ import {
   peekList,
   rememberList,
 } from "../api/client";
+import {
+  type BulkTagAnswer,
+  type BulkTagChange,
+  BulkTagDialog,
+  bulkTagToast,
+  retagged,
+} from "../components/bulk-tags";
 import { Sparkline, type Stat, StatCards, sparklineLabel } from "../components/charts";
 import { CopyButton, copyWhenReady, downloadText } from "../components/copy";
 import { GoogleAdvisory } from "../components/destination-check";
@@ -59,6 +66,9 @@ const SEARCH_MIN = 2;
 
 /** The most links of one bulk delete, channel links counted (the server's limit too). */
 const BULK_DELETE_MAX = 100;
+
+/** The most links of one bulk tag change (the server's limit too). */
+const BULK_TAGS_LINKS_MAX = 100;
 
 /** How long the list waits after a key in the search box or the tag field. */
 const TYPING_DELAY_MS = 150;
@@ -211,6 +221,7 @@ export function Links() {
   const anchor = useRef<number | null>(null);
   const headerCheck = useRef<HTMLInputElement>(null);
   const [bulkDelete, setBulkDelete] = useState(false);
+  const [bulkTags, setBulkTags] = useState(false);
   const all = active === "all";
   const query = q.trim().length >= SEARCH_MIN ? q.trim() : "";
   // How many of the filters (and the sort) are not at their default.
@@ -418,6 +429,7 @@ export function Links() {
   );
   const deleteTotal = deleteRoots.length + deleteChannels;
   const canBulkDelete = canEditLinks && !all;
+  const tagsOver = chosen.length > BULK_TAGS_LINKS_MAX;
 
   const toggleRow = (index: number, checked: boolean, range: boolean) => {
     const at = anchor.current === null ? -1 : items.findIndex((l) => l.id === anchor.current);
@@ -511,14 +523,48 @@ export function Links() {
     }
   };
 
+  // "Edit tags": the rows show their new tags at once, with no new read, so the rows of "Show
+  // more links" and the selection stay. Only the tags change, and the tag filter is the only
+  // one that reads them: a changed row without the filtered tag leaves the list, and a deleted
+  // link goes. If no chosen row is left, the focus goes to the list.
+  const doneBulkTags = (answer: BulkTagAnswer, change: BulkTagChange) => {
+    setBulkTags(false);
+    const changed = new Set(answer.changed);
+    const gone = new Set(answer.missing);
+    const matches = previewFilter({ query: "", tag });
+    const after = (l: LinkItem): LinkItem | null => {
+      if (gone.has(l.id)) return null;
+      if (!changed.has(l.id)) return l;
+      const next = { ...l, tags: retagged(l.tags, change) };
+      return matches(next) ? next : null;
+    };
+    setItems((list) => list.flatMap((l) => after(l) ?? []));
+    if (!chosen.some((l) => after(l) !== null)) focusSoon("links-list", "page-title");
+    toast(bulkTagToast(answer, change));
+  };
+  // The tags on screen, for the suggestions of "Add tags".
+  const knownTags = [...new Set(items.flatMap((l) => l.tags))].sort();
+
   // The bulk bar floats at the bottom of the window, so the table does not move when the
-  // first row is chosen. The page and the toasts make room for it (components.css).
+  // first row is chosen. The page and the toasts make room for it (components.css): for its
+  // real height, since it wraps to more lines on a narrow window.
   const bulkOn = chosen.length > 0;
   useEffect(() => {
     const root = globalThis.document?.documentElement;
     if (!root || !bulkOn) return;
     root.dataset.bulkBar = "";
+    const bar = root.ownerDocument.getElementById("bulk-bar");
+    const observer =
+      bar && typeof ResizeObserver === "function"
+        ? new ResizeObserver(([entry]) => {
+            const size = entry?.borderBoxSize?.[0]?.blockSize ?? bar.offsetHeight;
+            root.style.setProperty("--bulk-bar-size", `${Math.ceil(size)}px`);
+          })
+        : null;
+    if (bar) observer?.observe(bar);
     return () => {
+      observer?.disconnect();
+      root.style.removeProperty("--bulk-bar-size");
       delete root.dataset.bulkBar;
     };
   }, [bulkOn]);
@@ -788,6 +834,19 @@ export function Links() {
           {canBulkDelete ? (
             <button
               type="button"
+              class="button small"
+              aria-disabled={tagsOver ? "true" : undefined}
+              aria-describedby={tagsOver ? "bulk-tags-hint" : undefined}
+              onClick={() => {
+                if (!tagsOver) setBulkTags(true);
+              }}
+            >
+              Edit tags
+            </button>
+          ) : null}
+          {canBulkDelete ? (
+            <button
+              type="button"
               class="button small danger"
               aria-disabled={deleteTotal > BULK_DELETE_MAX ? "true" : undefined}
               aria-describedby={deleteTotal > BULK_DELETE_MAX ? "bulk-delete-hint" : undefined}
@@ -809,6 +868,12 @@ export function Links() {
           >
             Clear selection
           </button>
+          {canBulkDelete && tagsOver ? (
+            <span id="bulk-tags-hint" class="small muted">
+              Tags change on at most {BULK_TAGS_LINKS_MAX} links at a time. These are{" "}
+              {formatNumber(chosen.length)}.
+            </span>
+          ) : null}
           {canBulkDelete && deleteTotal > BULK_DELETE_MAX ? (
             <span id="bulk-delete-hint" class="small muted">
               Delete works on at most {BULK_DELETE_MAX} links at a time, channel links counted.
@@ -998,6 +1063,17 @@ export function Links() {
       ) : null}
 
       <QrDialog link={qrFor} onClose={() => setQrFor(null)} />
+
+      {typeof active === "number" ? (
+        <BulkTagDialog
+          open={canBulkDelete && bulkTags}
+          domainId={active}
+          links={chosen}
+          known={knownTags}
+          onDone={doneBulkTags}
+          onClose={() => setBulkTags(false)}
+        />
+      ) : null}
 
       <TypedConfirmDialog
         open={bulkDelete}

@@ -130,6 +130,8 @@ const BODIES: Record<string, unknown> = {
   "POST /domains/:domainId/links/:id/channels": { channels: ["seeded"] },
   // The bulk delete of the links list: an ID that is no link, so the other routes keep theirs.
   "POST /domains/:domainId/links/delete": { ids: [999_999_999], confirm: 1 },
+  // The bulk tag change of the links list: an ID that is no link too.
+  "POST /domains/:domainId/links/tags": { ids: [999_999_999], add: ["seeded"] },
   "PATCH /domains/:domainId/links/:id": { title: "Changed", ...RULES },
   // "Check on the next run" names the destination that the page showed (review R2).
   "POST /domains/:domainId/links/:id/check": { destination: "https://example.com/a" },

@@ -50,6 +50,7 @@ import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
 import { BULK_DELETE_BODY_MAX, removeLinks } from "../../links/bulk-delete";
+import { BULK_TAGS_BODY_MAX, changeTags } from "../../links/bulk-tags";
 import { addChannels, budgetReached, createLinks, type ManyResult } from "../../links/create-many";
 import {
   type BaseUrl,
@@ -764,6 +765,21 @@ export function manageRoutes(app: AdminApp): void {
     );
     deliverAfterResponse(c.executionCtx, c.env, domain.id, result.outbox);
     return json({ deleted: result.deleted, missing: result.missing });
+  });
+
+  // "Edit tags" of the bulk bar of the links list: up to 100 links of the
+  // domain, all or nothing, counted in the write budget. Admin only, as bulk delete. It never
+  // ends the hold of a link that an app made: the person did not see its destination.
+  app.post("/domains/:domainId/links/tags", requireDomainRole("editor"), async (c) => {
+    const domain = c.get("domain");
+    const result = await changeTags(
+      c.env.DB,
+      domain,
+      await jsonBody(c.req.raw, BULK_TAGS_BODY_MAX),
+      { config: readConfig(c.env) },
+    );
+    deliverAfterResponse(c.executionCtx, c.env, domain.id, result.outbox);
+    return json({ changed: result.changed, unchanged: result.unchanged, missing: result.missing });
   });
 
   app.get("/domains/:domainId/slug-check", async (c) => {

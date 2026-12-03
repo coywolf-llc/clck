@@ -20,6 +20,12 @@ export const NOTE_MAX = 1000;
 export const TAG_MAX = 40;
 /** The tags of a link. */
 export const TAGS_MAX = 20;
+/**
+ * The tags that one bulk tag change of the admin adds, and that it removes (each list). The
+ * rows of a change grow with the links times the tags: 100 links and 5 + 5 tags are at most
+ * 3,000 `link_tags` rows.
+ */
+export const BULK_TAGS_MAX = 5;
 
 /** A link that breaks a rule. `code` and `field` are the same as in the API errors. */
 export class LinkRuleError extends Error {

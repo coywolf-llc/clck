@@ -306,6 +306,40 @@ export function linksDeletedManyStatement(
 }
 
 /**
+ * The `links.updated` event of a part of a bulk tag change of the admin: the links of `ids`
+ * that are live when the batch runs, with `changed: ["tags"]`. The caller names only links
+ * whose tags change, at most 25 in a part. It runs before the tag statements in their batch.
+ * No row when no link of the part is live.
+ */
+export function linksTaggedStatement(
+  db: D1Database,
+  domainId: number,
+  eventId: number,
+  ids: number[],
+  now: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `${INSERT}
+     SELECT w.domain_id, w.id, ?3, 'links.updated',
+       json_object('ids', json((SELECT json_group_array(id) FROM (
+         SELECT l.id FROM json_each(?2) j CROSS JOIN links l
+         WHERE l.id = j.value AND +l.domain_id = ?1 AND l.deleted_at IS NULL
+         ORDER BY j.key))),
+         'changed', json_array('tags')),
+       'pending', 0, ?4, ?4
+     FROM webhooks w
+     WHERE w.domain_id = ?1 AND w.active = 1 AND ${hasEventSql("w", "'links.updated'")}
+       AND EXISTS (SELECT 1 FROM json_each(?2) j CROSS JOIN links x
+                   WHERE x.id = j.value AND +x.domain_id = ?1 AND x.deleted_at IS NULL)`,
+    domainId,
+    JSON.stringify(ids),
+    eventId,
+    now,
+  );
+}
+
+/**
  * The `webhook.test` event of one webhook that is on ("Send test event"). Its
  * `next_attempt_at` is `TEST_HOLD_AT`, so it is never due: only the claim of the request that
  * made it takes it, and the round of another request cannot send it first.
