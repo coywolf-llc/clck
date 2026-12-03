@@ -149,6 +149,12 @@
     min-block-size: 5rem;
     field-sizing: content;
   }
+  /* The search box and the slug field show their placeholder as a hint: it keeps 4.5:1
+     (Safari's default placeholder color is lighter). */
+  .input::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
+  }
   .input[aria-invalid="true"],
   .select[aria-invalid="true"] {
     border-color: var(--danger);
@@ -827,7 +833,6 @@
     max-inline-size: 0;
   }
   .dest-cell .truncate {
-    min-inline-size: 13rem;
     max-inline-size: 100%;
   }
   .dest-title {
@@ -847,11 +852,13 @@
     min-inline-size: 44rem;
   }
   /* The links list with click columns scrolls inside .table-wrap instead of squeezing. */
+  /* The destination column gets the room that is left (.dest-cell). These widths leave it
+     about 13rem next to the other columns; below them, the table scrolls in its box. */
   .links-table {
-    min-inline-size: 46rem;
+    min-inline-size: 56rem;
   }
   .links-table-all {
-    min-inline-size: 34rem;
+    min-inline-size: 44rem;
   }
 
   /* Sparkline (links list) */

@@ -1432,19 +1432,7 @@ describe("links list: compact layout", () => {
     expect(screen.getByRole("link", { name: "Edit /spring" })).toBeTruthy();
   });
 
-  it("has no template field in quick shorten when the domain has no templates", async () => {
-    mockApi({
-      "GET /me": () => ({ body: ME }),
-      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
-      "GET /domains/1/utm-templates": () => ({ body: { templates: [], channels: [] } }),
-    });
-    render(<App />);
-    const form = await screen.findByRole("form", { name: "Quick shorten" });
-    expect(within(form).getByLabelText("Long URL")).toBeTruthy();
-    expect(within(form).queryByLabelText("UTM template")).toBeNull();
-  });
-
-  it("says calmly that a new install's checks run has not run yet", async () => {
+  it("keeps a checks run that never ran a warning, with the steps behind Details", async () => {
     const usage: UsageNotes = {
       clicks_stopped: false,
       storage_warning: null,
@@ -1459,11 +1447,9 @@ describe("links list: compact layout", () => {
       "GET /domains/1/stats": () => ({ body: { ...domainStats(), usage } }),
     });
     render(<App />);
-    const title = await screen.findByText("The checks run has not run yet.");
+    const title = await screen.findByText("The checks run needs your attention.");
     const note = title.closest(".note") as HTMLElement;
-    expect(note.classList.contains("warn")).toBe(false);
-    expect(screen.queryByText("The checks run needs your attention.")).toBeNull();
-    // What to do if it never runs is behind Details.
+    expect(note.classList.contains("warn")).toBe(true);
     const details = within(note)
       .getByText(/^Details/)
       .closest("details") as HTMLDetailsElement;
@@ -1471,5 +1457,24 @@ describe("links list: compact layout", () => {
     expect(
       within(details).getByText(/check that wrangler\.jsonc has both cron expressions/),
     ).toBeTruthy();
+  });
+
+  it("moves the focus to Filters when Clear filters goes away", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    const toggle = screen.getByRole("button", { name: "Filters" });
+    fireEvent.click(toggle);
+    fireEvent.change(screen.getByRole("combobox", { name: "State" }), {
+      target: { value: "expired" },
+    });
+    const clear = screen.getByRole("button", { name: "Clear filters" });
+    clear.focus();
+    fireEvent.click(clear);
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+    expect(document.activeElement).toBe(toggle);
   });
 });

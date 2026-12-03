@@ -126,12 +126,15 @@ export function Links() {
     (sort !== "newest" ? 1 : 0) +
     (channelsMode !== "fold" ? 1 : 0) +
     (state ? 1 : 0);
+  const filtersButton = useRef<HTMLButtonElement>(null);
   const clearFilters = () => {
     setTag("");
     setSource("");
     setSort("newest");
     setChannelsMode("fold");
     setState("");
+    // "Clear filters" goes away with the changed filters: the focus goes to "Filters".
+    filtersButton.current?.focus();
   };
 
   const pathFor = (cursor?: string) => {
@@ -330,6 +333,7 @@ export function Links() {
           </div>
           {all ? null : (
             <button
+              ref={filtersButton}
               type="button"
               class="button"
               aria-expanded={filtersOpen ? "true" : "false"}
@@ -495,8 +499,8 @@ export function Links() {
                 {all ? null : (
                   <>
                     <th scope="col">Last 14 days</th>
-                    <th scope="col" class="num">
-                      Clicks, all time
+                    <th scope="col" class="num" aria-label="Clicks, all time">
+                      Clicks
                     </th>
                   </>
                 )}
@@ -771,28 +775,25 @@ function QuickShorten(props: { domain: DomainInfo; onMade: (link: LinkItem) => v
             </p>
           ) : null}
         </div>
-        {/* No templates on the domain: no field to choose one. */}
-        {templates.length > 0 || templateId ? (
-          <div class="quick-template">
-            <Field id="quick-template" label="UTM template" error={errors["quick-template"]}>
-              {(aria) => (
-                <select
-                  {...aria}
-                  class="select"
-                  value={templateId}
-                  onChange={(e) => setTemplateId((e.currentTarget as HTMLSelectElement).value)}
-                >
-                  <option value="">None</option>
-                  {templates.map((t) => (
-                    <option key={t.id} value={String(t.id)}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </Field>
-          </div>
-        ) : null}
+        <div class="quick-template">
+          <Field id="quick-template" label="UTM template" error={errors["quick-template"]}>
+            {(aria) => (
+              <select
+                {...aria}
+                class="select"
+                value={templateId}
+                onChange={(e) => setTemplateId((e.currentTarget as HTMLSelectElement).value)}
+              >
+                <option value="">None</option>
+                {templates.map((t) => (
+                  <option key={t.id} value={String(t.id)}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+        </div>
         <button type="submit" class="button primary" aria-disabled={busy ? "true" : undefined}>
           Shorten and copy
         </button>
@@ -1208,8 +1209,6 @@ function OwnerNotes(props: { usage: UsageNotes; today: string; series: SeriesDay
   const checks = checksProblems(usage);
   const storage = usage.storage_warning;
   if (!usage.clicks_stopped && !storage && job.length === 0 && checks.length === 0) return null;
-  // A new install whose checks run has not run yet: news, not a problem, until it is late.
-  const checksNew = checks.length === 1 && (usage.checks_warnings ?? []).join() === "never_ran";
   return (
     <div class="stack-sm">
       {usage.clicks_stopped ? (
@@ -1260,10 +1259,8 @@ function OwnerNotes(props: { usage: UsageNotes; today: string; series: SeriesDay
       ) : null}
       {checks.length > 0 ? (
         <Notice
-          tone={checksNew ? "info" : "warn"}
-          title={
-            checksNew ? "The checks run has not run yet." : "The checks run needs your attention."
-          }
+          tone="warn"
+          title="The checks run needs your attention."
           lead={`It checks link health and Safe Browsing each day at ${CHECKS_RUN_TIME}.`}
           about="the checks run"
         >
