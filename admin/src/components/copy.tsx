@@ -1,13 +1,24 @@
 import { useState } from "preact/hooks";
 
-/** Copies text to the clipboard and says so in the button. */
-export function CopyButton(props: { text: string; label?: string; small?: boolean }) {
+/**
+ * Copies text to the clipboard and says so in the button. `ghost` is the quiet style of a
+ * table row. `suffix` is read by a screen reader after the label, so that the buttons of a
+ * list have different names ("Copy /spring").
+ */
+export function CopyButton(props: {
+  text: string;
+  label?: string;
+  small?: boolean;
+  ghost?: boolean;
+  suffix?: string;
+}) {
   const [copied, setCopied] = useState(false);
   const label = props.label ?? "Copy";
+  const cls = `button${props.small ? " small" : ""}${props.ghost ? " ghost" : ""}`;
   return (
     <button
       type="button"
-      class={props.small ? "button small" : "button"}
+      class={cls}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(props.text);
@@ -19,6 +30,7 @@ export function CopyButton(props: { text: string; label?: string; small?: boolea
       }}
     >
       <span aria-live="polite">{copied ? "Copied" : label}</span>
+      {props.suffix ? <span class="visually-hidden"> {props.suffix}</span> : null}
     </button>
   );
 }

@@ -36,21 +36,30 @@
     --font-heading: "Space Grotesk Variable", "Space Grotesk", system-ui, sans-serif;
     --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
-    --radius-control: 10px;
-    --radius-card: 14px;
-    --control-height: 2.75rem;
+    --radius-control: 8px;
+    --radius-card: 12px;
+    /* Compact controls for a mouse or a trackpad. A touch screen gets larger targets (below). */
+    --control-height: 2.25rem;
+    --control-height-sm: 1.875rem;
     --space-1: 0.25rem;
     --space-2: 0.5rem;
     --space-3: 0.75rem;
     --space-4: 1rem;
-    --space-5: 1.5rem;
-    --space-6: 2rem;
+    --space-5: 1.25rem;
+    --space-6: 1.75rem;
 
     --step--1: 0.8125rem;
     --step-0: 0.9375rem;
-    --step-1: clamp(1.25rem, 1.1rem + 0.5vw, 1.5rem);
-    --step-2: clamp(1.5rem, 1.3rem + 0.8vw, 1.75rem);
+    --step-1: 1.0625rem;
+    --step-2: clamp(1.25rem, 1.15rem + 0.4vw, 1.4375rem);
 
     accent-color: var(--accent);
+  }
+  /* WCAG 2.5.8 asks for 24 px; a finger needs more. */
+  @media (pointer: coarse) {
+    :root {
+      --control-height: 2.75rem;
+      --control-height-sm: 2.5rem;
+    }
   }
 }
