@@ -1,5 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { toCsv } from "../../../shared/csv";
 import { dayOf, formatDay, parseDay } from "../../../shared/day";
 import { checkDestination } from "../../../shared/link-rules";
 import { SLUG_PROBLEM_TEXT, slugProblem } from "../../../shared/slug";
@@ -14,9 +15,9 @@ import {
   rememberList,
 } from "../api/client";
 import { Sparkline, type Stat, StatCards, sparklineLabel } from "../components/charts";
-import { CopyButton, copyWhenReady } from "../components/copy";
+import { CopyButton, copyWhenReady, downloadText } from "../components/copy";
 import { GoogleAdvisory } from "../components/destination-check";
-import { ConfirmDialog } from "../components/dialog";
+import { ConfirmDialog, TypedConfirmDialog } from "../components/dialog";
 import { codeInputProps, ErrorSummary, Field, type Problem } from "../components/forms";
 import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
@@ -34,6 +35,7 @@ import {
   ruleNotes,
   SOURCE_LABELS,
 } from "../links";
+import { LIST_HASH_DEFAULTS, listHash, readListHash } from "../list-hash";
 import {
   type CheckCode,
   type CheckStepName,
@@ -53,6 +55,9 @@ import { type DomainInfo, useApp } from "../state";
 import { loadTemplates, type TemplateItem } from "../templates";
 
 const SEARCH_MIN = 2;
+
+/** The most links of one bulk delete, channel links counted (the server's limit too). */
+const BULK_DELETE_MAX = 100;
 
 /** How long the list waits after a key in the search box or the tag field. */
 const TYPING_DELAY_MS = 150;
@@ -162,13 +167,18 @@ function brokenText(n: number): string {
  */
 export function Links() {
   const { me, active, domain, canEditLinks, toast, handoff, setHandoff } = useApp();
-  const [q, setQ] = useState("");
-  const [tag, setTag] = useState("");
-  const [source, setSource] = useState("");
-  const [sort, setSort] = useState<Sort>("newest");
-  const [channelsMode, setChannelsMode] = useState<ChannelsMode>("fold");
-  const [state, setState] = useState<StateFilter>("");
-  const [dest, setDest] = useState<DestinationFilter>("");
+  // The search and the filters start from the fragment of the address (list-hash.ts), so Back
+  // from a link and a reload show the same list.
+  const [initial] = useState(() =>
+    readListHash(globalThis.location?.hash ?? "", Object.keys(SOURCE_LABELS)),
+  );
+  const [q, setQ] = useState(initial.q);
+  const [tag, setTag] = useState(initial.tag);
+  const [source, setSource] = useState(initial.source);
+  const [sort, setSort] = useState<Sort>(initial.sort);
+  const [channelsMode, setChannelsMode] = useState<ChannelsMode>(initial.channels);
+  const [state, setState] = useState<StateFilter>(initial.state);
+  const [dest, setDest] = useState<DestinationFilter>(initial.dest);
   const [counts, setCounts] = useState<FilterCounts>({ broken: 0, flagged: 0, flaggedValid: 0 });
   // Goes up when a link is made here, so the list reads again.
   const [version, setVersion] = useState(0);
@@ -186,7 +196,20 @@ export function Links() {
   const [qrFor, setQrFor] = useState<QrTarget | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   // The filters and the sort are behind "Filters", so the list starts with the search box.
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(
+    initial.tag !== LIST_HASH_DEFAULTS.tag ||
+      initial.source !== LIST_HASH_DEFAULTS.source ||
+      initial.sort !== LIST_HASH_DEFAULTS.sort ||
+      initial.channels !== LIST_HASH_DEFAULTS.channels ||
+      initial.state !== LIST_HASH_DEFAULTS.state,
+  );
+  // The rows chosen with their check boxes (bulk select), by link ID. Always rows on screen.
+  const [selected, setSelected] = useState<Set<number>>(() => new Set());
+  // The link of the last check box clicked, for Shift-click ranges (an ID, so a new read of the
+  // same rows keeps it).
+  const anchor = useRef<number | null>(null);
+  const headerCheck = useRef<HTMLInputElement>(null);
+  const [bulkDelete, setBulkDelete] = useState(false);
   const all = active === "all";
   const query = q.trim().length >= SEARCH_MIN ? q.trim() : "";
   // How many of the filters (and the sort) are not at their default.
@@ -288,6 +311,29 @@ export function Links() {
     };
   }, [active, query, tag, source, sort, channelsMode, state, dest, version]);
 
+  // The search and the filters in the fragment of the address. `replaceState`: a filter is
+  // not a page of the history, and the router does not see it.
+  useEffect(() => {
+    const hash = listHash({ q, tag, source, sort, channels: channelsMode, state, dest });
+    const loc = globalThis.location;
+    if (!loc || hash === loc.hash || (hash === "" && loc.hash === "")) return;
+    history.replaceState(history.state, "", `${loc.pathname}${loc.search}${hash}`);
+  }, [q, tag, source, sort, channelsMode, state, dest]);
+
+  // The selection keeps only rows on screen: a search or a filter drops the rows it hides.
+  useEffect(() => {
+    setSelected((prev) => {
+      if (prev.size === 0) return prev;
+      const shown = new Set(items.map((l) => l.id));
+      const kept = new Set([...prev].filter((id) => shown.has(id)));
+      return kept.size === prev.size ? prev : kept;
+    });
+  }, [items]);
+  // Another domain: nothing stays chosen.
+  useEffect(() => {
+    setSelected(new Set());
+  }, [active]);
+
   // "Search links for …" in the command palette: the search comes in memory, and the focus
   // goes to the search box.
   useEffect(() => {
@@ -344,6 +390,116 @@ export function Links() {
         channelLinks > 0
           ? `Deleted /${link.slug} and its ${channelLinksText(channelLinks)}. Their slugs stay taken.`
           : `Deleted /${link.slug}. Its slug stays taken.`,
+      );
+    } catch (error) {
+      toast(errorMessage(error));
+    }
+  };
+
+  // Bulk select (Main.dc.html): the chosen rows, in the order of the list.
+  const chosen = items.filter((l) => selected.has(l.id));
+  const allShown = items.length > 0 && chosen.length === items.length;
+  const someShown = chosen.length > 0 && !allShown;
+  useEffect(() => {
+    if (headerCheck.current) headerCheck.current.indeterminate = someShown;
+  });
+  // What "Delete" deletes: a channel link whose main link is chosen too goes with its main
+  // link, and a main link takes its channel links (as the server counts them).
+  const chosenGroups = new Set(
+    chosen.filter((l) => !l.channel && l.group_id !== null).map((l) => l.group_id),
+  );
+  const deleteRoots = chosen.filter((l) => !l.channel || !chosenGroups.has(l.group_id));
+  const deleteChannels = deleteRoots.reduce(
+    (n, l) => n + (l.channel ? 0 : (l.channel_links ?? 0)),
+    0,
+  );
+  const deleteTotal = deleteRoots.length + deleteChannels;
+  const canBulkDelete = canEditLinks && !all;
+
+  const toggleRow = (index: number, checked: boolean, range: boolean) => {
+    const at = anchor.current === null ? -1 : items.findIndex((l) => l.id === anchor.current);
+    const from = range && at >= 0 ? Math.min(at, index) : index;
+    const to = range && at >= 0 ? Math.max(at, index) : index;
+    setSelected((prev) => {
+      const out = new Set(prev);
+      for (const link of items.slice(from, to + 1)) {
+        if (checked) out.add(link.id);
+        else out.delete(link.id);
+      }
+      return out;
+    });
+    anchor.current = items[index]?.id ?? null;
+  };
+  const clearSelection = () => {
+    setSelected(new Set());
+    anchor.current = null;
+  };
+
+  // Escape clears the selection while the focus is in the table or the bulk bar.
+  const hasSelection = selected.size > 0;
+  useEffect(() => {
+    if (!hasSelection) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const at = document.activeElement;
+      if (at?.closest("#links-list, #bulk-bar")) {
+        setSelected(new Set());
+        anchor.current = null;
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [hasSelection]);
+
+  const copyChosen = async () => {
+    const n = chosen.length;
+    try {
+      await navigator.clipboard.writeText(chosen.map((l) => l.short_url).join("\n"));
+      toast(`Copied ${formatNumber(n)} short ${n === 1 ? "link" : "links"}.`);
+    } catch {
+      toast("Copying did not work.");
+    }
+  };
+
+  const exportChosen = () => {
+    const header = ["short_url", "slug", "destination", "title", "tags"];
+    header.push(all ? "domain" : "clicks_all_time", "created_at");
+    const rows = chosen.map((l) => [
+      l.short_url,
+      l.slug,
+      l.destination,
+      l.title,
+      l.tags.join(" "),
+      all ? (l.domain ?? "") : (l.stats?.all_time ?? null),
+      l.created_at,
+    ]);
+    const day = new Date().toISOString().slice(0, 10);
+    const host = all ? "all-domains" : (domain?.hostname ?? "links");
+    downloadText(`clck-links-${host}-${day}.csv`, toCsv(header, rows), "text/csv;charset=utf-8");
+    toast(`Exported ${formatNumber(chosen.length)} ${chosen.length === 1 ? "link" : "links"}.`);
+  };
+
+  const confirmBulkDelete = async () => {
+    setBulkDelete(false);
+    if (!canBulkDelete || deleteRoots.length === 0) return;
+    try {
+      const res = await apiFetch<{ deleted: { id: number }[]; missing: number[] }>(
+        `/domains/${active}/links/delete`,
+        { body: { ids: deleteRoots.map((l) => l.id) } },
+      );
+      const gone = new Set(res.deleted.map((l) => l.id));
+      for (const id of res.missing) gone.add(id);
+      setItems((list) => list.filter((l) => !gone.has(l.id)));
+      clearSelection();
+      // The list and the counts of the filter buttons read again.
+      setVersion((v) => v + 1);
+      focusSoon("links-list", "page-title");
+      const d = res.deleted.length;
+      const m = res.missing.length;
+      toast(
+        `Deleted ${formatNumber(d)} ${d === 1 ? "link" : "links"}. Their slugs stay taken.${
+          m > 0 ? ` ${formatNumber(m)} ${m === 1 ? "was" : "were"} already deleted.` : ""
+        }`,
       );
     } catch (error) {
       toast(errorMessage(error));
@@ -595,12 +751,79 @@ export function Links() {
         </div>
       ) : null}
 
+      {/* Always on the page, so a screen reader hears the count of chosen links. */}
+      <p class="visually-hidden" role="status">
+        {chosen.length > 0
+          ? `${formatNumber(chosen.length)} ${chosen.length === 1 ? "link" : "links"} selected`
+          : null}
+      </p>
+
+      {chosen.length > 0 ? (
+        <fieldset class="bulk-bar" id="bulk-bar">
+          <legend class="visually-hidden">Selected links</legend>
+          <span class="bulk-count">{formatNumber(chosen.length)} selected</span>
+          <button type="button" class="button small" onClick={copyChosen}>
+            Copy short links
+          </button>
+          <button type="button" class="button small" onClick={exportChosen}>
+            Export CSV
+          </button>
+          {canBulkDelete ? (
+            <button
+              type="button"
+              class="button small danger"
+              aria-disabled={deleteTotal > BULK_DELETE_MAX ? "true" : undefined}
+              aria-describedby={deleteTotal > BULK_DELETE_MAX ? "bulk-delete-hint" : undefined}
+              onClick={() => {
+                if (deleteTotal <= BULK_DELETE_MAX) setBulkDelete(true);
+              }}
+            >
+              Delete
+            </button>
+          ) : null}
+          <button
+            type="button"
+            class="button small ghost"
+            onClick={() => {
+              clearSelection();
+              // The bar goes away with its buttons: the focus goes to the list.
+              focusSoon("links-list");
+            }}
+          >
+            Clear selection
+          </button>
+          {canBulkDelete && deleteTotal > BULK_DELETE_MAX ? (
+            <span id="bulk-delete-hint" class="small muted">
+              Delete works on at most {BULK_DELETE_MAX} links at a time, channel links counted.
+              These are {formatNumber(deleteTotal)}.
+            </span>
+          ) : null}
+        </fieldset>
+      ) : null}
+
       {items.length > 0 ? (
         <TableWrap label="Links" id="links-list" busy={loading}>
           <table class={all ? "links-table-all" : "links-table"}>
             <caption class="visually-hidden">Links</caption>
             <thead>
               <tr>
+                <th scope="col" class="check-cell">
+                  <input
+                    ref={headerCheck}
+                    type="checkbox"
+                    class="row-check"
+                    aria-label={`Select all ${formatNumber(items.length)} links shown`}
+                    checked={allShown}
+                    onChange={(e) => {
+                      anchor.current = null;
+                      setSelected(
+                        (e.currentTarget as HTMLInputElement).checked
+                          ? new Set(items.map((l) => l.id))
+                          : new Set(),
+                      );
+                    }}
+                  />
+                </th>
                 <th scope="col">Short link</th>
                 <th scope="col">Destination</th>
                 <th scope="col">Tags</th>
@@ -616,8 +839,26 @@ export function Links() {
               </tr>
             </thead>
             <tbody>
-              {items.map((link) => (
-                <tr key={`${link.domain ?? ""}${link.id}`}>
+              {items.map((link, index) => (
+                <tr
+                  key={`${link.domain ?? ""}${link.id}`}
+                  class={selected.has(link.id) ? "is-selected" : undefined}
+                >
+                  <td class="check-cell">
+                    <input
+                      type="checkbox"
+                      class="row-check"
+                      aria-label={`Select /${link.slug}`}
+                      checked={selected.has(link.id)}
+                      onClick={(e) =>
+                        toggleRow(
+                          index,
+                          (e.currentTarget as HTMLInputElement).checked,
+                          (e as MouseEvent).shiftKey,
+                        )
+                      }
+                    />
+                  </td>
                   <td>
                     <div class="stack-xs">
                       <div class="slug-line">
@@ -674,11 +915,29 @@ export function Links() {
                   <td>
                     {link.tags.length > 0 ? (
                       <ul class="tags">
-                        {link.tags.map((t) => (
-                          <li key={t} class="badge">
-                            {t}
-                          </li>
-                        ))}
+                        {link.tags.map((t) =>
+                          all ? (
+                            <li key={t} class="badge">
+                              {t}
+                            </li>
+                          ) : (
+                            <li key={t}>
+                              {/* A tag shows the links with it (the Tag filter). */}
+                              <button
+                                type="button"
+                                class="badge tag-filter"
+                                aria-pressed={tag.trim().toLowerCase() === t ? "true" : "false"}
+                                onClick={() => {
+                                  setTag(t);
+                                  setFiltersOpen(true);
+                                }}
+                              >
+                                <span class="visually-hidden">Show links tagged </span>
+                                {t}
+                              </button>
+                            </li>
+                          ),
+                        )}
                       </ul>
                     ) : null}
                   </td>
@@ -720,6 +979,24 @@ export function Links() {
       ) : null}
 
       <QrDialog link={qrFor} onClose={() => setQrFor(null)} />
+
+      <TypedConfirmDialog
+        open={bulkDelete}
+        title={`Delete ${formatNumber(deleteTotal)} ${deleteTotal === 1 ? "link" : "links"}?`}
+        expected={String(deleteTotal)}
+        confirmLabel={`Delete ${formatNumber(deleteTotal)} ${deleteTotal === 1 ? "link" : "links"}`}
+        onConfirm={confirmBulkDelete}
+        onClose={() => setBulkDelete(false)}
+      >
+        <p>The short links stop working. Their slugs stay taken and cannot be used again.</p>
+        {deleteChannels > 0 ? (
+          <p>
+            <strong>
+              This includes {channelLinksText(deleteChannels)} of the selected main links.
+            </strong>
+          </p>
+        ) : null}
+      </TypedConfirmDialog>
 
       <ConfirmDialog
         open={toDelete !== null}

@@ -716,6 +716,81 @@ export async function softDeleteLink(
   return { links: [...self, ...others], outbox: outbox?.meta.changes ?? 0 };
 }
 
+/** A link that a bulk delete may delete: its main link's live channel links are counted. */
+export interface BulkDeleteRow {
+  id: number;
+  slug: string;
+  channel: string | null;
+  group_id: number | null;
+  /** For a main link with a group: its channel links that are not deleted. Else 0. */
+  channel_links: number;
+}
+
+/**
+ * The bulk delete of the admin, read (one statement): the links among `ids` that exist on the
+ * domain and are not deleted, with the number of live channel links of each main link. The
+ * IDs go in as one JSON list (D1 allows 100 bound parameters). Each ID is a search of the
+ * primary key: `+domain_id` keeps SQLite off the domain index, and the domain is still checked.
+ */
+export function bulkDeleteRows(
+  db: D1Database,
+  domainId: number,
+  ids: number[],
+): Promise<BulkDeleteRow[]> {
+  return all<BulkDeleteRow>(
+    db,
+    `SELECT l.id, l.slug, l.channel, l.group_id,
+       CASE WHEN l.channel IS NULL AND l.group_id IS NOT NULL
+         THEN (SELECT COUNT(*) FROM links x
+               WHERE x.domain_id = ?1 AND x.group_id = l.group_id AND x.channel IS NOT NULL
+                 AND x.deleted_at IS NULL)
+         ELSE 0 END AS channel_links
+     FROM json_each(?2) j CROSS JOIN links l
+     WHERE l.id = j.value AND +l.domain_id = ?1 AND l.deleted_at IS NULL`,
+    domainId,
+    JSON.stringify(ids),
+  );
+}
+
+/**
+ * The bulk delete of the admin, write: the statements of `softDeleteLink()` for many links,
+ * for the caller's batch. First the live channel links of each live main link among `ids`
+ * (as one delete deletes them), then the links of `ids`. A channel link that is in `ids` and
+ * whose main link is too is deleted by the first statement only. Both return `id`, `slug`,
+ * and `channel` of each link that they delete.
+ */
+export function softDeleteLinksStatements(
+  db: D1Database,
+  domainId: number,
+  ids: number[],
+  now: number,
+): D1PreparedStatement[] {
+  const list = JSON.stringify(ids);
+  return [
+    stmt(
+      db,
+      `UPDATE links SET deleted_at = ?3, updated_at = ?3
+       WHERE domain_id = ?1 AND deleted_at IS NULL AND channel IS NOT NULL
+         AND group_id IN (SELECT g.group_id FROM json_each(?2) j CROSS JOIN links g
+                          WHERE g.id = j.value AND +g.domain_id = ?1 AND g.channel IS NULL
+                            AND g.group_id IS NOT NULL AND g.deleted_at IS NULL)
+       RETURNING id, slug, channel`,
+      domainId,
+      list,
+      now,
+    ),
+    stmt(
+      db,
+      `UPDATE links SET deleted_at = ?3, updated_at = ?3
+       WHERE domain_id = ?1 AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?2))
+       RETURNING id, slug, channel`,
+      domainId,
+      list,
+      now,
+    ),
+  ];
+}
+
 /**
  * The counter of a limited link (Phase 4, Q100, Q101): adds 1 to `counted_clicks`. It runs in
  * the batch of the click write (src/clicks/record.ts), in `ctx.waitUntil()`, never before the

@@ -265,6 +265,47 @@ export function linksDeletedStatement(
 }
 
 /**
+ * The `links.deleted` event of a part of a bulk delete of the admin: as
+ * `linksDeletedStatement()`, for the links of `rootIds` that are not deleted, and the live
+ * channel links of each main link among them. One event names them all, the main links first.
+ * The caller makes the parts so that a main link and its channel links are in one event. It
+ * runs before the deletes in their batch, so it reads the links before the delete. No row when
+ * no link of the part is live.
+ */
+export function linksDeletedManyStatement(
+  db: D1Database,
+  domainId: number,
+  eventId: number,
+  rootIds: number[],
+  now: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `${INSERT}
+     SELECT w.domain_id, w.id, ?3, 'links.deleted',
+       json_object('ids', json((SELECT json_group_array(id) FROM (
+         SELECT l.id FROM links l
+         WHERE +l.domain_id = ?1 AND l.deleted_at IS NULL
+           AND l.id IN (SELECT value FROM json_each(?2) UNION
+                        SELECT x.id FROM json_each(?2) j CROSS JOIN links g CROSS JOIN links x
+                        WHERE g.id = j.value AND +g.domain_id = ?1 AND g.channel IS NULL
+                          AND g.group_id IS NOT NULL AND g.deleted_at IS NULL
+                          AND x.domain_id = ?1 AND x.group_id = g.group_id
+                          AND x.channel IS NOT NULL)
+         ORDER BY l.channel IS NOT NULL, l.channel, l.id)))),
+       'pending', 0, ?4, ?4
+     FROM webhooks w
+     WHERE w.domain_id = ?1 AND w.active = 1 AND ${hasEventSql("w", "'links.deleted'")}
+       AND EXISTS (SELECT 1 FROM json_each(?2) j CROSS JOIN links x
+                   WHERE x.id = j.value AND +x.domain_id = ?1 AND x.deleted_at IS NULL)`,
+    domainId,
+    JSON.stringify(rootIds),
+    eventId,
+    now,
+  );
+}
+
+/**
  * The `webhook.test` event of one webhook that is on ("Send test event"). Its
  * `next_attempt_at` is `TEST_HOLD_AT`, so it is never due: only the claim of the request that
  * made it takes it, and the round of another request cannot send it first.

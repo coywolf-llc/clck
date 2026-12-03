@@ -49,6 +49,7 @@ import { queueCheck } from "../../health/service";
 import { domainBaseUrl } from "../../http/context";
 import { json, jsonError } from "../../http/errors";
 import { isLocalMode, primaryHostname } from "../../http/host";
+import { BULK_DELETE_BODY_MAX, removeLinks } from "../../links/bulk-delete";
 import { addChannels, budgetReached, createLinks, type ManyResult } from "../../links/create-many";
 import {
   type BaseUrl,
@@ -747,6 +748,22 @@ export function manageRoutes(app: AdminApp): void {
     const removed = await removeLink(c.env.DB, domain.id, Number(c.req.param("id")));
     deliverAfterResponse(c.executionCtx, c.env, domain.id, removed.outbox);
     return new Response(null, { status: 204 });
+  });
+
+  // "Delete" of the bulk bar of the links list: up to 100 links of the domain, channel links
+  // counted, all or nothing, counted in the write budget. Admin only: no REST route and no
+  // MCP tool deletes links in bulk.
+  app.post("/domains/:domainId/links/delete", requireDomainRole("editor"), async (c) => {
+    const domain = c.get("domain");
+    const result = await removeLinks(
+      c.env.DB,
+      domain,
+      await jsonBody(c.req.raw, BULK_DELETE_BODY_MAX),
+      { userId: c.get("session").user_id, ua: c.get("ua") },
+      { config: readConfig(c.env) },
+    );
+    deliverAfterResponse(c.executionCtx, c.env, domain.id, result.outbox);
+    return json({ deleted: result.deleted, missing: result.missing });
   });
 
   app.get("/domains/:domainId/slug-check", async (c) => {
