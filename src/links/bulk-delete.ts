@@ -37,9 +37,22 @@ export interface BulkDeleteResult extends WithOutbox {
   missing: number[];
 }
 
-/** The IDs of a bulk delete: 1 to 100 positive whole numbers, without repeats. */
-function parseIds(body: Record<string, unknown>): number[] {
-  onlyKnownFields(body, ["ids"]);
+/**
+ * The IDs of a bulk delete: 1 to 100 positive whole numbers, without repeats. And `confirm`:
+ * the number of links that the person typed (the server checks it, as every typed
+ * confirmation of a destructive change).
+ */
+function parseBody(body: Record<string, unknown>): { ids: number[]; confirm: number } {
+  onlyKnownFields(body, ["ids", "confirm"]);
+  const confirm = body.confirm;
+  if (typeof confirm !== "number" || !Number.isSafeInteger(confirm) || confirm < 1) {
+    throw new ServiceError(
+      400,
+      "invalid_confirm",
+      "Type the number of links to delete.",
+      "confirm",
+    );
+  }
   const ids = body.ids;
   if (!Array.isArray(ids) || ids.length === 0) {
     throw new ServiceError(400, "invalid_ids", "Choose at least one link.", "ids");
@@ -59,7 +72,7 @@ function parseIds(body: Record<string, unknown>): number[] {
     }
     out.add(id);
   }
-  return [...out];
+  return { ids: [...out], confirm };
 }
 
 /**
@@ -117,7 +130,7 @@ export async function removeLinks(
   actor: { userId: number; ua: string | null },
   options: { config: { d1WriteBudget: number }; now?: () => number },
 ): Promise<BulkDeleteResult> {
-  const ids = parseIds(body);
+  const { ids, confirm } = parseBody(body);
   const now = (options.now ?? Date.now)();
   const rows = await bulkDeleteRows(db, domain.id, ids);
   const live = new Set(rows.map((r) => r.id));
@@ -131,6 +144,16 @@ export async function removeLinks(
       "too_many_links",
       `A delete works on at most ${BULK_LINKS_MAX} links at a time, channel links counted. These are ${total}.`,
       "ids",
+    );
+  }
+  // The number that the person typed is the number that this delete deletes. A list on screen
+  // can be old: a channel link added since, or a link deleted in another tab.
+  if (confirm !== total) {
+    throw new ServiceError(
+      409,
+      "confirm_mismatch",
+      `The selection now deletes ${total} ${total === 1 ? "link" : "links"}, channel links counted, not ${confirm}. Check the list, then try again.`,
+      "confirm",
     );
   }
   const parts = eventParts(roots);

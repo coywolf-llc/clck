@@ -12,6 +12,9 @@ import { api, memberSession, type Owner, setupOwner } from "./helpers/request";
 /** "Delete" of the bulk bar of the admin's links list (POST /domains/:id/links/delete). */
 
 const noBudget: ManyOptions = { config: { d1WriteBudget: 0 } };
+
+/** The body of a bulk delete, with the number the person typed. */
+const ask = (ids: number[], confirm: number) => ({ ids, confirm });
 const actor = { userId: 1, ua: "Chrome on macOS" };
 let owner: Owner;
 let a: DomainRow;
@@ -73,7 +76,7 @@ describe("bulk delete: the route", () => {
     ];
     const res = await api(`/domains/${a.id}/links/delete`, {
       cookie: owner.cookie,
-      body: { ids },
+      body: { ids, confirm: 3 },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -97,10 +100,11 @@ describe("bulk delete: the route", () => {
     const outsider = await memberSession("other@example.com", { [b.id]: "editor" });
     const editor = await memberSession("editor@example.com", { [a.id]: "editor" });
     const path = `/domains/${a.id}/links/delete`;
-    expect((await api(path, { cookie: viewer.cookie, body: { ids: [id] } })).status).toBe(403);
-    expect((await api(path, { cookie: outsider.cookie, body: { ids: [id] } })).status).toBe(404);
+    const body = { ids: [id], confirm: 1 };
+    expect((await api(path, { cookie: viewer.cookie, body })).status).toBe(403);
+    expect((await api(path, { cookie: outsider.cookie, body })).status).toBe(404);
     expect(await deletedAt(id)).toBeNull();
-    expect((await api(path, { cookie: editor.cookie, body: { ids: [id] } })).status).toBe(200);
+    expect((await api(path, { cookie: editor.cookie, body })).status).toBe(200);
     expect(await deletedAt(id)).not.toBeNull();
   });
 
@@ -110,15 +114,28 @@ describe("bulk delete: the route", () => {
     const status = async (body: unknown, origin?: string | null) =>
       (await api(path, { cookie: owner.cookie, body, origin })).status;
     expect(await status({ ids: [id] }, "https://evil.example")).toBe(403);
-    for (const bad of [{}, { ids: [] }, { ids: ["1"] }, { ids: [0] }, { ids: [1.5] }, { ids: 7 }]) {
+    for (const bad of [
+      {},
+      { ids: [], confirm: 1 },
+      { ids: ["1"], confirm: 1 },
+      { ids: [0], confirm: 1 },
+      { ids: [1.5], confirm: 1 },
+      { ids: 7, confirm: 1 },
+      { ids: [id] },
+      { ids: [id], confirm: 0 },
+      { ids: [id], confirm: "1" },
+    ]) {
       expect(await status(bad)).toBe(400);
     }
-    const extra = await api(path, { cookie: owner.cookie, body: { ids: [id], all: true } });
+    const extra = await api(path, {
+      cookie: owner.cookie,
+      body: { ids: [id], confirm: 1, all: true },
+    });
     expect(extra.status).toBe(400);
     expect(((await extra.json()) as { error: { code: string } }).error.code).toBe("unknown_field");
     const many = await api(path, {
       cookie: owner.cookie,
-      body: { ids: Array.from({ length: 101 }, (_, i) => i + 1) },
+      body: { ids: Array.from({ length: 101 }, (_, i) => i + 1), confirm: 101 },
     });
     expect(((await many.json()) as { error: { code: string } }).error.code).toBe("too_many_links");
     expect(await deletedAt(id)).toBeNull();
@@ -133,7 +150,7 @@ describe("bulk delete: the service", () => {
     const result = await removeLinks(
       env.DB,
       a,
-      { ids: [mine, gone, theirs, 999_999] },
+      ask([mine, gone, theirs, 999_999], 1),
       actor,
       noBudget,
     );
@@ -144,7 +161,7 @@ describe("bulk delete: the service", () => {
     expect(await deletedAt(theirs)).toBeNull();
     expect(await deletedAt(gone)).toBe(1);
     // Nothing live: no write at all, not even the audit row.
-    const none = await removeLinks(env.DB, a, { ids: [theirs] }, actor, noBudget);
+    const none = await removeLinks(env.DB, a, ask([theirs], 1), actor, noBudget);
     expect(none.deleted).toEqual([]);
     const audits = await env.DB.prepare(
       "SELECT COUNT(*) AS n FROM auth_events WHERE type = 'links_bulk_deleted'",
@@ -171,7 +188,7 @@ describe("bulk delete: the service", () => {
     const [main, bs] = made.links.map((l) => l.link) as unknown as [{ id: number }, { id: number }];
     const plain = await seedLink(a.id, "plain", "https://example.com/p");
     // The channel link is named too: it goes with its main link, one time.
-    const result = await removeLinks(env.DB, a, { ids: [bs.id, main.id, plain] }, actor, noBudget);
+    const result = await removeLinks(env.DB, a, ask([bs.id, main.id, plain], 4), actor, noBudget);
     expect(result.deleted.map((l) => l.slug).sort()).toEqual(
       ["plain", "spring", "spring-bs", "spring-nl"].sort(),
     );
@@ -193,7 +210,7 @@ describe("bulk delete: the service", () => {
     const ids = [(made.links[0] as (typeof made.links)[number]).link.id];
     for (let i = 0; i < 98; i++)
       ids.push(await seedLink(a.id, `p${i}`, `https://example.com/${i}`));
-    const error = await failure(removeLinks(env.DB, a, { ids }, actor, noBudget));
+    const error = await failure(removeLinks(env.DB, a, ask(ids, 101), actor, noBudget));
     expect([error.status, error.code]).toEqual([400, "too_many_links"]);
     expect(await deletedAt(ids[1] as number)).toBeNull();
   });
@@ -204,7 +221,7 @@ describe("bulk delete: the service", () => {
     const ids: number[] = [];
     for (let i = 0; i < 30; i++)
       ids.push(await seedLink(a.id, `e${i}`, `https://example.com/${i}`));
-    const result = await removeLinks(env.DB, a, { ids }, actor, noBudget);
+    const result = await removeLinks(env.DB, a, ask(ids, 30), actor, noBudget);
     const events = await outboxIds();
     expect(events.map((e) => e.length)).toEqual([BULK_DELETE_EVENT_LINKS, 5]);
     expect(events.flat().sort((x, y) => x - y)).toEqual([...ids].sort((x, y) => x - y));
@@ -215,7 +232,7 @@ describe("bulk delete: the service", () => {
   it("stops at the write budget and writes nothing", async () => {
     const ids = [await seedLink(a.id, "q1", "https://example.com/1")];
     const error = await failure(
-      removeLinks(env.DB, a, { ids }, actor, { config: { d1WriteBudget: 2 } }),
+      removeLinks(env.DB, a, ask(ids, 1), actor, { config: { d1WriteBudget: 2 } }),
     );
     expect([error.status, error.code]).toEqual([429, "budget_reached"]);
     expect(await deletedAt(ids[0] as number)).toBeNull();
@@ -231,7 +248,7 @@ describe("bulk delete: the service", () => {
     for (let i = 0; i < 40; i++)
       ids.push(await seedLink(a.id, `r${i}`, `https://example.com/${i}`));
     const counting = countingDb();
-    await removeLinks(counting.db, a, { ids }, actor, { config: { d1WriteBudget: 100_000 } });
+    await removeLinks(counting.db, a, ask(ids, 40), actor, { config: { d1WriteBudget: 100_000 } });
     expect(counting.calls()).toBe(2);
     const usage = await env.DB.prepare("SELECT api_rows FROM write_usage").first<{
       api_rows: number;
@@ -243,10 +260,55 @@ describe("bulk delete: the service", () => {
     );
   });
 
+  it("refuses a typed number that is not what the delete deletes, and writes nothing", async () => {
+    await seedChannels(a.id, [{ key: "bluesky", source: "bluesky", suffix: "bs" }]);
+    const made = await createLinks(
+      env.DB,
+      a,
+      { destination: "https://example.com/m", slug: "m", channels: ["bluesky"] },
+      { userId: null, source: "admin" },
+      noBudget,
+    );
+    const main = (made.links[0] as (typeof made.links)[number]).link.id;
+    // The list said 1 link; the main link has a channel link, so the delete deletes 2.
+    const error = await failure(removeLinks(env.DB, a, ask([main], 1), actor, noBudget));
+    expect([error.status, error.code]).toEqual([409, "confirm_mismatch"]);
+    expect(error.message).toContain("now deletes 2 links");
+    expect(await deletedAt(main)).toBeNull();
+    expect((await removeLinks(env.DB, a, ask([main], 2), actor, noBudget)).deleted).toHaveLength(2);
+  });
+
+  it("writes DELETE_ROWS.link row for each deleted link, as D1 counts it", async () => {
+    const ids: number[] = [];
+    for (let i = 0; i < 12; i++)
+      ids.push(await seedLink(a.id, `w${i}`, `https://example.com/${i}`));
+    const batches: D1Result[][] = [];
+    const db = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            const results = await target.batch(statements);
+            batches.push(results);
+            return results;
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await removeLinks(db, a, ask(ids, 12), actor, noBudget);
+    const results = batches[0] as D1Result[];
+    // The last statement is the delete of the chosen links.
+    const deletes = results[results.length - 1] as D1Result;
+    expect(deletes.meta.rows_written).toBe(12 * DELETE_ROWS.link);
+    // The audit row and its index row.
+    expect((results[2] as D1Result).meta.rows_written).toBe(DELETE_ROWS.audit);
+  });
+
   it("keeps the hold of a link that an app made", async () => {
     const id = await seedLink(a.id, "held", "https://example.com/h");
     await env.DB.prepare("UPDATE links SET app_hold = 1 WHERE id = ?").bind(id).run();
-    await removeLinks(env.DB, a, { ids: [id] }, actor, noBudget);
+    await removeLinks(env.DB, a, ask([id], 1), actor, noBudget);
     const row = await env.DB.prepare("SELECT app_hold, deleted_at FROM links WHERE id = ?")
       .bind(id)
       .first<{ app_hold: number; deleted_at: number | null }>();

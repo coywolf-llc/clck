@@ -781,8 +781,10 @@ export function softDeleteLinksStatements(
     ),
     stmt(
       db,
+      // `+domain_id`: SQLite searches the primary key for each ID. Without the `+` it walked
+      // the index of the domain, every link of it, for each bulk delete.
       `UPDATE links SET deleted_at = ?3, updated_at = ?3
-       WHERE domain_id = ?1 AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?2))
+       WHERE id IN (SELECT value FROM json_each(?2)) AND +domain_id = ?1 AND deleted_at IS NULL
        RETURNING id, slug, channel`,
       domainId,
       list,

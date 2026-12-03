@@ -876,11 +876,15 @@
   :where(tr.is-selected) > .check-cell {
     background: var(--accent-soft);
   }
-  /* The bar of the chosen rows, above the table. It stays in view while the page scrolls. */
+  /* The bar of the chosen rows floats at the bottom of the window: in view while the page
+     scrolls, and the table does not move when the first row is chosen. The main column gets
+     room at its end, and a toast goes above the bar (`data-bulk-bar` on the root, Links.tsx). */
   .bulk-bar {
-    position: sticky;
-    inset-block-start: 0;
-    z-index: 2;
+    position: fixed;
+    inset-block-end: var(--space-4);
+    inset-inline: max(var(--space-4), 50% - 22rem);
+    z-index: 5;
+    box-shadow: 0 6px 24px rgb(23 24 28 / 0.18);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -1630,6 +1634,14 @@
   }
   .toast:empty {
     display: none;
+  }
+  /* While the bulk bar of the links list floats at the bottom (Links.tsx), the page ends above
+     it and a toast shows above it. */
+  :where(:root[data-bulk-bar]) .main {
+    padding-block-end: 7rem;
+  }
+  :root[data-bulk-bar] .toast {
+    inset-block-end: 6.5rem;
   }
 
   /* Codes and secrets */

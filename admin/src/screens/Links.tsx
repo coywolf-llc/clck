@@ -1,5 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { useLocation } from "preact-iso";
 import { toCsv } from "../../../shared/csv";
 import { dayOf, formatDay, parseDay } from "../../../shared/day";
 import { checkDestination } from "../../../shared/link-rules";
@@ -312,13 +313,15 @@ export function Links() {
   }, [active, query, tag, source, sort, channelsMode, state, dest, version]);
 
   // The search and the filters in the fragment of the address. `replaceState`: a filter is
-  // not a page of the history, and the router does not see it.
+  // not a page of the history, and the router does not see it. Also after a route change to
+  // this page (the "Links" link of the sidebar drops the fragment), so it stays in step.
+  const { url } = useLocation();
   useEffect(() => {
     const hash = listHash({ q, tag, source, sort, channels: channelsMode, state, dest });
     const loc = globalThis.location;
     if (!loc || hash === loc.hash || (hash === "" && loc.hash === "")) return;
     history.replaceState(history.state, "", `${loc.pathname}${loc.search}${hash}`);
-  }, [q, tag, source, sort, channelsMode, state, dest]);
+  }, [q, tag, source, sort, channelsMode, state, dest, url]);
 
   // The selection keeps only rows on screen: a search or a filter drops the rows it hides.
   useEffect(() => {
@@ -485,7 +488,7 @@ export function Links() {
     try {
       const res = await apiFetch<{ deleted: { id: number }[]; missing: number[] }>(
         `/domains/${active}/links/delete`,
-        { body: { ids: deleteRoots.map((l) => l.id) } },
+        { body: { ids: deleteRoots.map((l) => l.id), confirm: deleteTotal } },
       );
       const gone = new Set(res.deleted.map((l) => l.id));
       for (const id of res.missing) gone.add(id);
@@ -503,8 +506,22 @@ export function Links() {
       );
     } catch (error) {
       toast(errorMessage(error));
+      // The list on screen was old: read it again, with the channel links of each main link.
+      if (error instanceof ApiError && error.code === "confirm_mismatch") setVersion((v) => v + 1);
     }
   };
+
+  // The bulk bar floats at the bottom of the window, so the table does not move when the
+  // first row is chosen. The page and the toasts make room for it (components.css).
+  const bulkOn = chosen.length > 0;
+  useEffect(() => {
+    const root = globalThis.document?.documentElement;
+    if (!root || !bulkOn) return;
+    root.dataset.bulkBar = "";
+    return () => {
+      delete root.dataset.bulkBar;
+    };
+  }, [bulkOn]);
 
   const on = checksOn(me);
   // A filter button shows while its links exist, and while it is pressed.
@@ -928,8 +945,10 @@ export function Links() {
                                 class="badge tag-filter"
                                 aria-pressed={tag.trim().toLowerCase() === t ? "true" : "false"}
                                 onClick={() => {
-                                  setTag(t);
-                                  setFiltersOpen(true);
+                                  // Pressed again: every tag.
+                                  const on = tag.trim().toLowerCase() === t;
+                                  setTag(on ? "" : t);
+                                  if (!on) setFiltersOpen(true);
                                 }}
                               >
                                 <span class="visually-hidden">Show links tagged </span>

@@ -1706,7 +1706,7 @@ describe("links list: bulk select", () => {
     fireEvent.input(typed, { target: { value: "4" } });
     fireEvent.click(screen.getByRole("button", { name: "Delete 4 links" }));
     await waitFor(() =>
-      expect(calls.find((c) => c.method === "POST")?.body).toEqual({ ids: [5, 1] }),
+      expect(calls.find((c) => c.method === "POST")?.body).toEqual({ ids: [5, 1], confirm: 4 }),
     );
     await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
     expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull();
@@ -1785,5 +1785,11 @@ describe("links list: bulk select", () => {
     await waitFor(() =>
       expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&tag=promo"),
     );
+    // Pressed again: the tag filter is off.
+    const pressed = await screen.findByRole("button", { name: "Show links tagged promo" });
+    expect(pressed.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(pressed);
+    await waitFor(() => expect(window.location.hash).toBe(""));
+    expect((screen.getByLabelText("Tag") as HTMLInputElement).value).toBe("");
   });
 });

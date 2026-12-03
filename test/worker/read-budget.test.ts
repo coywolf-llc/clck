@@ -234,6 +234,22 @@ describe("rows read on a domain with many links", () => {
     expect(await sortClicksErrors()).toEqual([]);
   });
 
+  it("a bulk delete of the admin reads a few rows for each link, with webhooks", async () => {
+    const group = await makeGroup("bulk");
+    const plain = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
+      destination: "https://example.com/bulk-plain",
+      slug: "bulk-plain",
+    });
+    // A main link with its 2 channel links, and a link without a group: 4 links.
+    const ids = [(group[0] as Made).id, (plain.links[0] as Made).id];
+    const done = await within<{ deleted: Made[] }>(200, "POST", `${adminLinks()}/delete`, {
+      ids,
+      confirm: 4,
+    });
+    expect(done.deleted).toHaveLength(4);
+    expect(await groupErrors()).toEqual([]);
+  });
+
   it("an app call for one link reads a few rows more than an API token call (Phase 6, Task 8)", async () => {
     const made = await within<{ links: Made[] }>(201, "POST", "/api/v1/links", {
       destination: "https://example.com/app",
