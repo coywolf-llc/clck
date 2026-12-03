@@ -16,6 +16,8 @@ export function run(command, args, { spawn = nodeSpawn, env, input, inherit = fa
     });
     let stdout = "";
     let stderr = "";
+    // True when stdin failed: the child exited (or closed stdin) before it read the input.
+    let inputLost = false;
     child.on("error", reject);
     if (!inherit) {
       child.stdout?.on("data", (d) => {
@@ -24,9 +26,19 @@ export function run(command, args, { spawn = nodeSpawn, env, input, inherit = fa
       child.stderr?.on("data", (d) => {
         stderr += d;
       });
+      // A child that exits early closes the pipe, and the write fails (EPIPE). Without a
+      // handler, that error would end this process with a stack trace instead of the
+      // child's exit code and message, which still come with "close".
+      child.stdin?.on("error", () => {
+        inputLost = true;
+      });
       child.stdin?.end(input ?? "");
     }
-    child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+    child.on("close", (code) => {
+      // Input that did not reach the child (a secret value) is a failure, whatever its code.
+      const lost = inputLost && Boolean(input);
+      resolve({ code: lost && !code ? 1 : (code ?? 1), stdout, stderr });
+    });
   });
 }
 
