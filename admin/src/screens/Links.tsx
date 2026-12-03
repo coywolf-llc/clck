@@ -1,3 +1,4 @@
+import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { dayOf, formatDay, parseDay } from "../../../shared/day";
 import { checkDestination } from "../../../shared/link-rules";
@@ -114,8 +115,24 @@ export function Links() {
   // The link whose QR code the dialog shows (Main.dc.html).
   const [qrFor, setQrFor] = useState<QrTarget | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  // The filters and the sort are behind "Filters", so the list starts with the search box.
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const all = active === "all";
   const query = q.trim().length >= SEARCH_MIN ? q.trim() : "";
+  // How many of the filters (and the sort) are not at their default.
+  const changedFilters =
+    (tag.trim() ? 1 : 0) +
+    (source ? 1 : 0) +
+    (sort !== "newest" ? 1 : 0) +
+    (channelsMode !== "fold" ? 1 : 0) +
+    (state ? 1 : 0);
+  const clearFilters = () => {
+    setTag("");
+    setSource("");
+    setSort("newest");
+    setChannelsMode("fold");
+    setState("");
+  };
 
   const pathFor = (cursor?: string) => {
     const params = new URLSearchParams();
@@ -283,10 +300,12 @@ export function Links() {
         </>
       )}
 
-      <search>
-        <form class="cluster" onSubmit={(e) => e.preventDefault()}>
-          <div class="field grow-3">
-            <label for="search">Search links</label>
+      <search class="list-search">
+        <form class="list-toolbar" onSubmit={(e) => e.preventDefault()}>
+          <div class="field search-field">
+            <label for="search" class="visually-hidden">
+              Search links
+            </label>
             <input
               ref={searchRef}
               id="search"
@@ -294,18 +313,42 @@ export function Links() {
               type="search"
               enterkeyhint="search"
               autocomplete="off"
+              placeholder="Search links"
               value={q}
               onInput={(e) => setQ((e.currentTarget as HTMLInputElement).value)}
               aria-describedby="search-hint"
             />
-            <span id="search-hint" class="hint">
+            <span id="search-hint" class="visually-hidden">
               Slug, destination, title, campaign, or note. Type at least {SEARCH_MIN} characters.
               Press / to search.
             </span>
+            {q.trim().length > 0 && q.trim().length < SEARCH_MIN ? (
+              <span class="hint" aria-hidden="true">
+                Type at least {SEARCH_MIN} characters.
+              </span>
+            ) : null}
           </div>
           {all ? null : (
-            <>
-              <div class="field grow-1">
+            <button
+              type="button"
+              class="button"
+              aria-expanded={filtersOpen ? "true" : "false"}
+              aria-controls="list-filters"
+              onClick={() => setFiltersOpen((o) => !o)}
+            >
+              {/* The space keeps "Filters 2 changed" apart for a screen reader. */}
+              Filters{changedFilters > 0 ? " " : null}
+              {changedFilters > 0 ? (
+                <span class="count-badge">
+                  {changedFilters}
+                  <span class="visually-hidden"> changed</span>
+                </span>
+              ) : null}
+            </button>
+          )}
+          {all ? null : (
+            <div id="list-filters" class="filters-panel" hidden={!filtersOpen}>
+              <div class="field">
                 <label for="tag-filter">Tag</label>
                 <input
                   id="tag-filter"
@@ -316,7 +359,7 @@ export function Links() {
                   onInput={(e) => setTag((e.currentTarget as HTMLInputElement).value)}
                 />
               </div>
-              <div class="field grow-1">
+              <div class="field">
                 <label for="sort">Sort</label>
                 <select
                   id="sort"
@@ -328,7 +371,7 @@ export function Links() {
                   <option value="clicks">Clicks, all time</option>
                 </select>
               </div>
-              <div class="field grow-1">
+              <div class="field">
                 <label for="source-filter">Source</label>
                 <select
                   id="source-filter"
@@ -344,7 +387,7 @@ export function Links() {
                   ))}
                 </select>
               </div>
-              <div class="field grow-1">
+              <div class="field">
                 <label for="channels-filter">Channel links</label>
                 <select
                   id="channels-filter"
@@ -363,7 +406,7 @@ export function Links() {
                   A search always finds channel links.
                 </span>
               </div>
-              <div class="field grow-1">
+              <div class="field">
                 <label for="state-filter">State</label>
                 <select
                   id="state-filter"
@@ -379,7 +422,14 @@ export function Links() {
                   <option value="limit_reached">Click limit reached</option>
                 </select>
               </div>
-            </>
+              {changedFilters > 0 ? (
+                <div class="filters-clear">
+                  <button type="button" class="button small ghost" onClick={clearFilters}>
+                    Clear filters
+                  </button>
+                </div>
+              ) : null}
+            </div>
           )}
         </form>
       </search>
@@ -435,7 +485,7 @@ export function Links() {
 
       {items.length > 0 ? (
         <TableWrap label="Links" id="links-list">
-          <table class={all ? undefined : "links-table"}>
+          <table class={all ? "links-table-all" : "links-table"}>
             <caption class="visually-hidden">Links</caption>
             <thead>
               <tr>
@@ -450,38 +500,44 @@ export function Links() {
                     </th>
                   </>
                 )}
-                <th scope="col">{all ? "Domain" : "Actions"}</th>
+                <th scope="col">{all ? "Domain" : <span class="visually-hidden">Actions</span>}</th>
               </tr>
             </thead>
             <tbody>
               {items.map((link) => (
                 <tr key={`${link.domain ?? ""}${link.id}`}>
                   <td>
-                    <div class="stack-sm">
-                      {all ? (
-                        <a
-                          class="slug"
-                          href={link.short_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          /{link.slug}
-                        </a>
-                      ) : (
-                        // The report of the link (LinkDetail.dc.html), as in Main.dc.html.
-                        <a class="slug" href={`/admin/links/${link.id}/stats`}>
-                          /{link.slug}
-                        </a>
-                      )}
-                      <div class="cluster-sm">
-                        <CopyButton text={link.short_url} label="Copy" small />
+                    <div class="stack-xs">
+                      <div class="slug-line">
+                        {all ? (
+                          <a
+                            class="slug"
+                            href={link.short_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            /{link.slug}
+                          </a>
+                        ) : (
+                          // The report of the link (LinkDetail.dc.html), as in Main.dc.html.
+                          <a class="slug" href={`/admin/links/${link.id}/stats`}>
+                            /{link.slug}
+                          </a>
+                        )}
+                        <CopyButton
+                          text={link.short_url}
+                          label="Copy"
+                          small
+                          ghost
+                          suffix={`/${link.slug}`}
+                        />
                         <button
                           type="button"
-                          class="button small"
+                          class="button small ghost"
                           aria-haspopup="dialog"
                           onClick={() => setQrFor({ url: link.short_url, slug: link.slug })}
                         >
-                          QR code<span class="visually-hidden"> for /{link.slug}</span>
+                          QR<span class="visually-hidden"> code for /{link.slug}</span>
                         </button>
                       </div>
                       {link.channel ? (
@@ -497,9 +553,9 @@ export function Links() {
                       ) : null}
                     </div>
                   </td>
-                  <td>
-                    {link.title ? <strong class="truncate">{link.title}</strong> : null}
-                    <span class="truncate muted" title={link.destination}>
+                  <td class="dest-cell">
+                    {link.title ? <span class="truncate dest-title">{link.title}</span> : null}
+                    <span class="truncate muted small" title={link.destination}>
                       {link.destination}
                     </span>
                   </td>
@@ -519,13 +575,13 @@ export function Links() {
                     {all ? (
                       link.domain
                     ) : canEditLinks ? (
-                      <div class="cluster">
-                        <a class="button small" href={`/admin/links/${link.id}`}>
+                      <div class="row-actions">
+                        <a class="button small ghost" href={`/admin/links/${link.id}`}>
                           Edit<span class="visually-hidden"> /{link.slug}</span>
                         </a>
                         <button
                           type="button"
-                          class="button small danger"
+                          class="button small ghost danger"
                           onClick={() => setToDelete(link)}
                         >
                           Delete<span class="visually-hidden"> /{link.slug}</span>
@@ -665,11 +721,13 @@ function QuickShorten(props: { domain: DomainInfo; onMade: (link: LinkItem) => v
   };
 
   return (
-    <form class="card stack" onSubmit={submit} noValidate aria-labelledby="quick-title">
-      <h2 id="quick-title">Quick shorten</h2>
+    <form class="card stack-sm" onSubmit={submit} noValidate aria-labelledby="quick-title">
+      <h2 id="quick-title" class="visually-hidden">
+        Quick shorten
+      </h2>
       <ErrorSummary problems={problems} />
       <div class="quick-shorten">
-        <div class="grow-3">
+        <div class="quick-url">
           <Field id="quick-url" label="Long URL" error={errors["quick-url"]}>
             {(aria) => (
               <input
@@ -686,7 +744,7 @@ function QuickShorten(props: { domain: DomainInfo; onMade: (link: LinkItem) => v
             )}
           </Field>
         </div>
-        <div class="field grow-1">
+        <div class="field quick-slug">
           <label for="quick-slug">Slug (optional)</label>
           <div class="input-group">
             <span class="prefix" aria-hidden="true">
@@ -699,6 +757,7 @@ function QuickShorten(props: { domain: DomainInfo; onMade: (link: LinkItem) => v
               type="text"
               maxLength={100}
               autocomplete="off"
+              placeholder="random"
               aria-describedby={`quick-hint${errors["quick-slug"] ? " quick-slug-error" : ""}`}
               aria-invalid={errors["quick-slug"] ? "true" : "false"}
               value={slug}
@@ -712,32 +771,35 @@ function QuickShorten(props: { domain: DomainInfo; onMade: (link: LinkItem) => v
             </p>
           ) : null}
         </div>
-        <div class="grow-1">
-          <Field id="quick-template" label="UTM template" error={errors["quick-template"]}>
-            {(aria) => (
-              <select
-                {...aria}
-                class="select"
-                value={templateId}
-                onChange={(e) => setTemplateId((e.currentTarget as HTMLSelectElement).value)}
-              >
-                <option value="">None</option>
-                {templates.map((t) => (
-                  <option key={t.id} value={String(t.id)}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-            )}
-          </Field>
-        </div>
+        {/* No templates on the domain: no field to choose one. */}
+        {templates.length > 0 || templateId ? (
+          <div class="quick-template">
+            <Field id="quick-template" label="UTM template" error={errors["quick-template"]}>
+              {(aria) => (
+                <select
+                  {...aria}
+                  class="select"
+                  value={templateId}
+                  onChange={(e) => setTemplateId((e.currentTarget as HTMLSelectElement).value)}
+                >
+                  <option value="">None</option>
+                  {templates.map((t) => (
+                    <option key={t.id} value={String(t.id)}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+          </div>
+        ) : null}
         <button type="submit" class="button primary" aria-disabled={busy ? "true" : undefined}>
           Shorten and copy
         </button>
       </div>
-      <p id="quick-hint" class="hint">
-        Makes one link and copies its short URL. The slug is random when you leave it empty. For
-        channel links and more options, use the <a href="/admin/links/new">full new-link form</a>.
+      {/* "New link" in the page header has channel links and every other option. */}
+      <p id="quick-hint" class="visually-hidden">
+        Makes one link and copies its short URL. The slug is random when you leave it empty.
       </p>
     </form>
   );
@@ -926,22 +988,25 @@ function Overview(props: { domainId: number }) {
       {r.usage && !busy ? <OwnerNotes usage={r.usage} today={r.today} series={r.series} /> : null}
       <div class="stack-sm">
         <StatCards stats={stats} label={`Totals of the last ${period}`} busy={busy} />
-        <div class="cluster">
+        <div class="totals-foot">
           {/* The report view of the domain for these days, for print and "Save as PDF" (Q141). */}
           <a
-            class="button small"
+            class="button small ghost"
             href={`/admin/report?${reportQuery({ from: r.from, to: r.to, bots: r.bots_included })}`}
           >
             Export PDF<span class="visually-hidden"> of the totals of the last {period}</span>
           </a>
+          <details class="totals-about">
+            <summary>About these numbers</summary>
+            <p class="muted small">
+              {UTC_NOTE} Bot clicks are not counted. Your own clicks are not counted while you are
+              signed in, but only on the primary domain. IP addresses are never stored.
+              {f
+                ? ` Fathom numbers are estimated, for the campaigns of your links${f.event ? ` (event: ${f.event})` : ""}. ${FATHOM_UPDATE_NOTE}${f.through ? ` Last day read: ${longDate(f.through)}.` : ""}`
+                : ""}
+            </p>
+          </details>
         </div>
-        <p class="muted small">
-          {UTC_NOTE} Bot clicks are not counted. Your own clicks are not counted while you are
-          signed in, but only on the primary domain. IP addresses are never stored.
-          {f
-            ? ` Fathom numbers are estimated, for the campaigns of your links${f.event ? ` (event: ${f.event})` : ""}. ${FATHOM_UPDATE_NOTE}${f.through ? ` Last day read: ${longDate(f.through)}.` : ""}`
-            : ""}
-        </p>
         {f?.code && FATHOM_CODE_TEXT[f.code] && f.code !== "ok" && f.code !== "capped" ? (
           <p class="note warn">Last Fathom read: {FATHOM_CODE_TEXT[f.code]}</p>
         ) : null}
@@ -1105,6 +1170,35 @@ export function checksProblems(usage: UsageNotes): string[] {
 }
 
 /**
+ * A short notice: one line with its title, and the rest behind "Details", so the list stays
+ * near the top of the page. `about` names the notice for a screen reader ("Details of …").
+ */
+function Notice(props: {
+  tone: "warn" | "info";
+  title: string;
+  lead?: string;
+  about: string;
+  children?: ComponentChildren;
+}) {
+  return (
+    <div class={`note notice${props.tone === "warn" ? " warn" : ""}`}>
+      <p>
+        <strong>{props.title}</strong>
+        {props.lead ? ` ${props.lead}` : null}
+      </p>
+      {props.children ? (
+        <details class="notice-more">
+          <summary>
+            Details<span class="visually-hidden"> of {props.about}</span>
+          </summary>
+          <div class="stack-sm">{props.children}</div>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
+/**
  * The notes for the owner: clicks stopped today, the storage warning, the daily job, and the
  * checks run.
  */
@@ -1114,25 +1208,31 @@ function OwnerNotes(props: { usage: UsageNotes; today: string; series: SeriesDay
   const checks = checksProblems(usage);
   const storage = usage.storage_warning;
   if (!usage.clicks_stopped && !storage && job.length === 0 && checks.length === 0) return null;
+  // A new install whose checks run has not run yet: news, not a problem, until it is late.
+  const checksNew = checks.length === 1 && (usage.checks_warnings ?? []).join() === "never_ran";
   return (
     <div class="stack-sm">
       {usage.clicks_stopped ? (
-        <div class="note warn stack-sm">
+        <Notice
+          tone="warn"
+          title="Clicks are not recorded today."
+          lead="Redirects still work."
+          about="the stopped clicks"
+        >
           <p>
-            <strong>Clicks are not recorded today.</strong> The click limit (
-            <code>MAX_CLICKS_PER_DAY</code>) or the write budget (<code>D1_WRITE_BUDGET</code>) was
-            reached. Redirects still work. Clicks are recorded again from 00:00 UTC.
+            The click limit (<code>MAX_CLICKS_PER_DAY</code>) or the write budget (
+            <code>D1_WRITE_BUDGET</code>) was reached. Clicks are recorded again from 00:00 UTC.
           </p>
           <p>If this happens often, see "Plan limits" in docs/setup.md.</p>
-        </div>
+        </Notice>
       ) : null}
       {storage ? (
-        <div class="note warn stack-sm">
+        <Notice
+          tone="warn"
+          title={`The database is ${formatNumber(Math.round(storage.size_bytes / 1_000_000))} MB. The storage guard is ${formatNumber(storage.guard_mb)} MB.`}
+          about="the storage warning"
+        >
           <p>
-            <strong>
-              The database is {formatNumber(Math.round(storage.size_bytes / 1_000_000))} MB. The
-              storage guard is {formatNumber(storage.guard_mb)} MB.
-            </strong>{" "}
             Since {longDate(storage.at.slice(0, 10))}, the daily job deletes the oldest raw clicks
             that are already in the daily totals, and then the oldest breakdown rows. Link and
             domain totals are kept.
@@ -1141,37 +1241,39 @@ function OwnerNotes(props: { usage: UsageNotes; today: string; series: SeriesDay
             Lower <code>RAW_CLICK_RETENTION_DAYS</code>, or use the Workers Paid plan. See "Plan
             limits" in docs/setup.md.
           </p>
-        </div>
+        </Notice>
       ) : null}
       {job.length > 0 ? (
-        <div class="note warn stack-sm">
-          <p>
-            <strong>The daily job needs your attention.</strong>
-          </p>
+        <Notice
+          tone="warn"
+          title="The daily job needs your attention."
+          lead="Reports still include the clicks of days that are not rolled up."
+          about="the daily job"
+        >
           <ul class="note-list">
             {job.map((text) => (
               <li key={text}>{text}</li>
             ))}
           </ul>
-          <p>
-            Reports still include the clicks of days that are not rolled up. See "The daily job" in
-            docs/setup.md for what each code means and what to do.
-          </p>
-        </div>
+          <p>See "The daily job" in docs/setup.md for what each code means and what to do.</p>
+        </Notice>
       ) : null}
       {checks.length > 0 ? (
-        <div class="note warn stack-sm">
-          <p>
-            <strong>The checks run needs your attention.</strong> It checks link health and Safe
-            Browsing each day at {CHECKS_RUN_TIME}.
-          </p>
+        <Notice
+          tone={checksNew ? "info" : "warn"}
+          title={
+            checksNew ? "The checks run has not run yet." : "The checks run needs your attention."
+          }
+          lead={`It checks link health and Safe Browsing each day at ${CHECKS_RUN_TIME}.`}
+          about="the checks run"
+        >
           <ul class="note-list">
             {checks.map((text) => (
               <li key={text}>{text}</li>
             ))}
           </ul>
           <p>See "The checks run" in docs/setup.md for what each code means and what to do.</p>
-        </div>
+        </Notice>
       ) : null}
     </div>
   );

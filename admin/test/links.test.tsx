@@ -1380,3 +1380,96 @@ describe("links list: Fathom (Task 12)", () => {
     ]);
   });
 });
+
+describe("links list: compact layout", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the filters behind Filters, counts the changed ones, and clears them", async () => {
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    const toggle = screen.getByRole("button", { name: "Filters" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    // Closed: the filters are out of the accessibility tree.
+    expect(screen.queryByRole("combobox", { name: "Sort" })).toBeNull();
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.change(screen.getByRole("combobox", { name: "Sort" }), {
+      target: { value: "clicks" },
+    });
+    fireEvent.input(screen.getByRole("textbox", { name: "Tag" }), { target: { value: "promo" } });
+    expect(screen.getByRole("button", { name: "Filters 2 changed" })).toBe(toggle);
+    await waitFor(() =>
+      expect(calls.map((c) => c.path)).toContain("/domains/1/links?stats=1&tag=promo&sort=clicks"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByRole("button", { name: "Filters" })).toBe(toggle);
+    expect((screen.getByLabelText("Sort") as HTMLSelectElement).value).toBe("newest");
+    expect((screen.getByLabelText("Tag") as HTMLInputElement).value).toBe("");
+  });
+
+  it("names each row's buttons with the slug", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    for (const name of ["Copy /spring", "QR code for /spring", "Delete /spring"]) {
+      expect(screen.getByRole("button", { name })).toBeTruthy();
+    }
+    expect(screen.getByRole("link", { name: "Edit /spring" })).toBeTruthy();
+  });
+
+  it("has no template field in quick shorten when the domain has no templates", async () => {
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
+      "GET /domains/1/utm-templates": () => ({ body: { templates: [], channels: [] } }),
+    });
+    render(<App />);
+    const form = await screen.findByRole("form", { name: "Quick shorten" });
+    expect(within(form).getByLabelText("Long URL")).toBeTruthy();
+    expect(within(form).queryByLabelText("UTM template")).toBeNull();
+  });
+
+  it("says calmly that a new install's checks run has not run yet", async () => {
+    const usage: UsageNotes = {
+      clicks_stopped: false,
+      storage_warning: null,
+      cron_status: null,
+      rollup_day: null,
+      checks_status: null,
+      checks_warnings: ["never_ran"],
+    };
+    mockApi({
+      "GET /me": () => ({ body: ME }),
+      "GET /domains/1/links": () => ({ body: { links: [], nextCursor: null } }),
+      "GET /domains/1/stats": () => ({ body: { ...domainStats(), usage } }),
+    });
+    render(<App />);
+    const title = await screen.findByText("The checks run has not run yet.");
+    const note = title.closest(".note") as HTMLElement;
+    expect(note.classList.contains("warn")).toBe(false);
+    expect(screen.queryByText("The checks run needs your attention.")).toBeNull();
+    // What to do if it never runs is behind Details.
+    const details = within(note)
+      .getByText(/^Details/)
+      .closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(
+      within(details).getByText(/check that wrangler\.jsonc has both cron expressions/),
+    ).toBeTruthy();
+  });
+});
