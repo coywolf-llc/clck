@@ -105,11 +105,6 @@ export function Sidebar() {
             ))}
             <option value="all">All domains (read only)</option>
           </select>
-          {isOwner ? (
-            <a class="small" href="/admin/domains">
-              Add or manage domains
-            </a>
-          ) : null}
         </div>
         <ul class="nav-list">
           <NavLink
@@ -133,7 +128,6 @@ export function Sidebar() {
             </button>
           </li>
         </ul>
-        <p class="muted small">{me.user.email}</p>
       </div>
     </nav>
   );

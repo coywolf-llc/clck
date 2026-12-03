@@ -111,6 +111,11 @@ describe("navigation", () => {
     mockApi(routes());
     render(<App />);
     expect(await screen.findByRole("link", { name: "Domains and API" })).toBeTruthy();
+    // The sidebar has no second link to the domains and no email: "Domains and API" and the
+    // Account screen show them.
+    const nav = screen.getByRole("navigation", { name: "Main" });
+    expect(screen.queryByRole("link", { name: "Add or manage domains" })).toBeNull();
+    expect(nav.textContent).not.toContain("owner@example.com");
     cleanup();
 
     goTo("/admin/domains");
@@ -168,7 +173,6 @@ describe("navigation", () => {
     await screen.findByRole("link", { name: "Links" });
     const hrefs = [...panel().querySelectorAll("a")].map((a) => a.getAttribute("href"));
     expect(hrefs).toEqual([
-      "/admin/domains",
       "/admin/links",
       "/admin/templates",
       "/admin/bio",
