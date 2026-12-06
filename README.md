@@ -137,6 +137,7 @@ Raw clicks are deleted after 90 days by default, and the daily totals stay. Safe
 The details that make it work for a real domain.
 
 - **Invites and roles.** Invite people by link, and give each one a viewer or editor role on each domain.
+- **An app on your devices.** Install the admin as an app on your phone, tablet, or computer. It opens in its own window and updates when you choose.
 - **Passkeys first.** Sign in with a passkey. Authenticator-app codes, recovery codes, and a password are the fallbacks.
 - **Link health.** A daily check visits a few destinations and marks a link broken after two failed checks in a row.
 - **Safe Browsing.** Optional Google Safe Browsing checks before a save and over time, for non-commercial installs. Only 4-byte hash prefixes are sent.

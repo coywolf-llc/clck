@@ -5,6 +5,8 @@ import { ApiError, errorMessage } from "./api/client";
 import { Palette, usePaletteShortcut } from "./components/palette";
 import { Sidebar } from "./components/sidebar";
 import { lazyScreen } from "./lazy";
+import { useModalOpen } from "./modal-open";
+import { UpdatePrompt } from "./pwa/UpdatePrompt";
 import { LinkDetail } from "./screens/LinkDetail";
 import { LinkForm } from "./screens/LinkForm";
 import { Links } from "./screens/Links";
@@ -44,30 +46,10 @@ interface Note {
   error: boolean;
 }
 
-/**
- * True while a `<dialog>` of the page is open (every dialog of the admin is modal, and
- * `showModal()` sets the `open` attribute).
- */
-function useModalOpen(): boolean {
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    const read = () => setOpen(document.querySelector("dialog[open]") !== null);
-    read();
-    const observer = new MutationObserver(read);
-    observer.observe(document.body, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ["open"],
-    });
-    return () => observer.disconnect();
-  }, []);
-  return open;
-}
-
 export function App() {
   return (
     <LocationProvider>
+      <UpdatePrompt />
       <Routes />
     </LocationProvider>
   );

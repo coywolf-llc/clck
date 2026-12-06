@@ -8,6 +8,7 @@ import { PageHeading } from "../components/page";
 import { QrCode } from "../components/qr";
 import { RecoveryCodesView } from "../components/recovery-codes";
 import { focusSoon } from "../focus";
+import { promptInstall, useInstallState } from "../pwa/install";
 import { setSingleKeyShortcuts, singleKeyShortcutsOn } from "../shortcuts";
 import { useApp } from "../state";
 
@@ -56,6 +57,7 @@ export function Account() {
   const [renameValue, setRenameValue] = useState("");
   // Single-key shortcuts ("/" on the links list), for this browser only (WCAG 2.1.4).
   const [shortcuts, setShortcuts] = useState(singleKeyShortcutsOn);
+  const install = useInstallState();
 
   const load = async () => {
     const [p, s] = await Promise.all([
@@ -547,6 +549,48 @@ export function Account() {
               </li>
             ))}
           </ul>
+        )}
+      </div>
+
+      <div class="card stack">
+        <h2 id="install-title" tabIndex={-1}>
+          Install the app
+        </h2>
+        {install.standalone ? (
+          <p>You use the installed app on this device.</p>
+        ) : install.installed ? (
+          <p>CLCK is installed on this device. Open it from your apps.</p>
+        ) : install.canPrompt ? (
+          <>
+            <p>
+              Install CLCK as an app on this device. The app opens in its own window. When a new
+              version is available, the app shows "Update".
+            </p>
+            <div>
+              <button
+                type="button"
+                class="button"
+                onClick={async () => {
+                  // The button goes away after the browser's dialog: the focus goes to the
+                  // heading of the card, not to the top of the page.
+                  await promptInstall();
+                  focusSoon("install-title");
+                }}
+              >
+                Install CLCK
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p>Install CLCK as an app on this device. The app opens in its own window.</p>
+            <ul class="stack-sm">
+              <li>iPhone or iPad, in Safari: select Share, then Add to Home Screen.</li>
+              <li>Mac, in Safari: select File, then Add to Dock.</li>
+              <li>Chrome or Edge on a computer: select the install button in the address bar.</li>
+              <li>Android, in Chrome: open the menu, then select Install app.</li>
+            </ul>
+          </>
         )}
       </div>
 

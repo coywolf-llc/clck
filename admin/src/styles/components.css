@@ -1613,6 +1613,23 @@
     white-space: nowrap;
   }
 
+  /* The bar "A new version of CLCK is available." (admin/src/pwa/UpdatePrompt.tsx). It is in
+     the flow at the top of the page, not fixed, so it never covers a control (WCAG 2.4.11). */
+  .update-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2) var(--space-3);
+    padding: var(--space-2) var(--space-4);
+    background: var(--accent-soft);
+    color: var(--text);
+    border-block-end: 1px solid var(--border-strong);
+  }
+  .update-bar > p {
+    margin: 0;
+  }
+
   /* Toast */
   .toast {
     position: fixed;

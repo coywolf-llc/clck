@@ -574,6 +574,8 @@ npm run cf -- rollback <version-id> --confirm rollback --confirm "turn off link 
 
 A version has no mark when it is from before this rule, or when another command made it: `npm run cf -- secrets set` and `secrets delete` (Cloudflare makes a new version for each secret change), the Cloudflare dashboard, or `npx wrangler deploy`. The command cannot tell what such a version knows, so it asks for both more texts. To go back to a version that you know, pass its version ID from `npm run cf -- versions list`: the versions that `npm run deploy` made have a tag.
 
+A version from before the installed app (it has no `/admin/sw.js`) also works with the installed app: each screen comes from the network, so the app shows the older admin. The app cannot get a new service worker from such a version, so the **Update** bar does not show until the next `npm run deploy`. Nothing is lost.
+
 After a rollback, deploy the current code again as soon as you can:
 
 ```sh
@@ -1011,6 +1013,35 @@ To turn the key off, for example when you use speech input:
 2. In **Keyboard shortcuts**, clear **Single-key shortcuts**.
 
 The setting is kept in this browser only. Set it again in each browser that you use. ⌘K and Ctrl+K still open **Jump to**.
+
+## Install the admin as an app
+
+You can install the admin as an app on your computer, phone, or tablet. The app opens in its own window, with the CLCK icon, at **Links**. It is a web app (a PWA), so it needs no app store. It works on the primary domain only, and only for the admin: short links never open in the app.
+
+To install it, sign in to the admin, then do the steps for your browser. The **Install the app** card on the **Account** screen shows the same steps, or an **Install CLCK** button when the browser can show its own install dialog.
+
+| Device and browser | Steps |
+|---|---|
+| iPhone or iPad, Safari | Select **Share**, then **Add to Home Screen**. |
+| Mac, Safari | Select **File**, then **Add to Dock**. |
+| Chrome or Edge on a computer | Select the install button in the address bar, or **Install CLCK** on the **Account** screen. |
+| Android, Chrome | Open the menu, then select **Install app**. |
+
+The app has a shortcut for **New link**: on most devices, touch and hold (or right-click) the app icon.
+
+**Updates.** After each `npm run deploy`, the app gets the new version by itself:
+
+- A page that you open after the deploy is already the new version.
+- A page that was open during the deploy shows the bar "A new version of CLCK is available." Select **Update** when you are ready. The page loads again with the new version. Until then, the open page continues to work.
+- The files that the app keeps for use without a connection change to the new version when you select **Update**, or when no window or tab of the older version is open. After **Update** in one window, the other open windows of the older version show the bar too.
+
+The app asks the Worker for a new version every 5 minutes while it shows, and when you go back to it. Each check is one small request for `/admin/sw.js`, with no data and no database read.
+
+**Without a connection.** The app keeps only the files of the admin, never your links or your reports. Without a connection, it opens and tells you that it cannot read the data. Each screen always comes from your Worker when the connection works.
+
+**Sign-in.** The sign-in page (`/login`) is outside the app's scope. In some browsers, the app shows the address of the page while you sign in. This is normal.
+
+**Remove the app.** Remove it as you remove other apps of the device. In a browser, you can also clear the site data of the primary domain: this removes the app's service worker and its kept files.
 
 ## Connect EmDash (Coywolf Pack)
 
@@ -2442,6 +2473,7 @@ Do not commit backup files. They contain your link data.
 - A webhook request names the address of Cloudflare's Workers as its client, in `X-Real-IP`. This fixed value is the only IP address that the app sends anywhere. The app never reads an address to set it, and it never forwards a header of the request that started the send. Whether a receiver gets no other address is not checked on a deploy yet. Check it on your install with the [check after a deploy](#check-after-a-deploy), part B.
 - [Apps (OAuth)](#apps-oauth) and the AI tools endpoint store no IP address. An approval stores the user, the app, the domain, the scopes, and SHA-256 hashes of its code and tokens, never a token itself. The call limits belong to a user and a domain. CLCK reads the client document of an app only when the owner asks for it, through the one sender of outside requests, and keeps only its name and redirect addresses. No request of an app or an AI tool makes CLCK send a request to another host, and a link that an app made is not health-checked until a person saves it.
 - With [read replicas](#read-replicas-optional) on, D1 keeps a copy of the whole database, with your links, clicks, and accounts, in every replica region of Cloudflare (ENAM, WNAM, WEUR, EEUR, APAC, and OC). Read replicas are off until you turn them on.
+- The [installed app](#install-the-admin-as-an-app) keeps only the files of the admin in the browser, never links, clicks, or an answer of the API. Its update check sends no data. Its service worker works only in `/admin/` of the primary domain, so it never sees a visitor of a short link.
 - Keep `observability.enabled` set to `false`.
 
 ## Read replicas (optional)

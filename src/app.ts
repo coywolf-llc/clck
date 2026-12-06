@@ -18,7 +18,13 @@ import { primaryHostname, primaryUrl, requestHostname } from "./http/host";
 import { resolve, resolvePost } from "./links/resolve";
 import { mcpEndpoint } from "./mcp/http";
 import { adminApi } from "./routes/admin-api/app";
-import { adminShell, adminWorkerFile, WORKER_FILES_PREFIX } from "./routes/admin-shell";
+import {
+  adminAppFile,
+  adminShell,
+  adminWorkerFile,
+  appFileHeaders,
+  WORKER_FILES_PREFIX,
+} from "./routes/admin-shell";
 import { apiV1 } from "./routes/api-v1/index";
 import { health } from "./routes/health";
 import {
@@ -197,6 +203,9 @@ async function admin(info: RequestInfo, reserved: string, rest: string): Promise
     return adminApi.fetch(request, env, info.ctx);
   }
   if (!isRead(request.method)) return methodNotAllowed("GET, HEAD");
+  // The service worker and the manifest of the installed app: exact paths, own headers.
+  const appFile = appFileHeaders(url.pathname);
+  if (appFile) return adminAppFile(env, url, request, appFile);
   // The Web Worker files of the admin build get their own headers (CSP for a worker).
   if (url.pathname.startsWith(WORKER_FILES_PREFIX)) {
     return adminWorkerFile(env, url, request.method);

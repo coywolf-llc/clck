@@ -145,6 +145,104 @@ describe("routing", () => {
       expect((await get(`${OTHER}${path}`)).status).toBe(302);
     });
 
+    it("serves the service worker and the manifest of the installed app, with their own headers", async () => {
+      const files = [
+        {
+          path: "/admin/sw.js",
+          type: "text/javascript; charset=utf-8",
+          csp: "default-src 'none'; connect-src 'self'",
+          body: 'self.addEventListener("message", () => {});\n',
+        },
+        {
+          path: "/admin/manifest.webmanifest",
+          type: "application/manifest+json; charset=utf-8",
+          csp: null,
+          body: '{"id":"/admin/","name":"CLCK","start_url":"/admin/","scope":"/admin/","display":"standalone"}\n',
+        },
+      ];
+      for (const file of files) {
+        for (const method of ["GET", "HEAD"]) {
+          const res = await get(`${PRIMARY}${file.path}`, { method });
+          expect(res.status, `${method} ${file.path}`).toBe(200);
+          expect(res.headers.get("Content-Type")).toBe(file.type);
+          expect(res.headers.get("Content-Security-Policy")).toBe(file.csp);
+          expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+          expect(res.headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
+          // A browser asks the Worker at each update check: a deploy or a rollback is seen.
+          expect(res.headers.get("Cache-Control")).toBe("no-cache");
+          expect(res.headers.get("Set-Cookie")).toBeNull();
+          expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
+          expect(await res.text()).toBe(method === "GET" ? file.body : "");
+        }
+        // The update check of the browser: an unchanged file gets 304 with no body.
+        const etag = (await get(`${PRIMARY}${file.path}`)).headers.get("ETag");
+        expect(etag, file.path).toBeTruthy();
+        const same = await get(`${PRIMARY}${file.path}`, {
+          headers: { "If-None-Match": etag ?? "" },
+        });
+        expect(same.status).toBe(304);
+        expect(same.headers.get("Content-Type")).toBe(file.type);
+        expect(same.headers.get("Cache-Control")).toBe("no-cache");
+        expect(same.headers.get("ETag")).toBe(etag);
+        expect(await same.text()).toBe("");
+        for (const [method, tag] of [
+          ["HEAD", etag ?? ""],
+          ["GET", `W/${etag}`],
+        ] as const) {
+          const res = await get(`${PRIMARY}${file.path}`, {
+            method,
+            headers: { "If-None-Match": tag },
+          });
+          expect(res.status, `${method} ${tag}`).toBe(304);
+          expect(await res.text()).toBe("");
+        }
+        const changed = await get(`${PRIMARY}${file.path}`, {
+          headers: { "If-None-Match": '"another"' },
+        });
+        expect(changed.status).toBe(200);
+        expect(await changed.text()).toBe(file.body);
+        expect((await get(`${PRIMARY}${file.path}`, { method: "POST" })).status).toBe(405);
+        // Another domain has no admin files: the admin is on the primary domain only.
+        const other = await get(`${OTHER}${file.path}`);
+        expect(other.status).toBe(302);
+        expect(other.headers.get("Location")).toBe(`${PRIMARY}${file.path}`);
+        expect((await get(`https://unknown.example.org${file.path}`)).status).toBe(404);
+      }
+      // Exact paths only: every other path of /admin/ is the shell, as before.
+      for (const path of [
+        "/admin/sw.js/x",
+        "/admin/sw.json",
+        "/admin/manifest.json",
+        "/admin/manifest.webmanifest/x",
+        "/login/sw.js",
+      ]) {
+        const res = await get(`${PRIMARY}${path}`);
+        expect(res.status, path).toBe(200);
+        expect(res.headers.get("Content-Type"), path).toBe("text/html; charset=utf-8");
+      }
+      // The service worker is in /admin/: its scope can never hold a short link.
+      expect((await get(`${PRIMARY}/sw.js`)).headers.get("Content-Type") ?? "").not.toMatch(
+        /javascript/,
+      );
+    });
+
+    it("answers a build without the service worker or the manifest with 404, never the shell", async () => {
+      const noFiles = {
+        ...(env as unknown as AppEnv),
+        ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
+      } as unknown as AppEnv;
+      for (const path of ["/admin/sw.js", "/admin/manifest.webmanifest"]) {
+        const res = await handleRequest(
+          new Request(`${PRIMARY}${path}`),
+          noFiles,
+          createExecutionContext(),
+        );
+        expect(res.status, path).toBe(404);
+        expect(res.headers.get("Cache-Control")).toBe("no-store");
+        expect(res.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+      }
+    });
+
     it("answers a missing file of /admin/assets/ that reaches the Worker with 404 and no-store", async () => {
       // On Cloudflare a request for this folder never reaches the Worker (the
       // `!/admin/assets/*` pattern): Cloudflare answers a missing file itself. This is the
