@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { findDomainById } from "../../src/db/domains";
 import type { DomainRow } from "../../src/db/types";
 import { BULK_DELETE_EVENT_LINKS, DELETE_ROWS, removeLinks } from "../../src/links/bulk-delete";
-import { API_ROWS, createLinks, type ManyOptions } from "../../src/links/create-many";
+import { API_ROWS, addChannels, createLinks, type ManyOptions } from "../../src/links/create-many";
 import { ServiceError } from "../../src/links/service";
 import { resetDb, seedDomain, seedLink } from "./helpers/db";
 import { countingDb, seedChannels } from "./helpers/groups";
@@ -53,6 +53,43 @@ async function outboxIds(): Promise<number[][]> {
     "SELECT subject FROM webhook_deliveries WHERE event_type = 'links.deleted' ORDER BY id",
   ).all<{ subject: string }>();
   return rows.results.map((r) => (JSON.parse(r.subject) as { ids: number[] }).ids);
+}
+
+/**
+ * `env.DB`, but the first batch runs `change` on `env.DB` first: a change of another request
+ * between the read of a bulk delete and its batch.
+ */
+function racingDb(change: (db: D1Database) => Promise<unknown>): D1Database {
+  let first = true;
+  return new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          if (first) {
+            first = false;
+            await change(target);
+          }
+          return target.batch(statements);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+async function bulkAudits(): Promise<number> {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM auth_events WHERE type = 'links_bulk_deleted'",
+  ).first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
+async function apiRows(): Promise<number> {
+  const row = await env.DB.prepare("SELECT SUM(api_rows) AS n FROM write_usage").first<{
+    n: number | null;
+  }>();
+  return row?.n ?? 0;
 }
 
 beforeEach(async () => {
@@ -301,8 +338,11 @@ describe("bulk delete: the service", () => {
     // The last statement is the delete of the chosen links.
     const deletes = results[results.length - 1] as D1Result;
     expect(deletes.meta.rows_written).toBe(12 * DELETE_ROWS.link);
-    // The audit row and its index row.
-    expect((results[2] as D1Result).meta.rows_written).toBe(DELETE_ROWS.audit);
+    // The audit row and its index row, after the count gate, the budget gate, and the count.
+    expect((results[3] as D1Result).meta.rows_written).toBe(DELETE_ROWS.audit);
+    // The two gates write nothing.
+    expect((results[0] as D1Result).meta.rows_written).toBe(0);
+    expect((results[1] as D1Result).meta.rows_written).toBe(0);
   });
 
   it("keeps the hold of a link that an app made", async () => {
@@ -314,5 +354,150 @@ describe("bulk delete: the service", () => {
       .first<{ app_hold: number; deleted_at: number | null }>();
     expect(row?.app_hold).toBe(1);
     expect(row?.deleted_at).not.toBeNull();
+  });
+});
+
+describe("bulk delete: a change between the read and the batch", () => {
+  it("refuses a channel link added since the read, and writes nothing", async () => {
+    await seedChannels(a.id, [{ key: "bluesky", source: "bluesky", suffix: "bs" }]);
+    await seedHook(a.id, "links.deleted");
+    const main = await seedLink(a.id, "race", "https://example.com/race");
+    let added = 0;
+    let rowsAfterChange = 0;
+    const counting = countingDb(
+      racingDb(async (db) => {
+        // "Add channel" of another request: it makes the group of the main link and its channel
+        // link. The read of the delete saw one link without a group.
+        const made = await addChannels(
+          db,
+          a,
+          main,
+          { channels: ["bluesky"] },
+          { userId: null, source: "admin" },
+          noBudget,
+        );
+        added = (made.links[1] as (typeof made.links)[number]).link.id;
+        rowsAfterChange = await apiRows();
+      }),
+    );
+    const error = await failure(
+      removeLinks(counting.db, a, ask([main], 1), actor, { config: { d1WriteBudget: 100_000 } }),
+    );
+    expect([error.status, error.code]).toEqual([409, "confirm_mismatch"]);
+    expect(error.message).toContain("now deletes 2 links");
+    expect(added).toBeGreaterThan(0);
+    expect(await deletedAt(main)).toBeNull();
+    expect(await deletedAt(added)).toBeNull();
+    expect(await bulkAudits()).toBe(0);
+    expect(await outboxIds()).toEqual([]);
+    // The change of "Add channel" counted its own rows (so the day's usage row existed when the
+    // count gate failed); the delete counted none.
+    expect(rowsAfterChange).toBeGreaterThan(0);
+    expect(await apiRows()).toBe(rowsAfterChange);
+    // The read, the batch, and the read for the number of the answer.
+    expect(counting.calls()).toBe(3);
+    // With the new number, the delete deletes both links.
+    const done = await removeLinks(env.DB, a, ask([main], 2), actor, noBudget);
+    expect(done.deleted.map((l) => l.id).sort((x, y) => x - y)).toEqual(
+      [main, added].sort((x, y) => x - y),
+    );
+  });
+
+  it("refuses a chosen link deleted since the read, and writes nothing", async () => {
+    await seedHook(a.id, "links.deleted");
+    const one = await seedLink(a.id, "one", "https://example.com/1");
+    const two = await seedLink(a.id, "two", "https://example.com/2");
+    const db = racingDb((target) =>
+      target.prepare("UPDATE links SET deleted_at = 1 WHERE id = ?").bind(two).run(),
+    );
+    const error = await failure(removeLinks(db, a, ask([one, two], 2), actor, noBudget));
+    expect([error.status, error.code]).toEqual([409, "confirm_mismatch"]);
+    expect(error.message).toContain("now deletes 1 link,");
+    expect(await deletedAt(one)).toBeNull();
+    expect(await bulkAudits()).toBe(0);
+    expect(await outboxIds()).toEqual([]);
+    const usage = await env.DB.prepare("SELECT COUNT(*) AS n FROM write_usage").first<{
+      n: number;
+    }>();
+    expect(usage?.n).toBe(0);
+  });
+
+  it("answers the changed count before the write budget", async () => {
+    await seedChannels(a.id, [{ key: "bluesky", source: "bluesky", suffix: "bs" }]);
+    const made = await createLinks(
+      env.DB,
+      a,
+      { destination: "https://example.com/full", slug: "full", channels: ["bluesky"] },
+      { userId: null, source: "admin" },
+      noBudget,
+    );
+    const [main, channel] = made.links.map((l) => l.link.id) as [number, number];
+    // The channel link goes in another tab: the delete of the main link now deletes 1 link,
+    // and the budget of 2 rows has no room for it either. The count is the answer, not `429`.
+    const db = racingDb((target) =>
+      target.prepare("UPDATE links SET deleted_at = 1 WHERE id = ?").bind(channel).run(),
+    );
+    const error = await failure(
+      removeLinks(db, a, ask([main], 2), actor, { config: { d1WriteBudget: 2 } }),
+    );
+    expect([error.status, error.code]).toEqual([409, "confirm_mismatch"]);
+    expect(error.message).toContain("now deletes 1 link,");
+    expect(await deletedAt(main)).toBeNull();
+  });
+
+  it("says that the links changed when a new read gives the typed number again", async () => {
+    const one = await seedLink(a.id, "back", "https://example.com/back");
+    // The link goes and comes back: the batch sees no live link, the next read sees it again.
+    const db = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            const set = (at: number | null) =>
+              target.prepare("UPDATE links SET deleted_at = ? WHERE id = ?").bind(at, one).run();
+            await set(1);
+            try {
+              return await target.batch(statements);
+            } finally {
+              await set(null);
+            }
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const error = await failure(removeLinks(db, a, ask([one], 1), actor, noBudget));
+    expect([error.status, error.code]).toEqual([409, "confirm_mismatch"]);
+    expect(error.message).toBe(
+      "The links changed while the delete ran, and nothing was deleted. Check the list, then try again.",
+    );
+    expect(await deletedAt(one)).toBeNull();
+    expect(await bulkAudits()).toBe(0);
+  });
+
+  it("names a chosen link as missing when a change kept the count", async () => {
+    await seedChannels(a.id, [{ key: "bluesky", source: "bluesky", suffix: "bs" }]);
+    const main = await seedLink(a.id, "kept", "https://example.com/kept");
+    const other = await seedLink(a.id, "other", "https://example.com/other");
+    let added = 0;
+    // One chosen link goes and the main link gets a channel link: the delete still deletes 2.
+    const db = racingDb(async (target) => {
+      await target.prepare("UPDATE links SET deleted_at = 1 WHERE id = ?").bind(other).run();
+      const made = await addChannels(
+        target,
+        a,
+        main,
+        { channels: ["bluesky"] },
+        { userId: null, source: "admin" },
+        noBudget,
+      );
+      added = (made.links[1] as (typeof made.links)[number]).link.id;
+    });
+    const result = await removeLinks(db, a, ask([main, other], 2), actor, noBudget);
+    expect(result.deleted.map((l) => l.id).sort((x, y) => x - y)).toEqual(
+      [main, added].sort((x, y) => x - y),
+    );
+    expect(result.missing).toEqual([other]);
+    expect(await bulkAudits()).toBe(1);
   });
 });

@@ -1,8 +1,10 @@
 import { dayOf } from "../../shared/day";
 import {
   type BulkDeleteRow,
+  bulkDeleteCountGate,
   bulkDeleteRows,
   type DeletedLink,
+  isBulkDeleteCountError,
   softDeleteLinksStatements,
 } from "../db/links";
 import { stmt } from "../db/query";
@@ -89,7 +91,9 @@ function rootsOf(rows: BulkDeleteRow[]): BulkDeleteRow[] {
 /**
  * The parts of the `links.deleted` events: each has at most `BULK_DELETE_EVENT_LINKS` links,
  * and a main link and its channel links are never split (a group larger than that is a part
- * of its own).
+ * of its own). The parts are made from the read. A change between the read and the batch that
+ * keeps the count (a chosen link deleted, and a channel link added to another chosen group) can
+ * put a few more links in one event: the count gate of the batch passes it, and no link is lost.
  */
 function eventParts(roots: BulkDeleteRow[]): number[][] {
   const parts: number[][] = [];
@@ -109,11 +113,35 @@ function eventParts(roots: BulkDeleteRow[]): number[][] {
   return parts;
 }
 
+/** The number of links that a bulk delete deletes: each root, and a main link's channel links. */
+function totalOf(roots: BulkDeleteRow[]): number {
+  return roots.reduce((n, r) => n + 1 + r.channel_links, 0);
+}
+
+/**
+ * The answer when the typed number is not the number of links that the delete deletes. A list
+ * on screen can be old: a channel link added since, or a link deleted in another tab. When the
+ * count gate of the batch failed and a new read gives the typed number again (the links changed
+ * and changed back), or no link, the answer has no number.
+ */
+function confirmMismatch(total: number, confirm: number): ServiceError {
+  const message =
+    total > 0 && total !== confirm
+      ? `The selection now deletes ${total} ${total === 1 ? "link" : "links"}, channel links counted, not ${confirm}. Check the list, then try again.`
+      : "The links changed while the delete ran, and nothing was deleted. Check the list, then try again.";
+  return new ServiceError(409, "confirm_mismatch", message, "confirm");
+}
+
 /**
  * "Delete" of the bulk bar of the admin's links list: soft-deletes up to 100 links of one
  * domain, channel links counted, as many deletes of one link would. Two waits for D1: one read,
  * then one batch, which is written as a whole or not at all:
  *
+ * - the count gate: the batch fails when its deletes would delete another number of links than
+ *   the read found and the person typed (a channel link added, or a link deleted, after the
+ *   read), so the typed number, the audit row, and the count of the write budget are always
+ *   the number of links that the batch deletes (`bulkDeleteCountGate()`). Then a third wait
+ *   reads the links again for the number of the `409 confirm_mismatch`,
  * - the budget gate and the count of the rows (`api_rows`), as for bulk create,
  * - the audit row (`links_bulk_deleted`, with the number of links and the hostname, never a slug),
  * - the `links.deleted` events, in parts of at most 25 links,
@@ -134,10 +162,10 @@ export async function removeLinks(
   const now = (options.now ?? Date.now)();
   const rows = await bulkDeleteRows(db, domain.id, ids);
   const live = new Set(rows.map((r) => r.id));
-  const missing = ids.filter((id) => !live.has(id));
   const roots = rootsOf(rows);
-  if (roots.length === 0) return { deleted: [], missing, outbox: 0 };
-  const total = roots.reduce((n, r) => n + 1 + r.channel_links, 0);
+  if (roots.length === 0)
+    return { deleted: [], missing: ids.filter((id) => !live.has(id)), outbox: 0 };
+  const total = totalOf(roots);
   if (total > BULK_LINKS_MAX) {
     throw new ServiceError(
       400,
@@ -146,16 +174,9 @@ export async function removeLinks(
       "ids",
     );
   }
-  // The number that the person typed is the number that this delete deletes. A list on screen
-  // can be old: a channel link added since, or a link deleted in another tab.
-  if (confirm !== total) {
-    throw new ServiceError(
-      409,
-      "confirm_mismatch",
-      `The selection now deletes ${total} ${total === 1 ? "link" : "links"}, channel links counted, not ${confirm}. Check the list, then try again.`,
-      "confirm",
-    );
-  }
+  // The number that the person typed is the number that this delete deletes. The count gate of
+  // the batch checks it again when the batch runs.
+  if (confirm !== total) throw confirmMismatch(total, confirm);
   const parts = eventParts(roots);
   const count: ApiRows = {
     rows: API_ROWS.usage + DELETE_ROWS.audit + total * DELETE_ROWS.link,
@@ -168,6 +189,8 @@ export async function removeLinks(
   const firstEvent = newEventId();
   const rootIds = roots.map((r) => r.id);
   const statements: D1PreparedStatement[] = [
+    // First: a count that is no longer true must never be a `429` of the budget.
+    bulkDeleteCountGate(db, domain.id, rootIds, day, total),
     apiBudgetGate(db, day, { kind: "full", budget: options.config.d1WriteBudget }, count),
     addApiRows(db, day, count),
     stmt(
@@ -190,13 +213,21 @@ export async function removeLinks(
     results = await db.batch<DeletedLink>(statements);
   } catch (error) {
     if (isBudgetGateError(error)) throw budgetReached(now);
+    if (isBulkDeleteCountError(error)) {
+      // Nothing was written. Read again for the number that the selection deletes now.
+      throw confirmMismatch(totalOf(rootsOf(await bulkDeleteRows(db, domain.id, ids))), confirm);
+    }
     throw error;
   }
-  const eventsAt = 3;
+  const eventsAt = 4;
   const outbox = results
     .slice(eventsAt, eventsAt + parts.length)
     .reduce((n, r) => n + (r.meta.changes ?? 0), 0);
   const [channels, links] = results.slice(eventsAt + parts.length);
   const deleted = [...(links?.results ?? []), ...(channels?.results ?? [])];
-  return { deleted, missing, outbox };
+  // Every ID of the request that was a live link when the batch ran is deleted now. So the IDs
+  // that the batch did not delete are the missing ones, also after a change between the read
+  // and the batch that kept the count.
+  const done = new Set(deleted.map((l) => l.id));
+  return { deleted, missing: ids.filter((id) => !done.has(id)), outbox };
 }
