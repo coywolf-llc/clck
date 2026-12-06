@@ -85,6 +85,7 @@
     .sidebar,
     .skip-link,
     .toast,
+    .update-bar,
     .report-toolbar {
       display: none;
     }

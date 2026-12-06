@@ -20,18 +20,62 @@ afterEach(() => {
 
 const WORKER = "import-worker-AbC123.js";
 
+const MANIFEST_LINK = '<link rel="manifest" href="/admin/manifest.webmanifest">';
+
+/** The icons of a manifest that passes: `any` and `maskable`, 192 and 512 px, hashed. */
+const ICONS = [
+  ["any", "192x192", "clck-icon-any-192x192-AbCd1234.png"],
+  ["any", "512x512", "clck-icon-any-512x512-AbCd1234.png"],
+  ["maskable", "192x192", "clck-icon-maskable-192x192-AbCd1234.png"],
+  ["maskable", "512x512", "clck-icon-maskable-512x512-AbCd1234.png"],
+] as const;
+
+/** A manifest that passes, with `change` applied. */
+function manifest(change: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    id: "/admin/",
+    name: "CLCK",
+    start_url: "/admin/",
+    scope: "/admin/",
+    display: "standalone",
+    icons: ICONS.map(([purpose, sizes, file]) => ({
+      src: `/admin/assets/${file}`,
+      sizes,
+      type: "image/png",
+      purpose,
+    })),
+    shortcuts: [{ name: "New link", url: "/admin/links/new" }],
+    ...change,
+  });
+}
+
+/** The parts of a built sw.js (minified Workbox) that the check reads. */
+function serviceWorker(precache: string[] = ["index.html", "assets/index-AbC123.js"]): string {
+  const entries = precache.map((url) => `{url:"${url}",revision:null}`).join(",");
+  return (
+    `self.addEventListener("message",t=>{t.data&&"SKIP_WAITING"===t.data.type&&self.skipWaiting()});` +
+    `e.precacheAndRoute([${entries}],{});` +
+    `c(function({request:t,url:e,sameOrigin:s}){return s&&"navigate"===t.mode&&` +
+    `/^\\/admin\\/(?!(?:api|assets|workers|oauth\\/authorize)(?:\\/|$))/.test(e.pathname)},` +
+    `new P({plugins:[new F({fallbackURL:"/admin/index.html"})]}),"GET");`
+  );
+}
+
 /** A small build that passes, in a temporary folder. `change` edits it before the check. */
 function problemsOf(change: (dist: string) => void = () => {}): string[] {
   const dist = mkdtempSync(join(tmpdir(), "clck-dist-"));
   dirs.push(dist);
   mkdirSync(join(dist, "admin/assets"), { recursive: true });
   mkdirSync(join(dist, "admin/workers"), { recursive: true });
-  writeFileSync(join(dist, "admin/index.html"), "<!doctype html>");
+  writeFileSync(join(dist, "admin/index.html"), `<!doctype html>${MANIFEST_LINK}`);
   writeFileSync(
     join(dist, "admin/assets/index-AbC123.js"),
     `new Worker(new URL("/admin/workers/${WORKER}", import.meta.url), { type: "module" });`,
   );
+  for (const [, , file] of ICONS) writeFileSync(join(dist, "admin/assets", file), "png");
   writeFileSync(join(dist, "admin/workers", WORKER), "self.onmessage = () => {};");
+  writeFileSync(join(dist, "admin/sw.js"), serviceWorker());
+  writeFileSync(join(dist, "admin/manifest.webmanifest"), manifest());
   writeFileSync(join(dist, ASSET_HEADERS_FILE as string), ASSET_HEADERS as string);
   change(dist);
   return buildProblems(pathToFileURL(`${dist}/`)) as string[];
@@ -96,7 +140,112 @@ describe("the check of the admin build", () => {
       problemsOf((dist) => writeFileSync(join(dist, "admin/assets/import-worker-x.js"), "")),
     ).toContain("dist/admin/assets/import-worker-x.js: a worker file outside workers/.");
     expect(problemsOf((dist) => writeFileSync(join(dist, "admin/_headers"), ""))[0]).toContain(
-      "dist/admin/ must hold assets/, index.html, and workers/.",
+      "dist/admin/ must hold assets/, index.html, manifest.webmanifest, sw.js, and workers/.",
     );
+  });
+});
+
+describe("the check of the files of the installed app", () => {
+  const MUST_HOLD =
+    "dist/admin/ must hold assets/, index.html, manifest.webmanifest, sw.js, and workers/.";
+
+  it("fails without sw.js or the manifest, and with a file of Workbox next to sw.js", () => {
+    expect(problemsOf((dist) => rmSync(join(dist, "admin/sw.js")))[0]).toContain(MUST_HOLD);
+    expect(problemsOf((dist) => rmSync(join(dist, "admin/manifest.webmanifest")))[0]).toContain(
+      MUST_HOLD,
+    );
+    // inlineWorkboxRuntime: no workbox-*.js, and the page registers the service worker itself.
+    for (const name of ["workbox-AbC123.js", "registerSW.js", "sw.js.map"]) {
+      expect(problemsOf((dist) => writeFileSync(join(dist, "admin", name), ""))[0]).toContain(
+        MUST_HOLD,
+      );
+    }
+  });
+
+  it("fails when the shell has no link to the manifest", () => {
+    expect(
+      problemsOf((dist) => writeFileSync(join(dist, "admin/index.html"), "<!doctype html>")),
+    ).toEqual(["dist/admin/index.html: no link to /admin/manifest.webmanifest."]);
+  });
+
+  it("fails for a service worker that loads a script or keeps other files", () => {
+    const sw = (dist: string, text: string) => writeFileSync(join(dist, "admin/sw.js"), text);
+    expect(
+      problemsOf((dist) => sw(dist, `importScripts("workbox-AbC123.js");${serviceWorker()}`)),
+    ).toEqual(["dist/admin/sw.js: uses importScripts()"]);
+    for (const url of ["/admin/api/me", "https://cdn.example/x.js", "manifest.webmanifest"]) {
+      expect(
+        problemsOf((dist) => sw(dist, serviceWorker(["index.html", url]))),
+        url,
+      ).toEqual([`dist/admin/sw.js: a precache entry outside the build files: ${url}`]);
+    }
+    expect(problemsOf((dist) => sw(dist, serviceWorker(["assets/index-AbC123.js"])))).toEqual([
+      "dist/admin/sw.js: index.html is not in the precache.",
+    ]);
+    // The import worker file may be kept.
+    expect(
+      problemsOf((dist) => sw(dist, serviceWorker(["index.html", `workers/${WORKER}`]))),
+    ).toEqual([]);
+  });
+
+  it("fails for a service worker that takes over without the person's Update", () => {
+    expect(
+      problemsOf((dist) =>
+        writeFileSync(
+          join(dist, "admin/sw.js"),
+          `self.addEventListener("install",()=>self.skipWaiting());${serviceWorker()}`,
+        ),
+      ),
+    ).toEqual(["dist/admin/sw.js: must call skipWaiting() only for the SKIP_WAITING message."]);
+  });
+
+  it("fails for a service worker without the navigation rule of the admin", () => {
+    expect(
+      problemsOf((dist) =>
+        writeFileSync(
+          join(dist, "admin/sw.js"),
+          serviceWorker().replace('fallbackURL:"/admin/index.html"', ""),
+        ),
+      ),
+    ).toEqual(["dist/admin/sw.js: the navigation rule of admin/src/pwa/navigation.ts is missing."]);
+  });
+
+  it("fails for a manifest with another scope, an icon that is not hashed, or any maskable", () => {
+    const write = (dist: string, change: Record<string, unknown>) =>
+      writeFileSync(join(dist, "admin/manifest.webmanifest"), manifest(change));
+    expect(problemsOf((dist) => write(dist, { scope: "/" }))).toEqual([
+      "dist/admin/manifest.webmanifest: scope must be /admin/.",
+    ]);
+    expect(problemsOf((dist) => write(dist, { start_url: "/" }))).toEqual([
+      "dist/admin/manifest.webmanifest: start_url must be /admin/.",
+    ]);
+    expect(problemsOf((dist) => write(dist, { display: "browser" }))).toEqual([
+      "dist/admin/manifest.webmanifest: display must be standalone.",
+    ]);
+    expect(
+      problemsOf((dist) => writeFileSync(join(dist, "admin/manifest.webmanifest"), "{ not json")),
+    ).toEqual(["dist/admin/manifest.webmanifest: not JSON."]);
+    const icons = ICONS.map(([purpose, sizes, file]) => ({
+      src: `/admin/assets/${file}`,
+      sizes,
+      purpose,
+    }));
+    const unhashed = [{ ...icons[0], src: "/admin/icon-192.png" }, ...icons.slice(1)];
+    expect(problemsOf((dist) => write(dist, { icons: unhashed }))).toEqual([
+      "dist/admin/manifest.webmanifest: an icon that is not a hashed file of /admin/assets/: /admin/icon-192.png",
+    ]);
+    const both = [...icons, { ...icons[0], purpose: "any maskable" }];
+    expect(problemsOf((dist) => write(dist, { icons: both }))).toEqual([
+      'dist/admin/manifest.webmanifest: icon purpose must be "any" or "maskable": any maskable',
+    ]);
+    expect(problemsOf((dist) => write(dist, { icons: icons.slice(1) }))).toEqual([
+      "dist/admin/manifest.webmanifest: no any 192x192 icon.",
+    ]);
+    expect(problemsOf((dist) => rmSync(join(dist, "admin/assets", ICONS[3][2])))).toEqual([
+      `dist/admin/manifest.webmanifest: a missing icon: /admin/assets/${ICONS[3][2]}`,
+    ]);
+    expect(problemsOf((dist) => write(dist, { shortcuts: [{ name: "x", url: "/abc" }] }))).toEqual([
+      "dist/admin/manifest.webmanifest: a shortcut outside /admin/: /abc",
+    ]);
   });
 });

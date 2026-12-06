@@ -107,6 +107,37 @@ export function publicPageHeaders(): Headers {
   });
 }
 
+/**
+ * The service worker of the admin (`/admin/sw.js`, docs/spec.md section 12). A service worker
+ * takes its CSP from its own response. It runs no other script (the Workbox code is in the
+ * file) and fetches files of this origin only: the files of the build and the admin shell.
+ */
+export const SERVICE_WORKER_CSP = "default-src 'none'; connect-src 'self'";
+
+/**
+ * Headers of the service worker file. `no-cache`: the browser asks the Worker each time it
+ * looks for an update, so a deploy (or a rollback) is seen at the next check.
+ */
+export function serviceWorkerHeaders(): Headers {
+  return new Headers({
+    "Content-Type": "text/javascript; charset=utf-8",
+    "Content-Security-Policy": SERVICE_WORKER_CSP,
+    "X-Content-Type-Options": "nosniff",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cache-Control": "no-cache",
+  });
+}
+
+/** Headers of the web app manifest of the admin (`/admin/manifest.webmanifest`). */
+export function manifestHeaders(): Headers {
+  return new Headers({
+    "Content-Type": "application/manifest+json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cache-Control": "no-cache",
+  });
+}
+
 /** Headers of a Web Worker file of the admin build. The file name has a content hash. */
 export function workerFileHeaders(): Headers {
   return new Headers({

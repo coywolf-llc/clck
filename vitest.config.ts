@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import preact from "@preact/preset-vite";
 import { defineConfig } from "vitest/config";
@@ -43,6 +44,14 @@ export default defineConfig(async () => {
         },
         {
           plugins: [preact()],
+          // The admin tests have no service worker: a stand-in for vite-plugin-pwa's module.
+          resolve: {
+            alias: {
+              "virtual:pwa-register/preact": fileURLToPath(
+                new URL("./admin/test/stubs/pwa-register.ts", import.meta.url),
+              ),
+            },
+          },
           test: {
             name: "admin",
             include: ["admin/test/**/*.test.tsx"],

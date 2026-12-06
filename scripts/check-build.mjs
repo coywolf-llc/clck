@@ -45,11 +45,12 @@ export function buildProblems(dist) {
   const workersDir = new URL("admin/workers/", dist);
 
   const adminTop = readdirSync(new URL("admin/", dist)).sort();
-  if (adminTop.join(",") !== "assets,index.html,workers") {
+  if (adminTop.join(",") !== "assets,index.html,manifest.webmanifest,sw.js,workers") {
     problems.push(
-      `dist/admin/ must hold assets/, index.html, and workers/. Found: ${adminTop.join(", ")}`,
+      `dist/admin/ must hold assets/, index.html, manifest.webmanifest, sw.js, and workers/. Found: ${adminTop.join(", ")}`,
     );
   }
+  problems.push(...appFileProblems(dist));
   const workers = existsSync(workersDir) ? readdirSync(workersDir) : [];
   if (workers.length !== 1 || !WORKER_NAME.test(workers[0] ?? "")) {
     problems.push(
@@ -97,6 +98,105 @@ export function buildProblems(dist) {
 }
 
 const WORKER_NAME = /^import-worker-[A-Za-z0-9_-]+\.js$/;
+
+/** A hashed icon of the manifest: a file of /admin/assets/ with a hash in its name. */
+const ICON_SRC = /^\/admin\/assets\/[\w.-]+-[A-Za-z0-9_-]{8}\.png$/;
+
+/**
+ * The files of the installed app (docs/spec.md section 12): the service worker
+ * (dist/admin/sw.js) and the web app manifest (dist/admin/manifest.webmanifest). The Worker
+ * serves both with its own headers (src/routes/admin-shell.ts).
+ */
+function appFileProblems(dist) {
+  const problems = [];
+  const swFile = new URL("admin/sw.js", dist);
+  const manifestFile = new URL("admin/manifest.webmanifest", dist);
+  const shell = readFileSync(new URL("admin/index.html", dist), "utf8");
+  if (!shell.includes('<link rel="manifest" href="/admin/manifest.webmanifest">')) {
+    problems.push("dist/admin/index.html: no link to /admin/manifest.webmanifest.");
+  }
+
+  // The service worker runs with `default-src 'none'; connect-src 'self'`: no other script.
+  // It keeps the files of the build only (its precache), never an answer of the API, and
+  // takes over only when the page asks for it ("Update").
+  if (existsSync(swFile)) {
+    const sw = readFileSync(swFile, "utf8");
+    if (/\bimportScripts\s*\(/.test(sw)) problems.push("dist/admin/sw.js: uses importScripts()");
+    const urls = [...sw.matchAll(/\burl:\s*"([^"]*)"/g)].map((m) => m[1] ?? "");
+    if (!urls.includes("index.html")) {
+      problems.push("dist/admin/sw.js: index.html is not in the precache.");
+    }
+    for (const url of urls) {
+      if (
+        url !== "index.html" &&
+        !/^assets\/[\w.-]+$/.test(url) &&
+        !/^workers\/import-worker-[A-Za-z0-9_-]+\.js$/.test(url)
+      ) {
+        problems.push(`dist/admin/sw.js: a precache entry outside the build files: ${url}`);
+      }
+    }
+    if ((sw.match(/\bskipWaiting\s*\(/g) ?? []).length !== 1 || !sw.includes('"SKIP_WAITING"')) {
+      problems.push("dist/admin/sw.js: must call skipWaiting() only for the SKIP_WAITING message.");
+    }
+    // The navigation rule of admin/src/pwa/navigation.ts, and its offline fallback.
+    if (!sw.includes("oauth\\/authorize") || !sw.includes('fallbackURL:"/admin/index.html"')) {
+      problems.push(
+        "dist/admin/sw.js: the navigation rule of admin/src/pwa/navigation.ts is missing.",
+      );
+    }
+  }
+
+  if (existsSync(manifestFile)) {
+    let manifest = null;
+    try {
+      manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+    } catch {
+      problems.push("dist/admin/manifest.webmanifest: not JSON.");
+    }
+    if (manifest) {
+      for (const key of ["id", "start_url", "scope"]) {
+        if (manifest[key] !== "/admin/") {
+          problems.push(`dist/admin/manifest.webmanifest: ${key} must be /admin/.`);
+        }
+      }
+      if (manifest.display !== "standalone") {
+        problems.push("dist/admin/manifest.webmanifest: display must be standalone.");
+      }
+      const icons = Array.isArray(manifest.icons) ? manifest.icons : [];
+      const kinds = [];
+      for (const icon of icons) {
+        if (!ICON_SRC.test(String(icon.src))) {
+          problems.push(
+            `dist/admin/manifest.webmanifest: an icon that is not a hashed file of /admin/assets/: ${icon.src}`,
+          );
+        } else if (
+          !existsSync(new URL(`.${icon.src.slice("/admin".length)}`, new URL("admin/", dist)))
+        ) {
+          problems.push(`dist/admin/manifest.webmanifest: a missing icon: ${icon.src}`);
+        }
+        if (icon.purpose !== "any" && icon.purpose !== "maskable") {
+          problems.push(
+            `dist/admin/manifest.webmanifest: icon purpose must be "any" or "maskable": ${icon.purpose}`,
+          );
+        }
+        kinds.push(`${icon.purpose} ${icon.sizes}`);
+      }
+      for (const need of ["any 192x192", "any 512x512", "maskable 192x192", "maskable 512x512"]) {
+        if (!kinds.includes(need)) {
+          problems.push(`dist/admin/manifest.webmanifest: no ${need} icon.`);
+        }
+      }
+      for (const shortcut of Array.isArray(manifest.shortcuts) ? manifest.shortcuts : []) {
+        if (!String(shortcut.url).startsWith("/admin/")) {
+          problems.push(
+            `dist/admin/manifest.webmanifest: a shortcut outside /admin/: ${shortcut.url}`,
+          );
+        }
+      }
+    }
+  }
+  return problems;
+}
 
 function isMain() {
   if (!process.argv[1]) return false;
