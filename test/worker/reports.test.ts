@@ -772,6 +772,25 @@ describe("reports", () => {
       ["https://example.com/v2", "admin"],
       ["https://example.com/1", "admin"],
     ]);
+
+    // "Restore" in the admin: the same change, with an old destination and nothing else. The
+    // destination of before goes into the history, and the old one stays there too.
+    const restored = await api(`/domains/${primaryId}/links/${a1}`, {
+      method: "PATCH",
+      body: { destination: "https://example.com/v2" },
+      cookie: owner.cookie,
+    });
+    expect(restored.status).toBe(200);
+    const after = await get<{
+      link: { destination: string };
+      destination_history: { destination: string; source: string }[];
+    }>(`/domains/${primaryId}/links/${a1}/stats`);
+    expect(after.link.destination).toBe("https://example.com/v2");
+    expect(after.destination_history.map((h) => [h.destination, h.source])).toEqual([
+      ["https://example.com/v3", "admin"],
+      ["https://example.com/v2", "admin"],
+      ["https://example.com/1", "admin"],
+    ]);
   });
 
   it("keeps a day of clicks on its UTC day", async () => {

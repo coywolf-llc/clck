@@ -17,3 +17,21 @@ export function focusSoon(...ids: string[]): void {
     }
   });
 }
+
+/**
+ * Moves focus after the next render to the element `id`, but only when the focus is lost: on
+ * the page body, on an element that is no longer in the page, or in a dialog that is closed.
+ * So a person who moved on (another field, a range) while a list was read again keeps the
+ * focus where it is.
+ */
+export function focusSoonIfLost(id: string): void {
+  requestAnimationFrame(() => {
+    const now = document.activeElement;
+    const lost =
+      now === null ||
+      now === document.body ||
+      !now.isConnected ||
+      now.closest("dialog:not([open])") !== null;
+    if (lost) document.getElementById(id)?.focus();
+  });
+}

@@ -147,7 +147,7 @@ The details that make it work for a real domain.
 - **Made for the Free plan.** CLCK stops recording clicks before your account reaches its daily D1 limit, so redirects keep working.
 - **Bulk create.** Make up to 100 links in one API request, all or nothing.
 - **Your domain's root.** Each domain's root can redirect to a URL, show its link-in-bio page, or show the 404 page.
-- **Destination history.** Every change of a link's destination is kept, newest first, in its analytics.
+- **Destination history.** Every change of a link's destination is kept, newest first, in its analytics. An editor can restore an older destination.
 - **Click milestones.** Webhooks tell your tools when a link passes 100, 1,000, or more clicks.
 
 ## Free software on Cloudflare's plans

@@ -305,7 +305,7 @@ describe("link analytics", () => {
     expect(screen.getByText("Mobile")).toBeTruthy();
   });
 
-  it("lists the destination history, with no restore", async () => {
+  it("lists the destination history, with Restore on an old destination", async () => {
     mockApi(routes());
     render(<App />);
     const card = (await screen.findByRole("heading", { name: "Destination history" })).closest(
@@ -317,7 +317,13 @@ describe("link analytics", () => {
     expect(items[0]?.textContent).toContain("Current");
     expect(items[1]?.textContent).toContain("https://example.com/draft");
     expect(items[1]?.textContent).toContain("Changed by EmDash");
-    expect(within(card).queryByRole("button")).toBeNull();
+    // One button, on the old destination, named with it. The current one has none.
+    const buttons = within(card).getAllByRole("button");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]?.textContent).toMatch(
+      /^Restore the destination https:\/\/example\.com\/draft, used until /,
+    );
+    expect(within(items[0] as HTMLElement).queryByRole("button")).toBeNull();
     expect(within(card).queryByRole("link")).toBeNull();
   });
 
@@ -861,6 +867,288 @@ describe("channel links card (Q93)", () => {
     await screen.findByRole("heading", { level: 1, name: "links.example.com/spring" });
     await screen.findByRole("region", { name: "Clicks per day" });
     expect(screen.queryByRole("region", { name: "Channel links" })).toBeNull();
+  });
+});
+
+describe("destination history: Restore", () => {
+  const DRAFT = "https://example.com/draft";
+  const OLD = { destination: DRAFT, source: "emdash", changed_at: "2026-11-20T08:00:00.000Z" };
+  const member = (
+    id: number,
+    slug: string,
+    channel: string | null,
+    source: string | null,
+    clicks: number,
+  ) => ({
+    id,
+    slug,
+    short_url: `https://links.example.com/${slug}`,
+    channel,
+    channel_name: channel,
+    utm_source: source,
+    utm_medium: null,
+    clicks,
+  });
+  const GROUP = {
+    id: 77,
+    total_clicks: 6,
+    deleted_channels: [] as string[],
+    links: [
+      member(7, "spring", null, null, 1),
+      member(8, "spring-bs", "bluesky", "bluesky", 2),
+      member(9, "spring-nl", "newsletter", "newsletter", 3),
+    ],
+  };
+
+  /**
+   * The report of the default range. After a PATCH that `restore` answers, the report has the
+   * old destination as the current one, and the destination of before in the history.
+   */
+  function restoreRoutes(opts: {
+    me?: unknown;
+    history?: unknown[];
+    group?: unknown;
+    restore?: (body: unknown) => { status?: number; body?: unknown };
+  }) {
+    let restored = false;
+    return {
+      "GET /me": () => ({ body: opts.me ?? ME }),
+      "GET /domains/1/links/7/stats": () => ({
+        body: dayReport({
+          from: "2026-11-02",
+          to: "2026-12-01",
+          days: 30,
+          group: opts.group ?? null,
+          ...(restored
+            ? {
+                link: { ...LINK, destination: DRAFT },
+                destination_history: [
+                  {
+                    destination: LINK.destination,
+                    source: "admin",
+                    changed_at: "2026-12-01T12:00:00.000Z",
+                  },
+                  OLD,
+                ],
+              }
+            : { destination_history: opts.history ?? [OLD] }),
+        }),
+      }),
+      "PATCH /domains/1/links/7": (body: unknown) => {
+        const out = opts.restore
+          ? opts.restore(body)
+          : { body: { link: { ...LINK, destination: DRAFT } } };
+        if ((out.status ?? 200) < 300) restored = true;
+        return out;
+      },
+    };
+  }
+
+  async function historyCard(): Promise<HTMLElement> {
+    return (await screen.findByRole("heading", { name: "Destination history" })).closest(
+      "section",
+    ) as HTMLElement;
+  }
+
+  const restoreButton = (card: HTMLElement) =>
+    within(card).getByRole("button", { name: /^Restore the destination / });
+
+  const patches = (calls: { method: string; path: string; body: unknown }[]) =>
+    calls.filter((c) => c.method === "PATCH");
+
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    goTo("/admin/links/7/stats");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("is not offered to a viewer, and is offered to an editor", async () => {
+    mockApi(restoreRoutes({ me: memberMe({ 1: "viewer" }) }));
+    render(<App />);
+    const viewer = await historyCard();
+    expect(within(viewer).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(viewer).queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Restore this destination?" })).toBeNull();
+    cleanup();
+    clearReportCache();
+
+    mockApi(restoreRoutes({ me: memberMe({ 1: "editor" }) }));
+    render(<App />);
+    expect(restoreButton(await historyCard())).toBeTruthy();
+  });
+
+  it("is not offered on an old destination that is the destination of now", async () => {
+    const back = {
+      destination: LINK.destination,
+      source: "admin",
+      changed_at: "2026-11-10T08:00:00.000Z",
+    };
+    mockApi(restoreRoutes({ history: [OLD, back] }));
+    render(<App />);
+    const card = await historyCard();
+    const items = within(card).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(within(card).getAllByRole("button")).toHaveLength(1);
+    expect(within(items[1] as HTMLElement).getByRole("button").textContent).toContain(DRAFT);
+    expect(within(items[2] as HTMLElement).queryByRole("button")).toBeNull();
+  });
+
+  it("asks first, sends only the destination, reads the report again, and moves the focus", async () => {
+    const { calls } = mockApi(restoreRoutes({}));
+    render(<App />);
+    const card = await historyCard();
+    // As a click in a browser does, the button gets the focus.
+    const button = restoreButton(card);
+    button.focus();
+    fireEvent.click(button);
+    const dialog = await screen.findByRole("dialog", { name: "Restore this destination?" });
+    const text = dialog.textContent?.replace(/\s+/g, " ") ?? "";
+    expect(text).toContain("links.example.com/spring will go to this destination again:");
+    expect(text).toContain(DRAFT);
+    expect(text).toContain(
+      `It goes to ${LINK.destination} now. That destination stays in the history, so you can restore it later.`,
+    );
+    // A link without a group: no line about other links.
+    expect(text).not.toContain("shares its destination");
+    expect(patches(calls)).toHaveLength(0);
+
+    const before = statsCalls(calls).length;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(patches(calls)).toHaveLength(1));
+    expect(patches(calls)[0]?.path).toBe("/domains/1/links/7");
+    expect(patches(calls)[0]?.body).toEqual({ destination: DRAFT });
+    expect(await screen.findByText(`Restored the destination ${DRAFT}.`)).toBeTruthy();
+    await waitFor(() => expect(statsCalls(calls).length).toBe(before + 1));
+
+    // The report of now: the old destination is current, and the destination of before has
+    // the button. The button that was selected is gone, so the focus is on the heading.
+    const heading = screen.getByRole("heading", { name: "Destination history" });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    const items = within(await historyCard()).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(items[0]?.textContent).toContain(DRAFT);
+    expect(items[0]?.textContent).toContain("Current");
+    expect(within(items[1] as HTMLElement).getByRole("button").textContent).toContain(
+      LINK.destination,
+    );
+    expect(within(items[2] as HTMLElement).queryByRole("button")).toBeNull();
+  });
+
+  it("sends nothing after Cancel", async () => {
+    const { calls } = mockApi(restoreRoutes({}));
+    render(<App />);
+    fireEvent.click(restoreButton(await historyCard()));
+    const dialog = await screen.findByRole("dialog", { name: "Restore this destination?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Restore this destination?" })).toBeNull(),
+    );
+    expect(patches(calls)).toHaveLength(0);
+  });
+
+  it("names the links of a group that move with the link", async () => {
+    mockApi(restoreRoutes({ group: GROUP }));
+    render(<App />);
+    fireEvent.click(restoreButton(await historyCard()));
+    const dialog = await screen.findByRole("dialog", { name: "Restore this destination?" });
+    expect(dialog.textContent?.replace(/\s+/g, " ")).toContain(
+      "This link shares its destination with 2 other links. All 3 links will go to the restored destination.",
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    expect(await screen.findByText(`Restored the destination ${DRAFT} for 3 links.`)).toBeTruthy();
+    cleanup();
+    clearReportCache();
+
+    mockApi(restoreRoutes({ group: { ...GROUP, links: GROUP.links.slice(0, 2) } }));
+    render(<App />);
+    fireEvent.click(restoreButton(await historyCard()));
+    const two = await screen.findByRole("dialog", { name: "Restore this destination?" });
+    expect(two.textContent?.replace(/\s+/g, " ")).toContain(
+      "This link shares its destination with 1 other link. Both links will go to the restored destination.",
+    );
+  });
+
+  it("shows a refusal of the server as it is, and keeps the report", async () => {
+    // The text of `unsafeMessage()` (src/safety/service.ts).
+    const message =
+      "This destination may be unsafe (suspected malware). Advisory provided by Google.";
+    const { calls } = mockApi(
+      restoreRoutes({
+        restore: () => ({
+          status: 422,
+          body: { error: { code: "unsafe_destination", message, field: "destination" } },
+        }),
+      }),
+    );
+    render(<App />);
+    const card = await historyCard();
+    const before = statsCalls(calls).length;
+    fireEvent.click(restoreButton(card));
+    const dialog = await screen.findByRole("dialog", { name: "Restore this destination?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    const shown = await screen.findByText(`The destination was not restored. ${message}`);
+    // The error region: announced at once, and it stays until "Close".
+    expect(shown.closest('[aria-live="assertive"]')).toBeTruthy();
+    expect(statsCalls(calls).length).toBe(before);
+    expect(restoreButton(card)).toBeTruthy();
+    expect(within(card).getAllByRole("listitem")[0]?.textContent).toContain(LINK.destination);
+  });
+
+  it("starts no second restore while one is sent", async () => {
+    let answer: (value: { body: unknown }) => void = () => {};
+    // The PATCH waits until the test answers it.
+    const { calls } = mockApi({
+      ...restoreRoutes({ history: [OLD, { ...OLD, destination: "https://example.com/older" }] }),
+      "PATCH /domains/1/links/7": () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    });
+    render(<App />);
+    const card = await historyCard();
+    fireEvent.click(within(card).getAllByRole("button")[0] as HTMLElement);
+    const dialog = await screen.findByRole("dialog", { name: "Restore this destination?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(patches(calls)).toHaveLength(1));
+    // Both buttons say that they are off, and a click opens no dialog.
+    const buttons = within(card).getAllByRole("button");
+    expect(buttons.map((b) => b.getAttribute("aria-disabled"))).toEqual(["true", "true"]);
+    fireEvent.click(buttons[1] as HTMLElement);
+    expect(screen.queryByRole("dialog", { name: "Restore this destination?" })).toBeNull();
+    answer({ body: { link: { ...LINK, destination: DRAFT } } });
+    expect(await screen.findByText(`Restored the destination ${DRAFT}.`)).toBeTruthy();
+    expect(patches(calls)).toHaveLength(1);
+  });
+
+  it("says that the rules and variants of a link with targeting do not change", async () => {
+    const targeting = {
+      rules: [{ id: "r7kq", countries: ["DE"], devices: [], destination: "https://example.de" }],
+      split: [],
+    };
+    mockApi({
+      ...restoreRoutes({}),
+      "GET /domains/1/links/7/stats": () => ({
+        body: dayReport({
+          from: "2026-11-02",
+          to: "2026-12-01",
+          days: 30,
+          link: { ...LINK, targeting },
+        }),
+      }),
+    });
+    render(<App />);
+    fireEvent.click(restoreButton(await historyCard()));
+    const dialog = await screen.findByRole("dialog", { name: "Restore this destination?" });
+    expect(dialog.textContent?.replace(/\s+/g, " ")).toContain(
+      "The targeting rules and A/B variants of this link do not change.",
+    );
   });
 });
 

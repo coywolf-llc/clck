@@ -468,6 +468,11 @@ Rules:
 - Under the destination, the form shows the stored results of the last checks run ("200 OK · no redirect chain", "Safe Browsing: no match", never "safe") with their times, and "Check on the next run" for an editor. It only queues the link: no request to a destination leaves from a user's request. The request names the destination that the page shows, and the server queues the link only while it still has it (`409 destination_changed`, and the page reads the link again). Nothing is asked when the field loses focus.
 - The links list has the filters "N broken destinations" and "N flagged" (counts from the partial indexes), the "State" filter, row notes ("Destination returns 404", "Flagged by Safe Browsing", "Expires Jan 31", "37 of 100 clicks", "Password protected", "A/B test", …), a red warning for flagged links for every member with "Advisory provided by Google", the "Fathom conversions" card, and the owner's warnings of the checks run.
 - Link analytics has the state and rules of the link, "Rules and variants" with the clicks of each, the destination checks, the Fathom cards and funnel, "Conversions" in the "Channel links" card, and "Clicks, all time" for a range of days: the number of the links list, with the imported clicks and the clicks from before the import named.
+- The "Destination history" card of link analytics (`LinkDetail.dc.html`) has "Restore" on each old destination that is not the destination of the link now, for an editor or the owner. A dialog asks first. It names the old destination, the destination of now, and, for a link in a group, the number of links that change. For a link with targeting, it says that the rules and the A/B variants do not change.
+  - "Restore" sends the old destination as a change of the link (`PATCH`, with `destination` only). This is the same change as a save of the link form, with no route and no field of its own. The destination rules and the Safe Browsing check apply. A link in a group moves its whole group (section 11).
+  - Each link that changes (the link, and the links of its group that are not deleted) gets one history row. The hold of an app ends as with a save (section 9). The change makes a `links.updated` event.
+  - As with the form, the server does not compare the destination with the one that the page showed. The destination that the link has at the request goes into the history.
+  - While the change is sent, and until the report is read again, no other "Restore" starts. After the change, the focus goes to the heading of the card when the selected button is gone. An error shows after the dialog closes, with the text of the server.
 - Link analytics has "Export PDF" next to "Export CSV", and the links list has "Export PDF" by the totals. Each opens a report view of the same range. "All domains" and the last 24 hours have no report view.
 - The import screen asks for the source first. The settings, the dry run, "Needs a decision", the progress, "Pause after this batch", and "Stop this import" are on the same screen for each source. While a domain has an open import, the screen names it and offers to go on with it or to stop it.
 - Domains and API has "Fathom site" (the site and the conversion event, from lists that the admin reads from Fathom, or typed; owner only) and "Link-in-bio page" as a root option, off until the domain has a published page.
@@ -551,7 +556,7 @@ The checks run starts each day at 06:47 UTC, 30 minutes after the main run. It m
 
 - Totals: clicks, uniques (sum of daily uniques, shown as "estimated"), bots filtered, imported clicks, Fathom visits and conversions. Bot clicks are not counted unless the report asks for them (`bots=1`).
 - Daily series with comparison to the previous period. A series has a row for every day of the range, also for days with no clicks.
-- Link analytics also has the last 24 hours by hour, from the raw clicks, and the destination history as a list.
+- Link analytics also has the last 24 hours by hour, from the raw clicks, and the destination history as a list (in the admin with "Restore", section 12).
 - Breakdowns: referrer host, country, device, browser, OS, and for a link with targeting the clicks of each rule and A/B variant (`variant`), named from the link as it is now, and by its ID for one that was removed.
 - Links list: the all-time clicks of each link (`link_totals.sort_clicks` plus the raw clicks after the last rolled-up day, without bots) and a 14-day sparkline. Sort by "Newest" or "Clicks, all time".
 - Link analytics (the admin API, not the REST API) also has `all_time` for a range of days: the clicks counted by CLCK, the imported clicks of the YOURLS click log, the clicks from before the import (`imported_click_offset`), and their total, which is the number of the links list. It reads the link's `link_totals` row and only the raw clicks that the report does not read itself.
@@ -695,7 +700,7 @@ After Phase 2, `clck.io` can move from YOURLS to CLCK.
 - EmDash contract (uses the Phase 1 `external_key`), bulk create, webhooks.
 - Command palette.
 - Added from the mockups: "Quick shorten" on the links list (section 12).
-- Not in Phase 3: conversions in the "Channel links" card and the EmDash panel (Phase 4, Fathom), the slug styles "From title" and "Words" of `Create.dc.html`, and "Restore" in the destination history.
+- Not in Phase 3: conversions in the "Channel links" card and the EmDash panel (Phase 4, Fathom), the slug styles "From title" and "Words" of `Create.dc.html`, and "Restore" in the destination history (added after Phase 6).
 
 ### Phase 4: Link rules and integrations (built)
 
@@ -724,6 +729,7 @@ After Phase 2, `clck.io` can move from YOURLS to CLCK.
 - Added after the Phase 6 report, on the owner's decision (2026-12-02): ChatGPT's client document is accepted as a public app, because its `token_endpoint_auth_methods_supported` has `none`.
 - Not in Phase 6: dynamic client registration, `private_key_jwt`, CORS, an app directory, a delete tool, and events for each click.
 - Added after Phase 6, on the owner's request (2026-12-06): the admin as an installable app (a PWA, section 12), with the service worker and the manifest of section 5. The owner's decisions: navigations go to the network, and the kept shell is only for a page without a connection; "Install the app" is a card on the Account screen, with no banner.
+- Added after Phase 6, on the owner's request (2026-12-06): "Restore" in the destination history of link analytics (section 12), for an editor or the owner. The owner's decisions: it is the destination change of the admin, with no change to the server, and a dialog asks first.
 
 ## 17. Tests that must exist
 
