@@ -1009,7 +1009,10 @@ export interface HistoryItem {
   changed_at: string;
 }
 
-/** The last 50 destination changes of a link, newest first (Q53: a list, no restore). */
+/**
+ * The last 50 destination changes of a link, newest first (Q53). The admin's "Restore" sends an
+ * old destination as a change of the link (`PATCH`): this read has no part in it.
+ */
 export function historyPart(db: D1Database, domainId: number, linkId: number): Part<HistoryItem[]> {
   return {
     statements: [destinationHistory(db, domainId, linkId, 50)],

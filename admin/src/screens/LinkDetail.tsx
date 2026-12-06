@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { dayOf } from "../../../shared/day";
 import { ApiError, apiFetch, apiReport, errorMessage } from "../api/client";
 import { ChannelPicker } from "../components/channel-picker";
@@ -16,7 +16,7 @@ import {
 import { CopyButton } from "../components/copy";
 import { DateRange, presetRange, type RangeChoice } from "../components/date-range";
 import { DestinationCheck, FlaggedWarning } from "../components/destination-check";
-import { FormDialog } from "../components/dialog";
+import { ConfirmDialog, FormDialog } from "../components/dialog";
 import { ErrorSummary, type Problem } from "../components/forms";
 import { FathomFunnel } from "../components/funnel";
 import { PageHeading } from "../components/page";
@@ -24,6 +24,7 @@ import { QrDialog, type QrTarget } from "../components/qr";
 import { PasswordLockNote } from "../components/redirect-rules";
 import { reportQuery } from "../components/report-doc";
 import { TableWrap } from "../components/table";
+import { focusSoonIfLost } from "../focus";
 import {
   checksOn,
   type LinkItem,
@@ -182,6 +183,11 @@ export function LinkDetail(props: { id: number }) {
   const [qrFor, setQrFor] = useState<QrTarget | null>(null);
   // The lock after "Unlock now", until the report is read again.
   const [lockNow, setLockNow] = useState<{ path: string; lock: PasswordLock | null } | null>(null);
+  // Set by "Restore" until the report is read again: the selected button goes away with its
+  // row, so the focus goes to the heading of the history card (spec section 12), and no
+  // "Restore" starts on the report of before.
+  const focusHistory = useRef(false);
+  const [rereading, setRereading] = useState(false);
 
   const base = active === "all" ? null : `/domains/${active}/links/${props.id}`;
   const days = choice === "24h" ? null : choice === "custom" ? custom : presetRange(choice, today);
@@ -199,9 +205,19 @@ export function LinkDetail(props: { id: number }) {
     if (!path) return;
     let live = true;
     setFailed(null);
+    const afterRestore = () => {
+      if (!focusHistory.current) return;
+      focusHistory.current = false;
+      setRereading(false);
+      // Only when the focus is lost: a person who changed the range meanwhile keeps it, and
+      // after a failed read the button is still there, with the focus.
+      focusSoonIfLost("history-title");
+    };
     apiReport<LinkStats>(path)
       .then((report) => {
-        if (live) setData({ path, report });
+        if (!live) return;
+        setData({ path, report });
+        afterRestore();
       })
       .catch((error) => {
         if (!live) return;
@@ -209,6 +225,7 @@ export function LinkDetail(props: { id: number }) {
           status: error instanceof ApiError ? error.status : 0,
           message: errorMessage(error),
         });
+        afterRestore();
       });
     return () => {
       live = false;
@@ -328,7 +345,20 @@ export function LinkDetail(props: { id: number }) {
               />
             ) : null}
           </Report>
-          <History link={report.link} items={report.destination_history} />
+          <History
+            link={report.link}
+            items={report.destination_history}
+            domainId={typeof active === "number" ? active : null}
+            canEdit={canEditLinks}
+            group={report.group ?? null}
+            rereading={rereading}
+            onRestored={(text) => {
+              focusHistory.current = true;
+              setRereading(true);
+              setVersion((v) => v + 1);
+              toast(text);
+            }}
+          />
           <p class="muted small">
             {UTC_NOTE} Bot clicks are not counted unless you select Include bots. Breakdowns never
             count bot clicks. Your own clicks are not counted while you are signed in, but only on
@@ -668,29 +698,151 @@ function Variants(props: { variants: VariantNumbers[]; csv: string | null; perio
   );
 }
 
-/** The destination history (Q53): a list, newest first. No restore. */
-function History(props: { link: LinkItem; items: HistoryItem[] }) {
+/**
+ * The destination history (Q53): a list, newest first. An editor or the owner gets "Restore"
+ * on each old destination that is not the destination of now (LinkDetail.dc.html). After a
+ * confirm, it sends the old destination as a change of the link (`PATCH`, only `destination`),
+ * the same change as a save of the link form: the destination rules, the Safe Browsing check,
+ * the group (every link of a group moves, Q77), the history rows, the hold of an app (Q182),
+ * and the `links.updated` event are those of the server's change of a destination.
+ */
+function History(props: {
+  link: LinkItem;
+  items: HistoryItem[];
+  /** The active domain, or null for "All domains" (read-only). */
+  domainId: number | null;
+  canEdit: boolean;
+  group: GroupNumbers | null;
+  /** True after a restore, until the report is read again. */
+  rereading: boolean;
+  /** After a restore: read the report again and show `text`. */
+  onRestored: (text: string) => void;
+}) {
   const { link, items } = props;
+  const { toast } = useApp();
+  // The old destination of the open dialog, or null.
+  const [target, setTarget] = useState<HistoryItem | null>(null);
+  // A ref, so that a second click before the next render sends nothing.
+  const sending = useRef(false);
+  const [sendingNow, setSendingNow] = useState(false);
+  // No new restore while one is sent, or until the report of after it is on the page.
+  const busy = sendingNow || props.rereading;
   const since = items[0]?.changed_at ?? link.created_at;
+  const domainId = props.domainId;
+  const canRestore = props.canEdit && domainId !== null;
+  // The links that a destination change moves: every link of the group that is not deleted,
+  // this link included (Q77).
+  const moving = Math.max(1, props.group?.links.length ?? 1);
+  const others = moving - 1;
+  const hasRules = Boolean(
+    link.targeting && (link.targeting.rules.length > 0 || link.targeting.split.length > 0),
+  );
+
+  const restore = async () => {
+    const h = target;
+    // The dialog closes first: no message shows while a dialog is open (spec section 12).
+    setTarget(null);
+    if (!h || domainId === null || sending.current || props.rereading) return;
+    sending.current = true;
+    setSendingNow(true);
+    try {
+      // Only `destination`: every other value of the link stays as it is.
+      await apiFetch(`/domains/${domainId}/links/${link.id}`, {
+        method: "PATCH",
+        body: { destination: h.destination },
+      });
+      props.onRestored(
+        moving > 1
+          ? `Restored the destination ${h.destination} for ${moving} links.`
+          : `Restored the destination ${h.destination}.`,
+      );
+    } catch (error) {
+      // The server's text as it is: a Safe Browsing refusal keeps "may be unsafe" and
+      // "Advisory provided by Google".
+      toast(`The destination was not restored. ${errorMessage(error)}`, "error");
+    } finally {
+      sending.current = false;
+      setSendingNow(false);
+    }
+  };
+
   return (
-    <section class="card report-card" aria-labelledby="history-title">
-      <h2 id="history-title">Destination history</h2>
-      <ul class="history">
-        <li>
-          <span class="history-when">Since {dateTime(since)}</span>
-          <span class="history-dest">{link.destination}</span>
-          <span class="badge accent">Current</span>
-        </li>
-        {items.map((h, i) => (
-          <li key={`${h.changed_at}-${i}`}>
-            <span class="history-when">Until {dateTime(h.changed_at)}</span>
-            <span class="history-dest">{h.destination}</span>
-            <span class="muted small">Changed by {CHANGED_BY[h.source] ?? h.source}</span>
+    <>
+      <section class="card report-card" aria-labelledby="history-title">
+        <h2 id="history-title" tabIndex={-1}>
+          Destination history
+        </h2>
+        <ul class="history">
+          <li>
+            <span class="history-when">Since {dateTime(since)}</span>
+            <span class="history-dest">{link.destination}</span>
+            <span class="badge accent">Current</span>
           </li>
-        ))}
-      </ul>
-      {items.length === 0 ? <p class="muted small">The destination has not changed.</p> : null}
-    </section>
+          {items.map((h, i) => (
+            <li key={`${h.changed_at}-${i}`}>
+              <span class="history-when">Until {dateTime(h.changed_at)}</span>
+              <span class="history-dest">{h.destination}</span>
+              <span class="muted small">Changed by {CHANGED_BY[h.source] ?? h.source}</span>
+              {canRestore && h.destination !== link.destination ? (
+                <button
+                  type="button"
+                  class="button small"
+                  aria-haspopup="dialog"
+                  // Not `disabled` while a restore runs, so the focus stays on the button.
+                  aria-disabled={busy ? "true" : undefined}
+                  onClick={() => {
+                    if (!busy) setTarget(h);
+                  }}
+                >
+                  Restore
+                  <span class="visually-hidden">
+                    {" "}
+                    the destination {h.destination}, used until {dateTime(h.changed_at)}
+                  </span>
+                </button>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+        {items.length === 0 ? <p class="muted small">The destination has not changed.</p> : null}
+      </section>
+      {canRestore ? (
+        <ConfirmDialog
+          open={target !== null}
+          title="Restore this destination?"
+          confirmLabel="Restore"
+          onConfirm={() => void restore()}
+          onClose={() => setTarget(null)}
+        >
+          {target ? (
+            <>
+              <p>{shortText(link.short_url)} will go to this destination again:</p>
+              <p class="history-dest">
+                <code>{target.destination}</code>
+              </p>
+              <p>
+                It goes to <span class="history-dest">{link.destination}</span> now. That
+                destination stays in the history, so you can restore it later.
+              </p>
+              {others > 0 ? (
+                <p>
+                  This link shares its destination with {others} other{" "}
+                  {others === 1 ? "link" : "links"}.{" "}
+                  {others === 1 ? "Both links" : `All ${moving} links`} will go to the restored
+                  destination.
+                </p>
+              ) : null}
+              {hasRules ? (
+                <p>
+                  The targeting rules and A/B variants of this link do not change. Visitors that a
+                  rule or a variant sends to another destination still go there.
+                </p>
+              ) : null}
+            </>
+          ) : null}
+        </ConfirmDialog>
+      ) : null}
+    </>
   );
 }
 
