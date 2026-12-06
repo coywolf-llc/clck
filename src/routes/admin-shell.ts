@@ -65,7 +65,7 @@ export async function adminAppFile(
   );
   const etag = asset.headers.get("ETag");
   if (etag) headers.set("ETag", etag);
-  if (asset.status === 304 && etag) return new Response(null, { status: 304, headers });
+  if (asset.status === 304) return new Response(null, { status: 304, headers });
   if (asset.status !== 200) return notFound();
   return new Response(request.method === "HEAD" ? null : asset.body, { status: 200, headers });
 }

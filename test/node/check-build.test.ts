@@ -231,6 +231,16 @@ describe("the check of the files of the installed app", () => {
     }
   });
 
+  it("fails for a service worker whose precache route comes before the navigation route", () => {
+    const precache = /Q\(\[[^\]]*\],\{directoryIndex:``,cleanURLs:!1\}\);/;
+    const sw = serviceWorker();
+    const call = sw.match(precache)?.[0] ?? "";
+    expect(call).not.toBe("");
+    expect(
+      problemsOf((dist) => writeFileSync(join(dist, "admin/sw.js"), call + sw.replace(call, ""))),
+    ).toEqual(["dist/admin/sw.js: the navigation route must come before the precache."]);
+  });
+
   it("fails for a manifest with another scope, an icon that is not hashed, or any maskable", () => {
     const write = (dist: string, change: Record<string, unknown>) =>
       writeFileSync(join(dist, "admin/manifest.webmanifest"), manifest(change));

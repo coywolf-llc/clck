@@ -224,6 +224,41 @@ describe("the Update bar of the installed app", () => {
     expect(await screen.findByRole("button", { name: "Update" })).toBeTruthy();
   });
 
+  it("follows a service worker that was installing when the page registered", async () => {
+    deployed(NEW_ENTRY);
+    const worker = new FakeWorker("installing");
+    container.registration.installing = worker;
+    await mount();
+    expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+    act(() => {
+      container.registration.installing = null;
+      container.registration.waiting = worker;
+      worker.to("installed");
+    });
+    expect(await screen.findByRole("button", { name: "Update" })).toBeTruthy();
+  });
+
+  it("decides again for a change that comes while it reads the shell", async () => {
+    // The first read is slow and finds this page's build.
+    let first: (response: Response) => void = () => {};
+    const fetch = vi.fn<() => Promise<Response>>();
+    fetch.mockImplementationOnce(() => new Promise((resolve) => (first = resolve)));
+    fetch.mockImplementation(async () => shell(NEW_ENTRY));
+    vi.stubGlobal("fetch", fetch);
+    await mount();
+    act(() => {
+      container.newVersion();
+    });
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    // Meanwhile another tab activates a newer version.
+    act(() => container.takeOver());
+    await act(async () => {
+      first(shell(OWN_ENTRY));
+    });
+    expect(await screen.findByRole("button", { name: "Update" })).toBeTruthy();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("shows the bar, with no reload, when another tab activated the new version", async () => {
     deployed(NEW_ENTRY);
     await mount();

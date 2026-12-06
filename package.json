@@ -10,7 +10,7 @@
     "dev": "wrangler dev --infer-origin-from-routes=false --test-scheduled",
     "build": "vite build --config admin/vite.config.ts && node scripts/check-build.mjs",
     "types": "wrangler types --strict-vars=false",
-    "typecheck": "wrangler types --strict-vars=false >/dev/null && tsc -p tsconfig.worker.json && tsc -p tsconfig.node.json && tsc -p admin/tsconfig.json",
+    "typecheck": "wrangler types --strict-vars=false >/dev/null && tsc -p tsconfig.worker.json && tsc -p tsconfig.node.json && tsc -p admin/tsconfig.json && tsc -p admin/tsconfig.sw.json",
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "vitest run",

@@ -183,7 +183,19 @@ describe("routing", () => {
         expect(same.status).toBe(304);
         expect(same.headers.get("Content-Type")).toBe(file.type);
         expect(same.headers.get("Cache-Control")).toBe("no-cache");
+        expect(same.headers.get("ETag")).toBe(etag);
         expect(await same.text()).toBe("");
+        for (const [method, tag] of [
+          ["HEAD", etag ?? ""],
+          ["GET", `W/${etag}`],
+        ] as const) {
+          const res = await get(`${PRIMARY}${file.path}`, {
+            method,
+            headers: { "If-None-Match": tag },
+          });
+          expect(res.status, `${method} ${tag}`).toBe(304);
+          expect(await res.text()).toBe("");
+        }
         const changed = await get(`${PRIMARY}${file.path}`, {
           headers: { "If-None-Match": '"another"' },
         });

@@ -112,29 +112,47 @@ export function UpdatePrompt() {
     let busy = false;
     let offered = false;
 
+    // An event that comes during a compare runs the decision again after it.
+    let again = false;
     const decide = async () => {
-      if (!live || busy || offered) return;
+      if (!live || offered) return;
+      if (busy) {
+        again = true;
+        return;
+      }
       const waiting = registration.waiting;
       const newWorker = waiting !== null && waiting !== compared;
       if (!newWorker && !changed) return;
+      const wasChanged = changed;
+      changed = false;
       busy = true;
       const result = await compareWithDeployed();
       busy = false;
-      if (!live || result === "unknown") return;
-      if (waiting) compared = waiting;
-      changed = false;
-      if (result === "other") {
-        offered = true;
-        setOffer(true);
+      if (!live) return;
+      if (result === "unknown") {
+        // Asked again at the next check.
+        changed = changed || wasChanged;
+      } else {
+        if (waiting) compared = waiting;
+        if (result === "other") {
+          offered = true;
+          setOffer(true);
+          return;
+        }
+      }
+      if (again) {
+        again = false;
+        void decide();
       }
     };
 
-    const onUpdateFound = () => {
-      const worker = registration.installing;
+    // A new service worker: decide when it waits.
+    const follow = (worker: ServiceWorker | null) => {
       worker?.addEventListener("statechange", () => {
         if (worker.state === "installed") void decide();
       });
     };
+    const onUpdateFound = () => follow(registration.installing);
     const onControllerChange = () => {
       if (reloading.current) {
         window.location.reload();
@@ -166,7 +184,8 @@ export function UpdatePrompt() {
     container.addEventListener("controllerchange", onControllerChange);
     document.addEventListener("visibilitychange", onShow);
     window.addEventListener("focus", onShow);
-    // A service worker that waits since an earlier visit.
+    // A service worker that installs since the registration, or waits since an earlier visit.
+    follow(registration.installing);
     void decide();
     return () => {
       live = false;

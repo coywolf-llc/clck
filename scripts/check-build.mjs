@@ -150,10 +150,19 @@ function appFileProblems(dist) {
     }
     // The precache answers the exact address of a file only: not `/admin/` for index.html,
     // which the update check reads from the network (admin/src/pwa/UpdatePrompt.tsx).
-    if (!/directoryIndex:\s*(?:""|''|``)\s*,\s*cleanURLs:\s*(?:!1|false)/.test(sw)) {
+    const precache = sw.search(/directoryIndex:\s*(?:""|''|``)\s*,\s*cleanURLs:\s*(?:!1|false)/);
+    if (precache < 0) {
       problems.push(
         "dist/admin/sw.js: the precache must answer exact addresses only (directoryIndex, cleanURLs).",
       );
+    } else {
+      // The call that makes the navigation route: `{plugins:[new …({fallbackURL:…})]}`.
+      const navigation = sw.search(/plugins:\s*\[\s*new\s+[\w$]+\(\s*\{\s*fallbackURL:/);
+      if (navigation < 0 || navigation > precache) {
+        // Workbox takes the first route that matches: the navigation route of the kept shell
+        // must come before the precache route.
+        problems.push("dist/admin/sw.js: the navigation route must come before the precache.");
+      }
     }
   }
 

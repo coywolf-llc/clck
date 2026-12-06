@@ -1,4 +1,3 @@
-/// <reference lib="webworker" />
 /**
  * The service worker of the installed app (`/admin/sw.js`, scope `/admin/`, docs/spec.md
  * section 12, "Install the admin as an app"). vite-plugin-pwa builds it into one file
