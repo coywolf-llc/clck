@@ -762,6 +762,26 @@ export function bulkDeleteRows(
 }
 
 /**
+ * The links of a bulk delete, as SQL conditions on `links` with the domain `?1` and the JSON
+ * list of IDs `?2`. The deletes (`softDeleteLinksStatements()`) and their count gate
+ * (`bulkDeleteCountGate()`) use the same text, so the count is always the count of the deletes.
+ * Each statement writes the domain condition of `links` itself, in front of the text (the test
+ * of the domain scope reads each statement).
+ *
+ * - `CHANNELS_OF_MAINS`, after `domain_id = ?1`: the live channel links of the group of each
+ *   live main link among the IDs, as one delete deletes them. The group is read from the
+ *   index `links_group_channel`.
+ * - `LINKS_OF_IDS`, after `+domain_id = ?1`: the live links among the IDs. The `+` makes SQLite
+ *   search the primary key for each ID. Without it, SQLite walked the index of the domain,
+ *   every link of it, for each bulk delete.
+ */
+const CHANNELS_OF_MAINS = `deleted_at IS NULL AND channel IS NOT NULL
+  AND group_id IN (SELECT g.group_id FROM json_each(?2) j CROSS JOIN links g
+                   WHERE g.id = j.value AND +g.domain_id = ?1 AND g.channel IS NULL
+                     AND g.group_id IS NOT NULL AND g.deleted_at IS NULL)`;
+const LINKS_OF_IDS = "id IN (SELECT value FROM json_each(?2)) AND deleted_at IS NULL";
+
+/**
  * The bulk delete of the admin, write: the statements of `softDeleteLink()` for many links,
  * for the caller's batch. First the live channel links of each live main link among `ids`
  * (as one delete deletes them), then the links of `ids`. A channel link that is in `ids` and
@@ -779,10 +799,7 @@ export function softDeleteLinksStatements(
     stmt(
       db,
       `UPDATE links SET deleted_at = ?3, updated_at = ?3
-       WHERE domain_id = ?1 AND deleted_at IS NULL AND channel IS NOT NULL
-         AND group_id IN (SELECT g.group_id FROM json_each(?2) j CROSS JOIN links g
-                          WHERE g.id = j.value AND +g.domain_id = ?1 AND g.channel IS NULL
-                            AND g.group_id IS NOT NULL AND g.deleted_at IS NULL)
+       WHERE domain_id = ?1 AND ${CHANNELS_OF_MAINS}
        RETURNING id, slug, channel`,
       domainId,
       list,
@@ -790,16 +807,60 @@ export function softDeleteLinksStatements(
     ),
     stmt(
       db,
-      // `+domain_id`: SQLite searches the primary key for each ID. Without the `+` it walked
-      // the index of the domain, every link of it, for each bulk delete.
       `UPDATE links SET deleted_at = ?3, updated_at = ?3
-       WHERE id IN (SELECT value FROM json_each(?2)) AND +domain_id = ?1 AND deleted_at IS NULL
+       WHERE +domain_id = ?1 AND ${LINKS_OF_IDS}
        RETURNING id, slug, channel`,
       domainId,
       list,
       now,
     ),
   ];
+}
+
+/**
+ * The constraint that the count gate of a bulk delete fails at: it tries to write `NULL` to
+ * `write_usage.clicks_stopped`, which is `NOT NULL`. The budget gate writes `2` and fails at the
+ * CHECK of the column (`isBudgetGateError()`), so the two failures are never the same error. No
+ * other statement writes `NULL` to that column.
+ */
+const COUNT_GATE_FAILED = /NOT NULL constraint failed: write_usage\.clicks_stopped/i;
+
+/** True when a D1 error is the count gate of a bulk delete: nothing of the batch was written. */
+export function isBulkDeleteCountError(error: unknown): boolean {
+  return error instanceof Error && COUNT_GATE_FAILED.test(error.message);
+}
+
+/**
+ * The count gate of a bulk delete: the first statement of its batch, before the budget gate.
+ * It writes nothing while the deletes of the batch (`softDeleteLinksStatements()` with the same
+ * `ids`) delete exactly `expected` links: the number that the person typed, and that the batch
+ * counts in the audit row and in the write budget. Else it fails the batch, and nothing is
+ * written (`isBulkDeleteCountError()`). The links are counted when the batch runs, so a channel
+ * link that was added after the read, or a link that was deleted after it, fails the batch
+ * (spec section 12, "Delete": `409 confirm_mismatch`). `UNION` counts a link one time, also a
+ * channel link that is in `ids` together with its main link (the caller passes only the roots,
+ * so this is a guard).
+ */
+export function bulkDeleteCountGate(
+  db: D1Database,
+  domainId: number,
+  ids: number[],
+  day: number,
+  expected: number,
+): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO write_usage (day, clicks_stopped)
+     SELECT ?3, NULL
+     WHERE (SELECT COUNT(*) FROM (
+              SELECT id FROM links WHERE domain_id = ?1 AND ${CHANNELS_OF_MAINS}
+              UNION
+              SELECT id FROM links WHERE +domain_id = ?1 AND ${LINKS_OF_IDS})) <> ?4`,
+    domainId,
+    JSON.stringify(ids),
+    day,
+    expected,
+  );
 }
 
 /** A link of a bulk tag change, with its tags. */
