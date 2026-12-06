@@ -5,7 +5,6 @@ import { defineConfig, type Plugin } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
 // @ts-expect-error plain JavaScript module without types
 import { ASSET_HEADERS, ASSET_HEADERS_FILE } from "../scripts/lib/asset-headers.mjs";
-import { isShellNavigation } from "./src/pwa/navigation";
 
 /**
  * Writes dist/_headers after the build: the headers of the hashed files of /admin/assets/
@@ -152,42 +151,27 @@ export default defineConfig({
     fontPreload(),
     pwaManifest(),
     // The service worker of the installed app (docs/spec.md section 12, "Install the admin
-    // as an app"), as in the other Coywolf apps: vite-plugin-pwa, `registerType: "prompt"`,
-    // and `clientsClaim` without `skipWaiting`. A new service worker waits until the person
+    // as an app"), with vite-plugin-pwa as in the other Coywolf apps. The source is
+    // admin/src/pwa/sw.ts (`injectManifest`), so its routes have a fixed order: the
+    // navigation routes come before the precache. A new service worker waits until the person
     // selects "Update" (admin/src/pwa/UpdatePrompt.tsx), so an open tab keeps the files of its
     // own build. scripts/check-build.mjs checks the output.
     VitePWA({
-      registerType: "prompt",
-      // UpdatePrompt registers it, through `virtual:pwa-register/preact`.
+      strategies: "injectManifest",
+      srcDir: "src/pwa",
+      filename: "sw.ts",
+      // UpdatePrompt.tsx registers it.
       injectRegister: false,
       // pwaManifest() writes the manifest, with hashed icons.
       manifest: false,
-      filename: "sw.js",
       scope: "/admin/",
-      workbox: {
-        clientsClaim: true,
-        // One file: no workbox-*.js next to sw.js, and no importScripts().
-        inlineWorkboxRuntime: true,
-        cleanupOutdatedCaches: true,
+      injectManifest: {
         // The files of the build only, never an answer of the API. The fonts have many files,
         // one for each set of characters: only the Latin files, which every screen uses, are
         // kept. The import worker file (workers/) is a .js file too.
         globPatterns: ["**/*.{js,css,html}", "assets/*-latin-wght-normal-*.woff2"],
-        // The plugin's default is "index.html": the kept shell would answer every navigation.
-        navigateFallback: null,
-        // Without this, Workbox answers /admin/ with the kept index.html.
-        directoryIndex: null,
-        // The navigation request starts while the service worker starts.
-        navigationPreload: true,
-        runtimeCaching: [
-          {
-            // A navigation of the admin: the network, and the kept shell only without a
-            // connection (admin/src/pwa/navigation.ts).
-            urlPattern: isShellNavigation,
-            handler: "NetworkOnly",
-            options: { precacheFallback: { fallbackURL: "/admin/index.html" } },
-          },
-        ],
+        // One classic script, with Workbox in it: no import and no importScripts().
+        rollupFormat: "iife",
       },
     }),
   ],

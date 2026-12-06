@@ -1033,6 +1033,7 @@ The app has a shortcut for **New link**: on most devices, touch and hold (or rig
 
 - A page that you open after the deploy is already the new version.
 - A page that was open during the deploy shows the bar "A new version of CLCK is available." Select **Update** when you are ready. The page loads again with the new version. Until then, the open page continues to work.
+- The files that the app keeps for use without a connection change to the new version when you select **Update**, or when no window or tab of the older version is open. After **Update** in one window, the other open windows of the older version show the bar too.
 
 The app asks the Worker for a new version every 5 minutes while it shows, and when you go back to it. Each check is one small request for `/admin/sw.js`, with no data and no database read.
 

@@ -122,7 +122,8 @@ function appFileProblems(dist) {
   if (existsSync(swFile)) {
     const sw = readFileSync(swFile, "utf8");
     if (/\bimportScripts\s*\(/.test(sw)) problems.push("dist/admin/sw.js: uses importScripts()");
-    const urls = [...sw.matchAll(/\burl:\s*"([^"]*)"/g)].map((m) => m[1] ?? "");
+    // The list of the build files, as vite-plugin-pwa writes it: `{"revision":…,"url":"…"}`.
+    const urls = [...sw.matchAll(/(?:^|[{,\s])"?url"?\s*:\s*"([^"]*)"/g)].map((m) => m[1] ?? "");
     if (!urls.includes("index.html")) {
       problems.push("dist/admin/sw.js: index.html is not in the precache.");
     }
@@ -135,13 +136,23 @@ function appFileProblems(dist) {
         problems.push(`dist/admin/sw.js: a precache entry outside the build files: ${url}`);
       }
     }
-    if ((sw.match(/\bskipWaiting\s*\(/g) ?? []).length !== 1 || !sw.includes('"SKIP_WAITING"')) {
+    if (
+      (sw.match(/\bskipWaiting\s*\(/g) ?? []).length !== 1 ||
+      !/["'`]SKIP_WAITING["'`]/.test(sw)
+    ) {
       problems.push("dist/admin/sw.js: must call skipWaiting() only for the SKIP_WAITING message.");
     }
     // The navigation rule of admin/src/pwa/navigation.ts, and its offline fallback.
-    if (!sw.includes("oauth\\/authorize") || !sw.includes('fallbackURL:"/admin/index.html"')) {
+    if (!sw.includes("oauth\\/authorize") || !/["'`]\/admin\/index\.html["'`]/.test(sw)) {
       problems.push(
         "dist/admin/sw.js: the navigation rule of admin/src/pwa/navigation.ts is missing.",
+      );
+    }
+    // The precache answers the exact address of a file only: not `/admin/` for index.html,
+    // which the update check reads from the network (admin/src/pwa/UpdatePrompt.tsx).
+    if (!/directoryIndex:\s*(?:""|''|``)\s*,\s*cleanURLs:\s*(?:!1|false)/.test(sw)) {
+      problems.push(
+        "dist/admin/sw.js: the precache must answer exact addresses only (directoryIndex, cleanURLs).",
       );
     }
   }

@@ -47,17 +47,27 @@ const notFound = () =>
 /**
  * The service worker or the manifest of the admin build, with `headers`. A build without the
  * file gets 404, never the admin shell: a browser must not take the shell for a service
- * worker or a manifest.
+ * worker or a manifest. The update check of the browser sends the `ETag` of its copy back
+ * (`If-None-Match`): an unchanged file gets `304` with no body. No other header of the
+ * request goes to the assets.
  */
 export async function adminAppFile(
   env: AppEnv,
   url: URL,
-  method: string,
+  request: Request,
   headers: Headers,
 ): Promise<Response> {
-  const asset = await env.ASSETS.fetch(new Request(new URL(url.pathname, url)));
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  const asset = await env.ASSETS.fetch(
+    new Request(new URL(url.pathname, url), {
+      headers: ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {},
+    }),
+  );
+  const etag = asset.headers.get("ETag");
+  if (etag) headers.set("ETag", etag);
+  if (asset.status === 304 && etag) return new Response(null, { status: 304, headers });
   if (asset.status !== 200) return notFound();
-  return new Response(method === "HEAD" ? null : asset.body, { status: 200, headers });
+  return new Response(request.method === "HEAD" ? null : asset.body, { status: 200, headers });
 }
 
 /** The headers of a file of the installed app, by its path. */

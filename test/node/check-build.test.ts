@@ -49,15 +49,16 @@ function manifest(change: Record<string, unknown> = {}): string {
   });
 }
 
-/** The parts of a built sw.js (minified Workbox) that the check reads. */
+/** The parts of a built sw.js (admin/src/pwa/sw.ts, minified) that the check reads. */
 function serviceWorker(precache: string[] = ["index.html", "assets/index-AbC123.js"]): string {
-  const entries = precache.map((url) => `{url:"${url}",revision:null}`).join(",");
+  const entries = precache.map((url) => `{"revision":null,"url":"${url}"}`).join(",");
   return (
-    `self.addEventListener("message",t=>{t.data&&"SKIP_WAITING"===t.data.type&&self.skipWaiting()});` +
-    `e.precacheAndRoute([${entries}],{});` +
-    `c(function({request:t,url:e,sameOrigin:s}){return s&&"navigate"===t.mode&&` +
-    `/^\\/admin\\/(?!(?:api|assets|workers|oauth\\/authorize)(?:\\/|$))/.test(e.pathname)},` +
-    `new P({plugins:[new F({fallbackURL:"/admin/index.html"})]}),"GET");`
+    "X=`/admin/index.html`;function Z({request:e,url:t,sameOrigin:n}){return n&&" +
+    "e.mode===`navigate`&&" +
+    "/^\\/admin\\/(?!(?:api|assets|workers|oauth\\/authorize)(?:\\/|$))/.test(t.pathname)}" +
+    "self.addEventListener(`message`,e=>{e.data?.type===`SKIP_WAITING`&&self.skipWaiting()});" +
+    "R(Z,new Y({plugins:[new J({fallbackURL:X})]}));" +
+    `Q([${entries}],{directoryIndex:\`\`,cleanURLs:!1});`
   );
 }
 
@@ -204,10 +205,30 @@ describe("the check of the files of the installed app", () => {
       problemsOf((dist) =>
         writeFileSync(
           join(dist, "admin/sw.js"),
-          serviceWorker().replace('fallbackURL:"/admin/index.html"', ""),
+          serviceWorker().replace("X=`/admin/index.html`;", ""),
         ),
       ),
     ).toEqual(["dist/admin/sw.js: the navigation rule of admin/src/pwa/navigation.ts is missing."]);
+  });
+
+  it("fails for a precache that answers more than the exact address of a file", () => {
+    for (const options of [
+      "{}",
+      "{directoryIndex:``}",
+      "{directoryIndex:`index.html`,cleanURLs:!1}",
+    ]) {
+      expect(
+        problemsOf((dist) =>
+          writeFileSync(
+            join(dist, "admin/sw.js"),
+            serviceWorker().replace("{directoryIndex:``,cleanURLs:!1}", options),
+          ),
+        ),
+        options,
+      ).toEqual([
+        "dist/admin/sw.js: the precache must answer exact addresses only (directoryIndex, cleanURLs).",
+      ]);
+    }
   });
 
   it("fails for a manifest with another scope, an icon that is not hashed, or any maskable", () => {

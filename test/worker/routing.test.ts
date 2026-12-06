@@ -174,6 +174,21 @@ describe("routing", () => {
           expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
           expect(await res.text()).toBe(method === "GET" ? file.body : "");
         }
+        // The update check of the browser: an unchanged file gets 304 with no body.
+        const etag = (await get(`${PRIMARY}${file.path}`)).headers.get("ETag");
+        expect(etag, file.path).toBeTruthy();
+        const same = await get(`${PRIMARY}${file.path}`, {
+          headers: { "If-None-Match": etag ?? "" },
+        });
+        expect(same.status).toBe(304);
+        expect(same.headers.get("Content-Type")).toBe(file.type);
+        expect(same.headers.get("Cache-Control")).toBe("no-cache");
+        expect(await same.text()).toBe("");
+        const changed = await get(`${PRIMARY}${file.path}`, {
+          headers: { "If-None-Match": '"another"' },
+        });
+        expect(changed.status).toBe(200);
+        expect(await changed.text()).toBe(file.body);
         expect((await get(`${PRIMARY}${file.path}`, { method: "POST" })).status).toBe(405);
         // Another domain has no admin files: the admin is on the primary domain only.
         const other = await get(`${OTHER}${file.path}`);

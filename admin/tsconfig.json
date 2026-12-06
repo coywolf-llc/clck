@@ -4,7 +4,7 @@
     "lib": ["es2024", "dom", "dom.iterable"],
     "jsx": "react-jsx",
     "jsxImportSource": "preact",
-    "types": ["vite/client", "vite-plugin-pwa/preact"]
+    "types": ["vite/client"]
   },
   "include": ["src", "test", "../shared"]
 }

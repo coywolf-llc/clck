@@ -1,31 +1,40 @@
-import { useRegisterSW } from "virtual:pwa-register/preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { useModalOpen } from "../modal-open";
 
 /**
  * The service worker of the admin and its updates (docs/spec.md section 12, "Install the
- * admin as an app"), as in the other Coywolf apps (Recollect, Essential Support, Contact
- * Garden).
+ * admin as an app"), with the same behavior as the other Coywolf apps (Recollect, Essential
+ * Support, Contact Garden).
  *
- * `registerType: "prompt"` (admin/vite.config.ts): a new service worker installs and then
- * waits. While it waits, an open tab keeps the files of its own build from the old service
- * worker, so a screen that loads later in the visit never asks for a file that a deploy
- * removed. This component:
- *   1. Registers the service worker (`/admin/sw.js`, scope `/admin/`).
+ * A new service worker installs and then waits (admin/src/pwa/sw.ts). While it waits, an open
+ * tab keeps the files of its own build from the old service worker, so a screen that loads
+ * later in the visit never asks for a file that a deploy removed. This component:
+ *   1. Registers the service worker (`/admin/sw.js`, scope `/admin/`) after the page loads.
  *   2. Asks for a new version every 5 minutes while the page shows, and when the page shows
  *      again or gets the focus, at most one time a minute. Each check is one request for
  *      `/admin/sw.js`, which sends no data and reads nothing in D1.
- *   3. When a new service worker waits: the page loads from the network
- *      (admin/src/pwa/navigation.ts), so a page that was loaded after the deploy is already
- *      the new build. Then the new service worker takes over at once, with no reload. Else
- *      the bar "A new version of CLCK is available." with "Update" shows at the top of the
- *      page, and the page changes only when the person selects "Update".
+ *   3. When a new service worker waits, it reads the deployed shell one time and compares its
+ *      entry script with the one of this page. Navigations load from the network
+ *      (admin/src/pwa/navigation.ts), so a page that loaded after the deploy is already that
+ *      build: it shows nothing, and the new service worker takes over when no tab of an older
+ *      build is open. A page of another build shows the bar "A new version of CLCK is
+ *      available." with "Update" at the top of the page.
  *   4. "Update" activates the new service worker and loads the page again. A reload after
- *      3 seconds is the fallback for a browser that does not report the change.
+ *      3 seconds is the fallback for a browser that does not report the change. When another
+ *      tab activated the new version first, this page gets the bar too, and "Update" only
+ *      loads it again.
+ *
+ * It uses the service worker API of the browser, not workbox-window: workbox-window stops
+ * following updates after the first one that it takes for another tab's, and reports a
+ * change of service worker only to a page that was under control when it registered.
  */
+export const SERVICE_WORKER_URL = "/admin/sw.js";
+export const SERVICE_WORKER_SCOPE = "/admin/";
 const CHECK_EVERY_MS = 5 * 60 * 1000;
 const MIN_CHECK_GAP_MS = 60 * 1000;
 const RELOAD_FALLBACK_MS = 3000;
+/** The status region is on the page before its text changes, so a screen reader reads it. */
+const ANNOUNCE_AFTER_MS = 100;
 /** How long the text stays in the status region: read one time, then removed. */
 const ANNOUNCE_MS = 5000;
 
@@ -37,98 +46,160 @@ export function entryScriptOf(html: string): string | null {
 }
 
 /**
- * True when this page is the build that the Worker serves now. It reads the shell from the
- * network (a `fetch()`, which the service worker does not answer) and compares its entry
- * script with the one of this page. False when it cannot tell (no connection).
+ * Compares this page with the build that the Worker serves now: it reads the shell from the
+ * network (the service worker sends `/admin/` to the network, admin/src/pwa/sw.ts) and
+ * compares the entry scripts. `unknown` when it cannot tell, for example without a
+ * connection.
  */
-export async function pageIsDeployedBuild(): Promise<boolean> {
+export async function compareWithDeployed(): Promise<"same" | "other" | "unknown"> {
   const own = document
     .querySelector('script[type="module"][src^="/admin/assets/index-"]')
     ?.getAttribute("src");
-  if (!own) return false;
+  if (!own) return "unknown";
   try {
     const response = await fetch("/admin/", { cache: "no-store" });
-    if (!response.ok) return false;
-    return entryScriptOf(await response.text()) === own;
+    if (!response.ok) return "unknown";
+    const deployed = entryScriptOf(await response.text());
+    if (!deployed) return "unknown";
+    return deployed === own ? "same" : "other";
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
 export function UpdatePrompt() {
-  const registration = useRef<ServiceWorkerRegistration | null>(null);
-  const [registered, setRegistered] = useState<ServiceWorkerRegistration | null>(null);
-  // True only after "Update": then the change of service worker loads the page again. A new
-  // service worker that takes over for an up-to-date page, or that another tab activated,
-  // does not reload this page.
-  const reloadOnChange = useRef(false);
+  const [registration, setRegistration] = useState<ServiceWorkerRegistration | null>(null);
+  // True after "Update": then the change of service worker loads the page again.
+  const reloading = useRef(false);
   const [offer, setOffer] = useState(false);
   const [shown, setShown] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const modal = useModalOpen();
 
-  const {
-    needRefresh: [needRefresh, setNeedRefresh],
-    updateServiceWorker,
-  } = useRegisterSW({
-    onRegisteredSW(_url, reg) {
-      registration.current = reg ?? null;
-      setRegistered(reg ?? null);
-    },
-    onNeedReload() {
-      if (reloadOnChange.current) window.location.reload();
-    },
-  });
-
-  // The checks for a new version.
+  // Register the service worker after the page loads, so it does not slow the first load.
   useEffect(() => {
-    if (!registered) return undefined;
+    const container = navigator.serviceWorker;
+    if (!container) return undefined;
+    let live = true;
+    const register = () => {
+      container
+        .register(SERVICE_WORKER_URL, { scope: SERVICE_WORKER_SCOPE })
+        .then((registered) => {
+          if (live) setRegistration(registered);
+        })
+        .catch(() => {});
+    };
+    if (document.readyState === "complete") register();
+    else window.addEventListener("load", register, { once: true });
+    return () => {
+      live = false;
+      window.removeEventListener("load", register);
+    };
+  }, []);
+
+  // Find a new version, and decide if this page offers it.
+  useEffect(() => {
+    if (!registration) return undefined;
+    const container = navigator.serviceWorker;
+    let live = true;
+    // The waiting service worker that this page compared already: one read of the shell for
+    // each new version.
+    let compared: ServiceWorker | null = null;
+    // A page without a service worker gets its first one through `clientsClaim`: that change
+    // is not a new version.
+    let controlled = Boolean(container.controller);
+    let changed = false;
+    let busy = false;
+    let offered = false;
+
+    const decide = async () => {
+      if (!live || busy || offered) return;
+      const waiting = registration.waiting;
+      const newWorker = waiting !== null && waiting !== compared;
+      if (!newWorker && !changed) return;
+      busy = true;
+      const result = await compareWithDeployed();
+      busy = false;
+      if (!live || result === "unknown") return;
+      if (waiting) compared = waiting;
+      changed = false;
+      if (result === "other") {
+        offered = true;
+        setOffer(true);
+      }
+    };
+
+    const onUpdateFound = () => {
+      const worker = registration.installing;
+      worker?.addEventListener("statechange", () => {
+        if (worker.state === "installed") void decide();
+      });
+    };
+    const onControllerChange = () => {
+      if (reloading.current) {
+        window.location.reload();
+        return;
+      }
+      if (!controlled) {
+        controlled = true;
+        return;
+      }
+      // Another tab activated a new version.
+      changed = true;
+      void decide();
+    };
+
     let last = Date.now();
     const check = (force: boolean) => {
       if (document.visibilityState !== "visible") return;
       if (!force && Date.now() - last < MIN_CHECK_GAP_MS) return;
       last = Date.now();
-      registered.update().catch(() => {});
+      registration.update().then(
+        () => decide(),
+        () => {},
+      );
     };
     const id = window.setInterval(() => check(true), CHECK_EVERY_MS);
     const onShow = () => check(false);
+
+    registration.addEventListener("updatefound", onUpdateFound);
+    container.addEventListener("controllerchange", onControllerChange);
     document.addEventListener("visibilitychange", onShow);
     window.addEventListener("focus", onShow);
+    // A service worker that waits since an earlier visit.
+    void decide();
     return () => {
+      live = false;
       window.clearInterval(id);
+      registration.removeEventListener("updatefound", onUpdateFound);
+      container.removeEventListener("controllerchange", onControllerChange);
       document.removeEventListener("visibilitychange", onShow);
       window.removeEventListener("focus", onShow);
     };
-  }, [registered]);
-
-  // A new service worker waits.
-  useEffect(() => {
-    if (!needRefresh) return undefined;
-    let live = true;
-    void pageIsDeployedBuild().then((current) => {
-      if (!live) return;
-      if (current) {
-        // This page is the new build: the new service worker takes over without a reload.
-        reloadOnChange.current = false;
-        setNeedRefresh(false);
-        void updateServiceWorker(false);
-      } else {
-        setOffer(true);
-      }
-    });
-    return () => {
-      live = false;
-    };
-  }, [needRefresh]);
+  }, [registration]);
 
   // The bar shows when no dialog is open (the page behind a modal dialog is inert), and then
-  // stays. Its text goes to the status region one time.
+  // stays.
   useEffect(() => {
-    if (!offer || shown || modal) return undefined;
-    setShown(true);
-    const frame = requestAnimationFrame(() => setAnnouncement(UPDATE_TEXT));
-    return () => cancelAnimationFrame(frame);
-  }, [offer, shown, modal]);
+    if (offer && !modal) setShown(true);
+  }, [offer, modal]);
+
+  // Its text goes to the status region one time, when the page shows.
+  useEffect(() => {
+    if (!shown) return undefined;
+    let timer = 0;
+    const announce = () => {
+      if (document.visibilityState !== "visible") return;
+      document.removeEventListener("visibilitychange", announce);
+      timer = window.setTimeout(() => setAnnouncement(UPDATE_TEXT), ANNOUNCE_AFTER_MS);
+    };
+    document.addEventListener("visibilitychange", announce);
+    announce();
+    return () => {
+      document.removeEventListener("visibilitychange", announce);
+      window.clearTimeout(timer);
+    };
+  }, [shown]);
   useEffect(() => {
     if (!announcement) return undefined;
     const id = window.setTimeout(() => setAnnouncement(""), ANNOUNCE_MS);
@@ -136,15 +207,16 @@ export function UpdatePrompt() {
   }, [announcement]);
 
   const update = useCallback(() => {
+    const waiting = registration?.waiting;
     // Another tab already activated the new version: this page only loads again.
-    if (!registration.current?.waiting) {
+    if (!waiting) {
       window.location.reload();
       return;
     }
-    reloadOnChange.current = true;
+    reloading.current = true;
     window.setTimeout(() => window.location.reload(), RELOAD_FALLBACK_MS);
-    void updateServiceWorker(true);
-  }, [updateServiceWorker]);
+    waiting.postMessage({ type: "SKIP_WAITING" });
+  }, [registration]);
 
   return (
     <>

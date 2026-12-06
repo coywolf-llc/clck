@@ -4,8 +4,8 @@ import { isShellNavigation } from "../../admin/src/pwa/navigation";
 
 /**
  * The service worker of the installed app (docs/spec.md section 12): which navigations it
- * answers (network, and the kept shell only without a connection), and the options of
- * admin/vite.config.ts that keep it so.
+ * answers (network, and the kept shell only without a connection), and the source
+ * (admin/src/pwa/sw.ts) and the options (admin/vite.config.ts) that keep it so.
  */
 
 const ORIGIN = "https://links.example.com";
@@ -71,67 +71,56 @@ describe("the navigation rule of the service worker", () => {
       false,
     );
   });
+});
 
-  it("uses no name from outside the function (Workbox writes its source into sw.js)", () => {
-    const source = isShellNavigation.toString();
-    const body = source.slice(source.indexOf("{"));
-    // Only its arguments, literals, and the methods of the regular expression.
-    const names = new Set(body.match(/\b[A-Za-z_$][\w$]*\b/g));
-    for (const name of [
-      "request",
-      "url",
-      "sameOrigin",
-      "mode",
-      "navigate",
-      "test",
-      "pathname",
-      "return",
-      "admin",
-      "api",
-      "assets",
-      "workers",
-      "oauth",
-      "authorize",
-      "sw",
-      "js",
-      "manifest",
-      "webmanifest",
-    ]) {
-      names.delete(name);
-    }
-    expect([...names]).toEqual([]);
+describe("the service worker (admin/src/pwa/sw.ts)", () => {
+  const sw = readFileSync("admin/src/pwa/sw.ts", "utf8");
+  const code = sw.replace(/^\s*(?:\/\/|\/\*|\*).*$/gm, "");
+
+  it("waits for the person's Update, as in the other Coywolf apps", () => {
+    expect(code.match(/skipWaiting\(/g)).toHaveLength(1);
+    expect(code).toContain('if (event.data?.type === "SKIP_WAITING") void self.skipWaiting();');
+    expect(code).toContain("clientsClaim();");
+  });
+
+  it("puts the navigation routes before the precache, so the precache never answers one", () => {
+    const shell = code.indexOf("registerRoute(\n  isShellNavigation,");
+    const other = code.indexOf('sameOrigin && request.mode === "navigate"');
+    const precache = code.indexOf("precacheAndRoute(");
+    expect(shell).toBeGreaterThan(0);
+    expect(other).toBeGreaterThan(shell);
+    expect(precache).toBeGreaterThan(other);
+    expect(code).toContain("new PrecacheFallbackPlugin({ fallbackURL: SHELL_URL })");
+    expect(code.match(/registerRoute\(/g)).toHaveLength(2);
+    expect(code.match(/new NetworkOnly\(/g)).toHaveLength(2);
+  });
+
+  it("answers from the precache only the exact address of a build file", () => {
+    // Not `/admin/` (the update check reads it from the network) and not `/admin/index`.
+    expect(code).toContain(
+      'precacheAndRoute(self.__WB_MANIFEST, { directoryIndex: "", cleanURLs: false });',
+    );
+    // No other cache: no answer of the API is ever kept.
+    expect(code).not.toMatch(/CacheFirst|StaleWhileRevalidate|NetworkFirst|caches\.open/);
   });
 });
 
 describe("the service worker options (admin/vite.config.ts)", () => {
   const config = readFileSync("admin/vite.config.ts", "utf8");
 
-  it("waits for the person's Update, as in the other Coywolf apps", () => {
-    expect(config).toContain('registerType: "prompt"');
-    expect(config).toContain("clientsClaim: true");
-    expect(config).not.toMatch(/skipWaiting\s*:/);
+  it("builds admin/src/pwa/sw.ts into one file, /admin/sw.js with the scope /admin/", () => {
+    expect(config).toContain('strategies: "injectManifest"');
+    expect(config).toContain('srcDir: "src/pwa"');
+    expect(config).toContain('filename: "sw.ts"');
+    expect(config).toContain('rollupFormat: "iife"');
+    expect(config).toContain('scope: "/admin/"');
+    expect(config).toContain('base: "/admin/"');
     expect(config).toContain("injectRegister: false");
   });
 
-  it("answers navigations from the network, and keeps no answer of the API", () => {
-    // The plugin's default would answer every navigation with the kept shell.
-    expect(config).toContain("navigateFallback: null");
-    expect(config).toContain("directoryIndex: null");
-    expect(config).toContain("urlPattern: isShellNavigation");
-    expect(config).toContain('handler: "NetworkOnly"');
-    expect(config).toContain('precacheFallback: { fallbackURL: "/admin/index.html" }');
-    // One runtime rule only: no cache strategy for any other request.
-    expect(config.match(/urlPattern:/g)).toHaveLength(1);
-    expect(config).not.toMatch(/CacheFirst|StaleWhileRevalidate|NetworkFirst/);
+  it("keeps the files of the build only", () => {
     expect(config).toContain(
       'globPatterns: ["**/*.{js,css,html}", "assets/*-latin-wght-normal-*.woff2"]',
     );
-  });
-
-  it("keeps the service worker in /admin/, in one file", () => {
-    expect(config).toContain('scope: "/admin/"');
-    expect(config).toContain('filename: "sw.js"');
-    expect(config).toContain("inlineWorkboxRuntime: true");
-    expect(config).toContain('base: "/admin/"');
   });
 });

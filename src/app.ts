@@ -205,7 +205,7 @@ async function admin(info: RequestInfo, reserved: string, rest: string): Promise
   if (!isRead(request.method)) return methodNotAllowed("GET, HEAD");
   // The service worker and the manifest of the installed app: exact paths, own headers.
   const appFile = appFileHeaders(url.pathname);
-  if (appFile) return adminAppFile(env, url, request.method, appFile);
+  if (appFile) return adminAppFile(env, url, request, appFile);
   // The Web Worker files of the admin build get their own headers (CSP for a worker).
   if (url.pathname.startsWith(WORKER_FILES_PREFIX)) {
     return adminWorkerFile(env, url, request.method);
