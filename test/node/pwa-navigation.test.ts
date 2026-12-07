@@ -34,12 +34,13 @@ describe("the navigation rule of the service worker", () => {
       "/admin/oauth/other",
       "/admin/apiary",
       "/admin/sw.jsx",
+      "/admin/shares",
     ]) {
       expect(isShellNavigation(navigation(path)), path).toBe(true);
     }
   });
 
-  it("never takes the API, the files of the build, the app files, or the approval screen", () => {
+  it("never takes the API, the files of the build, the app files, the approval screen, or a share", () => {
     for (const path of [
       "/admin/api/me",
       "/admin/api",
@@ -51,6 +52,9 @@ describe("the navigation rule of the service worker", () => {
       "/admin/oauth/authorize",
       "/admin/oauth/authorize?client_id=x&state=y",
       "/admin/oauth/authorize/",
+      // The share target: its answer says whether the browser started the share.
+      "/admin/share",
+      "/admin/share?text=Look+https%3A%2F%2Fexample.com",
     ]) {
       expect(isShellNavigation(navigation(path)), path).toBe(false);
     }

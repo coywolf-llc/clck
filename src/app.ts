@@ -23,6 +23,8 @@ import {
   adminShell,
   adminWorkerFile,
   appFileHeaders,
+  SHARE_PATH,
+  sharePost,
   WORKER_FILES_PREFIX,
 } from "./routes/admin-shell";
 import { apiV1 } from "./routes/api-v1/index";
@@ -201,6 +203,10 @@ async function admin(info: RequestInfo, reserved: string, rest: string): Promise
   const { request, env, url } = info;
   if (reserved === "admin" && (rest === "api" || rest.startsWith("api/"))) {
     return adminApi.fetch(request, env, info.ctx);
+  }
+  // The share target of the installed app ("Share to CLCK"): a form `POST`.
+  if (url.pathname === SHARE_PATH && request.method === "POST") {
+    return sharePost(env, url, request);
   }
   if (!isRead(request.method)) return methodNotAllowed("GET, HEAD");
   // The service worker and the manifest of the installed app: exact paths, own headers.

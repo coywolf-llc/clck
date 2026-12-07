@@ -26,4 +26,6 @@ export const DOMAIN_TABLES = [
   // `users` is: an app is known to the whole install, and each grant of it is for one domain.
   "oauth_grants",
   "oauth_usage",
+  // Added after Phase 6 (migrations/0023_sites.sql): "Your sites" of Share to CLCK.
+  "sites",
 ] as const;

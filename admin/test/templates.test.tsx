@@ -51,6 +51,7 @@ function routes(
   return {
     "GET /me": () => ({ body: me }),
     "GET /domains/1/utm-templates": () => ({ body: data }),
+    "GET /domains/1/sites": () => ({ body: { sites: [] } }),
   };
 }
 
@@ -319,5 +320,95 @@ describe("UTM templates and channels screen", () => {
     expect(keyFromName("Ünïcode -- name!")).toBe("n-code-name");
     expect(keyFromName("x".repeat(40))).toHaveLength(30);
     expect(keyFromName(`${"a".repeat(29)} b`)).toBe("a".repeat(29));
+  });
+});
+
+describe("Your sites (Share to CLCK)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/templates");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  const SITE = {
+    domain_id: 1,
+    host: "coywolf.com",
+    template_id: 3,
+    template_name: "Launch",
+    created_at: NOW,
+    updated_at: NOW,
+  };
+
+  it("lists the sites with their templates, and adds a site with a template", async () => {
+    const { calls } = mockApi({
+      ...routes(),
+      "GET /domains/1/sites": () => ({ body: { sites: [SITE] } }),
+      "POST /domains/1/sites": (body) => ({
+        status: 201,
+        body: { site: { ...SITE, host: (body as { host: string }).host, template_id: null } },
+      }),
+    });
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Your sites" });
+    expect(within(card).getByRole("cell", { name: "coywolf.com" })).toBeTruthy();
+    expect(within(card).getByRole("cell", { name: "Launch" })).toBeTruthy();
+    const form = within(card).getByRole("form", { name: "Add a site" });
+    type(within(form).getByLabelText("Site"), "https://News.Example.com/page");
+    fireEvent.submit(form);
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")?.body).toEqual({
+        host: "news.example.com",
+        template_id: null,
+      }),
+    );
+  });
+
+  it("refuses a site that is not a site name before it sends anything", async () => {
+    const { calls } = mockApi(routes());
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Your sites" });
+    const form = within(card).getByRole("form", { name: "Add a site" });
+    type(within(form).getByLabelText("Site"), "localhost:8080");
+    fireEvent.submit(form);
+    expect(await within(form).findByText("There is a problem")).toBeTruthy();
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("changes the template of a site", async () => {
+    const { calls } = mockApi({
+      ...routes(),
+      "GET /domains/1/sites": () => ({ body: { sites: [SITE] } }),
+      "PATCH /domains/1/sites/coywolf.com": () => ({
+        body: { site: { ...SITE, template_id: null } },
+      }),
+    });
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Your sites" });
+    fireEvent.click(within(card).getByRole("button", { name: "Edit coywolf.com" }));
+    const form = within(card).getByRole("form", { name: "Edit the site coywolf.com" });
+    const select = within(form).getByLabelText(
+      "UTM template for shared links",
+    ) as HTMLSelectElement;
+    expect(select.value).toBe("3");
+    fireEvent.change(select, { target: { value: "" } });
+    fireEvent.submit(form);
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "PATCH")?.body).toEqual({ template_id: null }),
+    );
+  });
+
+  it("shows the sites to a viewer without a form", async () => {
+    mockApi({
+      ...routes(undefined, memberMe({ 1: "viewer" })),
+      "GET /domains/1/sites": () => ({ body: { sites: [SITE] } }),
+    });
+    render(<App />);
+    const card = await screen.findByRole("region", { name: "Your sites" });
+    expect(within(card).getByRole("cell", { name: "coywolf.com" })).toBeTruthy();
+    expect(within(card).queryByRole("form")).toBeNull();
   });
 });

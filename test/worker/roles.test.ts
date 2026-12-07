@@ -54,7 +54,10 @@ function fill(
     .replace(/:([A-Za-z]+)/g, (_, name: string) => params[name] ?? "1");
 }
 
-/** A channel and a template on a domain, for the routes with `:key` and `:templateId`. */
+/**
+ * A channel, a template, and a site on a domain, for the routes with `:key`, `:templateId`,
+ * and `:host`.
+ */
 async function seedTemplateAndChannel(domainId: number): Promise<Record<string, string>> {
   const now = Date.now();
   await env.DB.prepare(
@@ -69,7 +72,13 @@ async function seedTemplateAndChannel(domainId: number): Promise<Record<string, 
   )
     .bind(domainId, now, now)
     .first<number>("id");
-  return { key: "seeded", templateId: String(id) };
+  await env.DB.prepare(
+    `INSERT INTO sites (domain_id, host, template_id, created_at, updated_at)
+     VALUES (?, 'seeded.example.org', NULL, ?, ?)`,
+  )
+    .bind(domainId, now, now)
+    .run();
+  return { key: "seeded", templateId: String(id), host: "seeded.example.org" };
 }
 
 /** The routes that change data and that only the owner may use (Q65, Task 9). */
@@ -140,6 +149,9 @@ const BODIES: Record<string, unknown> = {
   "PATCH /domains/:domainId/channels/:key": { name: "Changed" },
   "POST /domains/:domainId/utm-templates": { name: "Made" },
   "PATCH /domains/:domainId/utm-templates/:templateId": { name: "Changed" },
+  // "Your sites" (Share to CLCK): editors change them, as templates.
+  "POST /domains/:domainId/sites": { host: "made.example.org" },
+  "PATCH /domains/:domainId/sites/:host": { template_id: null },
   // The link-in-bio page (Phase 4, Q124): editors save and delete it.
   "PUT /domains/:domainId/bio": {
     title: "Links",
@@ -161,7 +173,10 @@ async function call(
   });
 }
 
-async function rowCount(table: "channels" | "utm_templates", domainId: number): Promise<number> {
+async function rowCount(
+  table: "channels" | "utm_templates" | "sites",
+  domainId: number,
+): Promise<number> {
   return (
     (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE domain_id = ?`)
       .bind(domainId)
@@ -215,6 +230,10 @@ describe("roles for each domain", () => {
       "POST /domains/:domainId/utm-templates",
       "PATCH /domains/:domainId/utm-templates/:templateId",
       "DELETE /domains/:domainId/utm-templates/:templateId",
+      "GET /domains/:domainId/sites",
+      "POST /domains/:domainId/sites",
+      "PATCH /domains/:domainId/sites/:host",
+      "DELETE /domains/:domainId/sites/:host",
       // The link-in-bio page (Phase 4, Task 13): members read it, editors change it (Q124).
       "GET /domains/:domainId/bio",
       "PUT /domains/:domainId/bio",
@@ -272,6 +291,7 @@ describe("roles for each domain", () => {
     expect(await linkCount(b)).toBe(1);
     expect(await rowCount("channels", b)).toBe(1);
     expect(await rowCount("utm_templates", b)).toBe(1);
+    expect(await rowCount("sites", b)).toBe(1);
     // A viewer saves no link-in-bio page (Q124).
     expect(
       await env.DB.prepare("SELECT COUNT(*) AS n FROM bio_pages WHERE domain_id = ?")

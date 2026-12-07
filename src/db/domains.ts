@@ -242,6 +242,8 @@ export function deleteDomainStatements(
     stmt(db, `DELETE FROM api_tokens WHERE domain_id = ?1 AND ${guard}`, domainId),
     stmt(db, `DELETE FROM settings WHERE domain_id = ?1 AND ${guard}`, domainId),
     stmt(db, `DELETE FROM import_runs WHERE domain_id = ?1 AND ${guard}`, domainId),
+    // "Your sites" (Share to CLCK), before the templates that they name.
+    stmt(db, `DELETE FROM sites WHERE domain_id = ?1 AND ${guard}`, domainId),
     // Phase 3: templates, channels, and groups. A domain without links has no group in
     // use, but a row is deleted all the same, so no row is left without its domain.
     stmt(db, `DELETE FROM utm_templates WHERE domain_id = ?1 AND ${guard}`, domainId),
@@ -264,7 +266,7 @@ export function deleteDomainStatements(
 
 /**
  * Deletes a domain that has no links (deleted links count too) and no grant: its API tokens,
- * its call limits, its settings, its memberships and invite roles, its import runs, its UTM templates, channels,
+ * its call limits, its settings, its memberships and invite roles, its import runs, its sites, its UTM templates, channels,
  * groups, webhooks, and webhook deliveries, its bio page and items, its Fathom numbers, and
  * the domain row. An open
  * invite that has no other domain is revoked. Returns false when the domain has links or a

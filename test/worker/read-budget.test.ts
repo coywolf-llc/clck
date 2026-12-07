@@ -529,6 +529,13 @@ describe("rows read on a domain with many links", () => {
     await within(204, "DELETE", `${d}/channels/news`);
     await within(201, "POST", `${d}/channels/suggested`);
 
+    // "Your sites" (Share to CLCK): at most 50 of a domain, read by the key of the domain.
+    await within(201, "POST", `${d}/sites`, { host: "coywolf.com", template_id: template });
+    await within(200, "GET", `${d}/sites`);
+    await within(200, "GET", "/admin/api/sites");
+    await within(200, "PATCH", `${d}/sites/coywolf.com`, { template_id: null });
+    await within(204, "DELETE", `${d}/sites/coywolf.com`);
+
     // Webhooks.
     const hooks = await within<{ webhooks: { id: number }[] }>(200, "GET", `${d}/webhooks`);
     const hook = (hooks.webhooks[0] as { id: number }).id;

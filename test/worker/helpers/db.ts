@@ -24,8 +24,10 @@ export const TABLES = [
   // Phase 3 webhooks: the deliveries refer to the webhooks, the webhooks to users and domains.
   "webhook_deliveries",
   "webhooks",
-  // Phase 3 templates, channels, and groups. They refer to users and domains. No table
-  // refers to them.
+  // "Your sites" (Share to CLCK): they refer to domains and to templates.
+  "sites",
+  // Phase 3 templates, channels, and groups. They refer to users and domains. Only sites
+  // refer to them (templates).
   "utm_templates",
   "channels",
   "destination_groups",

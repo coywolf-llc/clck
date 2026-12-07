@@ -45,8 +45,9 @@ registerRoute(
   new NetworkOnly({ plugins: [new PrecacheFallbackPlugin({ fallbackURL: SHELL_URL })] }),
 );
 
-// Every other navigation of the scope (the approval screen of an app, the API, a file):
-// the network only, never the kept shell.
+// Every other navigation of the scope (the approval screen of an app, the share screen, the
+// API, a file): the network only, never the kept shell. A route of Workbox matches `GET` only,
+// so the form `POST` of a share (`/admin/share`) always goes to the network without a route.
 registerRoute(
   ({ request, sameOrigin }) => sameOrigin && request.mode === "navigate",
   new NetworkOnly(),
