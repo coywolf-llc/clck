@@ -22,8 +22,9 @@ import {
   deleteTrustedBrowser,
   listTrustedBrowsers,
 } from "../../db/trusted-browsers";
-import { setPasswordHash } from "../../db/users";
+import { setConfirmDelete, setPasswordHash } from "../../db/users";
 import { json, jsonError } from "../../http/errors";
+import { onlyKnownFields, ServiceError } from "../../links/service";
 import type { AdminApp } from "./index";
 import { jsonBody, requireFresh, requireSession } from "./index";
 import { passkeyName } from "./passkey-name";
@@ -286,5 +287,19 @@ export function accountRoutes(app: AdminApp): void {
       return jsonError(404, "not_found", "There is no such browser.");
     }
     return new Response(null, { status: 204 });
+  });
+
+  // "Ask before links are deleted" (docs/spec.md section 12): a choice of the user's own
+  // screens, for every role, on every device. The server checks the same things for each
+  // delete either way, so the change needs no fresh session and writes no audit row. The
+  // state is `confirmDelete` in `/admin/api/me`.
+  app.put("/account/confirm-delete", async (c) => {
+    const body = await jsonBody(c.req.raw, 8 * 1024);
+    onlyKnownFields(body, ["on"]);
+    if (typeof body.on !== "boolean") {
+      throw new ServiceError(400, "invalid_request", "on must be true or false.", "on");
+    }
+    await setConfirmDelete(c.env.DB, c.get("session").user_id, body.on);
+    return json({ on: body.on });
   });
 }

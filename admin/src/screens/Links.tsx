@@ -31,7 +31,7 @@ import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
 import { reportQuery } from "../components/report-doc";
 import { TableWrap } from "../components/table";
-import { focusSoon } from "../focus";
+import { focusSoon, focusSoonIfLost } from "../focus";
 import {
   CHECKS_RUN_TIME,
   type ChecksOn,
@@ -220,6 +220,15 @@ export function Links() {
   const outcomeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(outcomeTimer.current), []);
   const [toDelete, setToDelete] = useState<LinkItem | null>(null);
+  // "Ask before links are deleted" of the Account screen, for the user's account. Off: a delete
+  // of one link and a bulk delete run at once, with no dialog. Missing (an older Worker) asks.
+  const askFirst = me.confirmDelete !== false;
+  // The links whose delete is on its way, so a second click sends no second request. The ref
+  // is the guard (it changes at once), and the state marks the buttons.
+  const deletingRef = useRef(new Set<number>());
+  const [deleting, setDeleting] = useState<ReadonlySet<number>>(() => new Set());
+  const bulkDeletingRef = useRef(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
   // The link whose QR code the dialog shows (Main.dc.html).
   const [qrFor, setQrFor] = useState<QrTarget | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -442,10 +451,14 @@ export function Links() {
     }
   };
 
-  const confirmDelete = async () => {
-    const link = toDelete;
-    setToDelete(null);
-    if (!link || all) return;
+  const deleteLink = async (link: LinkItem) => {
+    if (all || deletingRef.current.has(link.id)) return;
+    const markDeleting = (on: boolean) => {
+      if (on) deletingRef.current.add(link.id);
+      else deletingRef.current.delete(link.id);
+      setDeleting(new Set(deletingRef.current));
+    };
+    markDeleting(true);
     // Deleting a main link deletes its channel links too, in one batch (Q98).
     const channelLinks = link.channel ? 0 : (link.channel_links ?? 0);
     const inGroup = (l: LinkItem) =>
@@ -453,7 +466,9 @@ export function Links() {
     try {
       await apiFetch(`/domains/${active}/links/${link.id}`, { method: "DELETE" });
       setItems((list) => list.filter((l) => l.id !== link.id && !inGroup(l)));
-      focusSoon("links-list", "page-title");
+      // The row and its button are gone. A person who moved on while the delete was on its
+      // way (another row, the search box) keeps the focus.
+      focusSoonIfLost("links-list", "page-title");
       toast(
         channelLinks > 0
           ? `Deleted /${link.slug} and its ${channelLinksText(channelLinks)}. Their slugs stay taken.`
@@ -461,7 +476,21 @@ export function Links() {
       );
     } catch (error) {
       toast(errorMessage(error), "error");
+    } finally {
+      markDeleting(false);
     }
+  };
+
+  const confirmDelete = async () => {
+    const link = toDelete;
+    setToDelete(null);
+    if (link) await deleteLink(link);
+  };
+
+  // The "Delete" of a row: the dialog first, unless the user turned it off.
+  const askDelete = (link: LinkItem) => {
+    if (askFirst) setToDelete(link);
+    else void deleteLink(link);
   };
 
   // Bulk select (Main.dc.html): the chosen rows, in the order of the list.
@@ -555,7 +584,9 @@ export function Links() {
 
   const confirmBulkDelete = async () => {
     setBulkDelete(false);
-    if (!canBulkDelete || deleteRoots.length === 0) return;
+    if (!canBulkDelete || deleteRoots.length === 0 || bulkDeletingRef.current) return;
+    bulkDeletingRef.current = true;
+    setBulkDeleting(true);
     try {
       const res = await apiFetch<{ deleted: { id: number }[]; missing: number[] }>(
         `/domains/${active}/links/delete`,
@@ -567,7 +598,7 @@ export function Links() {
       clearSelection();
       // The list and the counts of the filter buttons read again.
       setVersion((v) => v + 1);
-      focusSoon("links-list", "page-title");
+      focusSoonIfLost("links-list", "page-title");
       const d = res.deleted.length;
       const m = res.missing.length;
       toast(
@@ -579,6 +610,9 @@ export function Links() {
       toast(errorMessage(error), "error");
       // The list on screen was old: read it again, with the channel links of each main link.
       if (error instanceof ApiError && error.code === "confirm_mismatch") setVersion((v) => v + 1);
+    } finally {
+      bulkDeletingRef.current = false;
+      setBulkDeleting(false);
     }
   };
 
@@ -913,13 +947,19 @@ export function Links() {
             <button
               type="button"
               class="button small danger"
-              aria-disabled={deleteTotal > BULK_DELETE_MAX ? "true" : undefined}
+              aria-disabled={deleteTotal > BULK_DELETE_MAX || bulkDeleting ? "true" : undefined}
               aria-describedby={deleteTotal > BULK_DELETE_MAX ? "bulk-delete-hint" : undefined}
               onClick={() => {
-                if (deleteTotal <= BULK_DELETE_MAX) setBulkDelete(true);
+                if (deleteTotal > BULK_DELETE_MAX || bulkDeleting) return;
+                // With "Ask before links are deleted" off, no typed number: the delete runs at
+                // once. The server still checks the count that the list shows.
+                if (askFirst) setBulkDelete(true);
+                else void confirmBulkDelete();
               }}
             >
-              Delete
+              {askFirst
+                ? "Delete"
+                : `Delete ${formatNumber(deleteTotal)} ${deleteTotal === 1 ? "link" : "links"}`}
             </button>
           ) : null}
           <button
@@ -1107,7 +1147,8 @@ export function Links() {
                         <button
                           type="button"
                           class="button small ghost danger"
-                          onClick={() => setToDelete(link)}
+                          aria-disabled={deleting.has(link.id) ? "true" : undefined}
+                          onClick={() => askDelete(link)}
                         >
                           Delete<span class="visually-hidden"> /{link.slug}</span>
                         </button>

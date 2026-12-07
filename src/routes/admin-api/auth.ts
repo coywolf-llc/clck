@@ -160,6 +160,9 @@ export function authRoutes(app: AdminApp): void {
       user: { id: session.user.id, email: session.user.email, role: session.user.role },
       // The version of the Worker (shared/version.ts), for every user.
       version: VERSION,
+      // "Ask before links are deleted" of the Account screen: the user's own choice, read with
+      // the session (no other read).
+      confirmDelete: session.user.confirm_delete !== 0,
       primaryDomain: primary,
       localMode: isLocalMode(c.env),
       // Only the user's domains, each with the user's role on it (Q44). The owner has all.

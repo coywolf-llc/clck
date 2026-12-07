@@ -125,6 +125,10 @@ export function Account() {
   // Single-key shortcuts ("/" on the links list), for this browser only (WCAG 2.1.4).
   const [shortcuts, setShortcuts] = useState(singleKeyShortcutsOn);
   const install = useInstallState();
+  // "Ask before links are deleted": only for a user who can delete links on a domain. Missing
+  // (an older Worker) means on.
+  const canDeleteLinks = me.domains.some((d) => d.role === "owner" || d.role === "editor");
+  const confirmDelete = me.confirmDelete !== false;
 
   const load = async () => {
     const [p, s] = await Promise.all([
@@ -699,6 +703,40 @@ export function Account() {
             </p>
           </div>
           <UpdateStatus update={me.update} />
+        </div>
+      ) : null}
+
+      {canDeleteLinks ? (
+        <div class="card stack">
+          <h2>Delete links</h2>
+          <div class="field switch-field">
+            <label class="choice" for="confirm-delete">
+              <input
+                {...AS_SWITCH}
+                id="confirm-delete"
+                type="checkbox"
+                checked={confirmDelete}
+                aria-describedby="confirm-delete-hint"
+                onClick={(e) => {
+                  // The state changes only when the server says so.
+                  e.preventDefault();
+                  const on = !confirmDelete;
+                  void run(
+                    () => apiFetch("/account/confirm-delete", { method: "PUT", body: { on } }),
+                    `Ask before links are deleted: ${on ? "on" : "off"}.`,
+                  );
+                }}
+              />
+              Ask before links are deleted
+            </label>
+            <p id="confirm-delete-hint" class="hint">
+              On: the Delete button of a link asks first, and a delete of selected links asks you to
+              type the number of links. Off: the links are deleted at once, with no question. You
+              cannot undo a delete: the short link stops working, and its slug stays taken. This
+              setting is for your account, on all your devices. Another open tab uses it after the
+              page loads again.
+            </p>
+          </div>
         </div>
       ) : null}
 

@@ -746,6 +746,72 @@ describe("Account", () => {
     });
   });
 
+  describe("Ask before links are deleted", () => {
+    const LABEL = "Ask before links are deleted";
+
+    it("is on by default, also when /me has no value (an older Worker)", async () => {
+      mockApi(routes(ME));
+      render(<App />);
+      const box = (await screen.findByLabelText(LABEL)) as HTMLInputElement;
+      expect(box.checked).toBe(true);
+      expect(screen.getByRole("heading", { name: "Delete links" })).toBeTruthy();
+      expect(document.getElementById("confirm-delete-hint")?.textContent).toContain(
+        "You cannot undo a delete",
+      );
+    });
+
+    it("is for a user who can delete links, never for a viewer on every domain", async () => {
+      mockApi(routes(memberMe({ 1: "viewer", 2: "viewer" }) as typeof ME));
+      render(<App />);
+      await screen.findByRole("button", { name: "Rename MacBook" });
+      expect(screen.queryByLabelText(LABEL)).toBeNull();
+      cleanup();
+
+      mockApi(routes(memberMe({ 1: "viewer", 2: "editor" }) as typeof ME));
+      render(<App />);
+      expect(await screen.findByLabelText(LABEL)).toBeTruthy();
+    });
+
+    it("turns the question off with the server, with no fresh sign-in, then reads /me again", async () => {
+      let me = { ...memberMe({ 1: "editor" }), confirmDelete: true };
+      const { calls } = mockApi({
+        ...routes(me as typeof ME),
+        "GET /me": () => ({ body: me }),
+        "PUT /account/confirm-delete": (body) => {
+          me = { ...me, confirmDelete: (body as { on: boolean }).on };
+          return { body: { on: (body as { on: boolean }).on } };
+        },
+      });
+      render(<App />);
+      const box = (await screen.findByLabelText(LABEL)) as HTMLInputElement;
+      expect(box.checked).toBe(true);
+      fireEvent.click(box);
+      await waitFor(() => expect(box.checked).toBe(false));
+      expect(calls.filter((c) => c.path === "/account/confirm-delete")).toEqual([
+        { method: "PUT", path: "/account/confirm-delete", body: { on: false } },
+      ]);
+      expect(await screen.findByText(`${LABEL}: off.`)).toBeTruthy();
+      fireEvent.click(box);
+      await waitFor(() => expect(box.checked).toBe(true));
+      expect(await screen.findByText(`${LABEL}: on.`)).toBeTruthy();
+    });
+
+    it("keeps the switch as it is when the server refuses the change", async () => {
+      mockApi({
+        ...routes(ME),
+        "PUT /account/confirm-delete": () => ({
+          status: 400,
+          body: { error: { code: "invalid_request", message: "on must be true or false." } },
+        }),
+      });
+      render(<App />);
+      const box = (await screen.findByLabelText(LABEL)) as HTMLInputElement;
+      fireEvent.click(box);
+      expect(await screen.findByText("on must be true or false.")).toBeTruthy();
+      expect(box.checked).toBe(true);
+    });
+  });
+
   it("asks to sign in again when the session is too old", async () => {
     mockApi({
       ...routes(ME),

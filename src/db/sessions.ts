@@ -31,6 +31,7 @@ export type SessionUserRow = SessionRow & {
   u_failed_attempts: number;
   u_locked_until: number | null;
   u_created_at: number;
+  u_confirm_delete: 0 | 1;
 };
 
 /**
@@ -44,7 +45,7 @@ export function sessionStatement(db: D1Database, idHash: string, now: number): D
     `SELECT s.*, u.email AS u_email, u.webauthn_user_id AS u_webauthn_user_id,
        u.password_hash AS u_password_hash, u.role AS u_role,
        u.failed_attempts AS u_failed_attempts, u.locked_until AS u_locked_until,
-       u.created_at AS u_created_at
+       u.created_at AS u_created_at, u.confirm_delete AS u_confirm_delete
      FROM sessions s JOIN users u ON u.id = s.user_id
      WHERE s.id_hash = ? AND s.expires_at > ?`,
     idHash,
@@ -70,6 +71,7 @@ export function sessionOfRow(row: SessionUserRow | null | undefined): SessionWit
       failed_attempts: row.u_failed_attempts,
       locked_until: row.u_locked_until,
       created_at: row.u_created_at,
+      confirm_delete: row.u_confirm_delete,
     },
   };
 }

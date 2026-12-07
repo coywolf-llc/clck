@@ -849,6 +849,8 @@ const NEW_COLUMNS: Record<string, Record<string, Value>> = {
   // 0017_bio_url_checks.sql
   bio_items: { safety_checked_at: null },
   webhooks: { active_since: null },
+  // 0024_confirm_delete.sql: every old user still asks before a delete.
+  users: { confirm_delete: 1 },
 };
 
 /** Added columns whose values on old rows are checked by their own part of the test below. */
