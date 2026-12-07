@@ -5,7 +5,7 @@ import {
   formatVersion,
   parseVersion,
   releaseNotesUrl,
-  UPDATE_DOC_URL,
+  updateDocUrl,
   VERSION,
 } from "../../shared/version";
 
@@ -51,8 +51,8 @@ describe("the version", () => {
     expect(releaseNotesUrl({ major: 1, minor: 2, patch: 3 })).toBe(
       "https://github.com/coywolf-llc/clck/releases/tag/v1.2.3",
     );
-    expect(UPDATE_DOC_URL).toBe(
-      "https://github.com/coywolf-llc/clck/blob/main/docs/setup.md#update",
+    expect(updateDocUrl({ major: 1, minor: 2, patch: 3 })).toBe(
+      "https://github.com/coywolf-llc/clck/blob/v1.2.3/docs/setup.md#update",
     );
     expect(readFileSync("docs/setup.md", "utf8")).toMatch(/^## Update$/m);
   });
@@ -76,9 +76,11 @@ describe("the release workflow", () => {
     expect(text).toContain("persist-credentials: false");
   });
 
-  it("publishes the tag v<version> one time, and never a version lower than the latest", () => {
+  it("publishes the release v<version> one time, and never a version lower than the latest", () => {
     expect(text).toContain('tag="v$version"');
-    expect(text).toContain("git/ref/tags/$tag");
+    // The release, not only the tag, and a stop for any failure of the API but a 404.
+    expect(text).toContain("repos/$repo/releases/tags/$tag");
+    expect(text).toContain("HTTP 404");
     expect(text).toContain("is lower than the latest release");
     expect(text).toContain('gh release create "$tag"');
   });

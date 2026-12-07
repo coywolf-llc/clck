@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
-import { parseVersion, releaseNotesUrl, UPDATE_DOC_URL, VERSION } from "../../../shared/version";
+import { parseVersion, releaseNotesUrl, updateDocUrl, VERSION } from "../../../shared/version";
 import { apiFetch } from "../api/client";
 import { useUpdateOffer } from "../pwa/update-state";
 import { useApp } from "../state";
@@ -29,14 +29,15 @@ function NavLink(props: { href: string; label: string; match?: (path: string) =>
  *   (admin/src/pwa/UpdatePrompt.tsx), and this line offers the same "Update".
  * - The owner sees a release on GitHub that is higher than the Worker's version, with its
  *   release notes and the update steps. A check that failed shows nothing here: the Account
- *   screen says it.
+ *   screen says it. While a newer build is ready for this tab, only "Update" shows: `/me` was
+ *   read before the deploy, so its release can be the one that the Worker runs now.
  */
 export function SidebarVersion() {
   const { me, isOwner } = useApp();
   const offer = useUpdateOffer();
   const update = isOwner ? me.update : undefined;
   const latest =
-    update?.check && update.newer && update.latest ? parseVersion(update.latest) : null;
+    !offer && update?.check && update.newer && update.latest ? parseVersion(update.latest) : null;
   return (
     <div class="sidebar-version">
       <p>CLCK {VERSION}</p>
@@ -58,8 +59,8 @@ export function SidebarVersion() {
           <a href={releaseNotesUrl(latest)} target="_blank" rel="noopener noreferrer">
             Release notes
           </a>
-          {" · "}
-          <a href={UPDATE_DOC_URL} target="_blank" rel="noopener noreferrer">
+          <span aria-hidden="true"> · </span>
+          <a href={updateDocUrl(latest)} target="_blank" rel="noopener noreferrer">
             How to update
           </a>
         </p>

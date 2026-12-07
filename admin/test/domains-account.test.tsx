@@ -696,7 +696,7 @@ describe("Account", () => {
         "https://github.com/coywolf-llc/clck/releases/tag/v1.2.0",
       );
       expect(within(c).getByRole("link", { name: "How to update" }).getAttribute("href")).toBe(
-        "https://github.com/coywolf-llc/clck/blob/main/docs/setup.md#update",
+        "https://github.com/coywolf-llc/clck/blob/v1.2.0/docs/setup.md#update",
       );
     });
 

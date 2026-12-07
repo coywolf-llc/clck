@@ -15,6 +15,7 @@ import type { ChecksContext } from "./checks";
  *   (`/releases/tag/v1.2.3`), or to the list of releases when there is none. Only the
  *   `Location` of that redirect is read, never a body. This is not GitHub's REST API, so the
  *   limit of 60 requests an hour for an address, which Workers share, does not apply to it.
+ *   GitHub can still refuse a request without a sign-in (`429`): that is the code `rate`.
  * - Only the three numbers of the version, a fixed code, and two times are stored
  *   (`release_status`), never the `Location`. A request that fails keeps the last version and
  *   the time of its answer: the next run asks again, and nothing warns.
@@ -93,9 +94,9 @@ export function nextReleaseStatus(
 }
 
 /**
- * The step of the checks run. Sends the request when the check is on and the run has a D1 call
- * and the rows of the write budget left for its result, and returns the value to write in the
- * last call of the run. Null: no request was sent, and nothing is written. Never throws.
+ * The step of the checks run. Sends the request when the check is on and the write budget has
+ * the rows of its result, and returns the value to write in the last call of the run. Null: no
+ * request was sent, and nothing is written. Never throws.
  */
 export async function releaseStep(
   ctx: ChecksContext,
@@ -107,6 +108,7 @@ export async function releaseStep(
     { kind: "release", url: RELEASE_URL, timeoutMs: RELEASE_TIMEOUT_MS },
     ctx.runtime.outbound,
   );
-  ctx.counts.requests += 1;
+  // `limit` and `blocked`: nothing left the Worker.
+  if (answer.ok || (answer.code !== "limit" && answer.code !== "blocked")) ctx.counts.requests += 1;
   return nextReleaseStatus(state.status, ctx.runtime.clock(), readReleaseAnswer(answer));
 }

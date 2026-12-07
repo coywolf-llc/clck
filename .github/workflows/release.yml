@@ -42,14 +42,28 @@ jobs:
             exit 1
           fi
           tag="v$version"
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
-            echo "$tag exists. Nothing to publish."
+          repo="$GITHUB_REPOSITORY"
+          # A GitHub API read: the value, "missing" for 404, and a stop for any other failure.
+          read_api() {
+            if out="$(gh api "$1" --jq "$2" 2>&1)"; then
+              printf '%s' "$out"
+            elif printf '%s' "$out" | grep -q 'HTTP 404'; then
+              printf 'missing'
+            else
+              echo "Could not read $1: $out" >&2
+              return 1
+            fi
+          }
+          # The release, not only the tag: a tag without a release gets its release here.
+          existing="$(read_api "repos/$repo/releases/tags/$tag" .tag_name)"
+          if [ "$existing" != "missing" ]; then
+            echo "The release $tag exists. Nothing to publish."
             exit 0
           fi
-          latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
-          if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+          latest="$(read_api "repos/$repo/releases/latest" .tag_name)"
+          if [ "$latest" != "missing" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "$version" | sort -V | tail -n 1)" != "$version" ]; then
             echo "$version is lower than the latest release $latest." >&2
             exit 1
           fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          gh release create "$tag" --repo "$repo" --target "$GITHUB_SHA" \
             --title "CLCK $version" --generate-notes --latest

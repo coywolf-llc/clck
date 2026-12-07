@@ -120,7 +120,7 @@ export async function writeUpdateCheck(
       `INSERT INTO auth_events (user_id, type, created_at, ua_summary, target)
        SELECT ?1, CASE WHEN ?2 = 1 THEN 'update_check_turned_on' ELSE 'update_check_turned_off' END,
          ?3, ?4, NULL
-       WHERE ${isOn} <> ?2`,
+       WHERE (${isOn}) <> ?2`,
       audit.userId,
       on ? 1 : 0,
       audit.now,

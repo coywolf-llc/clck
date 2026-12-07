@@ -48,8 +48,13 @@ export function releaseNotesUrl(v: VersionNumbers): string {
   return `https://github.com/${UPSTREAM_REPO}/releases/tag/v${formatVersion(v)}`;
 }
 
-/** The update steps of `docs/setup.md`, on GitHub. */
-export const UPDATE_DOC_URL = `https://github.com/${UPSTREAM_REPO}/blob/main/docs/setup.md#update`;
+/**
+ * The update steps of `docs/setup.md` on GitHub, as they are in a release: the steps of that
+ * version, never the newer text of `main`.
+ */
+export function updateDocUrl(v: VersionNumbers): string {
+  return `https://github.com/${UPSTREAM_REPO}/blob/v${formatVersion(v)}/docs/setup.md#update`;
+}
 
 /**
  * The result of the last update check (`release_status`, src/cron/release.ts). Only these fixed

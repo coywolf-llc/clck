@@ -255,8 +255,18 @@ describe("the version line of the sidebar", () => {
     );
     expect(notes.getAttribute("rel")).toBe("noopener noreferrer");
     expect(screen.getByRole("link", { name: "How to update" }).getAttribute("href")).toBe(
-      "https://github.com/coywolf-llc/clck/blob/main/docs/setup.md#update",
+      "https://github.com/coywolf-llc/clck/blob/v99.1.0/docs/setup.md#update",
     );
+  });
+
+  it("shows only Update while a newer build is ready: /me can name the release that now runs", async () => {
+    mockApi(routes({ ...ME, version: VERSION, update: newer }));
+    render(<App />);
+    await screen.findByText(/Version 99\.1\.0 is available\./);
+    act(() => setUpdateOffer({ version: "99.1.0", apply: vi.fn() }));
+    expect(await screen.findByText("Version 99.1.0 is ready.")).toBeTruthy();
+    expect(screen.queryByText(/is available/)).toBeNull();
+    expect(screen.queryByRole("link", { name: "Release notes" })).toBeNull();
   });
 
   it("shows no notice to a member, for a failed check, or while the check is off", async () => {

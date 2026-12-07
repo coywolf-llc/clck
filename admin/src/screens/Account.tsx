@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
-import { parseVersion, releaseNotesUrl, UPDATE_DOC_URL, VERSION } from "../../../shared/version";
+import { parseVersion, releaseNotesUrl, updateDocUrl, VERSION } from "../../../shared/version";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { createPasskey } from "../auth/webauthn";
 import { ConfirmDialog } from "../components/dialog";
@@ -59,8 +59,8 @@ function NewerRelease(props: { latest: string }) {
       <a href={releaseNotesUrl(numbers)} target="_blank" rel="noopener noreferrer">
         Release notes
       </a>
-      {" · "}
-      <a href={UPDATE_DOC_URL} target="_blank" rel="noopener noreferrer">
+      <span aria-hidden="true"> · </span>
+      <a href={updateDocUrl(numbers)} target="_blank" rel="noopener noreferrer">
         How to update
       </a>
     </p>
@@ -669,9 +669,7 @@ export function Account() {
 
       {isOwner && me.update ? (
         <div class="card stack">
-          <h2 id="updates-title" tabIndex={-1}>
-            Updates
-          </h2>
+          <h2>Updates</h2>
           <p>This install runs CLCK {me.version ?? VERSION}.</p>
           <div class="field switch-field">
             <label class="choice" for="update-check">
