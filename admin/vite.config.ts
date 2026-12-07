@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
 // @ts-expect-error plain JavaScript module without types
 import { ASSET_HEADERS, ASSET_HEADERS_FILE } from "../scripts/lib/asset-headers.mjs";
-import { VERSION } from "../shared/version";
+import { VERSION } from "../shared/version.ts";
 
 /**
  * Writes dist/_headers after the build: the headers of the hashed files of /admin/assets/

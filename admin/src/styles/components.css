@@ -487,7 +487,8 @@
     border-block-start: 1px solid var(--border);
     padding-block-start: var(--space-3);
   }
-  /* The version line under "Sign out": small and muted (docs/spec.md section 12). */
+  /* The version line under "Sign out": small and muted (docs/spec.md section 12). From 48rem
+     it sits at the bottom of the sidebar, which is the height of the window (layout.css). */
   .sidebar-version {
     display: flex;
     flex-direction: column;
@@ -496,6 +497,11 @@
     padding: var(--space-3) var(--space-2) 0;
     font-size: var(--step--1);
     color: var(--text-muted);
+  }
+  @media (width >= 48rem) {
+    .sidebar-version {
+      margin-block-start: auto;
+    }
   }
   .sidebar-version p {
     margin: 0;
@@ -1654,6 +1660,23 @@
   .update-bar > p {
     margin: 0;
   }
+  /* From 48rem the sidebar is the height of the window (layout.css), and it starts under the
+     bar. While the bar shows, the sidebar is shorter by the bar's measured height
+     (`data-update-bar`, UpdatePrompt.tsx), so its version line is at the bottom of the window
+     at the top of the page. With scroll-driven animations, it grows back to the height of the
+     window as the bar scrolls away. Without them, it stays shorter by the bar. */
+  @media (width >= 48rem) {
+    :where(:root[data-update-bar]) .sidebar {
+      block-size: calc(100dvh - var(--update-bar-size, 3rem));
+    }
+    @supports ((animation-timeline: scroll()) and (animation-range: 0 1px)) {
+      :where(:root[data-update-bar]) .sidebar {
+        animation: sidebar-under-update-bar linear both;
+        animation-timeline: scroll(root block);
+        animation-range: 0 var(--update-bar-size, 3rem);
+      }
+    }
+  }
 
   /* Toast */
   .toast {
@@ -1723,6 +1746,17 @@
   }
   :root[data-bulk-bar] .toast {
     inset-block-end: calc(var(--bulk-bar-size, 5rem) + var(--space-4) + var(--space-2));
+  }
+  /* From 48rem the sidebar is the height of the window (layout.css). Below 78rem the bulk bar
+     reaches into its column: the bar starts at 50% - 24rem, the sidebar is at most 14.5rem
+     wide, and a classic scroll bar takes some of the width. While the bar shows there, the
+     end of the sidebar, the version line and its "Update", stays above it. An error message
+     is at most 28rem wide at the other side, so it never reaches the sidebar. */
+  @media (48rem <= width < 78rem) {
+    :where(:root[data-bulk-bar]) .sidebar {
+      padding-block-end: calc(var(--bulk-bar-room, 0px) + var(--space-4));
+      scroll-padding-block-end: calc(var(--bulk-bar-room, 0px) + var(--space-4));
+    }
   }
 
   /* Codes and secrets */
@@ -1890,5 +1924,13 @@
     .bio-preview-page .links a {
       border-color: LinkText;
     }
+  }
+}
+
+/* Outside the layer: the sidebar grows to the height of the window as the "Update" bar
+   scrolls away (`.update-bar` rules in the components layer). */
+@keyframes sidebar-under-update-bar {
+  to {
+    block-size: 100dvh;
   }
 }

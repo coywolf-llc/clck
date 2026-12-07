@@ -153,6 +153,42 @@ describe("admin styles", () => {
     expect(readFileSync("admin/src/screens/Links.tsx", "utf8")).toContain("root.dataset.bulkBar");
   });
 
+  it("keeps the sidebar in view from 48rem, with the version line at its bottom, above the bulk bar", () => {
+    const read = (path: string) =>
+      readFileSync(path, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\s+/g, " ");
+    const layout = read("admin/src/styles/layout.css");
+    const components = read("admin/src/styles/components.css");
+    // The height of the window, not `vh` (Safari's bars), with its own scroll when taller.
+    expect(layout).toContain(
+      "@media (width >= 48rem) { .app { flex-wrap: nowrap; } .sidebar { position: sticky; inset-block-start: 0; align-self: flex-start; block-size: 100dvh; overflow-y: auto; scrollbar-gutter: stable; } .sidebar-panel { flex: 1 0 auto; } }",
+    );
+    expect(components).toContain(
+      "@media (width >= 48rem) { .sidebar-version { margin-block-start: auto; } }",
+    );
+    // Below 78rem the bulk bar reaches into the sidebar column: the version line and its
+    // "Update" stay above it (WCAG 2.4.11). An error message never reaches the sidebar.
+    const room = "calc(var(--bulk-bar-room, 0px) + var(--space-4))";
+    expect(components).toContain(
+      `@media (48rem <= width < 78rem) { :where(:root[data-bulk-bar]) .sidebar { padding-block-end: ${room}; scroll-padding-block-end: ${room}; } }`,
+    );
+    // At phone width the sidebar is a bar at the top: nothing of this applies there.
+    expect(layout).not.toMatch(/@media \(width < 48rem\) \{[^}]*position: sticky/);
+    // The "Update" bar is above the sidebar: the sidebar is shorter by its measured height,
+    // and grows back as it scrolls away where the browser has scroll-driven animations.
+    expect(components).toContain(
+      ":where(:root[data-update-bar]) .sidebar { block-size: calc(100dvh - var(--update-bar-size, 3rem)); }",
+    );
+    expect(components).toContain(
+      "@supports ((animation-timeline: scroll()) and (animation-range: 0 1px)) { :where(:root[data-update-bar]) .sidebar { animation: sidebar-under-update-bar linear both; animation-timeline: scroll(root block); animation-range: 0 var(--update-bar-size, 3rem); } }",
+    );
+    expect(components).toContain(
+      "@keyframes sidebar-under-update-bar { to { block-size: 100dvh; } }",
+    );
+    expect(readFileSync("admin/src/pwa/UpdatePrompt.tsx", "utf8")).toContain('"--update-bar-size"');
+  });
+
   it("prints only the document part of a report view, on the owner's paper (Q142)", () => {
     expect(readFileSync("admin/src/main.tsx", "utf8")).toContain('import "./styles/print.css";');
     const css = readFileSync("admin/src/styles/print.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");

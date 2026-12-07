@@ -198,6 +198,45 @@ describe("the Update bar of the installed app", () => {
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
+  it("marks the root while the bar shows, so the sidebar can end at the bottom of the window", async () => {
+    const sizes: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          sizes.push(callback);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    deployed(NEW_ENTRY);
+    await mount();
+    const root = document.documentElement;
+    expect(root.dataset.updateBar).toBeUndefined();
+    act(() => {
+      container.newVersion();
+    });
+    await screen.findByRole("button", { name: "Update" });
+    await waitFor(() => expect(root.dataset.updateBar).toBe(""));
+    // The measured height of the bar, rounded up.
+    act(() => {
+      sizes[0]?.(
+        [
+          {
+            borderBoxSize: [{ blockSize: 46.2, inlineSize: 800 }],
+          } as unknown as ResizeObserverEntry,
+        ],
+        {} as ResizeObserver,
+      );
+    });
+    expect(root.style.getPropertyValue("--update-bar-size")).toBe("47px");
+    // Preact 11 runs the cleanup of an effect after paint, not during the unmount.
+    cleanup();
+    await waitFor(() => expect(root.dataset.updateBar).toBeUndefined());
+    expect(root.style.getPropertyValue("--update-bar-size")).toBe("");
+  });
+
   it("reloads after 3 seconds when the browser does not report the change", async () => {
     deployed(NEW_ENTRY);
     await mount();

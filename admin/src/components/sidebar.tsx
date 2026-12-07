@@ -23,7 +23,8 @@ function NavLink(props: { href: string; label: string; match?: (path: string) =>
 
 /**
  * The version line under "Sign out" (docs/spec.md section 12, "The version of CLCK"): small,
- * muted text, with no live region.
+ * muted text, with no live region. From 48rem it is at the bottom of the sidebar, which stays
+ * in view with the height of the window (layout.css).
  * - Every user sees the version of the open page ("CLCK 1.0.0").
  * - When the Worker serves a newer build than this tab, the "Update" bar finds it
  *   (admin/src/pwa/UpdatePrompt.tsx), and this line offers the same "Update".
@@ -75,8 +76,10 @@ export function SidebarVersion() {
  * switcher, the navigation, "Sign out", and the version is closed at first and hidden with
  * `display: none`, so it is out of the tab order and out of the accessibility tree. `Escape`
  * closes it and moves focus to the button. A route change closes it. At wider widths the
- * CSS hides the "Menu" button and always shows the panel, and "Jump to" is a row under the
- * brand. No focus trap: the panel pushes the page down and is not a dialog.
+ * CSS hides the "Menu" button and always shows the panel, "Jump to" is a row under the
+ * brand, and the sidebar stays in view while the page scrolls (sticky, the height of the
+ * window, with its own scroll when it is taller). No focus trap: the panel pushes the page
+ * down and is not a dialog.
  *
  * "Jump to" is outside the panel, so the palette opens with one tap at phone width and
  * without a keyboard. It shows the key of the platform: ⌘K or Ctrl+K.
