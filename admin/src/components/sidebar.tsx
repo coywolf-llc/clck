@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
+import { parseVersion, releaseNotesUrl, updateDocUrl, VERSION } from "../../../shared/version";
 import { apiFetch } from "../api/client";
+import { useUpdateOffer } from "../pwa/update-state";
 import { useApp } from "../state";
 import { Brand } from "./page";
 import { isApplePlatform, paletteKey } from "./palette";
@@ -20,9 +22,57 @@ function NavLink(props: { href: string; label: string; match?: (path: string) =>
 }
 
 /**
+ * The version line under "Sign out" (docs/spec.md section 12, "The version of CLCK"): small,
+ * muted text, with no live region.
+ * - Every user sees the version of the open page ("CLCK 1.0.0").
+ * - When the Worker serves a newer build than this tab, the "Update" bar finds it
+ *   (admin/src/pwa/UpdatePrompt.tsx), and this line offers the same "Update".
+ * - The owner sees a release on GitHub that is higher than the Worker's version, with its
+ *   release notes and the update steps. A check that failed shows nothing here: the Account
+ *   screen says it. While a newer build is ready for this tab, only "Update" shows: `/me` was
+ *   read before the deploy, so its release can be the one that the Worker runs now.
+ */
+export function SidebarVersion() {
+  const { me, isOwner } = useApp();
+  const offer = useUpdateOffer();
+  const update = isOwner ? me.update : undefined;
+  const latest =
+    !offer && update?.check && update.newer && update.latest ? parseVersion(update.latest) : null;
+  return (
+    <div class="sidebar-version">
+      <p>CLCK {VERSION}</p>
+      {offer ? (
+        <div class="sidebar-version-row">
+          <p>
+            {offer.version && offer.version !== VERSION
+              ? `Version ${offer.version} is ready.`
+              : "A new version is ready."}
+          </p>
+          <button type="button" class="button small" onClick={offer.apply}>
+            Update
+          </button>
+        </div>
+      ) : null}
+      {latest ? (
+        <p>
+          Version {update?.latest} is available.{" "}
+          <a href={releaseNotesUrl(latest)} target="_blank" rel="noopener noreferrer">
+            Release notes
+          </a>
+          <span aria-hidden="true"> · </span>
+          <a href={updateDocUrl(latest)} target="_blank" rel="noopener noreferrer">
+            How to update
+          </a>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
  * The sidebar (Q61). At phone width (below 48rem) it is one row with the brand, the "Jump to"
  * button of the command palette, and a "Menu" disclosure button. The panel with the domain
- * switcher, the navigation, and "Sign out" is closed at first and hidden with
+ * switcher, the navigation, "Sign out", and the version is closed at first and hidden with
  * `display: none`, so it is out of the tab order and out of the accessibility tree. `Escape`
  * closes it and moves focus to the button. A route change closes it. At wider widths the
  * CSS hides the "Menu" button and always shows the panel, and "Jump to" is a row under the
@@ -128,6 +178,7 @@ export function Sidebar() {
             </button>
           </li>
         </ul>
+        <SidebarVersion />
       </div>
     </nav>
   );

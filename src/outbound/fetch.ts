@@ -8,6 +8,8 @@ import { WORKERS_CLIENT_IP } from "../webhooks/deliver";
  * an app's Client ID Metadata Document (`client_document`, src/oauth/document.ts), which only
  * the owner starts, with a fresh session, from a URL that the owner typed (Q155). No OAuth
  * request and no MCP request sends a request to another host.
+ * The update check adds one more kind (`release`, src/cron/release.ts): one request a day from
+ * the checks run to one constant address on GitHub, with no value of the install in it.
  * No other file in src/health/, src/safety/, src/fathom/, src/bio/, src/cron/, or src/oauth/
  * calls `fetch()` (a test reads the source).
  * Webhook sends keep their own sender (src/webhooks/deliver.ts).
@@ -37,7 +39,7 @@ import { WORKERS_CLIENT_IP } from "../webhooks/deliver";
  */
 
 /** What a request is for. Each kind has its own fixed headers (`KIND_HEADERS`). */
-export type OutboundKind = "health" | "safe_browsing" | "fathom" | "client_document";
+export type OutboundKind = "health" | "safe_browsing" | "fathom" | "client_document" | "release";
 
 /** The user agent of a link health check (Q111): a clear name, so a site can tell. */
 export const HEALTH_USER_AGENT = "CLCK-LinkCheck/1";
@@ -50,6 +52,9 @@ export const FATHOM_USER_AGENT = "CLCK-Fathom/1";
 
 /** The user agent of the read of an app's metadata document (Q155): a clear name. */
 export const CLIENT_DOCUMENT_USER_AGENT = "CLCK-ClientDocument/1";
+
+/** The user agent of the update check (src/cron/release.ts): a clear name, and no version. */
+export const RELEASE_USER_AGENT = "CLCK-UpdateCheck/1";
 
 /** The headers of each kind, besides `X-Real-IP` and the key header. Nothing else is sent. */
 const KIND_HEADERS: Record<OutboundKind, Readonly<Record<string, string>>> = {
@@ -72,6 +77,12 @@ const KIND_HEADERS: Record<OutboundKind, Readonly<Record<string, string>>> = {
   client_document: {
     "User-Agent": CLIENT_DOCUMENT_USER_AGENT,
     Accept: "application/json",
+  },
+  // The update check (src/cron/release.ts): GitHub's page of the latest release answers with a
+  // redirect, and only its `Location` is read. No key.
+  release: {
+    "User-Agent": RELEASE_USER_AGENT,
+    Accept: "text/html",
   },
 };
 

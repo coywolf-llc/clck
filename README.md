@@ -204,7 +204,7 @@ No. CLCK doesn't host links for other people. You install your own copy in your 
 <details>
 <summary><strong>Where are my links and clicks stored?</strong></summary>
 
-In a D1 database in your Cloudflare account. CLCK collects no telemetry, and nothing is sent to the project. Optional services, such as Fathom Analytics and Google Safe Browsing, are used only when you connect them.
+In a D1 database in your Cloudflare account. CLCK collects no telemetry, and nothing is sent to the project. One time a day, your Worker asks GitHub for the number of the latest CLCK release, so the admin can tell you about an update. That request has nothing of your install in it, and you can turn it off on the Account screen. Optional services, such as Fathom Analytics and Google Safe Browsing, are used only when you connect them.
 
 </details>
 

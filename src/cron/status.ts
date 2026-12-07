@@ -156,7 +156,7 @@ export type CheckCodes = Record<CheckStep, CheckCode>;
 
 /** The numbers of one checks run. */
 export interface ChecksCounts {
-  /** Requests to other hosts that the run sent. */
+  /** Requests to other hosts that the run sent, the update check included. */
   requests: number;
   /**
    * Requests that the sender refused to send, so nothing left the Worker: a Safe Browsing key

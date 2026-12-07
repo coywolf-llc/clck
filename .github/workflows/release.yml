@@ -1,0 +1,69 @@
+# Publishes a GitHub release when main has a version in package.json that has no tag yet
+# (docs/spec.md section 12, "The version of CLCK"). A merge that does not raise the version
+# publishes nothing. A fork publishes nothing. The update check of each install reads the latest
+# release (src/cron/release.ts).
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+  # Runs the same steps again by hand, for example after GitHub failed to publish.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish the release
+    if: github.repository == 'coywolf-llc/clck' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Only this job can make a tag and a release.
+      contents: write
+    steps:
+      # Actions are pinned to full commit SHAs (a tag can be moved), as in ci.yml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the version when it has no tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(jq -r '.version // ""' package.json)"
+          if ! printf '%s' "$version" | grep -Eq '^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$'; then
+            echo "package.json needs a version of the form 1.2.3." >&2
+            exit 1
+          fi
+          tag="v$version"
+          repo="$GITHUB_REPOSITORY"
+          # A GitHub API read: the value, "missing" for 404, and a stop for any other failure.
+          read_api() {
+            if out="$(gh api "$1" --jq "$2" 2>&1)"; then
+              printf '%s' "$out"
+            elif printf '%s' "$out" | grep -q 'HTTP 404'; then
+              printf 'missing'
+            else
+              echo "Could not read $1: $out" >&2
+              return 1
+            fi
+          }
+          # The release, not only the tag: a tag without a release gets its release here.
+          existing="$(read_api "repos/$repo/releases/tags/$tag" .tag_name)"
+          if [ "$existing" != "missing" ]; then
+            echo "The release $tag exists. Nothing to publish."
+            exit 0
+          fi
+          latest="$(read_api "repos/$repo/releases/latest" .tag_name)"
+          if [ "$latest" != "missing" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+            echo "$version is lower than the latest release $latest." >&2
+            exit 1
+          fi
+          gh release create "$tag" --repo "$repo" --target "$GITHUB_SHA" \
+            --title "CLCK $version" --generate-notes --latest

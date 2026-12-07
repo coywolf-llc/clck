@@ -5,6 +5,7 @@ import { defineConfig, type Plugin } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
 // @ts-expect-error plain JavaScript module without types
 import { ASSET_HEADERS, ASSET_HEADERS_FILE } from "../scripts/lib/asset-headers.mjs";
+import { VERSION } from "../shared/version";
 
 /**
  * Writes dist/_headers after the build: the headers of the hashed files of /admin/assets/
@@ -54,6 +55,24 @@ function fontPreload(): Plugin {
           }));
       },
     },
+  };
+}
+
+/**
+ * Names the version of the build in the shell: `<meta name="clck-version" content="1.2.3">`.
+ * A tab of an older build reads the deployed shell to compare builds
+ * (admin/src/pwa/UpdatePrompt.tsx), and the same read gives the version that "Update" loads.
+ */
+function versionMeta(): Plugin {
+  return {
+    name: "clck-version-meta",
+    transformIndexHtml: () => [
+      {
+        tag: "meta",
+        attrs: { name: "clck-version", content: VERSION },
+        injectTo: "head" as const,
+      },
+    ],
   };
 }
 
@@ -167,6 +186,7 @@ export default defineConfig({
     preact(),
     assetHeaders(),
     fontPreload(),
+    versionMeta(),
     pwaManifest(),
     // The service worker of the installed app (docs/spec.md section 12, "Install the admin
     // as an app"), with vite-plugin-pwa as in the other Coywolf apps. The source is

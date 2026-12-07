@@ -524,19 +524,19 @@ describe("schema", () => {
     await seedGrant({ domainId: a, userId: owner, clientId: app, name: "g" });
     const actor = { userId: owner, now, ua: null };
     expect(await deleteDomainWithoutLinks(env.DB, a, actor)).toBe(false);
+    // The settings of the install (domain 0) are not rows of the domain: the tests keep the
+    // switch of the update check there.
+    const count = async (table: string) =>
+      (await env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM ${table}${table === "settings" ? " WHERE domain_id <> 0" : ""}`,
+      ).first<number>("n")) ?? 0;
     for (const table of ["domains", "oauth_grants", "oauth_usage", "settings"]) {
-      expect(
-        (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<number>("n")) ?? 0,
-        table,
-      ).toBe(1);
+      expect(await count(table), table).toBe(1);
     }
     await env.DB.prepare("DELETE FROM oauth_grants").run();
     expect(await deleteDomainWithoutLinks(env.DB, a, actor)).toBe(true);
     for (const table of ["domains", "oauth_usage", "settings"]) {
-      expect(
-        (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<number>("n")) ?? 0,
-        table,
-      ).toBe(0);
+      expect(await count(table), table).toBe(0);
     }
   });
 
