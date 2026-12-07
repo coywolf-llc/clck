@@ -30,6 +30,11 @@
      scrolls, so the version line sits at the bottom of the window (docs/spec.md section 12).
      A window that is too short for the sidebar scrolls the sidebar itself. */
   @media (width >= 48rem) {
+    /* The media query counts a classic scrollbar and the frame does not: without this, a
+       window just above 48rem would put the sidebar, a full window tall, on its own line. */
+    .app {
+      flex-wrap: nowrap;
+    }
     .sidebar {
       position: sticky;
       inset-block-start: 0;
