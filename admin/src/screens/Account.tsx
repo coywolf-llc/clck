@@ -733,8 +733,8 @@ export function Account() {
               On: the Delete button of a link asks first, and a delete of selected links asks you to
               type the number of links. Off: the links are deleted at once, with no question. You
               cannot undo a delete: the short link stops working, and its slug stays taken. This
-              setting is for your account, on all your devices. A tab that is open on another device
-              uses it after the page loads again.
+              setting is for your account, on all your devices. Another open tab uses it after the
+              page loads again.
             </p>
           </div>
         </div>

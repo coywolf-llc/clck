@@ -1028,7 +1028,7 @@ By default, CLCK asks first: a dialog for one link, and the number of links type
 1. In the admin, go to **Account**.
 2. In **Delete links**, clear **Ask before links are deleted**.
 
-The setting is for your account, on all your devices. A tab that is open on another device uses it after the page loads again. With the setting off, the bar names the number of links that go, for example **Delete 4 links**. The server still checks that number: when a channel link was added since the list loaded, nothing is deleted, and the list loads again.
+The setting is for your account, on all your devices. Another open tab uses it after the page loads again. With the setting off, the bar names the number of links that go, for example **Delete 4 links**. The server still checks that number: when a channel link was added since the list loaded, nothing is deleted, and the list loads again.
 
 ## Install the admin as an app
 

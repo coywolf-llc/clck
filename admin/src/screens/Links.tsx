@@ -31,7 +31,7 @@ import { PageHeading } from "../components/page";
 import { QrDialog, type QrTarget } from "../components/qr";
 import { reportQuery } from "../components/report-doc";
 import { TableWrap } from "../components/table";
-import { focusSoon } from "../focus";
+import { focusSoon, focusSoonIfLost } from "../focus";
 import {
   CHECKS_RUN_TIME,
   type ChecksOn,
@@ -466,7 +466,9 @@ export function Links() {
     try {
       await apiFetch(`/domains/${active}/links/${link.id}`, { method: "DELETE" });
       setItems((list) => list.filter((l) => l.id !== link.id && !inGroup(l)));
-      focusSoon("links-list", "page-title");
+      // The row and its button are gone. A person who moved on while the delete was on its
+      // way (another row, the search box) keeps the focus.
+      focusSoonIfLost("links-list", "page-title");
       toast(
         channelLinks > 0
           ? `Deleted /${link.slug} and its ${channelLinksText(channelLinks)}. Their slugs stay taken.`
@@ -596,7 +598,7 @@ export function Links() {
       clearSelection();
       // The list and the counts of the filter buttons read again.
       setVersion((v) => v + 1);
-      focusSoon("links-list", "page-title");
+      focusSoonIfLost("links-list", "page-title");
       const d = res.deleted.length;
       const m = res.missing.length;
       toast(
