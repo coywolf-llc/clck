@@ -1,3 +1,5 @@
+import { clearSharedPayload } from "../share-payload";
+
 /** Calls the admin API. Same origin, session cookie, JSON in and out. */
 
 export class ApiError extends Error {
@@ -63,6 +65,8 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   const method = options.method ?? (options.body === undefined ? "GET" : "POST");
   // A change can change a report (a new link, a new destination, a removed domain).
   if (method !== "GET") clearReportCache();
+  // A link that an app shared waits for no other person who signs in on this browser.
+  if (path === "/auth/sign-out") clearSharedPayload();
   const init: RequestInit = {
     method,
     credentials: "same-origin",

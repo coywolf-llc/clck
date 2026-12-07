@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { checkChannel } from "../../../shared/channels";
 import { checkTemplate } from "../../../shared/templates";
+import { normalizeSiteHost, SITE_HOST_TEXT } from "../../../shared/tracking";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { ChannelPicker, channelBoxId } from "../components/channel-picker";
 import { ConfirmDialog } from "../components/dialog";
@@ -25,7 +26,9 @@ import { type DomainInfo, useApp } from "../state";
 import {
   type ChannelItem,
   channelUtmText,
+  loadSites,
   loadTemplates,
+  type SiteItem,
   type TemplateItem,
   type TemplatesAndChannels,
   utmLines,
@@ -54,13 +57,17 @@ export function Templates() {
 
 function DomainTemplates(props: { domain: DomainInfo; canEdit: boolean }) {
   const { domain, canEdit } = props;
-  const [data, setData] = useState<TemplatesAndChannels | null>(null);
+  const [data, setData] = useState<(TemplatesAndChannels & { sites: SiteItem[] }) | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const suggestions = useUtmSuggestions(domain.id, canEdit);
 
   const load = useCallback(async () => {
     try {
-      setData(await loadTemplates(domain.id));
+      const [templates, sites] = await Promise.all([
+        loadTemplates(domain.id),
+        loadSites(domain.id),
+      ]);
+      setData({ ...templates, sites });
       setFailed(null);
     } catch (error) {
       setFailed(errorMessage(error));
@@ -113,6 +120,13 @@ function DomainTemplates(props: { domain: DomainInfo; canEdit: boolean }) {
             channels={data.channels}
             canEdit={canEdit}
             suggestions={suggestions}
+            reload={load}
+          />
+          <SitesCard
+            domain={domain}
+            sites={data.sites}
+            templates={data.templates}
+            canEdit={canEdit}
             reload={load}
           />
         </>
@@ -847,6 +861,273 @@ function TemplateForm(props: {
       <div class="cluster">
         <button type="submit" class="button primary" aria-disabled={busy ? "true" : undefined}>
           {e ? "Save template" : "Add template"}
+        </button>
+        {e ? (
+          <button type="button" class="button" onClick={props.onCancel}>
+            Cancel
+          </button>
+        ) : null}
+      </div>
+    </form>
+  );
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Your sites (Share to CLCK)                                                                   */
+/* ------------------------------------------------------------------------------------------ */
+
+/** The form field of a site error code of the server (src/links/sites.ts). */
+function siteFieldFor(code: string): string | null {
+  if (code === "invalid_site_host" || code === "site_taken" || code === "site_is_clck_domain") {
+    return "site-host";
+  }
+  if (code === "unknown_template") return "site-template";
+  return null;
+}
+
+/**
+ * "Your sites" (docs/spec.md section 12, "Share to CLCK"): the sites of the user on this
+ * domain. A link of such a site that is shared to the installed app gets the choice to remove
+ * its tracking parameters and to take the site's UTM template. A link of any other site loses
+ * its tracking parameters at once. A site covers its subdomains.
+ */
+function SitesCard(props: {
+  domain: DomainInfo;
+  sites: SiteItem[];
+  templates: TemplateItem[];
+  canEdit: boolean;
+  reload: () => Promise<void>;
+}) {
+  const { toast } = useApp();
+  const { domain, sites, templates, canEdit } = props;
+  const [editing, setEditing] = useState<SiteItem | null>(null);
+  const [toDelete, setToDelete] = useState<SiteItem | null>(null);
+
+  const remove = async () => {
+    const site = toDelete;
+    setToDelete(null);
+    if (!site) return;
+    try {
+      await apiFetch(`/domains/${domain.id}/sites/${encodeURIComponent(site.host)}`, {
+        method: "DELETE",
+      });
+      if (editing?.host === site.host) setEditing(null);
+      await props.reload();
+      toast(`Deleted the site ${site.host}.`);
+      focusSoon("site-list", "sites-title");
+    } catch (error) {
+      toast(errorMessage(error), "error");
+    }
+  };
+
+  return (
+    <section class="card stack" aria-labelledby="sites-title">
+      <h2 id="sites-title" tabIndex={-1}>
+        Your sites
+      </h2>
+      <p class="muted">
+        For "Share to CLCK" in the installed app on Android. When you share a link of one of your
+        sites, CLCK asks if it removes the tracking parameters, and adds the UTM values of the
+        site's template. A link of any other site loses its tracking parameters at once. A site
+        covers its subdomains: <code>example.com</code> covers <code>www.example.com</code>.
+      </p>
+      {sites.length > 0 ? (
+        <TableWrap label="Site list" id="site-list">
+          <table class="settings-table">
+            <thead>
+              <tr>
+                <th scope="col">Site</th>
+                <th scope="col">UTM template</th>
+                {canEdit ? <th scope="col">Actions</th> : null}
+              </tr>
+            </thead>
+            <tbody>
+              {sites.map((site) => (
+                <tr key={site.host}>
+                  <td>
+                    <strong>{site.host}</strong>
+                  </td>
+                  <td>
+                    {site.template_name ?? <span class="muted">None: remove tracking only</span>}
+                  </td>
+                  {canEdit ? (
+                    <td>
+                      <div class="cluster">
+                        <button
+                          id={`site-edit-${site.host}`}
+                          type="button"
+                          class="button small"
+                          aria-pressed={editing?.host === site.host ? "true" : "false"}
+                          onClick={() => {
+                            setEditing(site);
+                            focusSoon("site-template");
+                          }}
+                        >
+                          Edit<span class="visually-hidden"> {site.host}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="button small danger"
+                          onClick={() => setToDelete(site)}
+                        >
+                          Delete<span class="visually-hidden"> {site.host}</span>
+                        </button>
+                      </div>
+                    </td>
+                  ) : null}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </TableWrap>
+      ) : (
+        <p class="muted">This domain has no sites yet.</p>
+      )}
+      {canEdit ? (
+        <SiteForm
+          key={editing?.host ?? "new"}
+          domain={domain}
+          editing={editing}
+          templates={templates}
+          onSaved={async (saved, added) => {
+            const host = editing?.host ?? null;
+            setEditing(null);
+            await props.reload();
+            toast(added ? `Added the site ${saved.host}.` : `Saved the site ${saved.host}.`);
+            if (host) focusSoon(`site-edit-${host}`);
+          }}
+          onCancel={() => {
+            const host = editing?.host ?? null;
+            setEditing(null);
+            if (host) focusSoon(`site-edit-${host}`);
+          }}
+        />
+      ) : null}
+      <ConfirmDialog
+        open={toDelete !== null}
+        title={`Delete the site ${toDelete?.host ?? ""}?`}
+        confirmLabel="Delete site"
+        danger
+        onConfirm={remove}
+        onClose={() => setToDelete(null)}
+      >
+        <p>
+          Links that exist stay as they are. A shared link of this site then loses its tracking
+          parameters at once, as for any other site.
+        </p>
+      </ConfirmDialog>
+    </section>
+  );
+}
+
+function SiteForm(props: {
+  domain: DomainInfo;
+  editing: SiteItem | null;
+  templates: TemplateItem[];
+  onSaved: (site: SiteItem, added: boolean) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const e = props.editing;
+  const [host, setHost] = useState(e?.host ?? "");
+  const [templateId, setTemplateId] = useState(e?.template_id ? String(e.template_id) : "");
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [problems, setProblems] = useState<Problem[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  const fail = (field: string | null, message: string) => {
+    setErrors(field ? { [field]: message } : {});
+    setProblems([{ field, message }]);
+  };
+
+  const submit = async (ev: Event) => {
+    ev.preventDefault();
+    if (busy) return;
+    setErrors({});
+    setProblems([]);
+    const template_id = templateId ? Number(templateId) : null;
+    let normalized: string | null = e?.host ?? null;
+    if (!e) {
+      normalized = normalizeSiteHost(host);
+      if (normalized === null) {
+        fail("site-host", SITE_HOST_TEXT);
+        return;
+      }
+    }
+    setBusy(true);
+    try {
+      const res = e
+        ? await apiFetch<{ site: SiteItem }>(
+            `/domains/${props.domain.id}/sites/${encodeURIComponent(e.host)}`,
+            { method: "PATCH", body: { template_id } },
+          )
+        : await apiFetch<{ site: SiteItem }>(`/domains/${props.domain.id}/sites`, {
+            body: { host: normalized, template_id },
+          });
+      if (!e) {
+        setHost("");
+        setTemplateId("");
+      }
+      await props.onSaved(res.site, !e);
+    } catch (error) {
+      fail(error instanceof ApiError ? siteFieldFor(error.code) : null, errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const titleId = "site-form-title";
+  return (
+    <form class="stack" onSubmit={submit} noValidate aria-labelledby={titleId}>
+      <h3 id={titleId}>{e ? `Edit the site ${e.host}` : "Add a site"}</h3>
+      <ErrorSummary problems={problems} />
+      {e ? null : (
+        <div class="field">
+          <label for="site-host">Site</label>
+          <span id="site-host-hint" class="hint">
+            For example: example.com. It covers its subdomains too. To change a site, delete it and
+            add the new one.
+          </span>
+          <input
+            id="site-host"
+            {...codeInputProps}
+            class="input"
+            type="text"
+            inputmode="url"
+            maxLength={300}
+            autocomplete="off"
+            aria-describedby={describedBy("site-host", errors, "site-host-hint")}
+            aria-invalid={errors["site-host"] ? "true" : "false"}
+            value={host}
+            onInput={(ev) => setHost((ev.currentTarget as HTMLInputElement).value)}
+          />
+          <FieldError id="site-host" error={errors["site-host"]} />
+        </div>
+      )}
+      <div class="field">
+        <label for="site-template">UTM template for shared links</label>
+        <span id="site-template-hint" class="hint">
+          "None" removes the tracking parameters only. Add templates above.
+        </span>
+        <select
+          id="site-template"
+          class="select"
+          aria-describedby={describedBy("site-template", errors, "site-template-hint")}
+          aria-invalid={errors["site-template"] ? "true" : "false"}
+          value={templateId}
+          onChange={(ev) => setTemplateId((ev.currentTarget as HTMLSelectElement).value)}
+        >
+          <option value="">None: remove tracking only</option>
+          {props.templates.map((t) => (
+            <option key={t.id} value={String(t.id)}>
+              {t.name}
+            </option>
+          ))}
+        </select>
+        <FieldError id="site-template" error={errors["site-template"]} />
+      </div>
+      <div class="cluster">
+        <button type="submit" class="button primary" aria-disabled={busy ? "true" : undefined}>
+          {e ? "Save site" : "Add site"}
         </button>
         {e ? (
           <button type="button" class="button" onClick={props.onCancel}>

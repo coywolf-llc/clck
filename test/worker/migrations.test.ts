@@ -538,6 +538,23 @@ const SEED: Record<string, Row[]> = {
       updated_at: T + 12,
     },
   ],
+  // 0023_sites.sql: "Your sites" of the share screen, one with a template and one without.
+  sites: [
+    {
+      domain_id: 1,
+      host: "coywolf.com",
+      template_id: 1,
+      created_at: T + 13,
+      updated_at: T + 14,
+    },
+    {
+      domain_id: 2,
+      host: "example.org",
+      template_id: null,
+      created_at: T + 15,
+      updated_at: T + 15,
+    },
+  ],
   // The group of link 10, which has had group_id 3 since the Phase 1 seed.
   destination_groups: [
     {

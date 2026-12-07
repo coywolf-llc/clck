@@ -734,6 +734,12 @@
     min-inline-size: 0;
   }
 
+  /* "Share to CLCK": the short link that was made, large enough to read at a glance. */
+  .share-short-url {
+    font-size: var(--step-1);
+    font-weight: 600;
+  }
+
   /* A notice of the links list: its title on one line, the rest behind "Details". */
   .notice {
     display: flex;

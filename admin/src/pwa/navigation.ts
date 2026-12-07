@@ -16,6 +16,9 @@ export const SHELL_URL = "/admin/index.html";
  *     `/admin/manifest.webmanifest`: never the shell.
  *   - `/admin/oauth/authorize`: the approval screen of an app. It always comes from the
  *     network, so an older build never draws it.
+ *   - `/admin/share`: the share target ("Share to CLCK"). Its answer says whether the browser
+ *     itself started the share (src/routes/admin-shell.ts), so it must come from the network,
+ *     and a link cannot be made offline anyway.
  * The scope is `/admin/`, so a short link (`/<slug>`) and `/login` never reach the service
  * worker.
  */
@@ -31,7 +34,7 @@ export function isShellNavigation({
   return (
     sameOrigin &&
     request.mode === "navigate" &&
-    /^\/admin\/(?!(?:api|assets|workers|oauth\/authorize)(?:\/|$)|(?:sw\.js|manifest\.webmanifest)$)/.test(
+    /^\/admin\/(?!(?:api|assets|workers|oauth\/authorize|share)(?:\/|$)|(?:sw\.js|manifest\.webmanifest)$)/.test(
       url.pathname,
     )
   );

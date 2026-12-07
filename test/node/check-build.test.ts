@@ -30,6 +30,14 @@ const ICONS = [
   ["maskable", "512x512", "clck-icon-maskable-512x512-AbCd1234.png"],
 ] as const;
 
+/** The share target of "Share to CLCK". */
+const SHARE_TARGET = {
+  action: "/admin/share",
+  method: "POST",
+  enctype: "application/x-www-form-urlencoded",
+  params: { title: "title", text: "text", url: "url" },
+};
+
 /** A manifest that passes, with `change` applied. */
 function manifest(change: Record<string, unknown> = {}): string {
   return JSON.stringify({
@@ -45,6 +53,7 @@ function manifest(change: Record<string, unknown> = {}): string {
       purpose,
     })),
     shortcuts: [{ name: "New link", url: "/admin/links/new" }],
+    share_target: SHARE_TARGET,
     ...change,
   });
 }
@@ -278,5 +287,16 @@ describe("the check of the files of the installed app", () => {
     expect(problemsOf((dist) => write(dist, { shortcuts: [{ name: "x", url: "/abc" }] }))).toEqual([
       "dist/admin/manifest.webmanifest: a shortcut outside /admin/: /abc",
     ]);
+    const shareProblem =
+      "dist/admin/manifest.webmanifest: share_target must be a form POST to /admin/share with the params title, text, and url.";
+    for (const share_target of [
+      undefined,
+      { ...SHARE_TARGET, action: "/share" },
+      { ...SHARE_TARGET, method: "GET" },
+      { ...SHARE_TARGET, enctype: "multipart/form-data" },
+      { ...SHARE_TARGET, params: { url: "url" } },
+    ]) {
+      expect(problemsOf((dist) => write(dist, { share_target }))).toEqual([shareProblem]);
+    }
   });
 });

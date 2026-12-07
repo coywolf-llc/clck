@@ -574,6 +574,8 @@ npm run cf -- rollback <version-id> --confirm rollback --confirm "turn off link 
 
 A version has no mark when it is from before this rule, or when another command made it: `npm run cf -- secrets set` and `secrets delete` (Cloudflare makes a new version for each secret change), the Cloudflare dashboard, or `npx wrangler deploy`. The command cannot tell what such a version knows, so it asks for both more texts. To go back to a version that you know, pass its version ID from `npm run cf -- versions list`: the versions that `npm run deploy` made have a tag.
 
+A version from before **Your sites** (before `clck-schema-0023`) has no share screen: a share to CLCK opens the admin, and makes no link. On such a version, you also cannot remove a domain that has sites: the removal fails until the next `npm run deploy`, and nothing is removed.
+
 A version from before the installed app (it has no `/admin/sw.js`) also works with the installed app: each screen comes from the network, so the app shows the older admin. The app cannot get a new service worker from such a version, so the **Update** bar does not show until the next `npm run deploy`. Nothing is lost.
 
 After a rollback, deploy the current code again as soon as you can:
@@ -910,12 +912,13 @@ npx wrangler d1 execute DB --remote --command "SELECT domain_id, value FROM sett
 
 Each domain has its own UTM templates and channels. Editors of the domain and the owner change them. Viewers can read them.
 
-In the admin, choose the domain in the sidebar and go to **UTM templates**. The screen has two cards:
+In the admin, choose the domain in the sidebar and go to **UTM templates**. The screen has three cards:
 
 - **Channels**: a table with the name, the key, `utm_source / utm_medium`, and the slug ending of each channel. To add one, fill in **Add a channel** and select **Add channel**. The key follows the name until you type a key. When the domain has no channels, select **Add suggested channels** to add the six channels below at once. **Edit** changes the name, `utm_source`, `utm_medium`, and the slug ending. The key cannot change. **Delete** asks first.
 - **Templates**: a table with the name, the UTM values, and the channels of each template. To add one, fill in **Add a template**: a name, the five UTM values, custom parameters, and the channels that the new-link form selects with the template. Then select **Add template**. **Edit** and **Delete** work as for channels.
+- **Your sites**: the sites that you manage, each with the UTM template that a shared link of the site gets (see [Share links to CLCK from Android](#share-links-to-clck-from-android)). A site covers its subdomains. A domain can have at most 50 sites. A domain of CLCK cannot be added as a site. When you delete a template, its sites change to **None**.
 
-A viewer sees both tables and no buttons. In **All domains**, the screen asks you to choose a domain.
+A viewer sees the tables and no buttons. In **All domains**, the screen asks you to choose a domain.
 
 Use them when you make links:
 
@@ -1042,6 +1045,30 @@ The app asks the Worker for a new version every 5 minutes while it shows, and wh
 **Sign-in.** The sign-in page (`/login`) is outside the app's scope. In some browsers, the app shows the address of the page while you sign in. This is normal.
 
 **Remove the app.** Remove it as you remove other apps of the device. In a browser, you can also clear the site data of the primary domain: this removes the app's service worker and its kept files.
+
+## Share links to CLCK from Android
+
+After you install the app from Chrome on Android, CLCK is in the share menu of every app. Share a link to **CLCK**, and the app makes a short link and copies it. You can then paste it anywhere.
+
+1. Install the app (see [Install the admin as an app](#install-the-admin-as-an-app)). If you installed it before this update, Android can need up to a day to add CLCK to the share menu. To get it at once, remove the app and install it again.
+2. Optional: add your own sites. Go to **UTM templates** > **Your sites**, type a site (for example `coywolf.com`), and choose a UTM template or **None: remove tracking only**. A site covers its subdomains. Each domain has its own list.
+3. In any app, select **Share** on a link, then **CLCK**.
+
+What CLCK does with a shared link:
+
+- **A link of another site.** CLCK removes the tracking parameters, makes a short link on the domain that you chose in the sidebar, and copies it. The screen shows the short link, what it removed, and **Copy**, **Share**, and **Link analytics**.
+- **A link of one of your sites.** CLCK asks first: **Remove the tracking parameters** (when the link has some), and the **UTM template** of the site, which you can change for this link. Then select **Shorten and copy**. The link is made on the domain of the site.
+- **A short link of CLCK.** CLCK makes nothing: the link is short already.
+
+The tracking parameters are the `utm_`, `mtm_`, and `hsa_` parameters, click IDs such as `fbclid`, `gclid`, and `msclkid`, mail parameters such as `mc_eid`, and `si` on YouTube and Spotify links, `s` and `t` on X posts, and `xmt` on Threads links. All other parameters stay.
+
+CLCK makes a link with no tap only when Android opens the app for a share. When a web page, or a link in a message, opens the share screen, CLCK shows the link and waits for **Shorten and copy**. So nobody else can make links in your name. You need the editor or owner role on a domain to make links.
+
+Android may not let a web app copy while the app opens. Then the screen does not say "Copied": select **Copy**.
+
+On iPhone, iPad, and computers, browsers do not put web apps in the share menu. Open `https://<PRIMARY_DOMAIN>/admin/share` and paste a link there. It works the same way. A bookmark can also open `https://<PRIMARY_DOMAIN>/admin/share?url=` and a link: CLCK then shows the link and waits for **Shorten and copy**.
+
+**Privacy.** The shared link goes to your Worker in the body of the request, on your primary domain only. CLCK does not store or log it, and the app removes it from the page at once. CLCK never opens the shared link.
 
 ## Connect EmDash (Coywolf Pack)
 

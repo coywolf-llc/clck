@@ -1,4 +1,5 @@
 import { json } from "../../http/errors";
+import { changeSite, createSite, editorSiteViews, removeSite, siteViews } from "../../links/sites";
 import {
   addSuggestedChannels,
   changeChannel,
@@ -11,7 +12,7 @@ import {
   templatesAndChannels,
 } from "../../links/templates";
 import type { AdminApp } from "./index";
-import { jsonBody, requireDomainRole } from "./index";
+import { isOwner, jsonBody, requireDomainRole, requireSession } from "./index";
 
 /**
  * UTM templates and channels of a domain (docs/plan-phase-3.md, section 3, Q88). Every
@@ -80,5 +81,43 @@ export function templateRoutes(app: AdminApp): void {
   app.delete("/domains/:domainId/utm-templates/:templateId", editor, async (c) => {
     await removeTemplate(c.env.DB, c.get("domain").id, Number(c.req.param("templateId")));
     return new Response(null, { status: 204 });
+  });
+
+  // "Your sites" (Share to CLCK): the sites of the user on this domain, each with the UTM
+  // template that a shared link of the site can take. Members read, editors change.
+  app.get("/domains/:domainId/sites", async (c) => {
+    return json({ sites: await siteViews(c.env.DB, c.get("domain").id) });
+  });
+
+  app.post("/domains/:domainId/sites", editor, async (c) => {
+    const site = await createSite(c.env.DB, c.get("domain").id, await jsonBody(c.req.raw));
+    return json({ site }, 201);
+  });
+
+  app.patch("/domains/:domainId/sites/:host", editor, async (c) => {
+    const site = await changeSite(
+      c.env.DB,
+      c.get("domain").id,
+      c.req.param("host"),
+      await jsonBody(c.req.raw),
+    );
+    return json({ site });
+  });
+
+  app.delete("/domains/:domainId/sites/:host", editor, async (c) => {
+    await removeSite(c.env.DB, c.get("domain").id, c.req.param("host"));
+    return new Response(null, { status: 204 });
+  });
+
+  // The share screen: the sites of every domain on which the user can make links, in one read
+  // after the session (no request for each domain). Never a site of a domain where the user is
+  // a viewer or has no role.
+  app.get("/sites", requireSession(), async (c) => {
+    const session = c.get("session");
+    const sites = await editorSiteViews(c.env.DB, {
+      id: session.user_id,
+      isOwner: isOwner(session),
+    });
+    return json({ sites });
   });
 }

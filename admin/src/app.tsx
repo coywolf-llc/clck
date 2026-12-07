@@ -22,6 +22,8 @@ const DomainReport = lazyScreen(() => import("./screens/DomainReport").then((m) 
 // Apps (Phase 6, Task 13): connected apps for every user, and the registry and the switches
 // for the owner.
 const Apps = lazyScreen(() => import("./screens/Apps").then((m) => m.Apps));
+// "Share to CLCK" (the share target of the installed app): opened by a share from another app.
+const Share = lazyScreen(() => import("./screens/Share").then((m) => m.Share));
 // The screens of settings, which most visits do not open: the first load of the admin has
 // the links list, the link form, the report of a link, and the sign-in page only.
 const Templates = lazyScreen(() => import("./screens/Templates").then((m) => m.Templates));
@@ -258,6 +260,9 @@ function Screen() {
   if (report) return <LinkReport id={Number(report[1])} />;
   // The report view of the active domain (Q141). Viewers and up.
   if (path === "/admin/report") return <DomainReport />;
+  // The share target (docs/spec.md section 12). A share before sign-in waits for it
+  // (admin/src/share-payload.ts).
+  if (path === "/admin/share") return <Share />;
   if (path === "/admin/templates") return <Templates />;
   if (path === "/admin/bio") return <Bio />;
   if (path === "/admin/domains")

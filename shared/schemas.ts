@@ -141,6 +141,20 @@ export const TemplateCreateSchema = v.strictObject({
 export const TemplatePatchSchema = v.partial(TemplateCreateSchema);
 
 /**
+ * A site of the user ("Your sites", Share to CLCK). `host` is checked by `normalizeSiteHost()`
+ * of shared/tracking.ts, and `template_id` must be a template of the domain (`null`: none).
+ * The host of a site never changes: a change takes `template_id` only.
+ */
+export const SiteCreateSchema = v.strictObject({
+  host: shortText,
+  template_id: v.optional(v.nullable(v.number())),
+});
+
+export const SitePatchSchema = v.strictObject({
+  template_id: v.nullable(v.number()),
+});
+
+/**
  * The body of a save of a link-in-bio page (docs/plan-phase-4.md, "Link-in-bio page", Q122). A
  * strict object, with strict items: a field that the route does not know is refused with
  * `400 unknown_field`, also inside an item. These schemas only check the types and keep long

@@ -206,6 +206,19 @@ function appFileProblems(dist) {
           problems.push(`dist/admin/manifest.webmanifest: no ${need} icon.`);
         }
       }
+      // The share target ("Share to CLCK"): a form POST to /admin/share, inside the scope, with
+      // the three fields that the Worker puts in the shell (src/routes/admin-shell.ts).
+      const share = manifest.share_target;
+      if (
+        share?.action !== "/admin/share" ||
+        share.method !== "POST" ||
+        share.enctype !== "application/x-www-form-urlencoded" ||
+        JSON.stringify(share.params) !== '{"title":"title","text":"text","url":"url"}'
+      ) {
+        problems.push(
+          "dist/admin/manifest.webmanifest: share_target must be a form POST to /admin/share with the params title, text, and url.",
+        );
+      }
       for (const shortcut of Array.isArray(manifest.shortcuts) ? manifest.shortcuts : []) {
         if (!String(shortcut.url).startsWith("/admin/")) {
           problems.push(

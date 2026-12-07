@@ -52,3 +52,27 @@ export function utmLines(utm: Utm): string[] {
   for (const [k, v] of Object.entries(utm.extra)) lines.push(`${k}=${v}`);
   return lines;
 }
+
+/**
+ * A site of the user ("Your sites", Share to CLCK) as the admin API returns it
+ * (src/links/sites.ts). A site covers its subdomains. `template_id` is a template of the same
+ * domain, or null: a shared link of the site loses its tracking parameters only.
+ */
+export interface SiteItem {
+  domain_id: number;
+  host: string;
+  template_id: number | null;
+  template_name: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** The sites of one domain. Every member reads them. Editors and the owner change them. */
+export async function loadSites(domainId: number): Promise<SiteItem[]> {
+  return (await apiFetch<{ sites: SiteItem[] }>(`/domains/${domainId}/sites`)).sites;
+}
+
+/** The sites of every domain on which the user can make links, in one request. */
+export async function loadEditorSites(): Promise<SiteItem[]> {
+  return (await apiFetch<{ sites: SiteItem[] }>("/sites")).sites;
+}

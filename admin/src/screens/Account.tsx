@@ -592,6 +592,12 @@ export function Account() {
             </ul>
           </>
         )}
+        <p id="share-hint" class="hint">
+          On Android, the installed app is in the share menu of other apps as CLCK. Share a link to
+          it: CLCK removes the tracking parameters, makes a short link, and copies it. Set up your
+          own sites on the UTM templates screen. If CLCK is not in the share menu, wait one day for
+          Chrome to update the app, or remove the app and install it again.
+        </p>
       </div>
 
       <div class="card stack">

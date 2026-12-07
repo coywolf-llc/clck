@@ -74,6 +74,20 @@ const MANIFEST_ICONS = [
   { file: "clck-icon-maskable-512x512.png", sizes: "512x512", purpose: "maskable" },
 ] as const;
 
+/**
+ * The share target of the installed app: what an app shares arrives as the form fields `title`,
+ * `text`, and `url` of a `POST` to `/admin/share` (src/routes/admin-shell.ts,
+ * admin/src/share-payload.ts). A `POST`, not a `GET`: only a form that the browser itself sends
+ * gets the mark that lets the share screen make a link with no tap, and a link in another app
+ * can only open a `GET`. scripts/check-build.mjs checks it.
+ */
+const SHARE_TARGET = {
+  action: "/admin/share",
+  method: "POST",
+  enctype: "application/x-www-form-urlencoded",
+  params: { title: "title", text: "text", url: "url" },
+} as const;
+
 /** The path of the manifest. It never changes, because a browser finds an update of it there. */
 const MANIFEST_PATH = "/admin/manifest.webmanifest";
 
@@ -123,6 +137,10 @@ function pwaManifest(): Plugin {
         shortcuts: [
           { name: "New link", url: "/admin/links/new", description: "Make a short link." },
         ],
+        // "Share to CLCK" (docs/spec.md section 12): Android lists the installed app in its
+        // share sheet. A share opens the action with GET, as in Recollect. The action is inside
+        // the scope, and the Worker serves it (src/routes/admin-shell.ts).
+        share_target: SHARE_TARGET,
       };
       this.emitFile({
         type: "asset",
