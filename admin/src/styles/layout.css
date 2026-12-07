@@ -26,6 +26,28 @@
     flex-direction: column;
     gap: var(--space-4);
   }
+  /* From 48rem the sidebar stays in view while the page scrolls: the height of the window,
+     with a scroll of its own when its content is taller, and the version line at its bottom
+     (docs/spec.md section 12, "The version of CLCK"). The page stays the one scroller. */
+  @media (width >= 48rem) {
+    /* The media query counts a classic scroll bar and the row does not: the two columns
+       shrink to fit instead of wrapping, which would put a sidebar the height of the window
+       above the page. */
+    .app {
+      flex-wrap: nowrap;
+    }
+    .sidebar {
+      position: sticky;
+      inset-block-start: 0;
+      align-self: flex-start;
+      block-size: 100dvh;
+      overflow-y: auto;
+      scrollbar-gutter: stable;
+    }
+    .sidebar-panel {
+      flex: 1 0 auto;
+    }
+  }
 
   .main {
     flex: 999 1 35rem;

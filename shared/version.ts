@@ -9,7 +9,7 @@
  * and the version of the open page (the sidebar) come from the same build. No runtime API, so
  * every toolchain of the repository can load it.
  */
-export const VERSION = "1.0.0";
+export const VERSION = "1.0.1";
 
 /** The repository on GitHub whose releases the update check reads (`src/cron/release.ts`). */
 export const UPSTREAM_REPO = "coywolf-llc/clck";

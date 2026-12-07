@@ -268,13 +268,38 @@ export function UpdatePrompt() {
     return () => setUpdateOffer(null);
   }, [offer, offerVersion, update]);
 
+  // While the bar shows, the root names its height (`data-update-bar`, `--update-bar-size`):
+  // from 48rem the sidebar is the height of the window, and it starts under the bar, so it is
+  // shorter by the bar and its version line stays at the bottom of the window
+  // (components.css).
+  const bar = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const root = globalThis.document?.documentElement;
+    const box = bar.current;
+    if (!root || !shown || !box) return undefined;
+    root.dataset.updateBar = "";
+    const observer =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver(([entry]) => {
+            const size = entry?.borderBoxSize?.[0]?.blockSize ?? box.offsetHeight;
+            root.style.setProperty("--update-bar-size", `${Math.ceil(size)}px`);
+          })
+        : null;
+    observer?.observe(box);
+    return () => {
+      observer?.disconnect();
+      root.style.removeProperty("--update-bar-size");
+      delete root.dataset.updateBar;
+    };
+  }, [shown]);
+
   return (
     <>
       <div class="visually-hidden" role="status">
         {announcement}
       </div>
       {shown ? (
-        <div class="update-bar">
+        <div class="update-bar" ref={bar}>
           <p>{UPDATE_TEXT}</p>
           <button type="button" class="button small" onClick={update}>
             Update
