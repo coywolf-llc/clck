@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
+import { githubRepo, githubRepoUrl } from "../../../shared/github-repo.mjs";
 import { parseVersion, releaseNotesUrl, updateDocUrl, VERSION } from "../../../shared/version";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { createPasskey } from "../auth/webauthn";
@@ -49,8 +50,11 @@ function checkProblem(code: string | null): string {
   return "an answer that CLCK does not know";
 }
 
-/** The release notes and the update steps of a newer release. */
-function NewerRelease(props: { latest: string }) {
+/**
+ * The release notes and the update steps of a newer release. With the owner's fork
+ * (`GITHUB_REPO`), "Update on GitHub" opens it: "Sync fork" there starts the deploy.
+ */
+function NewerRelease(props: { latest: string; fork: string | null }) {
   const numbers = parseVersion(props.latest);
   if (!numbers) return null;
   return (
@@ -60,8 +64,33 @@ function NewerRelease(props: { latest: string }) {
         Release notes
       </a>
       <span aria-hidden="true"> · </span>
-      <a href={updateDocUrl(numbers)} target="_blank" rel="noopener noreferrer">
-        How to update
+      {props.fork ? (
+        <a href={props.fork} target="_blank" rel="noopener noreferrer">
+          Update on GitHub
+        </a>
+      ) : (
+        <a href={updateDocUrl(numbers)} target="_blank" rel="noopener noreferrer">
+          How to update
+        </a>
+      )}
+    </p>
+  );
+}
+
+/**
+ * The owner's fork on GitHub (`GITHUB_REPO`), also while the check is off. CLCK sends nothing
+ * to GitHub for it: it is a link that opens in the owner's browser.
+ */
+function ForkLink(props: { repo: string | null | undefined }) {
+  const repo = githubRepo(props.repo);
+  const fork = githubRepoUrl(repo);
+  if (!repo || !fork) return null;
+  return (
+    <p>
+      This install deploys from your repository on GitHub, {repo}. When it gets a new release (in a
+      fork, with "Sync fork"), Cloudflare builds and deploys it.{" "}
+      <a href={fork} target="_blank" rel="noopener noreferrer">
+        Update on GitHub
       </a>
     </p>
   );
@@ -80,7 +109,8 @@ function UpdateStatus(props: { update: UpdateInfo }) {
     );
   }
   const checked = when(u.checkedAt);
-  const newer = u.newer && u.latest ? <NewerRelease latest={u.latest} /> : null;
+  const newer =
+    u.newer && u.latest ? <NewerRelease latest={u.latest} fork={githubRepoUrl(u.repo)} /> : null;
   if (u.code === "ok" || u.code === "none") {
     return (
       <>
@@ -703,6 +733,7 @@ export function Account() {
             </p>
           </div>
           <UpdateStatus update={me.update} />
+          <ForkLink repo={me.update.repo} />
         </div>
       ) : null}
 

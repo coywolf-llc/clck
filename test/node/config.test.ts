@@ -592,7 +592,11 @@ describe("package.json", () => {
   const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 
   it("checks the config before it deploys", () => {
-    expect(pkg.scripts.deploy).toMatch(/^node scripts\/check-config\.mjs && /);
+    // The build variables of a build of Workers Builds go into wrangler.jsonc first
+    // (scripts/ci-config.mjs), so check-config checks the values that deploy.
+    expect(pkg.scripts.deploy).toMatch(
+      /^node scripts\/ci-config\.mjs && node scripts\/check-config\.mjs && /,
+    );
     expect(pkg.scripts.deploy.indexOf("db:migrate:remote")).toBeLessThan(
       pkg.scripts.deploy.indexOf("node scripts/deploy-worker.mjs"),
     );

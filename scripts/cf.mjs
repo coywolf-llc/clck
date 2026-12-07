@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { githubRepo } from "../shared/github-repo.mjs";
 import { inspectAdminToken } from "../shared/token-policy.mjs";
 import { parseJsonc } from "./jsonc.mjs";
 import {
@@ -226,6 +227,9 @@ export function varProblem(name, value, config) {
   }
   if (name === "CF_ACCOUNT_ID" && value !== "" && !/^[a-f0-9]{32}$/.test(value)) {
     return "CF_ACCOUNT_ID is a 32-character account ID, or empty.";
+  }
+  if (name === "GITHUB_REPO" && value !== "" && githubRepo(value) === null) {
+    return "GITHUB_REPO is the repository as owner/name, for example my-name/clck, or empty.";
   }
   if (value.length > 1000) return "The value is too long.";
   return null;

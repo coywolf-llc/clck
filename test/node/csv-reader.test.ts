@@ -394,13 +394,15 @@ describe("one CSV reader", () => {
     // Three fields of the admin are lists that the user types, not a CSV: the tags of the link
     // form, the tags to add of "Edit tags" in the bulk bar, and the country codes of a
     // targeting rule. The generic CSV importer splits the tags of one cell (Q133), which the
-    // reader has read.
+    // reader has read. The build variable CLCK_ROUTES is a list of hostnames that the owner
+    // types in the build settings (scripts/ci-config.mjs), not a file.
     const allowed = new Set([
       join("shared", "importers", "csv-reader.ts"),
       join("shared", "importers", "csv", "index.ts"),
       join("admin", "src", "screens", "LinkForm.tsx"),
       join("admin", "src", "components", "bulk-tags.tsx"),
       join("admin", "src", "components", "targeting-editor.tsx"),
+      join("scripts", "ci-config.mjs"),
     ]);
     const split = /\.split\(\s*(?:"[^"]*,[^"]*"|'[^']*,[^']*'|`[^`]*,[^`]*`|\/[^/\n]*,[^/\n]*\/)/;
     const found = ["src", "shared", "scripts", join("admin", "src")]

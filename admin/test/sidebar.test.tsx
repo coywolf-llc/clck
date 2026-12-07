@@ -259,6 +259,25 @@ describe("the version line of the sidebar", () => {
     );
   });
 
+  it(`links "Update on GitHub" to the owner's fork in place of the update steps`, async () => {
+    for (const [repo, href] of [
+      ["my-name/clck", "https://github.com/my-name/clck"],
+      ["https://evil.example/x", null],
+    ] as const) {
+      mockApi(routes({ ...ME, version: VERSION, update: { ...newer, repo } }));
+      render(<App />);
+      await screen.findByText(/Version 99\.1\.0 is available\./);
+      const link = screen.queryByRole("link", { name: "Update on GitHub" });
+      expect(link?.getAttribute("href") ?? null, repo).toBe(href);
+      if (link) expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+      // One way to update: the fork, or else the steps of docs/setup.md.
+      expect(screen.queryByRole("link", { name: "How to update" }) === null, repo).toBe(
+        href !== null,
+      );
+      cleanup();
+    }
+  });
+
   it("shows only Update while a newer build is ready: /me can name the release that now runs", async () => {
     mockApi(routes({ ...ME, version: VERSION, update: newer }));
     render(<App />);

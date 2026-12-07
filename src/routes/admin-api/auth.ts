@@ -1,3 +1,4 @@
+import { githubRepo } from "../../../shared/github-repo.mjs";
 import {
   compareVersions,
   formatVersion,
@@ -42,10 +43,16 @@ export interface UpdateInfo {
   okAt: string | null;
   /** The result of the last check, or null. */
   code: ReleaseCode | null;
+  /**
+   * The owner's fork on GitHub (`GITHUB_REPO`, `owner/name`), or null. The admin links
+   * "Update on GitHub" to it. Also with the check off: the link needs no check.
+   */
+  repo: string | null;
 }
 
-/** What the owner sees of the update check. With the check off, only `check`. */
-export function updateOf(state: UpdateState | null): UpdateInfo {
+/** What the owner sees of the update check. With the check off, only `check` and `repo`. */
+export function updateOf(state: UpdateState | null, repoVar?: unknown): UpdateInfo {
+  const repo = githubRepo(repoVar);
   const off: UpdateInfo = {
     check: state?.check ?? true,
     latest: null,
@@ -53,6 +60,7 @@ export function updateOf(state: UpdateState | null): UpdateInfo {
     checkedAt: null,
     okAt: null,
     code: null,
+    repo,
   };
   const status = state?.status ?? null;
   if (!state?.check || !status) return off;
@@ -68,6 +76,7 @@ export function updateOf(state: UpdateState | null): UpdateInfo {
     checkedAt: new Date(status.checked_at).toISOString(),
     okAt: status.ok_at === null ? null : new Date(status.ok_at).toISOString(),
     code: status.code,
+    repo,
   };
 }
 
@@ -202,7 +211,7 @@ export function authRoutes(app: AdminApp): void {
       ...(isOwner(session)
         ? {
             cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) },
-            update: updateOf(updateState),
+            update: updateOf(updateState, c.env.GITHUB_REPO),
           }
         : {}),
     });

@@ -7,6 +7,8 @@ This guide installs the app in your own Cloudflare account. There are two ways:
 
 If you used the Deploy button, go to [After the deploy](#after-the-deploy).
 
+After the first install, Cloudflare can deploy each new release from your fork on GitHub, with no computer. See [Deploy from GitHub](#deploy-from-github).
+
 ## What you need
 
 - A Cloudflare account. CLCK uses two Cron Triggers of the account (the daily job and the checks run). A Workers Free account allows 5 Cron Triggers in all, so the account must have 3 or fewer in its other Workers. `npm run deploy` stops with Cloudflare's message when the account has no room.
@@ -221,7 +223,7 @@ npm run deploy
 
 This command:
 
-1. Checks `wrangler.jsonc`. It stops with a message if `database_id` is still the placeholder, if `observability.enabled` is not `false`, if `compatibility_flags` does not have `global_fetch_strictly_public`, or if one of the two Cron Triggers is missing (see [Update](#update)).
+1. Checks `wrangler.jsonc`. In a build of [Deploy from GitHub](#deploy-from-github), it first writes the build variables into the build's copy of the file. It stops with a message if `database_id` is still the placeholder, if `observability.enabled` is not `false`, if `compatibility_flags` does not have `global_fetch_strictly_public`, or if one of the two Cron Triggers is missing (see [Update](#update)).
 2. Keeps your custom domains. `wrangler deploy` detaches every custom domain of the Worker that is not in `routes`. So when `CLOUDFLARE_API_TOKEN` is set, the deploy first adds the Worker's attached custom domains to `routes` and says what it added. Without the token, it skips this check.
 3. Builds the admin interface.
 4. Applies the database migrations to the remote D1 database.
@@ -238,7 +240,7 @@ If you used the Deploy button, do these steps first:
 2. Go to **Settings** > **Variables and Secrets**. Make sure that `SETUP_TOKEN`, `SESSION_SECRET`, and `ENCRYPTION_KEY` have values.
 3. Go to **Settings** > **Variables and Secrets**. Set `PRIMARY_DOMAIN` to your primary domain.
 4. Go to **Settings** > **Domains & Routes**. Add your primary domain as a **Custom domain**.
-5. In the cloned repository, set the same domain in `wrangler.jsonc` (`vars.PRIMARY_DOMAIN` and `routes`). If you do not, the next build deletes the values.
+5. In the cloned repository, set the same domain in `wrangler.jsonc` (`vars.PRIMARY_DOMAIN` and `routes`). If you do not, the next build deletes the values. Or keep your settings in build variables, as in [Deploy from GitHub](#deploy-from-github).
 
 ## 7. Make the owner account
 
@@ -2296,6 +2298,10 @@ The command shows the open import and asks you to type the domain name. There is
 
 ## Update
 
+To update with no computer, set up [Deploy from GitHub](#deploy-from-github) one time. Then a new release deploys when your fork gets it (**Sync fork** on GitHub), and the admin shows **Update on GitHub**.
+
+On a computer:
+
 ```sh
 git pull
 npm install
@@ -2359,13 +2365,13 @@ The update to apps applies four migrations before the deploy: `0019_reserved_che
 
 **Each version has a mark.** `npm run deploy` gives each new version of the Worker a tag with the number of its last migration, for example `clck-schema-0018`. `npm run cf -- versions list` shows it. A rollback reads it: see [Roll back](#roll-back).
 
-If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically. Such a version has the mark only when the build runs `npm run deploy`.
+If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically. Such a version has the mark only when the build runs `npm run deploy`: set the deploy command and the build token as in [Deploy from GitHub](#deploy-from-github).
 
 ### Versions and the update check
 
 Each release of CLCK has a number, for example `1.2.0`. The [releases on GitHub](https://github.com/coywolf-llc/clck/releases) list them, with their notes. The admin shows the number of the version that runs at the bottom of the sidebar, under **Sign out**.
 
-- **A new release.** One time a day, in the checks run (06:47 UTC), the Worker asks GitHub for the number of the latest release. When it is higher than the number of your Worker, the owner sees "Version 1.2.0 is available." in the sidebar, with **Release notes** and **How to update** (this section, as it is in that release). Update with the commands above.
+- **A new release.** One time a day, in the checks run (06:47 UTC), the Worker asks GitHub for the number of the latest release. When it is higher than the number of your Worker, the owner sees "Version 1.2.0 is available." in the sidebar, with **Release notes** and **How to update** (this section, as it is in that release). Update with the commands above. An install with `GITHUB_REPO` ([Deploy from GitHub](#deploy-from-github)) shows **Update on GitHub** in place of **How to update**: it opens your repository, where **Sync fork** brings the release and Cloudflare deploys it. The **Updates** card of **Account** has the same link, also while the check is off.
 - **What the check sends.** One `GET` request to `https://github.com/coywolf-llc/clck/releases/latest`, with three fixed headers: `User-Agent: CLCK-UpdateCheck/1`, `Accept: text/html`, and `X-Real-IP` with the address of Cloudflare's Workers (see [Privacy](#privacy)). The request has nothing of your install: no domain, no version, no ID, and no query. GitHub sees a request from an address of Cloudflare's Workers. The Worker reads only the address that GitHub's answer redirects to, and stores only the three numbers of the version, a fixed code, and two times (the `release_status` row of `settings`). Your browser sends no request to GitHub for it.
 - **Turn it off.** The check is on for every install. To turn it off, open **Account**, and turn off **Check GitHub for new versions** in the **Updates** card. It needs a sign-in in the last 15 minutes. With the check off, the Worker sends no request to GitHub. The card also shows the time and the result of the last check. The first check runs at the first 06:47 UTC after the deploy: to stop it, turn the check off before then.
 - **When a check fails.** GitHub limits requests that have no sign-in, and the Workers of many people share addresses. The check does not use GitHub's API, whose limit of 60 requests an hour for an address is the tightest, but GitHub can still refuse it. A check that GitHub refuses, or that gets no answer, keeps the last number that it found, and the next day's run asks again. Nothing warns about it: the **Updates** card says what happened.
@@ -2455,6 +2461,91 @@ npx wrangler d1 execute DB --remote --command "SELECT id, user_id, type, target,
    - When an approval ends (you **Revoke** it in **Apps**), the tool must ask you to connect again, not fail in a loop.
    - When a call is over a limit, the tool shows an error that says how long to wait. A user can make 10 tool calls a minute.
    - "The request of the app is too long." on the approval screen means that the tool sent more than CLCK reads. Tell the CLCK project.
+
+## Deploy from GitHub
+
+With this setup, Cloudflare deploys CLCK when your repository on GitHub gets a new release. You need no computer to update: in a fork, select **Sync fork** on GitHub. Cloudflare Workers Builds then runs `npm run deploy`, with the same steps as [Build and deploy](#6-build-and-deploy): the checks, the migrations, and the version mark.
+
+Do the first install with a computer (the steps above, or `npm run setup`). Then set this up one time.
+
+How it works:
+
+- **Your settings stay out of the repository.** The database ID, your domains, and the plan are build variables of the Worker in Cloudflare. Your fork keeps the `wrangler.jsonc` of CLCK, with its example values. The first step of `npm run deploy` (`scripts/ci-config.mjs`) writes the build variables into the build's own copy of `wrangler.jsonc`. On a computer, this step does nothing.
+- **A bad value stops the build before any change.** A build variable that is missing, unknown, or not valid, an example value (`links.example.com`, the all-zero database ID), or a build without the token for the custom domain check stops the build. Nothing is deployed, and the Worker that runs stays.
+- **Only a new release deploys.** A build starts only when `shared/version.ts` changes (a build watch path), and each release of CLCK changes this file. Cloudflare ignores the watch paths for a push of 20 or more commits, so such a push builds too.
+- **Only the production branch deploys** (default `main`). Turn off the builds of other branches: they would use the same database.
+- **The Worker does not start a build.** CLCK keeps no GitHub token and no deploy hook. **Update on GitHub** in the admin only opens your repository in your browser.
+
+### 1. Fork the repository
+
+Open [CLCK on GitHub](https://github.com/coywolf-llc/clck) and select **Fork**. Install from the fork (the steps above), or connect the fork to the Worker that you have.
+
+The Deploy button makes a copy, not a fork. A copy has no **Sync fork**: pull the changes of CLCK into it yourself (see [Update](#update)). The steps below work for a copy too.
+
+### 2. Make the build token
+
+Cloudflare makes a token for each build, but that token cannot change D1, so the migrations stop. Make your own token: [API Tokens](https://dash.cloudflare.com/profile/api-tokens) > **Create Token** > **Create Custom Token**. Workers Builds takes a user token only (**My Profile**), not an account token. Limit it to your account and to the zones of your CLCK domains. Keep the token in a password manager.
+
+| Permission | Use |
+|---|---|
+| Account > Workers Scripts > Edit | Deploy the Worker with its version mark, and read its custom domains |
+| Account > D1 > Edit | Apply migrations, and the check for a link with the slug `.well-known` |
+| Account > Account Settings > Read | Find the account |
+| Zone > Zone > Read | Find the zone of a domain |
+| Zone > Workers Routes > Edit | Attach the custom domains in `CLCK_ROUTES` |
+| User > User Details > Read | Wrangler reads the user of the token |
+| User > Memberships > Read | Wrangler lists the accounts of the token |
+
+The build token has no DNS and no WAF permission: a build changes no DNS record and no rule. It is not the setup token and not the admin token (`CF_API_TOKEN`).
+
+### 3. Connect the repository
+
+1. In the Cloudflare dashboard, open [Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages) and select the Worker (`clck`).
+2. Go to **Settings** > **Build**, and connect the Git repository. Select GitHub, and install the Cloudflare app on GitHub for your repository only, not for every repository.
+3. Set these values (the names in the dashboard can be a little different):
+
+| Setting | Value |
+|---|---|
+| Git repository | Your fork |
+| Production branch | `main` |
+| Builds for non-production branches | Off |
+| Build command | Empty |
+| Deploy command | `npm run deploy` |
+| Root directory (path) | Empty |
+| API token | The build token of step 2. If the list does not show it, select **Create new token**, then add **Account > D1 > Edit** and **Zone > Zone > Read** to that token in [API Tokens](https://dash.cloudflare.com/profile/api-tokens). |
+| Build watch paths | Include: `shared/version.ts`. Exclude: empty. |
+
+Cloudflare installs the packages of `package-lock.json` before the deploy command.
+
+### 4. Add the build variables
+
+In the same **Build** settings, add the build variables. They are not the **Variables and Secrets** of the Worker.
+
+| Build variable | Needed | Value |
+|---|---|---|
+| `CLCK_D1_DATABASE_ID` | Yes | The `database_id` of your D1 database. The `wrangler.jsonc` of your install has it, and `npx wrangler d1 list` shows it. |
+| `CLCK_ROUTES` | Yes | Every domain of CLCK, separated by commas, the primary domain first, for example `links.example.org,go.example.org`. Lowercase, with no `https://`. Add a domain here before you add it to the Worker. |
+| `CLCK_PLAN` | Yes | `free` or `paid`. It sets the three daily limits (see [Plan limits](#plan-limits)). |
+| `CLCK_ACCOUNT_ID` | No | Your account ID (32 characters). It sets `account_id` and `CF_ACCOUNT_ID`. |
+| `CLCK_WORKER_NAME` | No | The name of the Worker, when it is not `clck`. |
+| `CLCK_GITHUB_REPO` | No | Your repository as `owner/name`, for example `my-name/clck`. The admin then shows **Update on GitHub**. |
+| `CLCK_PRODUCTION_BRANCH` | No | The production branch, when it is not `main`. |
+| `CLCK_<NAME>` | No | Your own value of `UNIQUE_VISITORS`, `LINK_HEALTH`, `RAW_CLICK_RETENTION_DAYS`, `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, or `STORAGE_GUARD_MB`, after the plan values. For example `CLCK_LINK_HEALTH` with the value `off`. |
+
+Every other name that starts with `CLCK_` stops the build, so a typo never falls back to the example values. The build log names your domains and the plan, never an ID.
+
+If the build stops with "CLOUDFLARE_API_TOKEN is not set in this build", add the build token of step 2 as the build secret `CLOUDFLARE_API_TOKEN` (a secret, not a variable), and retry the build. The custom domain check of the deploy needs it.
+
+### 5. Test the build
+
+In **Deployments** of the Worker, start a build of `main` (or retry the last one). A good build log has the lines `Settings from the build variables (CLCK_):` and `Daily limits:`, then the migrations, then the deploy. Open the admin: the sidebar shows the version.
+
+### Settings, rollback, and order
+
+- **Change a setting in the build variables.** Each deploy writes the vars of `wrangler.jsonc`, so a var that you change in the dashboard or with `npm run cf -- vars set` goes back to the build variable at the next build. Secrets do not change: a build never sets a secret.
+- **Roll back with `npm run cf -- rollback`** on a computer (see [Roll back](#roll-back)). Do not use the rollback of the dashboard: it does not read the version mark.
+- **Merge one release at a time.** On the Workers Paid plan, builds can run at the same time, and the one that ends last deploys. Wait for a build to end before you merge the next release.
+- **A failed build changes nothing that runs.** When the migrations stop, the Worker that runs stays. Fix the cause, then retry the build in **Deployments**.
 
 ## Run it on your computer
 

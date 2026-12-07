@@ -17,4 +17,17 @@ export interface Secrets {
   CF_API_TOKEN?: string;
 }
 
-export type AppEnv = Cloudflare.Env & Secrets;
+/**
+ * Vars that the committed `wrangler.jsonc` does not list, so `wrangler types` does not know them.
+ * An install sets one with `npm run cf -- vars set`, or a build sets it from a build variable
+ * (`scripts/ci-config.mjs`).
+ */
+export interface OptionalVars {
+  /**
+   * Optional. The owner's fork on GitHub as `owner/name` (docs/setup.md, "Deploy from GitHub").
+   * Only for the link "Update on GitHub" of the admin. The Worker sends nothing to GitHub for it.
+   */
+  GITHUB_REPO?: string;
+}
+
+export type AppEnv = Cloudflare.Env & Secrets & OptionalVars;
