@@ -155,8 +155,10 @@ describe("the update check in the checks run", () => {
     ];
     for (const [answer, code] of cases) {
       await setReleaseStatus(last);
-      await run(answer);
+      const { result } = await run(answer);
       expect(await releaseStatus(), code).toEqual({ ...last, checked_at: AT, code });
+      // A request that the sender refused before it left is not counted as a request.
+      expect(result.counts.requests, code).toBe(code === "limit" ? 0 : 1);
     }
   });
 
