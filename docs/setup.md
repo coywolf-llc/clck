@@ -2484,7 +2484,9 @@ The Deploy button makes a copy, not a fork. A copy has no **Sync fork**: pull th
 
 ### 2. Make the build token
 
-Cloudflare makes a token for each build, but that token cannot change D1, so the migrations stop. Make your own token: [API Tokens](https://dash.cloudflare.com/profile/api-tokens) > **Create Token** > **Create Custom Token**. Workers Builds takes a user token only (**My Profile**), not an account token. Limit it to your account and to the zones of your CLCK domains. Keep the token in a password manager.
+Make your own token with only the permissions that CLCK needs: [API Tokens](https://dash.cloudflare.com/profile/api-tokens) > **Create Token** > **Create Custom Token**. Workers Builds takes a user token only (**My Profile**), not an account token. Limit it to your account and to the zones of your CLCK domains. Keep the token in a password manager.
+
+You can also let Cloudflare make the token when you connect the repository ("A new token will be created automatically"). Cloudflare shows its permissions in the form before it makes it. On 2026-12-07, that token had D1 Edit, so the migrations can run, and no DNS and no WAF permission. It also had many permissions that CLCK does not need (for example KV, R2, and Queues), and no Zone Read. A deploy of CLCK to domains that were already attached worked with it. Cloudflare can change that list: read it in the form.
 
 | Permission | Use |
 |---|---|
@@ -2508,18 +2510,18 @@ The build token has no DNS and no WAF permission: a build changes no DNS record 
 |---|---|
 | Git repository | Your fork |
 | Production branch | `main` |
-| Builds for non-production branches | Off |
+| Builds for non-production branches (**Enable Preview builds**) | Off |
 | Build command | Empty |
 | Deploy command | `npm run deploy` |
 | Root directory (path) | Empty |
-| API token | The build token of step 2. If the list does not show it, select **Create new token**, then add **Account > D1 > Edit** and **Zone > Zone > Read** to that token in [API Tokens](https://dash.cloudflare.com/profile/api-tokens). |
-| Build watch paths | Include: `shared/version.ts`. Exclude: empty. |
+| API token | The build token of step 2. If the list does not show it, keep the token that Cloudflare makes, and read its permissions in the form (see step 2). It must have **Account > D1 > Edit**. |
+| Build watch paths | Include: only `shared/version.ts`. Remove the default `*`: it matches every file, so every push would build. Exclude: empty. |
 
 Cloudflare installs the packages of `package-lock.json` before the deploy command.
 
 ### 4. Add the build variables
 
-In the same **Build** settings, add the build variables. They are not the **Variables and Secrets** of the Worker.
+Add the build variables in the form where you connect the repository (**Variable name**, **Variable value**, and **+ Add variable**), or later in **Settings** > **Build**. They are not the **Variables and Secrets** of the Worker. Do not select **Encrypt**: the values are not secret, and Cloudflare does not show an encrypted value again.
 
 | Build variable | Needed | Value |
 |---|---|---|
@@ -2532,13 +2534,13 @@ In the same **Build** settings, add the build variables. They are not the **Vari
 | `CLCK_PRODUCTION_BRANCH` | No | The production branch, when it is not `main`. |
 | `CLCK_<NAME>` | No | Your own value of `UNIQUE_VISITORS`, `LINK_HEALTH`, `RAW_CLICK_RETENTION_DAYS`, `D1_WRITE_BUDGET`, `MAX_CLICKS_PER_DAY`, or `STORAGE_GUARD_MB`, after the plan values. For example `CLCK_LINK_HEALTH` with the value `off`. |
 
-Every other name that starts with `CLCK_` stops the build, so a typo never falls back to the example values. The build log names your domains and the plan, never an ID.
+Every other name that starts with `CLCK_` stops the build, so a typo never falls back to the example values. The lines of the build variables in the log name your domains and the plan, never an ID. Later in the log, Wrangler lists the vars of the Worker with their values, also `CF_ACCOUNT_ID`.
 
-If the build stops with "CLOUDFLARE_API_TOKEN is not set in this build", add the build token of step 2 as the build secret `CLOUDFLARE_API_TOKEN` (a secret, not a variable), and retry the build. The custom domain check of the deploy needs it.
+Cloudflare gives the build its API token as `CLOUDFLARE_API_TOKEN`, and the custom domain check of the deploy uses it. If a build stops with "CLOUDFLARE_API_TOKEN is not set in this build", add the build token of step 2 as the build secret `CLOUDFLARE_API_TOKEN` (select **Encrypt**), and retry the build.
 
 ### 5. Test the build
 
-In **Deployments** of the Worker, start a build of `main` (or retry the last one). A good build log has the lines `Settings from the build variables (CLCK_):` and `Daily limits:`, then the migrations, then the deploy. Open the admin: the sidebar shows the version.
+A connect does not start a build. In **Deployments** of the Worker, start a build of `main` (or retry the last one). A good build log has the lines `Settings from the build variables (CLCK_):` and `Daily limits:`, then the migrations, then the deploy. Open the admin: the sidebar shows the version.
 
 ### Settings, rollback, and order
 
