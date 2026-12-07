@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
+import { parseVersion, releaseNotesUrl, UPDATE_DOC_URL, VERSION } from "../../../shared/version";
 import { ApiError, apiFetch, errorMessage } from "../api/client";
 import { createPasskey } from "../auth/webauthn";
 import { ConfirmDialog } from "../components/dialog";
@@ -10,7 +11,7 @@ import { RecoveryCodesView } from "../components/recovery-codes";
 import { focusSoon } from "../focus";
 import { promptInstall, useInstallState } from "../pwa/install";
 import { setSingleKeyShortcuts, singleKeyShortcutsOn } from "../shortcuts";
-import { useApp } from "../state";
+import { type UpdateInfo, useApp } from "../state";
 
 interface Passkey {
   id: number;
@@ -38,9 +39,75 @@ const when = (v: string | null) =>
 
 type Confirm = { title: string; label: string; body: string; run: () => Promise<void> } | null;
 
+/** `switch` on a checkbox: a switch in Safari, a checkbox in other browsers. */
+const AS_SWITCH = { switch: true } as object;
+
+/** Why the last update check got no version, in plain words. */
+function checkProblem(code: string | null): string {
+  if (code === "rate") return "GitHub limited the requests";
+  if (code === "timeout" || code === "network" || code === "limit") return "no connection";
+  return "an answer that CLCK does not know";
+}
+
+/** The release notes and the update steps of a newer release. */
+function NewerRelease(props: { latest: string }) {
+  const numbers = parseVersion(props.latest);
+  if (!numbers) return null;
+  return (
+    <p>
+      Version {props.latest} is available.{" "}
+      <a href={releaseNotesUrl(numbers)} target="_blank" rel="noopener noreferrer">
+        Release notes
+      </a>
+      {" · "}
+      <a href={UPDATE_DOC_URL} target="_blank" rel="noopener noreferrer">
+        How to update
+      </a>
+    </p>
+  );
+}
+
+/**
+ * The result of the update check, in plain text and never as a warning (docs/spec.md section
+ * 12, "The version of CLCK"). Only while the check is on.
+ */
+function UpdateStatus(props: { update: UpdateInfo }) {
+  const u = props.update;
+  if (!u.check) return null;
+  if (!u.checkedAt) {
+    return (
+      <p class="muted">No check ran yet. The next one runs with the daily checks, at 06:47 UTC.</p>
+    );
+  }
+  const checked = when(u.checkedAt);
+  const newer = u.newer && u.latest ? <NewerRelease latest={u.latest} /> : null;
+  if (u.code === "ok" || u.code === "none") {
+    return (
+      <>
+        {newer}
+        <p class="muted">
+          {u.code === "none" ? "CLCK has no release on GitHub yet. " : null}
+          {u.code === "ok" && !newer ? "CLCK is up to date. " : null}
+          Last checked {checked}.
+        </p>
+      </>
+    );
+  }
+  return (
+    <>
+      {newer}
+      <p class="muted">
+        The last check, on {checked}, got no version from GitHub: {checkProblem(u.code)}. CLCK asks
+        again at the next daily checks.
+        {u.okAt ? ` The last answer was on ${when(u.okAt)}.` : ""}
+      </p>
+    </>
+  );
+}
+
 /** Sign-in methods and sessions of the signed-in user. */
 export function Account() {
-  const { me, refresh, toast } = useApp();
+  const { me, refresh, toast, isOwner } = useApp();
   const { query, route } = useLocation();
   const [passkeys, setPasskeys] = useState<Passkey[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -599,6 +666,43 @@ export function Account() {
           Chrome to update the app, or remove the app and install it again.
         </p>
       </div>
+
+      {isOwner && me.update ? (
+        <div class="card stack">
+          <h2 id="updates-title" tabIndex={-1}>
+            Updates
+          </h2>
+          <p>This install runs CLCK {me.version ?? VERSION}.</p>
+          <div class="field switch-field">
+            <label class="choice" for="update-check">
+              <input
+                {...AS_SWITCH}
+                id="update-check"
+                type="checkbox"
+                checked={me.update.check}
+                aria-describedby="update-check-hint"
+                onClick={(e) => {
+                  // The state changes only when the server says so.
+                  e.preventDefault();
+                  const on = !me.update?.check;
+                  void run(
+                    () => apiFetch("/update-check", { method: "PUT", body: { on } }),
+                    `Check GitHub for new versions: ${on ? "on" : "off"}.`,
+                  );
+                }}
+              />
+              Check GitHub for new versions
+            </label>
+            <p id="update-check-hint" class="hint">
+              One time a day, CLCK asks github.com for the number of the latest CLCK release. The
+              request sends nothing about this install: no domain, no version, and no ID. GitHub
+              sees a request from Cloudflare. Off: CLCK sends no request to GitHub. Each change
+              needs a sign-in in the last 15 minutes.
+            </p>
+          </div>
+          <UpdateStatus update={me.update} />
+        </div>
+      ) : null}
 
       <div class="card stack">
         <h2>Keyboard shortcuts</h2>

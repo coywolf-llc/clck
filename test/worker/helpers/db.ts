@@ -59,7 +59,20 @@ export const TABLES = [
  */
 export async function resetDb(): Promise<void> {
   clearRefusalCache();
-  await env.DB.batch(TABLES.map((t) => env.DB.prepare(`DELETE FROM ${t}`)));
+  await env.DB.batch([
+    ...TABLES.map((t) => env.DB.prepare(`DELETE FROM ${t}`)),
+    // The update check (src/cron/release.ts) is on for every install, so each checks run
+    // would send its request to GitHub. The tests of the other steps turn it off, as the
+    // owner can: test/worker/update-check.test.ts turns it on again (`turnOnUpdateCheck()`).
+    env.DB.prepare(
+      "INSERT INTO settings (domain_id, key, value) VALUES (0, 'update_check', 'off')",
+    ),
+  ]);
+}
+
+/** Turns the update check on again, as it is on a new install (no `update_check` row). */
+export async function turnOnUpdateCheck(): Promise<void> {
+  await env.DB.prepare("DELETE FROM settings WHERE domain_id = 0 AND key = 'update_check'").run();
 }
 
 /**

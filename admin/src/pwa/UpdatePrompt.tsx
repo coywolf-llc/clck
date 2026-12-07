@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { useModalOpen } from "../modal-open";
+import { setUpdateOffer } from "./update-state";
 
 /**
  * The service worker of the admin and its updates (docs/spec.md section 12, "Install the
@@ -19,6 +20,9 @@ import { useModalOpen } from "../modal-open";
  *      build: it shows nothing, and the new service worker takes over when no tab of an older
  *      build is open. A page of another build shows the bar "A new version of CLCK is
  *      available." with "Update" at the top of the page.
+ *      The same read gives the version of the deployed build (`<meta name="clck-version">`),
+ *      and the offer goes to the version line of the sidebar too (./update-state.ts), with the
+ *      same "Update".
  *   4. "Update" activates the new service worker and loads the page again. A reload after
  *      3 seconds is the fallback for a browser that does not report the change. When another
  *      tab activated the new version first, this page gets the bar too, and "Update" only
@@ -45,25 +49,42 @@ export function entryScriptOf(html: string): string | null {
   return /<script\b[^>]*\bsrc="(\/admin\/assets\/index-[\w-]+\.js)"/.exec(html)?.[1] ?? null;
 }
 
+/** The version of an admin shell (`<meta name="clck-version" content="1.2.3">`), or null. */
+export function shellVersionOf(html: string): string | null {
+  return (
+    /<meta\b[^>]*\bname="clck-version"[^>]*\bcontent="(\d{1,5}\.\d{1,5}\.\d{1,5})"/.exec(
+      html,
+    )?.[1] ?? null
+  );
+}
+
+/** What the compare found, and the version of the deployed build when the shell names it. */
+export interface Deployed {
+  result: "same" | "other" | "unknown";
+  version: string | null;
+}
+
 /**
  * Compares this page with the build that the Worker serves now: it reads the shell from the
  * network (the service worker sends `/admin/` to the network, admin/src/pwa/sw.ts) and
  * compares the entry scripts. `unknown` when it cannot tell, for example without a
  * connection.
  */
-export async function compareWithDeployed(): Promise<"same" | "other" | "unknown"> {
+export async function compareWithDeployed(): Promise<Deployed> {
+  const unknown: Deployed = { result: "unknown", version: null };
   const own = document
     .querySelector('script[type="module"][src^="/admin/assets/index-"]')
     ?.getAttribute("src");
-  if (!own) return "unknown";
+  if (!own) return unknown;
   try {
     const response = await fetch("/admin/", { cache: "no-store" });
-    if (!response.ok) return "unknown";
-    const deployed = entryScriptOf(await response.text());
-    if (!deployed) return "unknown";
-    return deployed === own ? "same" : "other";
+    if (!response.ok) return unknown;
+    const html = await response.text();
+    const deployed = entryScriptOf(html);
+    if (!deployed) return unknown;
+    return { result: deployed === own ? "same" : "other", version: shellVersionOf(html) };
   } catch {
-    return "unknown";
+    return unknown;
   }
 }
 
@@ -72,6 +93,8 @@ export function UpdatePrompt() {
   // True after "Update": then the change of service worker loads the page again.
   const reloading = useRef(false);
   const [offer, setOffer] = useState(false);
+  // The version of the deployed build, for the version line of the sidebar.
+  const [offerVersion, setOfferVersion] = useState<string | null>(null);
   const [shown, setShown] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const modal = useModalOpen();
@@ -126,7 +149,7 @@ export function UpdatePrompt() {
       const wasChanged = changed;
       changed = false;
       busy = true;
-      const result = await compareWithDeployed();
+      const { result, version } = await compareWithDeployed();
       busy = false;
       if (!live) return;
       if (result === "unknown") {
@@ -136,6 +159,7 @@ export function UpdatePrompt() {
         if (waiting) compared = waiting;
         if (result === "other") {
           offered = true;
+          setOfferVersion(version);
           setOffer(true);
           return;
         }
@@ -236,6 +260,13 @@ export function UpdatePrompt() {
     window.setTimeout(() => window.location.reload(), RELOAD_FALLBACK_MS);
     waiting.postMessage({ type: "SKIP_WAITING" });
   }, [registration]);
+
+  // The version line of the sidebar offers the same "Update" (./update-state.ts).
+  useEffect(() => {
+    if (!offer) return undefined;
+    setUpdateOffer({ version: offerVersion, apply: update });
+    return () => setUpdateOffer(null);
+  }, [offer, offerVersion, update]);
 
   return (
     <>

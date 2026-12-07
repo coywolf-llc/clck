@@ -93,6 +93,10 @@ export type AuthEventType =
   | "mcp_create_turned_off"
   | "mcp_update_turned_on"
   | "mcp_update_turned_off"
+  // The update check (docs/spec.md section 12, "The version of CLCK"): the owner turned the
+  // daily check of GitHub on or off. No target.
+  | "update_check_turned_on"
+  | "update_check_turned_off"
   // The app registry. `oauth_app_allowed` is a document app, written before its document is
   // read again for the save.
   | "oauth_app_registered"

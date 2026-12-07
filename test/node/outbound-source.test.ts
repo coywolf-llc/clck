@@ -327,4 +327,31 @@ describe("requests to other hosts in the source", () => {
       expect(routes, path).toContain(path);
     }
   });
+
+  it("sends the update check from the checks run only, to one constant address with no value of the install", () => {
+    const all = files("src");
+    const kind = all.filter((f) => code(readFileSync(f, "utf8")).includes('"release"'));
+    expect(kind.sort()).toEqual([
+      join("src", "cron", "release.ts"),
+      join("src", "outbound", "fetch.ts"),
+    ]);
+    const step = code(readFileSync(join("src", "cron", "release.ts"), "utf8"));
+    expect(callsFetch(step)).toBe(false);
+    expect(step.match(/sendOutbound\(/g)).toHaveLength(1);
+    expect(step.match(/kind: "release"/g)).toHaveLength(1);
+    expect(step).not.toMatch(/\bkey:|console\.|\.prepare\(|env\.DB/);
+    // The address: a constant with the repository only, and no query.
+    const url = /export const RELEASE_URL = `([^`]*)`;/.exec(step)?.[1];
+    expect(url).toBe(["https://github.com/$", "{UPSTREAM_REPO}/releases/latest"].join(""));
+    // Only the checks run starts it.
+    const callers = all
+      .filter((f) => f !== join("src", "cron", "release.ts"))
+      .filter((f) => /\breleaseStep\s*\(/.test(code(readFileSync(f, "utf8"))));
+    expect(callers).toEqual([join("src", "cron", "checks.ts")]);
+    // No route, and nothing that a route imports, reaches it.
+    const entries = [join("src", "app.ts"), ...files(join("src", "routes"))];
+    const reached = reachable(entries, readSource);
+    const file = join("src", "cron", "release.ts");
+    expect(reached.has(file) ? chain(reached, file) : []).toEqual([]);
+  });
 });

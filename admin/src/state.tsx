@@ -40,6 +40,25 @@ export interface Me {
   safeBrowsing?: boolean;
   /** A Fathom token is set (never the token). Missing means no token. */
   fathom?: boolean;
+  /** The version of the Worker (shared/version.ts). */
+  version?: string;
+  /** The update check (docs/spec.md section 12, "The version of CLCK"). Owner only. */
+  update?: UpdateInfo;
+}
+
+/** The daily check of GitHub for a new release, and its last result. */
+export interface UpdateInfo {
+  /** The check is on (the default). */
+  check: boolean;
+  /** The latest release on GitHub ("1.1.0"), or null. */
+  latest: string | null;
+  /** The latest release is higher than the version of the Worker. */
+  newer: boolean;
+  /** ISO times of the last check and of the last answer, or null. */
+  checkedAt: string | null;
+  okAt: string | null;
+  /** The result of the last check (shared/version.ts, `RELEASE_CODES`), or null. */
+  code: string | null;
 }
 
 /** The active domain: a domain ID, or "all" for the read-only "All domains" view. */

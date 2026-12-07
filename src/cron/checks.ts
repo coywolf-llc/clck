@@ -9,6 +9,12 @@ import {
   type SafetyLink,
   safetyListStatement,
 } from "../db/links";
+import {
+  parseUpdateState,
+  type ReleaseStatus,
+  updateStateStatement,
+  writeReleaseStatus,
+} from "../db/release";
 import { checksStatusEnd, checksStatusStart, readChecksStatus } from "../db/stats";
 import { installHostsStatement } from "../db/webhook-deliveries";
 import { readUsage } from "../db/write-usage";
@@ -20,6 +26,7 @@ import { installHosts } from "../webhooks/url";
 import { type FathomRun, fathomOlderStep, fathomRun, fathomYesterdayStep } from "./fathom";
 import { healthStep } from "./health";
 import { CallLimitReached, Job } from "./job";
+import { releaseStep } from "./release";
 import { safetyStep } from "./safety";
 import {
   CHECK_STEPS,
@@ -41,19 +48,24 @@ import {
  *
  * 1. One D1 call: `checks_status` gets the start time and the shares of this run (half of the
  *    last run's shares when that run has a start and no end). The same batch reads the status,
- *    today's `write_usage`, the hostnames of the install, and the links of the steps.
- * 2. Fathom, yesterday (src/cron/fathom.ts): yesterday's numbers for every domain with a Fathom
+ *    today's `write_usage`, the hostnames of the install, the links of the steps, and the
+ *    switch and the last result of the update check.
+ * 2. The update check (src/cron/release.ts), unless the owner turned it off: one request to
+ *    GitHub. Its result is written in the last call (step 7), so it costs no D1 call. It has no
+ *    code in `checks_status`.
+ * 3. Fathom, yesterday (src/cron/fathom.ts): yesterday's numbers for every domain with a Fathom
  *    site, one D1 call for each domain.
- * 3. Safe Browsing (src/cron/safety.ts), with the hash share of the run: one request, then one
+ * 4. Safe Browsing (src/cron/safety.ts), with the hash share of the run: one request, then one
  *    D1 call with its results, and more with the Paid plan values.
- * 4. Link health (src/cron/health.ts), in chunks that are each written before the next one
+ * 5. Link health (src/cron/health.ts), in chunks that are each written before the next one
  *    starts.
- * 5. Fathom, older days (src/cron/fathom.ts), with the Fathom calls that are left, then the
+ * 6. Fathom, older days (src/cron/fathom.ts), with the Fathom calls that are left, then the
  *    delete of Fathom numbers older than 25 months.
- * 6. One D1 call: `checks_status` with the end time, one code for each step, the shares, and
- *    the numbers of the run.
+ * 7. One D1 call: `checks_status` with the end time, one code for each step, the shares, and
+ *    the numbers of the run, and the result of the update check.
  *
- * Each step has its own `try` and its own fixed code. The run uses the `Job` class of the main
+ * Each step has its own `try` and its own fixed code (the update check has its own row
+ * instead). The run uses the `Job` class of the main
  * run, so every call adds the rows of the call before it to `write_usage.cron_rows`, and each
  * step asks `Job.rowsLeft()` before it writes. Nothing is logged: an error message can hold
  * data, and the status holds only times, numbers, and fixed codes.
@@ -87,7 +99,7 @@ export interface ChecksContext {
   /** The hostnames of the install: every row of `domains`, and `PRIMARY_DOMAIN`. */
   hosts: string[];
   /** The reads of the start batch for the steps, by name: the links of a step, and counts. */
-  startReads: Partial<Record<"health" | "safety" | "flagged" | "fathom", D1Result>>;
+  startReads: Partial<Record<"health" | "safety" | "flagged" | "fathom" | "update", D1Result>>;
   counts: ChecksCounts;
 }
 
@@ -150,6 +162,8 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
     if (on.health) reads.push(["health", healthListStatement(env.DB, startedAt, limits.page)]);
     // The domains with a Fathom site and their `fathom_state`.
     if (on.fathom) reads.push(["fathom", fathomDomainsStatement(env.DB)]);
+    // The switch of the update check and its last result: the switch is a row of D1.
+    reads.push(["update", updateStateStatement(env.DB)]);
     const [, status, usage, domains, ...rest] = await job.batch([
       checksStatusStart(env.DB, startedAt, limits.health, limits.safety),
       readChecksStatus(env.DB),
@@ -185,8 +199,18 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
     for (const name of CHECK_STEPS) if (on[name]) steps[name] = code;
   }
 
+  /** The result of the update check, written in the last call. */
+  let release: ReleaseStatus | null = null;
   if (ctx) {
     const c = ctx;
+    try {
+      release = await releaseStep(
+        c,
+        parseUpdateState(rowsOf<{ key: string; value: string }>(c.startReads.update)),
+      );
+    } catch {
+      release = null;
+    }
     const fathom: FathomRun | null =
       token !== null
         ? fathomRun(token, rowsOf<FathomDomainRow>(c.startReads.fathom), limits)
@@ -216,6 +240,7 @@ export async function runChecks(env: AppEnv, runtime: ChecksRuntime): Promise<Ch
           stepsJson: JSON.stringify(steps),
           countsJson: JSON.stringify(counts),
         }),
+        ...(release ? [writeReleaseStatus(env.DB, release)] : []),
       ],
       true,
     );

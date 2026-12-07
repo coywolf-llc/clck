@@ -2348,6 +2348,18 @@ The update to apps applies four migrations before the deploy: `0019_reserved_che
 
 If you used the Deploy button, your copy is a separate repository. Pull changes from this repository into your copy. Cloudflare then builds and deploys it automatically. Such a version has the mark only when the build runs `npm run deploy`.
 
+### Versions and the update check
+
+Each release of CLCK has a number, for example `1.2.0`. The [releases on GitHub](https://github.com/coywolf-llc/clck/releases) list them, with their notes. The admin shows the number of the version that runs at the bottom of the sidebar, under **Sign out**.
+
+- **A new release.** One time a day, in the checks run (06:47 UTC), the Worker asks GitHub for the number of the latest release. When it is higher than the number of your Worker, the owner sees "Version 1.2.0 is available." in the sidebar, with **Release notes** and **How to update** (this section). Update with the commands above.
+- **What the check sends.** One `GET` request to `https://github.com/coywolf-llc/clck/releases/latest`, with the user agent `CLCK-UpdateCheck/1`. The request has nothing of your install: no domain, no version, no ID, and no query. GitHub sees a request from an address of Cloudflare's Workers. The Worker reads only the address that GitHub's answer redirects to, and stores only the three numbers of the version, a fixed code, and two times (the `release_status` row of `settings`). Your browser sends no request to GitHub for it.
+- **Turn it off.** The check is on for every install. To turn it off, open **Account**, and turn off **Check GitHub for new versions** in the **Updates** card. It needs a sign-in in the last 15 minutes. With the check off, the Worker sends no request to GitHub. The card also shows the time and the result of the last check.
+- **When a check fails.** GitHub limits requests that have no sign-in, and the Workers of many people share addresses. A check that GitHub refuses, or that gets no answer, keeps the last number that it found, and the next day's run asks again. Nothing warns about it: the **Updates** card says what happened.
+- **A tab of an older version.** After a deploy, an open admin tab of the older version shows "A new version of CLCK is available." at the top, and "Version 1.2.0 is ready." with **Update** in the sidebar. **Update** loads the new version.
+
+The check needs the second Cron Trigger (`47 6 * * *`), as the other checks do.
+
 ### Checks after the first update with link checks
 
 Run these checks after the first deploy with link health, Safe Browsing, and Fathom. The project could not check them before the release: they need your Cloudflare account, your keys, and a day of runs. The commands read the remote database with the setup token in `CLOUDFLARE_API_TOKEN`.
@@ -2500,6 +2512,7 @@ Do not commit backup files. They contain your link data.
 - A webhook request names the address of Cloudflare's Workers as its client, in `X-Real-IP`. This fixed value is the only IP address that the app sends anywhere. The app never reads an address to set it, and it never forwards a header of the request that started the send. Whether a receiver gets no other address is not checked on a deploy yet. Check it on your install with the [check after a deploy](#check-after-a-deploy), part B.
 - [Apps (OAuth)](#apps-oauth) and the AI tools endpoint store no IP address. An approval stores the user, the app, the domain, the scopes, and SHA-256 hashes of its code and tokens, never a token itself. The call limits belong to a user and a domain. CLCK reads the client document of an app only when the owner asks for it, through the one sender of outside requests, and keeps only its name and redirect addresses. No request of an app or an AI tool makes CLCK send a request to another host, and a link that an app made is not health-checked until a person saves it.
 - With [read replicas](#read-replicas-optional) on, D1 keeps a copy of the whole database, with your links, clicks, and accounts, in every replica region of Cloudflare (ENAM, WNAM, WEUR, EEUR, APAC, and OC). Read replicas are off until you turn them on.
+- The [update check](#versions-and-the-update-check) sends one request a day to GitHub, with nothing of your install in it, and stores only the version number that GitHub names. The owner can turn it off.
 - The [installed app](#install-the-admin-as-an-app) keeps only the files of the admin in the browser, never links, clicks, or an answer of the API. Its update check sends no data. Its service worker works only in `/admin/` of the primary domain, so it never sees a visitor of a short link.
 - Keep `observability.enabled` set to `false`.
 

@@ -2,7 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/app";
 import { captureInstallPrompt, resetInstallState } from "../src/pwa/install";
-import { entryScriptOf, UPDATE_TEXT, UpdatePrompt } from "../src/pwa/UpdatePrompt";
+import { entryScriptOf, shellVersionOf, UPDATE_TEXT, UpdatePrompt } from "../src/pwa/UpdatePrompt";
+import { useUpdateOffer } from "../src/pwa/update-state";
 import { goTo, ME, mockApi } from "./helpers";
 
 /** The installed app: the "Update" bar and the "Install the app" card (docs/spec.md 12). */
@@ -59,10 +60,11 @@ class FakeContainer extends EventTarget {
 let container: FakeContainer;
 let visibility: DocumentVisibilityState = "visible";
 
-/** The deployed shell, as the Worker sends it, with its entry script. */
-function shell(entry: string): Response {
+/** The deployed shell, as the Worker sends it, with its entry script (and its version). */
+function shell(entry: string, version?: string): Response {
+  const meta = version ? `<meta name="clck-version" content="${version}">` : "";
   return new Response(
-    `<!doctype html><head><script type="module" crossorigin src="${entry}"></script></head>`,
+    `<!doctype html><head>${meta}<script type="module" crossorigin src="${entry}"></script></head>`,
     { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } },
   );
 }
@@ -127,6 +129,41 @@ describe("the Update bar of the installed app", () => {
     ).toBe("/admin/assets/index-Ab_c-1.js");
     expect(entryScriptOf('<script src="/admin/assets/Account-Ab.js">')).toBeNull();
     expect(entryScriptOf("<p>no script</p>")).toBeNull();
+  });
+
+  it("reads the version of a shell from its meta element", () => {
+    expect(shellVersionOf('<meta name="clck-version" content="1.20.3">')).toBe("1.20.3");
+    expect(
+      shellVersionOf('<meta charset="utf-8"><meta name="clck-version" content="v1.2.3">'),
+    ).toBeNull();
+    expect(shellVersionOf('<meta name="clck-version" content="1.2">')).toBeNull();
+    expect(shellVersionOf("<p>no meta</p>")).toBeNull();
+  });
+
+  it("gives the same offer, with the deployed version, to the version line of the sidebar", async () => {
+    const fetch = vi.fn(async () => shell(NEW_ENTRY, "9.8.7"));
+    vi.stubGlobal("fetch", fetch);
+    function Probe() {
+      const offer = useUpdateOffer();
+      return offer ? (
+        <button type="button" onClick={offer.apply}>
+          Probe {offer.version ?? "none"}
+        </button>
+      ) : null;
+    }
+    render(<Probe />);
+    await mount();
+    let worker = new FakeWorker("installed");
+    act(() => {
+      worker = container.newVersion();
+    });
+    const probe = await screen.findByRole("button", { name: "Probe 9.8.7" });
+    // One read of the shell for the bar and the sidebar.
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fireEvent.click(probe);
+    expect(worker.messages).toEqual([{ type: "SKIP_WAITING" }]);
+    act(() => container.takeOver(worker));
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it("registers /admin/sw.js with the scope /admin/", async () => {

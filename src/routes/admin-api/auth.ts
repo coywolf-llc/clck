@@ -1,3 +1,10 @@
+import {
+  compareVersions,
+  formatVersion,
+  parseVersion,
+  type ReleaseCode,
+  VERSION,
+} from "../../../shared/version";
 import { visibleDomains } from "../../auth/access";
 import { readSignedChallenge, signChallenge, useSignedChallenge } from "../../auth/challenges";
 import { logEvent } from "../../auth/events";
@@ -13,6 +20,7 @@ import { ensurePrimaryDomain, findDomainByHostname } from "../../db/domains";
 import { countUserPasskeys, findPasskeyByCredentialId, markPasskeyUsed } from "../../db/passkeys";
 import { first } from "../../db/query";
 import { countUnusedRecoveryCodes } from "../../db/recovery-codes";
+import { readUpdateState, type UpdateState } from "../../db/release";
 import { findUserById } from "../../db/users";
 import { fathomToken } from "../../fathom/client";
 import { json, jsonError } from "../../http/errors";
@@ -20,6 +28,48 @@ import { isLocalMode, primaryHostname } from "../../http/host";
 import { safetyKey } from "../../safety/service";
 import type { AdminApp } from "./index";
 import { AUTH_BODY_MAX, isOwner, jsonBody, requireSession } from "./index";
+
+/** The update check in `/me`, for the owner (docs/spec.md section 12, "The version of CLCK"). */
+export interface UpdateInfo {
+  /** The check is on (the default). */
+  check: boolean;
+  /** The latest release on GitHub ("1.1.0"), or null: none, not known, or the check is off. */
+  latest: string | null;
+  /** The latest release is higher than the version of this Worker. The Worker compares. */
+  newer: boolean;
+  /** When the last check ran, and when a check last got an answer. ISO times, or null. */
+  checkedAt: string | null;
+  okAt: string | null;
+  /** The result of the last check, or null. */
+  code: ReleaseCode | null;
+}
+
+/** What the owner sees of the update check. With the check off, only `check`. */
+export function updateOf(state: UpdateState | null): UpdateInfo {
+  const off: UpdateInfo = {
+    check: state?.check ?? true,
+    latest: null,
+    newer: false,
+    checkedAt: null,
+    okAt: null,
+    code: null,
+  };
+  const status = state?.status ?? null;
+  if (!state?.check || !status) return off;
+  const latest =
+    status.major === null || status.minor === null || status.patch === null
+      ? null
+      : { major: status.major, minor: status.minor, patch: status.patch };
+  const own = parseVersion(VERSION);
+  return {
+    check: true,
+    latest: latest ? formatVersion(latest) : null,
+    newer: latest !== null && own !== null && compareVersions(latest, own) > 0,
+    checkedAt: new Date(status.checked_at).toISOString(),
+    okAt: status.ok_at === null ? null : new Date(status.ok_at).toISOString(),
+    code: status.code,
+  };
+}
 
 /** Passkey sign-in, sign-out, and /me (spec section 10). */
 export function authRoutes(app: AdminApp): void {
@@ -88,7 +138,7 @@ export function authRoutes(app: AdminApp): void {
     const db = c.env.DB;
     const primary = primaryHostname(c.env);
     // The row of the primary domain is read with the other reads, at the same time.
-    const [primaryRow, listed, passkeys, recoveryCodes, totp] = await Promise.all([
+    const [primaryRow, listed, passkeys, recoveryCodes, totp, updateState] = await Promise.all([
       primary ? findDomainByHostname(db, primary) : null,
       visibleDomains(db, session.user),
       countUserPasskeys(db, session.user_id),
@@ -98,6 +148,8 @@ export function authRoutes(app: AdminApp): void {
         "SELECT confirmed_at FROM totp WHERE user_id = ?",
         session.user_id,
       ),
+      // The update check, for the owner only: the switch and the last result (one read).
+      isOwner(session) ? readUpdateState(db) : null,
     ]);
     // Makes the primary domain row again if PRIMARY_DOMAIN changed (plan Q6): a write only
     // when the row is missing or not primary. Then the domains are read again, after it.
@@ -106,6 +158,8 @@ export function authRoutes(app: AdminApp): void {
       : listed;
     return json({
       user: { id: session.user.id, email: session.user.email, role: session.user.role },
+      // The version of the Worker (shared/version.ts), for every user.
+      version: VERSION,
       primaryDomain: primary,
       localMode: isLocalMode(c.env),
       // Only the user's domains, each with the user's role on it (Q44). The owner has all.
@@ -143,7 +197,10 @@ export function authRoutes(app: AdminApp): void {
       fathom: fathomToken(c.env) !== null,
       // Only whether the optional admin token is set, and only for the owner. Never the token.
       ...(isOwner(session)
-        ? { cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) } }
+        ? {
+            cloudflare: { configured: Boolean((c.env.CF_API_TOKEN ?? "").trim()) },
+            update: updateOf(updateState),
+          }
         : {}),
     });
   });

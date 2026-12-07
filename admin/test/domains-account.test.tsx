@@ -618,6 +618,134 @@ describe("Account", () => {
     resetSingleKeyShortcuts();
   });
 
+  describe("the Updates card", () => {
+    const update = (o: Record<string, unknown> = {}) => ({
+      check: true,
+      latest: null,
+      newer: false,
+      checkedAt: null,
+      okAt: null,
+      code: null,
+      ...o,
+    });
+    const card = async () =>
+      (await screen.findByRole("heading", { name: "Updates" })).closest(".card") as HTMLElement;
+
+    it("is for the owner only", async () => {
+      mockApi(routes({ ...memberMe({ 1: "editor" }), version: "1.0.0" } as typeof ME));
+      render(<App />);
+      await screen.findByRole("button", { name: "Rename MacBook" });
+      expect(screen.queryByRole("heading", { name: "Updates" })).toBeNull();
+      expect(screen.queryByLabelText("Check GitHub for new versions")).toBeNull();
+    });
+
+    it("says the result of the last check in plain text, never as a warning", async () => {
+      const at = "2026-12-01T06:47:00.000Z";
+      const states: [Record<string, unknown>, RegExp][] = [
+        [update(), /No check ran yet\. The next one runs with the daily checks, at 06:47 UTC\./],
+        [
+          update({ checkedAt: at, okAt: at, code: "ok", latest: "1.0.0" }),
+          /CLCK is up to date\. Last checked/,
+        ],
+        [
+          update({ checkedAt: at, okAt: at, code: "none" }),
+          /CLCK has no release on GitHub yet\. Last checked/,
+        ],
+        [
+          update({ checkedAt: at, okAt: at, code: "ok", latest: "1.2.0", newer: true }),
+          /Version 1\.2\.0 is available\./,
+        ],
+        [
+          update({ checkedAt: at, okAt: null, code: "rate" }),
+          /got no version from GitHub: GitHub limited the requests\. CLCK asks again/,
+        ],
+        [update({ checkedAt: at, okAt: null, code: "timeout" }), /GitHub: no connection\./],
+        [
+          update({ checkedAt: at, okAt: null, code: "invalid" }),
+          /an answer that CLCK does not know/,
+        ],
+        [update({ check: false }), /^(?![\s\S]*(Last checked|No check ran))/],
+      ];
+      for (const [u, text] of states) {
+        mockApi(routes({ ...ME, version: "1.0.0", update: u } as typeof ME));
+        render(<App />);
+        const c = await card();
+        expect(c.textContent, JSON.stringify(u)).toMatch(text);
+        expect(c.textContent).toContain("This install runs CLCK 1.0.0.");
+        expect(c.querySelector('[role="alert"], [role="status"], .error-text, .warn')).toBeNull();
+        expect(
+          (screen.getByLabelText("Check GitHub for new versions") as HTMLInputElement).checked,
+        ).toBe(u.check);
+        cleanup();
+      }
+    });
+
+    it("links a newer release to its notes and to the update steps", async () => {
+      const at = "2026-12-01T06:47:00.000Z";
+      mockApi(
+        routes({
+          ...ME,
+          version: "1.0.0",
+          update: update({ checkedAt: at, okAt: at, code: "ok", latest: "1.2.0", newer: true }),
+        } as typeof ME),
+      );
+      render(<App />);
+      const c = await card();
+      const notes = within(c).getByRole("link", { name: "Release notes" });
+      expect(notes.getAttribute("href")).toBe(
+        "https://github.com/coywolf-llc/clck/releases/tag/v1.2.0",
+      );
+      expect(within(c).getByRole("link", { name: "How to update" }).getAttribute("href")).toBe(
+        "https://github.com/coywolf-llc/clck/blob/main/docs/setup.md#update",
+      );
+    });
+
+    it("turns the check off with the server, then reads /me again", async () => {
+      let me = { ...ME, version: "1.0.0", update: update() };
+      const { calls } = mockApi({
+        ...routes(me as typeof ME),
+        "GET /me": () => ({ body: me }),
+        "PUT /update-check": (body) => {
+          me = { ...me, update: update({ check: (body as { on: boolean }).on }) };
+          return { body: { on: (body as { on: boolean }).on, changed: true } };
+        },
+      });
+      render(<App />);
+      const box = (await screen.findByLabelText(
+        "Check GitHub for new versions",
+      )) as HTMLInputElement;
+      expect(box.checked).toBe(true);
+      fireEvent.click(box);
+      await waitFor(() => expect(box.checked).toBe(false));
+      expect(calls.filter((c) => c.path === "/update-check")).toEqual([
+        { method: "PUT", path: "/update-check", body: { on: false } },
+      ]);
+      expect(await screen.findByText("Check GitHub for new versions: off.")).toBeTruthy();
+    });
+
+    it("asks to sign in again when the session is too old, and does not change the switch", async () => {
+      mockApi({
+        ...routes({ ...ME, version: "1.0.0", update: update() } as typeof ME),
+        "PUT /update-check": () => ({
+          status: 403,
+          body: {
+            error: {
+              code: "reauth_required",
+              message: "For your security, sign in again to make this change.",
+            },
+          },
+        }),
+      });
+      render(<App />);
+      const box = (await screen.findByLabelText(
+        "Check GitHub for new versions",
+      )) as HTMLInputElement;
+      fireEvent.click(box);
+      expect(await screen.findByRole("button", { name: "Sign in again" })).toBeTruthy();
+      expect(box.checked).toBe(true);
+    });
+  });
+
   it("asks to sign in again when the session is too old", async () => {
     mockApi({
       ...routes(ME),

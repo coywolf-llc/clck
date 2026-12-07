@@ -1,7 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/preact";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { VERSION } from "../../shared/version";
 import { clearReportCache } from "../src/api/client";
 import { App } from "../src/app";
+import { setUpdateOffer } from "../src/pwa/update-state";
 import { goTo, ME, memberMe, mockApi } from "./helpers";
 
 function routes(me: unknown = ME) {
@@ -203,5 +205,95 @@ describe("navigation", () => {
       expect(await screen.findByRole("heading", { level: 1, name: "Apps" })).toBeTruthy();
       cleanup();
     }
+  });
+});
+
+describe("the version line of the sidebar", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    clearReportCache();
+    goTo("/admin/links");
+  });
+  afterEach(() => {
+    cleanup();
+    setUpdateOffer(null);
+    vi.unstubAllGlobals();
+  });
+
+  const newer = {
+    check: true,
+    latest: "99.1.0",
+    newer: true,
+    checkedAt: "2026-12-01T06:47:00.000Z",
+    okAt: "2026-12-01T06:47:00.000Z",
+    code: "ok",
+  };
+
+  it("shows the version of the page under Sign out, in the menu, for every user", async () => {
+    for (const me of [ME, memberMe({ 1: "viewer" })]) {
+      mockApi(routes({ ...me, version: VERSION }));
+      render(<App />);
+      const line = await screen.findByText(`CLCK ${VERSION}`);
+      expect(panel().contains(line)).toBe(true);
+      const signOut = screen.getByRole("button", { name: "Sign out" });
+      expect(signOut.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      // No live region: the line is read only when a person moves to it.
+      expect(line.closest('[role="status"], [aria-live]')).toBeNull();
+      expect(screen.queryByText(/is available|is ready/)).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("tells the owner about a newer release, with its notes and the update steps", async () => {
+    mockApi(routes({ ...ME, version: VERSION, update: newer }));
+    render(<App />);
+    const text = await screen.findByText(/Version 99\.1\.0 is available\./);
+    expect(panel().contains(text)).toBe(true);
+    const notes = screen.getByRole("link", { name: "Release notes" });
+    expect(notes.getAttribute("href")).toBe(
+      "https://github.com/coywolf-llc/clck/releases/tag/v99.1.0",
+    );
+    expect(notes.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(screen.getByRole("link", { name: "How to update" }).getAttribute("href")).toBe(
+      "https://github.com/coywolf-llc/clck/blob/main/docs/setup.md#update",
+    );
+  });
+
+  it("shows no notice to a member, for a failed check, or while the check is off", async () => {
+    const cases = [
+      { ...memberMe({ 1: "editor" }), version: VERSION, update: newer },
+      { ...ME, version: VERSION, update: { ...newer, newer: false, code: "rate" } },
+      { ...ME, version: VERSION, update: { ...newer, check: false } },
+    ];
+    for (const me of cases) {
+      mockApi(routes(me));
+      render(<App />);
+      await screen.findByText(`CLCK ${VERSION}`);
+      expect(screen.queryByText(/is available/)).toBeNull();
+      expect(screen.queryByRole("link", { name: "Release notes" })).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("offers the same Update as the bar when the Worker serves a newer build", async () => {
+    mockApi(routes({ ...ME, version: VERSION }));
+    render(<App />);
+    await screen.findByText(`CLCK ${VERSION}`);
+    const apply = vi.fn();
+    act(() => setUpdateOffer({ version: "9.9.9", apply }));
+    const text = await screen.findByText("Version 9.9.9 is ready.");
+    expect(panel().contains(text)).toBe(true);
+    const buttons = screen.getAllByRole("button", { name: "Update" });
+    const inPanel = buttons.filter((b) => panel().contains(b));
+    expect(inPanel).toHaveLength(1);
+    fireEvent.click(inPanel[0] as HTMLElement);
+    expect(apply).toHaveBeenCalledTimes(1);
+    // A deploy with no new number, or a shell that does not name one.
+    for (const version of [VERSION, null]) {
+      act(() => setUpdateOffer({ version, apply }));
+      expect(await screen.findByText("A new version is ready.")).toBeTruthy();
+    }
+    act(() => setUpdateOffer(null));
+    await waitFor(() => expect(screen.queryByText("A new version is ready.")).toBeNull());
   });
 });

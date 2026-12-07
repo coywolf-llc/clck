@@ -139,10 +139,15 @@ describe("the two Cron Triggers (Q99)", () => {
     expect(status?.started_at).toBe(AT);
     expect(status?.ended_at).toBeGreaterThanOrEqual(AT);
     const keys = (await written()).settings.map((s) => (s as { key: string }).key);
-    expect(keys).toEqual(["checks_status"]);
+    // The run writes only its status. `update_check` is the switch that resetDb() turned off.
+    expect(keys).toEqual(["checks_status", "update_check"]);
   });
 
   it("starts nothing and writes nothing for any other text", async () => {
+    // Only the switch that resetDb() wrote.
+    const before = await written();
+    expect(before.usage).toEqual([]);
+    expect(before.settings.map((s) => (s as { key: string }).key)).toEqual(["update_check"]);
     for (const cron of [
       "",
       " ",
@@ -156,7 +161,7 @@ describe("the two Cron Triggers (Q99)", () => {
       "47 06 * * *",
     ]) {
       await scheduled(cron);
-      expect(await written(), JSON.stringify(cron)).toEqual({ settings: [], usage: [] });
+      expect(await written(), JSON.stringify(cron)).toEqual(before);
     }
   });
 });

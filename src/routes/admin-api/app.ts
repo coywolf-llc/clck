@@ -13,6 +13,7 @@ import { oauthRoutes } from "./oauth";
 import { reportRoutes } from "./reports";
 import { setupRoutes } from "./setup";
 import { templateRoutes } from "./templates";
+import { updateRoutes } from "./update";
 import { userRoutes } from "./users";
 import { webhookRoutes } from "./webhooks";
 
@@ -42,3 +43,5 @@ webhookRoutes(adminApi);
 bioRoutes(adminApi);
 // Phase 6: the app registry and the switches (owner only), under /oauth.
 oauthRoutes(adminApi);
+// The switch of the update check (owner only).
+updateRoutes(adminApi);
