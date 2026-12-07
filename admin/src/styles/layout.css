@@ -26,6 +26,21 @@
     flex-direction: column;
     gap: var(--space-4);
   }
+  /* On a wide screen the sidebar is as tall as the window and stays in place while the page
+     scrolls, so the version line sits at the bottom of the window (docs/spec.md section 12).
+     A window that is too short for the sidebar scrolls the sidebar itself. */
+  @media (width >= 48rem) {
+    .sidebar {
+      position: sticky;
+      inset-block-start: 0;
+      align-self: flex-start;
+      block-size: 100dvh;
+      overflow-y: auto;
+    }
+    .sidebar-panel {
+      flex: 1 0 auto;
+    }
+  }
 
   .main {
     flex: 999 1 35rem;

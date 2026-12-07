@@ -487,8 +487,10 @@
     border-block-start: 1px solid var(--border);
     padding-block-start: var(--space-3);
   }
-  /* The version line under "Sign out": small and muted (docs/spec.md section 12). */
+  /* The version line under "Sign out": small and muted, at the bottom of the sidebar
+     (docs/spec.md section 12). */
   .sidebar-version {
+    margin-block-start: auto;
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
@@ -1720,6 +1722,22 @@
       var(--error-toast-room, 0px) +
       var(--space-4)
     );
+  }
+  /* On a wide screen the sidebar is its own scroller, as tall as the window (layout.css): its
+     end, with the version line, stays above the boxes too. */
+  @media (width >= 48rem) {
+    :where(:root:is([data-bulk-bar], [data-error-toast])) .sidebar {
+      padding-block-end: calc(
+        var(--bulk-bar-room, 0px) +
+        var(--error-toast-room, 0px) +
+        var(--space-4)
+      );
+      scroll-padding-block-end: calc(
+        var(--bulk-bar-room, 0px) +
+        var(--error-toast-room, 0px) +
+        var(--space-4)
+      );
+    }
   }
   :root[data-bulk-bar] .toast {
     inset-block-end: calc(var(--bulk-bar-size, 5rem) + var(--space-4) + var(--space-2));
