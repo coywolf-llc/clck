@@ -133,6 +133,78 @@ describe("links list", () => {
     );
   });
 
+  it("deletes a link at once, with one request, when the user turned the question off", async () => {
+    let finish: () => void = () => {};
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...ME, confirmDelete: false } }),
+      "GET /domains/1/links": () => ({
+        body: { links: [LINK, { ...LINK, id: 8, slug: "summer" }], nextCursor: null },
+      }),
+      "DELETE /domains/1/links/7": () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ status: 204 });
+        }),
+    });
+    render(<App />);
+    const button = await screen.findByRole("button", { name: "Delete /spring" });
+    fireEvent.click(button);
+    // A second click while the delete is on its way sends no second request.
+    fireEvent.click(button);
+    expect(screen.queryByRole("heading", { name: "Delete /spring?" })).toBeNull();
+    await waitFor(() => expect(button.getAttribute("aria-disabled")).toBe("true"));
+    await waitFor(() => expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1));
+    finish();
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+    expect(screen.getByRole("link", { name: "/summer" })).toBeTruthy();
+    expect(await screen.findByText("Deleted /spring. Its slug stays taken.")).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("table").closest("section")),
+    );
+  });
+
+  it("deletes a main link and its channel links at once when the question is off", async () => {
+    const main = { ...LINK, group_id: 40, channel_links: 1 };
+    const channel = { ...LINK, id: 9, slug: "spring-bs", group_id: 40, channel: "bluesky" };
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...ME, confirmDelete: false } }),
+      "GET /domains/1/links": () => ({ body: { links: [main, channel], nextCursor: null } }),
+      "DELETE /domains/1/links/7": () => ({ status: 204 }),
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Delete /spring" }));
+    expect(screen.queryByRole("heading", { name: "Delete /spring?" })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/spring-bs" })).toBeNull());
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => c.path)).toEqual([
+      "/domains/1/links/7",
+    ]);
+    expect(
+      await screen.findByText("Deleted /spring and its 1 channel link. Their slugs stay taken."),
+    ).toBeTruthy();
+  });
+
+  it("keeps the row and lets the user try again when a delete with no question fails", async () => {
+    let fail = true;
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...ME, confirmDelete: false } }),
+      "GET /domains/1/links": () => ({ body: { links: [LINK], nextCursor: null } }),
+      "DELETE /domains/1/links/7": () =>
+        fail
+          ? { status: 503, body: { error: { code: "try_again", message: "Try again." } } }
+          : { status: 204 },
+    });
+    render(<App />);
+    const button = await screen.findByRole("button", { name: "Delete /spring" });
+    fireEvent.click(button);
+    expect(await screen.findByText("Try again.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "/spring" })).toBeTruthy();
+    await waitFor(() => expect(button.getAttribute("aria-disabled")).toBeNull());
+    fail = false;
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(2);
+  });
+
   it("keeps an error message until it is closed, and a plain message for a few seconds", async () => {
     let fail = true;
     mockApi({
@@ -2103,6 +2175,47 @@ describe("links list: bulk select", () => {
     );
     await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
     expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull();
+  });
+
+  it("deletes the chosen links with no typed count when the question is off", async () => {
+    const main = ROW(5, "spring", { group_id: 40, channel_links: 2 });
+    const channel = ROW(6, "spring-bs", { group_id: 40, channel: "bluesky" });
+    let finish: () => void = () => {};
+    const { calls } = mockApi({
+      "GET /me": () => ({ body: { ...ME, confirmDelete: false } }),
+      "GET /domains/1/links": () => ({
+        body: { links: [main, channel, ...THREE], nextCursor: null },
+      }),
+      "POST /domains/1/links/delete": () =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({
+              body: { deleted: [{ id: 5 }, { id: 6 }, { id: 7 }, { id: 1 }], missing: [] },
+            });
+        }),
+    });
+    render(<App />);
+    await screen.findByRole("link", { name: "/spring" });
+    fireEvent.click(check("Select /spring"));
+    fireEvent.click(check("Select /spring-bs"));
+    fireEvent.click(check("Select /one"));
+    // The button names the number of links that go, channel links counted.
+    const button = screen.getByRole("button", { name: "Delete 4 links" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(screen.queryByRole("heading", { name: "Delete 4 links?" })).toBeNull();
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    // The server still checks the count of the list, and one click sends one request.
+    await waitFor(() =>
+      expect(calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([
+        { ids: [5, 1], confirm: 4 },
+      ]),
+    );
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    finish();
+    await waitFor(() => expect(screen.queryByRole("link", { name: "/spring" })).toBeNull());
+    expect(screen.queryByRole("group", { name: "Selected links" })).toBeNull();
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
   });
 
   it("offers Copy and Export but no Delete to a viewer", async () => {

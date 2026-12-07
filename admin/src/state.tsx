@@ -44,6 +44,11 @@ export interface Me {
   version?: string;
   /** The update check (docs/spec.md section 12, "The version of CLCK"). Owner only. */
   update?: UpdateInfo;
+  /**
+   * "Ask before links are deleted" of the Account screen: the user's own choice, on every
+   * device. Missing (an older Worker during a deploy) means true: the admin asks.
+   */
+  confirmDelete?: boolean;
 }
 
 /** The daily check of GitHub for a new release, and its last result. */

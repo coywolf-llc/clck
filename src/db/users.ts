@@ -29,6 +29,14 @@ export async function setPasswordHash(
 }
 
 /**
+ * The user's choice to be asked before links are deleted (`users.confirm_delete`). Only the
+ * row of the signed-in user: the ID comes from the session.
+ */
+export async function setConfirmDelete(db: D1Database, userId: number, on: boolean): Promise<void> {
+  await run(db, "UPDATE users SET confirm_delete = ? WHERE id = ?", on ? 1 : 0, userId);
+}
+
+/**
  * Reserves one sign-in attempt before the password or the code is checked, in one
  * statement, so that requests in parallel cannot all be checked. Returns the count, or
  * null when the account is locked (no attempt is left). The reservation that reaches

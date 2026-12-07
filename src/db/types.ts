@@ -40,6 +40,11 @@ export interface UserRow {
   failed_attempts: number;
   locked_until: number | null;
   created_at: number;
+  /**
+   * 1: the admin asks before the user deletes links (the default). 0: it deletes at once
+   * (migrations/0024_confirm_delete.sql). A choice of the user's own screens only.
+   */
+  confirm_delete: 0 | 1;
 }
 
 export interface PasskeyRow {

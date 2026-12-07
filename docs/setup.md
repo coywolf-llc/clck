@@ -441,7 +441,7 @@ The owner can give other people access to the admin. Each user has a role on eac
 | Editor | Also make, change, and delete links, UTM templates, and channels. |
 | No access | Nothing. The domain does not show for the user. A new domain has no members. |
 
-Only the owner manages domains, API tokens, domain settings, users and invites, imports, and the **Cloudflare** screen. Every user manages their own passkeys, password, recovery codes, and sessions in **Account**. There is one owner. An invite cannot make another owner.
+Only the owner manages domains, API tokens, domain settings, users and invites, imports, and the **Cloudflare** screen. Every user manages their own passkeys, password, recovery codes, sessions, and the setting **Ask before links are deleted** in **Account**. There is one owner. An invite cannot make another owner.
 
 An invite is a link for one email address:
 
@@ -575,6 +575,8 @@ npm run cf -- rollback <version-id> --confirm rollback --confirm "turn off link 
 A version has no mark when it is from before this rule, or when another command made it: `npm run cf -- secrets set` and `secrets delete` (Cloudflare makes a new version for each secret change), the Cloudflare dashboard, or `npx wrangler deploy`. The command cannot tell what such a version knows, so it asks for both more texts. To go back to a version that you know, pass its version ID from `npm run cf -- versions list`: the versions that `npm run deploy` made have a tag.
 
 A version from before **Your sites** (before `clck-schema-0023`) has no share screen: a share to CLCK opens the admin, and makes no link. On such a version, you also cannot remove a domain that has sites: the removal fails until the next `npm run deploy`, and nothing is removed.
+
+A version from before **Ask before links are deleted** (before `clck-schema-0024`) always asks before links are deleted. The setting of each user stays, and works again after the next `npm run deploy`.
 
 A version from before the installed app (it has no `/admin/sw.js`) also works with the installed app: each screen comes from the network, so the app shows the older admin. The app cannot get a new service worker from such a version, so the **Update** bar does not show until the next `npm run deploy`. Nothing is lost.
 
@@ -1016,6 +1018,17 @@ To turn the key off, for example when you use speech input:
 2. In **Keyboard shortcuts**, clear **Single-key shortcuts**.
 
 The setting is kept in this browser only. Set it again in each browser that you use. ⌘K and Ctrl+K still open **Jump to**.
+
+## Delete links
+
+On **Links**, **Delete** in the row of a link deletes it. A main link also deletes its channel links. To delete more links, select their check boxes, then select **Delete** in the bar at the bottom of the window: at most 100 links, channel links counted. Editors and the owner can delete links. A deleted link stops working, and its slug stays taken. You cannot undo a delete.
+
+By default, CLCK asks first: a dialog for one link, and the number of links typed for selected links. To delete at once, with no question:
+
+1. In the admin, go to **Account**.
+2. In **Delete links**, clear **Ask before links are deleted**.
+
+The setting is for your account, on all your devices. A tab that is open on another device uses it after the page loads again. With the setting off, the bar names the number of links that go, for example **Delete 4 links**. The server still checks that number: when a channel link was added since the list loaded, nothing is deleted, and the list loads again.
 
 ## Install the admin as an app
 
