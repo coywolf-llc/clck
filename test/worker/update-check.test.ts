@@ -8,6 +8,7 @@ import { RELEASE_URL } from "../../src/cron/release";
 import type { ChecksStatus } from "../../src/cron/status";
 import type { AppEnv } from "../../src/env";
 import { outboundRuntime, RELEASE_USER_AGENT } from "../../src/outbound/fetch";
+import { updateOf } from "../../src/routes/admin-api/auth";
 import { resetDb, turnOnUpdateCheck } from "./helpers/db";
 import { type FakeAnswer, fakeServices, noRequests, redirectTo } from "./helpers/fake-services";
 import { api, memberSession, type Owner, setupOwner } from "./helpers/request";
@@ -327,6 +328,7 @@ describe("/admin/api/me", () => {
       checkedAt: new Date(AT).toISOString(),
       okAt: new Date(AT).toISOString(),
       code: "ok",
+      repo: null,
     });
     await setReleaseStatus({ checked_at: AT, code: "ok", ok_at: AT, major: 0, minor: 0, patch: 1 });
     expect((await me(owner.cookie)).update).toMatchObject({ latest: "0.0.1", newer: false });
@@ -363,6 +365,7 @@ describe("/admin/api/me", () => {
       checkedAt: null,
       okAt: null,
       code: null,
+      repo: null,
     });
     await api("/update-check", { method: "PUT", body: { on: true }, cookie: owner.cookie });
     for (const bad of [
@@ -378,6 +381,40 @@ describe("/admin/api/me", () => {
         newer: false,
         code: null,
       });
+    }
+  });
+
+  it('names the owner\'s fork for "Update on GitHub" only when GITHUB_REPO is owner/name', () => {
+    const status = {
+      checked_at: AT,
+      code: "ok" as const,
+      ok_at: AT,
+      major: 99,
+      minor: 0,
+      patch: 0,
+    };
+    // Also with the check off: the link needs no check, and the Worker sends nothing for it.
+    expect(updateOf({ check: false, status }, "my-name/clck")).toMatchObject({
+      check: false,
+      latest: null,
+      repo: "my-name/clck",
+    });
+    expect(updateOf({ check: true, status }, " my-name/clck ")).toMatchObject({
+      latest: "99.0.0",
+      newer: true,
+      repo: "my-name/clck",
+    });
+    for (const bad of [
+      undefined,
+      "",
+      "my-name",
+      "https://github.com/my-name/clck",
+      "my-name/clck/extra",
+      "-me/clck",
+      "me/..",
+      "me/clck?x=1",
+    ]) {
+      expect(updateOf({ check: true, status }, bad).repo, String(bad)).toBeNull();
     }
   });
 });

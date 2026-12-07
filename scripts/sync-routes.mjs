@@ -7,10 +7,13 @@
 // to `routes` first, with a text edit that keeps the comments, and says what it added.
 //
 // It needs CLOUDFLARE_API_TOKEN. Without it, it prints a loud warning and the deploy
-// continues (so `wrangler login` still works).
+// continues (so `wrangler login` still works). In a build of Cloudflare Workers Builds with
+// build variables (scripts/ci-config.mjs), it stops the deploy instead: there, no person reads
+// the warning in time.
 
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildKind } from "./ci-config.mjs";
 import { parseJsonc } from "./jsonc.mjs";
 import { CfError, createCf, listAccounts, workerDomains } from "./lib/cf-api.mjs";
 import { addCustomDomainRoute, routePatterns } from "./lib/wrangler-config.mjs";
@@ -30,6 +33,10 @@ export const NO_TOKEN_WARNING = [
   "",
 ];
 
+/** The stop of a build with build variables that has no token for the check. */
+export const NO_TOKEN_IN_BUILD =
+  'CLOUDFLARE_API_TOKEN is not set in this build, so the custom domain check cannot run. Add the build token as the build secret CLOUDFLARE_API_TOKEN (docs/setup.md, "Deploy from GitHub").';
+
 export async function syncRoutes({
   configPath,
   token,
@@ -37,7 +44,9 @@ export async function syncRoutes({
   fetch,
   print = console.log,
   warn = print,
+  build = false,
 }) {
+  if (!token && build) throw new Error(NO_TOKEN_IN_BUILD);
   if (!token) {
     // The deploy still works with `wrangler login`. But this check cannot run, so say
     // clearly what can happen.
@@ -69,7 +78,12 @@ export async function syncRoutes({
   print(
     `Added to routes in wrangler.jsonc, so this deploy keeps them attached: ${missing.join(", ")}`,
   );
-  print("Commit wrangler.jsonc to keep the change.");
+  // In a build, the file is the build's own copy: the build variables are the place to keep it.
+  print(
+    build
+      ? `Add ${missing.join(", ")} to the build variable CLCK_ROUTES, so that the list is complete.`
+      : "Commit wrangler.jsonc to keep the change.",
+  );
   return { added: missing, skipped: false };
 }
 
@@ -86,19 +100,23 @@ function isMain() {
 }
 
 if (isMain()) {
+  const build = buildKind(process.env) === "variables";
   try {
     await syncRoutes({
       configPath: fileURLToPath(new URL("../wrangler.jsonc", import.meta.url)),
       token: process.env.CLOUDFLARE_API_TOKEN,
       accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
       warn: console.error,
+      build,
     });
   } catch (error) {
     // Stop the deploy: without this check, the deploy could detach a live domain.
     const message = error instanceof CfError || error instanceof Error ? error.message : error;
     console.error(`The deploy stopped. The custom domain check failed: ${message}`);
     console.error(
-      "Fix the token (it needs Workers Scripts Read or Edit), or run `npx wrangler deploy` yourself if you are sure that every custom domain is in routes.",
+      build
+        ? "Fix the build token (it needs Workers Scripts Read or Edit), then retry the build."
+        : "Fix the token (it needs Workers Scripts Read or Edit), or run `npx wrangler deploy` yourself if you are sure that every custom domain is in routes.",
     );
     process.exit(1);
   }

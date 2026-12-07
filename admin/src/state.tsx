@@ -64,6 +64,11 @@ export interface UpdateInfo {
   okAt: string | null;
   /** The result of the last check (shared/version.ts, `RELEASE_CODES`), or null. */
   code: string | null;
+  /**
+   * The owner's fork on GitHub (`GITHUB_REPO`, `owner/name`), or null. Then "Update on GitHub"
+   * links to it (docs/setup.md, "Deploy from GitHub"). Missing from an older Worker.
+   */
+  repo?: string | null;
 }
 
 /** The active domain: a domain ID, or "all" for the read-only "All domains" view. */

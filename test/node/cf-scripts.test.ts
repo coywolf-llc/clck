@@ -47,7 +47,7 @@ import * as wc from "../../scripts/lib/wrangler-config.mjs";
 // @ts-expect-error plain JavaScript module without types
 import { setup } from "../../scripts/setup.mjs";
 // @ts-expect-error plain JavaScript module without types
-import { syncRoutes } from "../../scripts/sync-routes.mjs";
+import { NO_TOKEN_IN_BUILD, syncRoutes } from "../../scripts/sync-routes.mjs";
 import { ADMIN_TOKEN_PERMISSIONS as SHARED_ADMIN } from "../../shared/cloudflare";
 
 const { ADMIN_TOKEN_PERMISSIONS, SETUP_TOKEN_PERMISSIONS } = perms;
@@ -342,6 +342,32 @@ describe("sync-routes", () => {
       syncRoutes({ configPath, token: SETUP, accountId: ACCOUNT, fetch, print: () => {} }),
     ).rejects.toThrow();
     expect(read()).toBe(before);
+  });
+});
+
+describe("sync-routes in a build with build variables", () => {
+  it("stops without a token, and says to add a missing domain to CLCK_ROUTES", async () => {
+    const before = read();
+    await expect(
+      syncRoutes({ configPath, token: "", print: () => {}, build: true }),
+    ).rejects.toThrow(NO_TOKEN_IN_BUILD);
+    expect(read()).toBe(before);
+    const { fetch } = fakeFetch({
+      [`GET /accounts/${ACCOUNT}/workers/domains`]: () =>
+        ok([{ id: "2", hostname: "new.example.org", service: "clck" }]),
+    });
+    const printed: string[] = [];
+    const res = await syncRoutes({
+      configPath,
+      token: SETUP,
+      accountId: ACCOUNT,
+      fetch,
+      print: (t: string) => printed.push(t),
+      build: true,
+    });
+    expect(res.added).toEqual(["new.example.org"]);
+    expect(printed.join("\n")).toContain("to the build variable CLCK_ROUTES");
+    expect(printed.join("\n")).not.toContain("Commit wrangler.jsonc");
   });
 });
 

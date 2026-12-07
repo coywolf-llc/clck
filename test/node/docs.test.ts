@@ -36,6 +36,15 @@ describe("docs/setup.md", () => {
     );
   });
 
+  it("lists the exact build token permissions, with no DNS or WAF permission", () => {
+    expect(tableAfter("### 2. Make the build token")).toEqual(
+      perms.BUILD_TOKEN_PERMISSIONS.map((p: { label: string }) => p.label),
+    );
+    for (const p of perms.BUILD_TOKEN_PERMISSIONS as { label: string }[]) {
+      expect(p.label).not.toMatch(/DNS|WAF/);
+    }
+  });
+
   it("uses the new secret name only", () => {
     for (const file of [
       "docs/setup.md",

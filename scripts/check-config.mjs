@@ -3,7 +3,9 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CRONS } from "../shared/crons.mjs";
+import { githubRepo } from "../shared/github-repo.mjs";
 import { varProblem } from "./cf.mjs";
+import { buildKind } from "./ci-config.mjs";
 import { parseJsonc } from "./jsonc.mjs";
 import { limitsLine, limitWarnings } from "./lib/limits.mjs";
 
@@ -20,7 +22,12 @@ const CHECKED_VARS = [
   "STORAGE_GUARD_MB",
 ];
 
-export function checkConfig(config) {
+/**
+ * Problems that stop the deploy. With `build` (a build of Cloudflare Workers Builds with build
+ * variables, scripts/ci-config.mjs), the example PRIMARY_DOMAIN and a PRIMARY_DOMAIN that is not
+ * in `routes` stop it too: no person reads a warning in a build.
+ */
+export function checkConfig(config, { build = false } = {}) {
   const problems = [];
   const db = config.d1_databases?.find((d) => d.binding === "DB");
   if (!db) {
@@ -53,23 +60,30 @@ export function checkConfig(config) {
       `triggers.crons must have both "${CRONS[0]}" (the daily job) and "${CRONS[1]}" (the checks run). Missing: ${missing.map((c) => `"${c}"`).join(", ")}. Set it to \`"triggers": { "crons": ["${CRONS[0]}", "${CRONS[1]}"] },\`. See docs/setup.md, "Update".`,
     );
   }
+  if (build) problems.push(...primaryDomainProblems(config));
   return problems;
+}
+
+/** The problems of PRIMARY_DOMAIN and `routes`. A warning on a computer, a stop in a build. */
+function primaryDomainProblems(config) {
+  const primary = config.vars?.PRIMARY_DOMAIN;
+  const patterns = (config.routes ?? []).map((r) => (typeof r === "string" ? r : r?.pattern));
+  if (!primary || primary === "links.example.com") {
+    return [
+      "vars.PRIMARY_DOMAIN is still the example value (links.example.com). Set it to your own domain, or the admin and passkeys do not work. See docs/setup.md.",
+    ];
+  }
+  if (!patterns.includes(primary)) {
+    return [
+      `vars.PRIMARY_DOMAIN (${primary}) is not one of the routes patterns. Add it to routes, or the admin cannot be reached.`,
+    ];
+  }
+  return [];
 }
 
 /** Things that do not stop the deploy, but that the owner should check. */
 export function configWarnings(config) {
-  const warnings = [];
-  const primary = config.vars?.PRIMARY_DOMAIN;
-  const patterns = (config.routes ?? []).map((r) => (typeof r === "string" ? r : r?.pattern));
-  if (!primary || primary === "links.example.com") {
-    warnings.push(
-      "vars.PRIMARY_DOMAIN is still the example value (links.example.com). Set it to your own domain, or the admin and passkeys do not work. See docs/setup.md.",
-    );
-  } else if (!patterns.includes(primary)) {
-    warnings.push(
-      `vars.PRIMARY_DOMAIN (${primary}) is not one of the routes patterns. Add it to routes, or the admin cannot be reached.`,
-    );
-  }
+  const warnings = [...primaryDomainProblems(config)];
   const workerName = config.vars?.WORKER_NAME;
   if (workerName !== undefined && workerName !== config.name) {
     warnings.push(
@@ -92,6 +106,13 @@ export function configWarnings(config) {
         `vars.${name} (${JSON.stringify(value)}) is not valid, so the Worker uses ${fallback}. ${problem}`,
       );
     }
+  }
+  // "Update on GitHub" in the admin links to this repository (shared/github-repo.mjs).
+  const repo = config.vars?.GITHUB_REPO;
+  if (repo !== undefined && String(repo).trim() !== "" && githubRepo(repo) === null) {
+    warnings.push(
+      `vars.GITHUB_REPO (${JSON.stringify(String(repo).slice(0, 120))}) is not owner/name, so the admin shows no "Update on GitHub" link.`,
+    );
   }
   // Limits that do not fit together (src/budget.ts).
   warnings.push(...limitWarnings(config.vars));
@@ -122,9 +143,14 @@ function isMain() {
 
 if (isMain()) {
   const config = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
-  for (const w of configWarnings(config)) console.warn(`WARNING: ${w}\n`);
+  const build = buildKind(process.env) === "variables";
+  // In a build, the PRIMARY_DOMAIN problems are in the stop below, not warnings too.
+  const warnings = configWarnings(config).filter(
+    (w) => !build || !w.startsWith("vars.PRIMARY_DOMAIN"),
+  );
+  for (const w of warnings) console.warn(`WARNING: ${w}\n`);
   console.log(`${limitsNote(config)}\n`);
-  const problems = checkConfig(config);
+  const problems = checkConfig(config, { build });
   if (problems.length > 0) {
     console.error("The deploy stopped. Fix wrangler.jsonc first:\n");
     for (const p of problems) console.error(`- ${p}`);

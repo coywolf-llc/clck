@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { useLocation } from "preact-iso";
+import { githubRepoUrl } from "../../../shared/github-repo.mjs";
 import { parseVersion, releaseNotesUrl, updateDocUrl, VERSION } from "../../../shared/version";
 import { apiFetch } from "../api/client";
 import { useUpdateOffer } from "../pwa/update-state";
@@ -29,7 +30,8 @@ function NavLink(props: { href: string; label: string; match?: (path: string) =>
  * - When the Worker serves a newer build than this tab, the "Update" bar finds it
  *   (admin/src/pwa/UpdatePrompt.tsx), and this line offers the same "Update".
  * - The owner sees a release on GitHub that is higher than the Worker's version, with its
- *   release notes and the update steps. A check that failed shows nothing here: the Account
+ *   release notes and the update steps, or "Update on GitHub" when the install deploys from
+ *   the owner's fork (`GITHUB_REPO`). A check that failed shows nothing here: the Account
  *   screen says it. While a newer build is ready for this tab, only "Update" shows: `/me` was
  *   read before the deploy, so its release can be the one that the Worker runs now.
  */
@@ -39,6 +41,7 @@ export function SidebarVersion() {
   const update = isOwner ? me.update : undefined;
   const latest =
     !offer && update?.check && update.newer && update.latest ? parseVersion(update.latest) : null;
+  const fork = githubRepoUrl(update?.repo);
   return (
     <div class="sidebar-version">
       <p>CLCK {VERSION}</p>
@@ -61,9 +64,15 @@ export function SidebarVersion() {
             Release notes
           </a>
           <span aria-hidden="true"> · </span>
-          <a href={updateDocUrl(latest)} target="_blank" rel="noopener noreferrer">
-            How to update
-          </a>
+          {fork ? (
+            <a href={fork} target="_blank" rel="noopener noreferrer">
+              Update on GitHub
+            </a>
+          ) : (
+            <a href={updateDocUrl(latest)} target="_blank" rel="noopener noreferrer">
+              How to update
+            </a>
+          )}
         </p>
       ) : null}
     </div>

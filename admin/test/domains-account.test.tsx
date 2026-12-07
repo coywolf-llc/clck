@@ -700,6 +700,35 @@ describe("Account", () => {
       );
     });
 
+    it(`links "Update on GitHub" to the owner's fork, also while the check is off`, async () => {
+      const at = "2026-12-01T06:47:00.000Z";
+      for (const u of [
+        update({ checkedAt: at, okAt: at, code: "ok", latest: "1.2.0", newer: true }),
+        update({ check: false }),
+      ]) {
+        mockApi(
+          routes({
+            ...ME,
+            version: "1.0.0",
+            update: { ...u, repo: "my-name/clck" },
+          } as typeof ME),
+        );
+        render(<App />);
+        const c = await card();
+        const links = within(c).getAllByRole("link", { name: "Update on GitHub" });
+        for (const link of links) {
+          expect(link.getAttribute("href")).toBe("https://github.com/my-name/clck");
+          expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+        }
+        expect(links).toHaveLength(u.newer ? 2 : 1);
+        expect(c.textContent).toContain(
+          'deploys from your repository on GitHub, my-name/clck. When it gets a new release (in a fork, with "Sync fork")',
+        );
+        expect(within(c).queryByRole("link", { name: "How to update" })).toBeNull();
+        cleanup();
+      }
+    });
+
     it("turns the check off with the server, then reads /me again", async () => {
       let me = { ...ME, version: "1.0.0", update: update() };
       const { calls } = mockApi({

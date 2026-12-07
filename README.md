@@ -225,6 +225,13 @@ No. On the Workers Free plan, CLCK records about 7,500 clicks a day, and redirec
 </details>
 
 <details>
+<summary><strong>How do I update CLCK?</strong></summary>
+
+On a computer, `git pull` and `npm run deploy`. Or let Cloudflare do it: connect your fork on GitHub to the Worker one time, and each new release deploys when you select **Sync fork** on GitHub. Your settings stay in Cloudflare, not in the fork. See [Deploy from GitHub](docs/setup.md#deploy-from-github).
+
+</details>
+
+<details>
 <summary><strong>Can I bring my links from YOURLS or Bitly?</strong></summary>
 
 Yes. Import a YOURLS database dump with its daily click totals, Bitly's **Export all links** file, or any CSV file with a slug and a destination. A dry run shows what will change first, and the file is read on your computer.

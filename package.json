@@ -1,6 +1,6 @@
 {
   "name": "clck",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -17,7 +17,7 @@
     "test": "vitest run",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
-    "deploy": "node scripts/check-config.mjs && node scripts/sync-routes.mjs && npm run build && node scripts/check-reserved.mjs && npm run db:migrate:remote && node scripts/deploy-worker.mjs",
+    "deploy": "node scripts/ci-config.mjs && node scripts/check-config.mjs && node scripts/sync-routes.mjs && npm run build && node scripts/check-reserved.mjs && npm run db:migrate:remote && node scripts/deploy-worker.mjs",
     "setup": "node scripts/setup.mjs",
     "cf": "node scripts/cf.mjs",
     "import:yourls": "node --experimental-strip-types scripts/import-yourls.mjs",
