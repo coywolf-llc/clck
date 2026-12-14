@@ -1,5 +1,11 @@
 # Instructions for AI coding tools
 
+## Delivery permissions
+
+Also read CLAUDE.md and docs/spec.md before starting. This repository is public. Test in a clean worktree. Never stage the local wrangler.jsonc. Run npm test and npm run typecheck before committing. Open PRs against main after review. Get explicit approval before merging, deploying, setting secrets or changing Cloudflare. A GitHub release is separate from a self-hosted deployment.
+
+Review changes independently before shipping, fix material findings and verify the result. Watch CI and any deployment after each push. Require the `CI passed` check where configured. Never bypass protections, force-push, delete branches or remove backups or snapshots. Keep research and plans off deployment branches. Use docs/<topic> branches where permitted, otherwise keep them local. Clarify ambiguous targets before acting.
+
 This repository is CLCK, a self-hosted URL shortener for Cloudflare Workers. Each user installs it in their own Cloudflare account.
 
 ## Setup, update, and domains
