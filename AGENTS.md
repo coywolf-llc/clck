@@ -6,6 +6,82 @@ This repository is CLCK, a self-hosted URL shortener for Cloudflare Workers. Eac
 
 If the user asks to install, deploy, update, or add a domain, follow `.claude/skills/deploy-to-cloudflare/SKILL.md`. It applies to all AI tools, not only Claude Code.
 
+## Agents that work on CLCK at the same time
+
+This section is for the owner's Mac, where the main clone is `~/Code/clck`. If you install or update your own copy of CLCK, skip it.
+
+More than one coding agent (Claude Code, Codex, and others) can work on CLCK at the same time, so each agent works in its own git worktree on its own branch.
+
+### Folders
+
+| Folder | What it is |
+| --- | --- |
+| `~/Code/clck` | The main clone, on `main`. It is for the owner, for merges, and for deploys by hand only. Do not edit files, commit, run the tests, or switch branches in it. Its `wrangler.jsonc` holds the settings of the owner's install as a change that is never committed, so the Worker tests fail there. |
+| `~/Code/_worktrees/clck/<agent>-<task>` | One worktree for each agent task, on the branch `<agent>/<task>` (`wt` turns the `/` into `-`). |
+| `~/Claude/clck` | The old folder (before 2026-12-18). Do not use it. It stays until the owner says to delete it. |
+| `~/Code/bin/wt` | The helper that makes, lists, and removes worktrees. |
+
+### Start a task
+
+1. Make a worktree on a new branch from the latest `origin/main`. The helper fetches first.
+
+   ```bash
+   ~/Code/bin/wt new clck <agent>/<task>
+   ```
+
+   `<agent>` is your name in lower case (`claude`, `codex`). `<task>` is a few words with hyphens, for example `claude/bulk-tags`.
+2. Work only in that folder. Never edit another worktree, never check out a branch that another worktree has, and never change the main clone.
+3. Run `npm ci` in the new worktree. Each worktree has its own `node_modules`.
+4. A Claude Code session can also make its worktree in `.claude/worktrees/` of the main clone. The same rules apply there.
+
+### Test database and port
+
+- Each worktree has its own databases. `npm test` gives each Worker test a local D1 database of its own (`@cloudflare/vitest-plugin`), and `npm run dev` keeps its local D1 database in `.wrangler/` of the worktree. Run `npm run db:migrate:local` in the worktree before the first `npm run dev`.
+- Each worktree that runs `npm run dev` has its own port. Port 8787 is the main clone's. Use 8788 and up, and an inspector port of 9230 and up, one of each for each worktree, for example `npm run dev -- --port 8788 --inspector-port 9230`.
+- `wt new` copies `.dev.vars` from the main clone and keeps it out of git. Never commit `.dev.vars`, and never print it.
+- Never touch the owner's install from a worktree: no `npm run deploy`, `npm run setup`, `npm run cf`, import to the live install, or `wrangler` command with `--remote`. The owner's install deploys from GitHub (Workers Builds, `docs/setup.md`, "Deploy from GitHub") when a push to `main` changes `shared/version.ts`. A deploy or an `npm run cf` command by hand runs in the main clone, only when the owner asks (the `deploy-to-cloudflare` skill).
+- Only one agent at a time adds a migration (a new file in `migrations/`) or raises the version (`shared/version.ts`, `package.json`, `package-lock.json`): two agents would take the same number. Say so in the project thread before you start such a change.
+
+### Finish a task
+
+1. Commit on your branch. Stage only the files that you changed on purpose (never `git add -A`).
+2. Bring the branch up to date, then run `npm test`, `npm run typecheck`, and `npm run lint`:
+
+   ```bash
+   git fetch origin && git rebase origin/main
+   ```
+
+3. Push the branch and open a draft pull request. The ruleset of `main` takes only a commit that passed the check "CI passed", and CI runs for a pull request, not for a branch push. Do not merge the pull request on GitHub. Show the owner what changed, with the link, and ask for approval.
+4. After the owner approves, and "CI passed" is green for the last commit of the branch, fast-forward `main` in the main clone and push it. GitHub then marks the pull request as merged.
+
+   ```bash
+   git -C ~/Code/clck pull --ff-only
+   ```
+
+   ```bash
+   git -C ~/Code/clck merge --ff-only <branch>
+   ```
+
+   ```bash
+   git -C ~/Code/clck push origin main
+   ```
+
+   If the fast-forward fails, `main` moved. Rebase the branch on `origin/main` in the worktree again, run the checks again, push the branch with `--force-with-lease`, wait for "CI passed", and try again. Never force-push `main`. If git stops because of the main clone's `wrangler.jsonc` (the branch changes that file), stop and ask the owner.
+5. Watch the CI run of the push until it passes. A push that raises the version also publishes a release (`.github/workflows/release.yml`), which the update check of every install reads, and starts the Workers Build that deploys the owner's install. Raise the version only with the owner's OK.
+6. Remove the worktree and the branch:
+
+   ```bash
+   ~/Code/bin/wt rm clck <branch>
+   ```
+
+   ```bash
+   git -C ~/Code/clck branch -d <branch>
+   ```
+
+   ```bash
+   git -C ~/Code/clck push origin --delete <branch>
+   ```
+
 ## Rules for all changes
 
 - Never store, log, or send IP addresses. This includes the D1 database, `console.log`, queues, and calls to Fathom or other services. The one exception: the constant address of Cloudflare's Workers (`WORKERS_CLIENT_IP`, defined in `src/webhooks/deliver.ts`) goes into the `X-Real-IP` header of every webhook request and of every request of `src/outbound/fetch.ts`, because Cloudflare gives a receiver in the Worker's own zone its client address from that header; it is never a value that was read, it must stay, and `test/node/ip-headers.test.ts` allows exactly these two writes. Never set `CF-Connecting-IP` on a request (Cloudflare can refuse it with error 1000). A webhook request has a fixed set of headers: never forward a header of the request that started the send.

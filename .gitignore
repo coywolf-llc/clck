@@ -22,3 +22,5 @@ coverage/
 worker-configuration.d.ts
 !test/fixtures/dist/
 .clck-dns-backup-*.json
+# Worktrees of Claude Code sessions (AGENTS.md, "Agents that work on CLCK at the same time").
+.claude/worktrees/
