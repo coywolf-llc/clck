@@ -18,7 +18,6 @@ More than one coding agent (Claude Code, Codex, and others) can work on CLCK at 
 | --- | --- |
 | `~/Code/clck` | The main clone, on `main`. It is for the owner, for merges, and for deploys by hand only. Do not edit files, commit, run the tests, or switch branches in it. Its `wrangler.jsonc` holds the settings of the owner's install as a change that is never committed, so the Worker tests fail there. |
 | `~/Code/_worktrees/clck/<agent>-<task>` | One worktree for each agent task, on the branch `<agent>/<task>` (`wt` turns the `/` into `-`). |
-| `~/Claude/clck` | The old folder (before 2026-12-18). Do not use it. It stays until the owner says to delete it. |
 | `~/Code/bin/wt` | The helper that makes, lists, and removes worktrees. |
 
 ### Start a task
